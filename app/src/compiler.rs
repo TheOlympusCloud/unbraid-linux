@@ -268,7 +268,10 @@ pub fn compile(i: &Input) -> Result<String> {
     // real address there.
     let mut network = vec![];
     // First: the user chose these networks, over the home tunnels' ranges and the local network's.
-    for Carried { cidrs, out, .. } in carried.iter().filter(|c| !c.cidrs.is_empty()) {
+    let by_domain = most_specific(&carried, |c| &c.domains, |d| d.split('.').count());
+    for (cidrs, Carried { out, .. }) in
+        most_specific(&carried, |c| &c.cidrs, |c| ipv4(c).map_or(0, |(_, l)| l as usize))
+    {
         network.push(match out {
             Some(t) => json!({"ip_cidr": cidrs, "outbound": t}),
             None => json!({"ip_cidr": cidrs, "action": "reject", "no_drop": true}),
@@ -340,7 +343,7 @@ pub fn compile(i: &Input) -> Result<String> {
     dns_rules.push(json!({"query_type": ["A", "AAAA"], "server": "fake", "rewrite_ttl": 1}));
     // Their addresses are fake ones too, so each connection still names its domain; its other lookups (HTTPS, SRV, TXT…)
     // go to the DNS of the route that carries it, whichever app asks.
-    for Carried { domains, dns, out, .. } in carried.iter().filter(|c| !c.domains.is_empty()) {
+    for (domains, Carried { dns, out, .. }) in &by_domain {
         dns_rules.push(match out {
             Some(_) => json!({"domain_suffix": domains, "server": dns}),
             None => json!({"domain_suffix": domains, "action": "reject"}),
@@ -473,7 +476,7 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     rules.extend(network.iter().cloned());
     // The user's domains beat any app's route: looked up on their route's DNS, then out through it.
-    for Carried { domains, dns, out, .. } in carried.iter().filter(|c| !c.domains.is_empty()) {
+    for (domains, Carried { dns, out, .. }) in &by_domain {
         match out {
             Some(t) => {
                 rules.push(json!({"domain_suffix": domains, "action": "resolve", "server": dns}));
@@ -583,6 +586,27 @@ struct Carried {
     cidrs: Vec<String>,
     dns: String,
     out: Option<String>,
+}
+
+/// The entries `pick` takes from each of `carried`, most specific first (`rank` larger: more labels, a longer prefix),
+/// so one beats a wider one on another route whichever route is listed first; a run of entries on one route stays one
+/// rule.
+fn most_specific(
+    carried: &[Carried],
+    pick: fn(&Carried) -> &Vec<String>,
+    rank: fn(&str) -> usize,
+) -> Vec<(Vec<String>, &Carried)> {
+    let mut all: Vec<(usize, &str)> =
+        carried.iter().enumerate().flat_map(|(k, c)| pick(c).iter().map(move |d| (k, d.as_str()))).collect();
+    all.sort_by_key(|(_, d)| std::cmp::Reverse(rank(d)));
+    let mut out: Vec<(Vec<String>, usize)> = vec![];
+    for (k, d) in all {
+        match out.last_mut() {
+            Some((list, last)) if *last == k => list.push(d.into()),
+            _ => out.push((vec![d.into()], k)),
+        }
+    }
+    out.into_iter().map(|(list, k)| (list, &carried[k])).collect()
 }
 
 /// Networks no route may take: this computer, the engine's fake addresses, multicast and the reserved rest.
@@ -2593,6 +2617,27 @@ PersistentKeepalive = 25
         assert!(
             rules(&c).iter().chain(dns_rules(&c)).all(|r| r.get("domain_suffix") != Some(&json!(["corp.example.com"])))
         );
+    }
+
+    /// Two routes with overlapping domains or networks: the more specific one wins, whichever route comes first.
+    #[test]
+    fn the_most_specific_destination_wins() {
+        let wide =
+            Route { destinations: strs(&["example.com", "10.0.0.0/8"]), ..route("wide", Location::default(), 3) };
+        let narrow = Route {
+            destinations: strs(&["corp.example.com", "10.20.0.0/16"]),
+            ..route("narrow", Location::default(), 4)
+        };
+        let s = Setup { added: strs(&["wide", "narrow"]), ..plus(example(), vec![wide, narrow], &[]) };
+        let c = compiled(&s);
+        let at = |k: &str, v: &str, out: &str| {
+            rules(&c).iter().position(|r| r[k] == json!([v]) && r["outbound"] == json!(out)).unwrap()
+        };
+        assert!(at("domain_suffix", "corp.example.com", "r-narrow") < at("domain_suffix", "example.com", "r-wide"));
+        assert!(at("ip_cidr", "10.20.0.0/16", "r-narrow") < at("ip_cidr", "10.0.0.0/8", "r-wide"));
+        let dns = dns_rules(&c);
+        let first = dns.iter().position(|r| r["domain_suffix"] == json!(["corp.example.com"])).unwrap();
+        assert!(first < dns.iter().position(|r| r["domain_suffix"] == json!(["example.com"])).unwrap());
     }
 
     /// The tailnet's domains: looked up on its DNS and sent through Tailscale before any app's route, while it can be
