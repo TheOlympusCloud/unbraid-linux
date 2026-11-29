@@ -24,7 +24,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("user-cert", "Signing in with a certificate isn't supported"),
     ("user-key", "Signing in with a certificate isn't supported"),
     ("ca-file", "A CA file isn't supported. Use trusted-cert with the gateway certificate's SHA-256 instead"),
-    ("insecure-ssl", "unbraid always checks the gateway's certificate. Use trusted-cert instead of insecure-ssl"),
+    ("insecure-ssl", "insecure-ssl (weak ciphers and old TLS) isn't supported: unbraid connects with current TLS only"),
     ("otp", "Two-factor codes aren't supported"),
     ("saml-login", "Single sign-on (SAML) isn't supported"),
 ];
@@ -151,6 +151,8 @@ pub fn check(p: &FortiProfile) -> Result<()> {
         p.realm.chars().count() <= 64 && !p.realm.chars().any(char::is_control),
         "The realm can't hold control characters or be over 64 characters"
     );
+    // The address's path would drop them without a word, signing in to no realm.
+    require!(p.realm != "." && p.realm != "..", "A realm can't be . or ..");
     require!(
         p.trusted_cert.iter().all(|c| c.len() == 64 && c.chars().all(|x| matches!(x, '0'..='9' | 'a'..='f'))),
         "A trusted certificate isn't a SHA-256 fingerprint"
@@ -253,7 +255,7 @@ mod tests {
         for (line, why) in [
             ("user-cert = /etc/x.pem", "certificate"),
             ("ca-file = /etc/ca.pem", "CA file"),
-            ("insecure-ssl = 1", "always checks"),
+            ("insecure-ssl = 1", "current TLS only"),
             ("otp = 123456", "Two-factor"),
         ] {
             let e = parse(&format!("{text}{line}\n"), "Work").unwrap_err().to_string();
@@ -291,6 +293,8 @@ mod tests {
             FortiProfile { gateway: "vpn example".into(), ..profile() },
             FortiProfile { trusted_cert: vec!["abc".into()], ..profile() },
             FortiProfile { realm: "a\nb".into(), ..profile() },
+            FortiProfile { realm: ".".into(), ..profile() },
+            FortiProfile { realm: "..".into(), ..profile() },
         ] {
             assert!(endpoint("r-fg", &bad).is_err(), "{bad:?}");
         }
