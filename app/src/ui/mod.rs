@@ -22,8 +22,8 @@ pub mod welcome;
 use crate::error::{Challenge, Error};
 use crate::exit_check::{self, ExitReport};
 use crate::model::{
-    Country, DIRECT, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, Prefs, Profile, Route, Setup, SsProfile,
-    WgPeer,
+    Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, Prefs, Profile, Route, Setup,
+    SsProfile, WgPeer,
 };
 use crate::prefs::SharedPreferences;
 use crate::providers::{self, PROTECT, Provider, nord};
@@ -206,7 +206,13 @@ fn draft_of(viewing: Option<&str>, s: &Setup) -> Option<String> {
 }
 
 /// Gives a server's config, whichever kind it is, the name `n`.
-fn name_all(n: &str, wg: &mut Option<WgPeer>, ovpn: &mut Option<OvpnProfile>, ss: &mut Option<SsProfile>) {
+fn name_all(
+    n: &str,
+    wg: &mut Option<WgPeer>,
+    ovpn: &mut Option<OvpnProfile>,
+    ss: &mut Option<SsProfile>,
+    forti: &mut Option<FortiProfile>,
+) {
     if let Some(w) = wg {
         w.name = n.into();
     }
@@ -215,6 +221,9 @@ fn name_all(n: &str, wg: &mut Option<WgPeer>, ovpn: &mut Option<OvpnProfile>, ss
     }
     if let Some(x) = ss {
         x.name = n.into();
+    }
+    if let Some(f) = forti {
+        f.name = n.into();
     }
 }
 
@@ -1202,7 +1211,8 @@ impl Ui {
 
     /// Before saved servers existed, an imported config lived only in its route: save each one once and link it.
     fn save_imported_servers(&self) {
-        let unsaved = |r: &Route| (r.wg.is_some() || r.ovpn.is_some() || r.ss.is_some()) && r.own.is_none();
+        let unsaved =
+            |r: &Route| (r.wg.is_some() || r.ovpn.is_some() || r.ss.is_some() || r.forti.is_some()) && r.own.is_none();
         if !self.store.current().routes.iter().any(unsaved) {
             return;
         }
@@ -1213,7 +1223,11 @@ impl Ui {
                 if !unsaved(r) {
                     continue;
                 }
-                let id = match n.servers.iter().find(|v| v.wg == r.wg && v.ovpn == r.ovpn && v.ss == r.ss) {
+                let id = match n
+                    .servers
+                    .iter()
+                    .find(|v| v.wg == r.wg && v.ovpn == r.ovpn && v.ss == r.ss && v.forti == r.forti)
+                {
                     Some(v) => v.id.clone(),
                     None => {
                         let v = OwnServer {
@@ -1221,6 +1235,7 @@ impl Ui {
                             wg: r.wg.clone(),
                             ovpn: r.ovpn.clone(),
                             ss: r.ss.clone(),
+                            forti: r.forti.clone(),
                         };
                         let id = v.id.clone();
                         n.servers.push(v);
@@ -1267,6 +1282,7 @@ impl Ui {
             wg: s.wg.clone(),
             ovpn: s.ovpn.clone(),
             ss: s.ss.clone(),
+            forti: s.forti.clone(),
             own: Some(s.id.clone()),
             ..r
         })
@@ -1281,10 +1297,10 @@ impl Ui {
         self.store.edit(|s| {
             let mut s = s.clone();
             for v in s.servers.iter_mut().filter(|v| v.id == id) {
-                name_all(&n, &mut v.wg, &mut v.ovpn, &mut v.ss);
+                name_all(&n, &mut v.wg, &mut v.ovpn, &mut v.ss, &mut v.forti);
             }
             for r in s.routes.iter_mut().filter(|r| r.own.as_deref() == Some(id)) {
-                name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss);
+                name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss, &mut r.forti);
             }
             s
         });
@@ -1317,6 +1333,7 @@ impl Ui {
                     wg: None,
                     ovpn: None,
                     ss: None,
+                    forti: None,
                     ts_exit: None,
                     ts_name: None,
                     own: None,
@@ -1420,11 +1437,28 @@ impl Ui {
         self.store.edit(|s| {
             let mut s = s.clone();
             for r in s.routes.iter_mut().filter(|r| r.id == id) {
-                name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss);
+                name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss, &mut r.forti);
                 r.ts_name = r.ts_exit.as_ref().map(|_| n.clone());
             }
             s
         });
+    }
+
+    /// Saves the domains and networks typed for route `id` (nothing while they can't be, see
+    /// [`crate::compiler::destinations`]); the profile in use keeps listing the route, so they keep applying.
+    pub fn set_destinations(&self, id: &str, text: &str) {
+        let Some(d) = crate::compiler::destinations(text) else { return };
+        if self.store.current().route(Some(id)).is_none() {
+            return;
+        }
+        self.store.edit(|s| {
+            let mut s = s.clone();
+            s.routes.iter_mut().filter(|r| r.id == id).for_each(|r| r.destinations = d.clone());
+            s
+        });
+        if !d.is_empty() {
+            self.keep(id);
+        }
     }
 
     pub fn remove_route(&self, id: &str) {
@@ -1867,7 +1901,7 @@ mod tests {
     fn wg(name: &str) -> OwnServer {
         let peer =
             WgPeer::new(name, "priv", vec!["10.0.0.2/32".into()], "pub", "192.0.2.1:51820", vec!["0.0.0.0/0".into()]);
-        OwnServer { id: String::new(), wg: Some(peer), ovpn: None, ss: None }
+        OwnServer { id: String::new(), wg: Some(peer), ovpn: None, ss: None, forti: None }
     }
 
     fn profile<'a>(s: &'a Setup, name: &str) -> &'a Profile {
@@ -2122,6 +2156,26 @@ mod tests {
         assert!(!w.ui.use_profile_outside("Home"));
         assert!(w.ui.limit_ask.borrow().is_none());
         assert_eq!(Some("Home".into()), in_use());
+    }
+
+    /// A route's domains and networks: saved as typed when they can be, the profile in use then lists the route (so
+    /// they keep applying once no app uses it) and it connects; what can't be saved changes nothing.
+    #[test]
+    fn a_route_carries_domains_and_networks() {
+        let w = world(base(), &[("nord", "{}")]);
+        w.ui.set_destinations("us", "Corp.example.com, 10.20.3.4/16");
+        let s = w.setup();
+        assert_eq!(
+            vec!["corp.example.com".to_string(), "10.20.0.0/16".into()],
+            s.route(Some("us")).unwrap().destinations
+        );
+        assert!(s.added.contains(&"us".to_string()) && s.active_routes().iter().any(|r| r.id == "us"));
+        w.ui.set_destinations("us", "corp.example.com 0.0.0.0/0");
+        assert_eq!(2, w.setup().route(Some("us")).unwrap().destinations.len(), "refused whole");
+        w.ui.set_destinations("gone", "corp.example.com");
+        assert!(w.setup().route(Some("gone")).is_none());
+        w.ui.set_destinations("us", "");
+        assert!(w.setup().route(Some("us")).unwrap().destinations.is_empty());
     }
 
     /// Tailscale has one exit node at a time: an exit route is retargeted rather than another added. While a profile

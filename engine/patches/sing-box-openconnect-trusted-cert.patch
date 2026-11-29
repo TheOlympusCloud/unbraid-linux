@@ -1,0 +1,209 @@
+diff --git a/protocol/openconnect/client.go b/protocol/openconnect/client.go
+index 2bb9a3d..7a86787 100644
+--- a/protocol/openconnect/client.go
++++ b/protocol/openconnect/client.go
+@@ -197,6 +197,16 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
+ 	if options.TLS.Insecure {
+ 		tlsConfig = &tls.Config{InsecureSkipVerify: true}
+ 	}
++	peerFingerprints, trustedCertificates, err := unbraidTrustedCertificates(options.TLS.PeerFingerprint)
++	if err != nil {
++		return openconnect.ClientOptions{}, err
++	}
++	if len(trustedCertificates) > 0 {
++		if options.TLS.Insecure || len(peerFingerprints) > 0 {
++			return openconnect.ClientOptions{}, E.New("tls.peer_fingerprint: cert-sha256 can't be combined with insecure or other fingerprints")
++		}
++		tlsConfig = &tls.Config{InsecureSkipVerify: true, VerifyConnection: unbraidVerifyTrustedCertificate(trustedCertificates)}
++	}
+ 	certificateAuthority, err := materialSource("tls.certificate_authority", options.TLS.CertificateAuthority, options.TLS.CertificateAuthorityPath)
+ 	if err != nil {
+ 		return openconnect.ClientOptions{}, err
+@@ -324,7 +334,7 @@ func (e *Endpoint) buildClientOptions(options option.OpenConnectEndpointOptions,
+ 		TLSConfig: openconnect.ClientTLSOptions{
+ 			Config:               tlsConfig,
+ 			ServerName:           options.TLS.ServerName,
+-			PeerFingerprints:     options.TLS.PeerFingerprint,
++			PeerFingerprints:     peerFingerprints,
+ 			SystemTrustDisabled:  options.TLS.SystemTrustDisabled,
+ 			CertificateAuthority: certificateAuthority,
+ 			Certificate:          clientCertificate,
+diff --git a/protocol/openconnect/unbraid_trusted_cert.go b/protocol/openconnect/unbraid_trusted_cert.go
+new file mode 100644
+index 0000000..3e1a2dd
+--- /dev/null
++++ b/protocol/openconnect/unbraid_trusted_cert.go
+@@ -0,0 +1,55 @@
++package openconnect
++
++import (
++	"crypto/sha256"
++	"crypto/subtle"
++	"crypto/tls"
++	"encoding/hex"
++	"strings"
++
++	E "github.com/sagernet/sing/common/exceptions"
++)
++
++// unbraid: openfortivpn's trusted-cert, the SHA-256 of the gateway's whole certificate, is how FortiGate admins hand out
++// a self-signed gateway's identity. sing-openconnect pins only a certificate's SHA-1 or its public key, so such a pin
++// comes as "cert-sha256:<hex>" in tls.peer_fingerprint and is checked here instead of the system's authorities, on
++// every TLS and DTLS handshake, as openfortivpn checks it.
++const unbraidCertificateSHA256 = "cert-sha256:"
++
++// unbraidTrustedCertificates splits the cert-sha256 pins from the fingerprints sing-openconnect reads itself.
++func unbraidTrustedCertificates(values []string) ([]string, [][sha256.Size]byte, error) {
++	var others []string
++	var pins [][sha256.Size]byte
++	for _, value := range values {
++		encoded, isPin := strings.CutPrefix(value, unbraidCertificateSHA256)
++		if !isPin {
++			others = append(others, value)
++			continue
++		}
++		decoded, err := hex.DecodeString(encoded)
++		if err != nil || len(decoded) != sha256.Size {
++			return nil, nil, E.New("invalid server certificate fingerprint: ", value)
++		}
++		pins = append(pins, [sha256.Size]byte(decoded))
++	}
++	return others, pins, nil
++}
++
++// unbraidVerifyTrustedCertificate accepts a handshake only when the peer's certificate is one of pins. A mismatch names
++// the certificate's own SHA-256, as openfortivpn does, so the user can compare it with what the admin gave.
++func unbraidVerifyTrustedCertificate(pins [][sha256.Size]byte) func(tls.ConnectionState) error {
++	return func(state tls.ConnectionState) error {
++		if len(state.PeerCertificates) == 0 {
++			return E.New("TLS peer did not provide a certificate")
++		}
++		actual := sha256.Sum256(state.PeerCertificates[0].Raw)
++		matched := 0
++		for _, pin := range pins {
++			matched |= subtle.ConstantTimeCompare(actual[:], pin[:])
++		}
++		if matched != 1 {
++			return E.New("the gateway's certificate (SHA-256 ", hex.EncodeToString(actual[:]), ") isn't the trusted one")
++		}
++		return nil
++	}
++}
+diff --git a/protocol/openconnect/unbraid_trusted_cert_test.go b/protocol/openconnect/unbraid_trusted_cert_test.go
+new file mode 100644
+index 0000000..cdf6f12
+--- /dev/null
++++ b/protocol/openconnect/unbraid_trusted_cert_test.go
+@@ -0,0 +1,112 @@
++package openconnect
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-openconnect"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// A FortiGate stand-in: the client's first HTTP request after the handshake is reported on reached.
++func unbraidGateway(t *testing.T) (*httptest.Server, string, chan string) {
++	reached := make(chan string, 8)
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		select {
++		case reached <- r.URL.Path:
++		default:
++		}
++		http.Error(w, "no", http.StatusServiceUnavailable)
++	}))
++	t.Cleanup(server.Close)
++	sum := sha256.Sum256(server.Certificate().Raw)
++	return server, hex.EncodeToString(sum[:]), reached
++}
++
++func unbraidStart(t *testing.T, server string, fingerprints []string) (chan error, error) {
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	e := &Endpoint{endpointBase: endpointBase{logger: log.NewNOPFactory().Logger()}, loopContext: ctx}
++	clientOptions, err := e.buildClientOptions(option.OpenConnectEndpointOptions{
++		Server: server, Flavor: "fortinet", Username: "ana", Password: "secret", NoUDP: true,
++		TLS: option.OpenConnectTLSOptions{PeerFingerprint: fingerprints},
++	}, N.SystemDialer)
++	if err != nil {
++		return nil, err
++	}
++	client, err := openconnect.NewClient(clientOptions)
++	if err != nil {
++		return nil, err
++	}
++	t.Cleanup(func() { client.Close() })
++	if err = client.Start(); err != nil {
++		return nil, err
++	}
++	ready := make(chan error, 1)
++	go func() {
++		waitCtx, waitCancel := context.WithTimeout(ctx, 3*time.Second)
++		defer waitCancel()
++		ready <- client.WaitReady(waitCtx)
++	}()
++	return ready, nil
++}
++
++// The gateway whose certificate has the trusted SHA-256 is talked to, through sing-openconnect's own TLS set-up; one
++// with another certificate never gets a request, and its error names the certificate it showed.
++func TestUnbraidTrustedCertificate(t *testing.T) {
++	server, sum, reached := unbraidGateway(t)
++	if _, err := unbraidStart(t, server.URL, []string{"cert-sha256:" + strings.ToUpper(sum)}); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-reached:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the trusted gateway was never asked")
++	}
++
++	other, _, otherReached := unbraidGateway(t)
++	wrong := strings.Repeat("ab", sha256.Size)
++	ready, err := unbraidStart(t, other.URL, []string{"cert-sha256:" + wrong})
++	if err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case path := <-otherReached:
++		t.Fatal("a gateway with another certificate was asked for ", path)
++	case err = <-ready:
++		if err == nil {
++			t.Fatal("ready with an untrusted certificate")
++		}
++	}
++}
++
++// Malformed pins and pins mixed with other trust settings are refused; other fingerprints pass through untouched.
++func TestUnbraidTrustedCertificateOptions(t *testing.T) {
++	sum := strings.Repeat("0f", sha256.Size)
++	others, pins, err := unbraidTrustedCertificates([]string{"pin-sha256:abcd", "cert-sha256:" + sum})
++	if err != nil || len(pins) != 1 || len(others) != 1 || others[0] != "pin-sha256:abcd" {
++		t.Fatal(others, pins, err)
++	}
++	for _, bad := range []string{"cert-sha256:" + sum[2:], "cert-sha256:" + sum[2:] + "zz", "cert-sha256:"} {
++		if _, _, err = unbraidTrustedCertificates([]string{bad}); err == nil {
++			t.Fatal("accepted ", bad)
++		}
++	}
++	e := &Endpoint{endpointBase: endpointBase{logger: log.NewNOPFactory().Logger()}, loopContext: context.Background()}
++	for _, tlsOptions := range []option.OpenConnectTLSOptions{
++		{Insecure: true, PeerFingerprint: []string{"cert-sha256:" + sum}},
++		{PeerFingerprint: []string{"cert-sha256:" + sum, "pin-sha256:abcd"}},
++	} {
++		if _, err = e.buildClientOptions(option.OpenConnectEndpointOptions{Server: "https://vpn.example.com", Flavor: "fortinet", TLS: tlsOptions}, N.SystemDialer); err == nil {
++			t.Fatal("accepted ", tlsOptions)
++		}
++	}
++}

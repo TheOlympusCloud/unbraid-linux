@@ -505,7 +505,8 @@ fn my_servers() {
     headless();
     let mut p = Picker::new("lab");
     p.setup.home.tailscale = true;
-    p.setup.servers = vec![OwnServer { id: "s1".into(), wg: p.setup.routes[3].wg.clone(), ovpn: None, ss: None }];
+    p.setup.servers =
+        vec![OwnServer { id: "s1".into(), wg: p.setup.routes[3].wg.clone(), ovpn: None, ss: None, forti: None }];
     p.setup.routes[3].own = Some("s1".into());
     p.nodes = vec![
         TsNode { name: "nas".into(), ip: "100.101.1.2".into(), online: false, id: String::new() },
@@ -581,6 +582,7 @@ fn show_sign_in(c: &Card, s: &SignIn) {
     let other = |o: signin::Other| match o {
         signin::Other::File => Other::File,
         signin::Other::Shadowsocks => Other::Shadowsocks,
+        signin::Other::Fortinet => Other::Fortinet,
         signin::Other::Tailscale => Other::Tailscale,
     };
     page.set_others(ModelRc::new(VecModel::from(

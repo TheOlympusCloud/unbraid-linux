@@ -1,7 +1,7 @@
 //! Settings: its subjects on the left, the page of the one picked, every row's words and what its click does, and the
 //! dialogs and sheets those rows open.
 
-use crate::compiler::{canonical, is_private, official_ts};
+use crate::compiler::{canonical, destinations, is_private, official_ts};
 use crate::desktop_settings::Theme;
 use crate::limits::{self, LIMIT_OPT};
 use crate::model::{Filter, OWN, Route, Setup, filters, own_dns};
@@ -55,6 +55,7 @@ const MLAB: (&str, &str) = ("Measurement Lab (M-Lab)", "Speed-test servers, used
 fn trademarks() -> String {
     format!(
         "NordVPN, Mullvad, Proton VPN, Surfshark, ExpressVPN, Private Internet Access, IVPN, Windscribe, AirVPN, Tailscale, WireGuard, \
+         Fortinet, FortiGate, FortiClient, \
          sing-box and M-Lab are names or trademarks of their owners, used only to say what {APP} works with. {APP} is independent: none \
          of them made, endorse or support it. Your provider accounts stay under their own terms. \"WireGuard\" and the \"WireGuard\" \
          logo are registered trademarks of Jason A. Donenfeld."
@@ -129,6 +130,8 @@ pub enum Act {
     /// Imports a config file: `arg` "wg", "ovpn" or "any", `value` the name it's prefixed with.
     ImportFile,
     Shadowsocks,
+    /// Opens the FortiGate SSL VPN prompt.
+    Fortinet,
     /// Saves filter `arg` ("nextdns" or "own") with the typed value.
     SaveFilter,
     SignOutTailscale,
@@ -593,7 +596,7 @@ fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         .collect();
     let mine = Group {
         button: "Add connection".into(),
-        caption: "A provider sign-in, a WireGuard or OpenVPN file, or a Shadowsocks link. Tailscale exit nodes are under Tailscale.".into(),
+        caption: "A provider sign-in, a WireGuard or OpenVPN file, a Shadowsocks link, or a FortiGate gateway. Tailscale exit nodes are under Tailscale.".into(),
         ..group(if servers.is_empty() { "" } else { "My servers" }, servers)
     };
     (vec![group("VPN providers", rows), mine], providers_dialogs(i))
@@ -617,6 +620,9 @@ fn providers_dialogs(i: &Inputs) -> Vec<Dialog> {
                     .act(Act::ImportFile, "any")
                     .end(End::Chevron),
                 row("Shadowsocks link", "Paste an ss:// access key").act(Act::Shadowsocks, "").end(End::Chevron),
+                row("FortiGate SSL VPN", "A work gateway, as in FortiClient or an openfortivpn config")
+                    .act(Act::Fortinet, "")
+                    .end(End::Chevron),
                 row("Provider without an app here?", format!("{}: download, then import", guides.join(", ")))
                     .act(Act::Dialog, "guides")
                     .end(End::Chevron),
@@ -1019,7 +1025,7 @@ fn local_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         }
         None => row("Home WireGuard tunnel", "Not set up · import your router's .conf").end(End::Chevron),
     };
-    let subnets = h.subnets.join(", ");
+    let subnets = [h.subnets.as_slice(), h.domains.as_slice()].concat().join(", ");
     let mut groups = vec![
         group(
             "This network",
@@ -1049,19 +1055,24 @@ fn local_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         if subnets.is_empty() { "None" } else { &subnets }
     );
     groups.extend(advanced(
-        format!("Home subnets through Tailscale: {}", if subnets.is_empty() { "none" } else { &subnets }),
+        format!("Through Tailscale: {}", if subnets.is_empty() { "none" } else { &subnets }),
         vec![
-            row("Home subnets through Tailscale", line)
+            row("Home subnets and domains through Tailscale", line)
                 .act(Act::Dialog, "subnets")
                 .icon(Glyph::Router)
                 .end(End::Chevron),
         ],
     ));
     let dialogs = vec![Dialog {
-        inputs: vec![input("", "192.168.178.0/24", subnets)],
+        inputs: vec![input("", "192.168.178.0/24, corp.example.com", subnets)],
         hint: "Separate several with commas.".into(),
         error: "Private ranges only, in CIDR notation, e.g. 192.168.178.0/24".into(),
-        ..prompt("subnets", "Home subnets", "", row("Save", "").act(Act::Subnets, ""))
+        ..prompt(
+            "subnets",
+            "Through Tailscale",
+            "Every app reaches these through your tailnet. A domain covers the names under it.",
+            row("Save", "").act(Act::Subnets, ""),
+        )
     }];
     (groups, dialogs)
 }
@@ -1426,14 +1437,18 @@ static CIDR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{OCTET}(\.{OCTET}){{3}}/([12]?\d|3[0-2])$")).unwrap());
 static HTTPS_URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^https://[A-Za-z0-9.-]+(:\d{1,5})?(/.*)?$").unwrap());
 
-/// The home subnets typed, as they're saved (each range's own start, once), or none while one isn't a private range in
-/// CIDR notation. Empty clears them.
-pub fn home_subnets(text: &str) -> Option<Vec<String>> {
+/// The home subnets and domains typed for Tailscale, as they're saved: subnets as each range's own start, domains as
+/// [`destinations`] writes them, once each. None while one is neither a private range in CIDR notation nor a domain.
+/// Empty clears them.
+pub fn home_subnets(text: &str) -> Option<(Vec<String>, Vec<String>)> {
     let l: Vec<&str> = text.split([',', ' ', '\t', '\n', '\r']).filter(|t| !t.is_empty()).collect();
-    if l.iter().any(|c| !CIDR.is_match(c) || !is_private(c)) {
+    let (nets, names): (Vec<&str>, Vec<&str>) =
+        l.into_iter().partition(|c| c.chars().all(|x| x.is_ascii_digit() || x == '.' || x == '/'));
+    if nets.iter().any(|c| !CIDR.is_match(c) || !is_private(c)) {
         return None;
     }
-    Some(l.into_iter().filter_map(canonical).collect::<indexmap::IndexSet<_>>().into_iter().collect())
+    let subnets = nets.into_iter().filter_map(canonical).collect::<indexmap::IndexSet<_>>();
+    Some((subnets.into_iter().collect(), destinations(&names.join(" "))?))
 }
 
 /// Whether dialog `key` can save `a`, what's typed in its first field.
@@ -1491,7 +1506,7 @@ pub fn remove_home_wg(s: &Setup) -> Setup {
 /// Saves the home subnets typed; none while they aren't [`valid`].
 pub fn set_subnets(s: &Setup, text: &str) -> Option<Setup> {
     let mut s = s.clone();
-    s.home.subnets = home_subnets(text)?;
+    (s.home.subnets, s.home.domains) = home_subnets(text)?;
     Some(s)
 }
 
@@ -1582,7 +1597,7 @@ mod tests {
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
-                servers: vec![OwnServer { id: "s1".into(), wg: Some(lab), ovpn: None, ss: None }],
+                servers: vec![OwnServer { id: "s1".into(), wg: Some(lab), ovpn: None, ss: None, forti: None }],
                 ..Setup::default()
             };
             World {
@@ -1658,7 +1673,8 @@ mod tests {
         assert!(v.dialogs.iter().any(|d| d.key == "server:s1" && d.text == "WireGuard · used by 1 route"));
         let add = v.dialogs.iter().find(|d| d.key == "add").unwrap();
         assert_eq!("Mullvad, Private Internet Access, IVPN, Proton VPN and more", add.rows[0].sub);
-        assert_eq!("PureVPN, CyberGhost: download, then import", add.rows[3].sub);
+        assert_eq!((Act::Fortinet, "FortiGate SSL VPN"), (add.rows[3].act, add.rows[3].title.as_str()));
+        assert_eq!("PureVPN, CyberGhost: download, then import", add.rows[4].sub);
     }
 
     /// Signed in to nothing, the list says how to start; with no server of its own, Add connection stands alone.
@@ -1950,19 +1966,21 @@ mod tests {
         assert_eq!("x (ab)c", reflow("x\n(ab)c"));
     }
 
-    /// Home subnets: private ranges in CIDR notation only, saved as each range's start, once.
+    /// Home subnets: private ranges in CIDR notation only, saved as each range's start, once; domains beside them.
     #[test]
     fn home_subnets_typed() {
         assert_eq!(
-            Some(vec!["192.168.178.0/24".to_string(), "10.0.0.0/8".to_string()]),
+            Some((vec!["192.168.178.0/24".to_string(), "10.0.0.0/8".to_string()], vec![])),
             home_subnets("192.168.178.7/24, 10.1.2.3/8 192.168.178.0/24")
         );
-        assert_eq!(Some(vec![]), home_subnets(" "));
+        assert_eq!(Some((vec![], vec![])), home_subnets(" "));
         assert_eq!(None, home_subnets("8.8.8.0/24"));
         assert_eq!(None, home_subnets("192.168.1.0"));
         assert_eq!(None, home_subnets("192.168.1.0/33"));
-        let s = set_subnets(&Setup::default(), "192.168.178.1/24").unwrap();
+        let s = set_subnets(&Setup::default(), "192.168.178.1/24 Corp.Example.com").unwrap();
         assert_eq!(vec!["192.168.178.0/24".to_string()], s.home.subnets);
+        assert_eq!(vec!["corp.example.com".to_string()], s.home.domains);
+        assert_eq!(None, home_subnets("192.168.178.0/24 internal"), "a domain of one label");
     }
 
     /// What each dialog accepts, and keeps of what's typed.

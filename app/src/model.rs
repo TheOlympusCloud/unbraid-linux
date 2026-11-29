@@ -218,7 +218,23 @@ pub struct SsProfile {
     pub plugin_opts: Option<String>,
 }
 
-/// One exit. Exactly one source: a provider `loc`, an imported `wg`/`ovpn`/`ss` server, or `ts_exit`, a Tailscale
+/// A FortiGate SSL VPN gateway, the one FortiClient and openfortivpn connect to: `gateway` is "host" or "host:port"
+/// (443 when left out). `trusted_cert` is openfortivpn's: the SHA-256 of the gateway's certificate, in lower-case hex;
+/// none = the computer's trusted authorities decide ([`crate::fortinet`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct FortiProfile {
+    pub name: String,
+    pub gateway: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub realm: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_cert: Vec<String>,
+}
+
+/// One exit. Exactly one source: a provider `loc`, an imported `wg`/`ovpn`/`ss`/`forti` server, or `ts_exit`, a Tailscale
 /// exit node (name or 100.x address) reached through the built-in Tailscale client.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
@@ -233,6 +249,8 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ss: Option<SsProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forti: Option<FortiProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_exit: Option<String>,
     /// Display name of the `ts_exit` node; `ts_exit` itself holds its tailnet IP so similarly named nodes can't be confused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,6 +263,10 @@ pub struct Route {
     /// The saved [`OwnServer`] whose config `wg`/`ovpn`/`ss` is a copy of, so renaming or removing it reaches this route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<String>,
+    /// Domains (each with the names under it) and IPv4 networks this route carries for every app, before any app's own
+    /// route, while the profile in use lists it ([`crate::compiler::destinations`] writes them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<String>,
 }
 
 impl Route {
@@ -255,11 +277,13 @@ impl Route {
             wg: None,
             ovpn: None,
             ss: None,
+            forti: None,
             ts_exit: None,
             ts_name: None,
             hue: 0,
             filter: None,
             own: None,
+            destinations: vec![],
         }
     }
 
@@ -272,6 +296,9 @@ impl Route {
         }
         if let Some(s) = &self.ss {
             return s.name.clone();
+        }
+        if let Some(f) = &self.forti {
+            return f.name.clone();
         }
         self.ts_name
             .clone()
@@ -287,6 +314,8 @@ impl Route {
             "OV".into()
         } else if self.ss.is_some() {
             "SS".into()
+        } else if self.forti.is_some() {
+            "FG".into()
         } else if self.ts_exit.is_some() {
             "TS".into()
         } else {
@@ -296,7 +325,7 @@ impl Route {
 
     /// Not tied to a provider account.
     pub fn imported(&self) -> bool {
-        self.wg.is_some() || self.ovpn.is_some() || self.ss.is_some() || self.ts_exit.is_some()
+        self.wg.is_some() || self.ovpn.is_some() || self.ss.is_some() || self.forti.is_some() || self.ts_exit.is_some()
     }
 
     /// Who carries this route: the provider, or the kind of own server.
@@ -307,6 +336,8 @@ impl Route {
             "OpenVPN".into()
         } else if self.ss.is_some() {
             "Shadowsocks".into()
+        } else if self.forti.is_some() {
+            "FortiGate".into()
         } else if self.ts_exit.is_some() {
             "Tailscale".into()
         } else {
@@ -333,6 +364,10 @@ pub struct Home {
     /// A Headscale server's DNS suffix the user allowed to answer every app's lookups under it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts_suffix_allowed: Option<String>,
+    /// Domains reached through Tailscale, e.g. a company's behind a subnet router: their lookups (names under them too)
+    /// go to the tailnet's DNS and their connections through Tailscale, whichever app makes them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -374,6 +409,8 @@ pub struct OwnServer {
     pub ovpn: Option<OvpnProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ss: Option<SsProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forti: Option<FortiProfile>,
 }
 
 impl OwnServer {
@@ -383,6 +420,7 @@ impl OwnServer {
             .map(|w| w.name.clone())
             .or_else(|| self.ovpn.as_ref().map(|o| o.name.clone()))
             .or_else(|| self.ss.as_ref().map(|s| s.name.clone()))
+            .or_else(|| self.forti.as_ref().map(|f| f.name.clone()))
             .unwrap_or_default()
     }
     pub fn kind(&self) -> &'static str {
@@ -390,6 +428,8 @@ impl OwnServer {
             "WireGuard"
         } else if self.ovpn.is_some() {
             "OpenVPN"
+        } else if self.forti.is_some() {
+            "FortiGate"
         } else {
             "Shadowsocks"
         }
@@ -399,6 +439,8 @@ impl OwnServer {
             "WG"
         } else if self.ovpn.is_some() {
             "OVPN"
+        } else if self.forti.is_some() {
+            "FG"
         } else {
             "SS"
         }
@@ -776,12 +818,16 @@ impl Setup {
         self.apps.get(pkg).cloned().unwrap_or_else(|| self.default_route.clone())
     }
 
-    /// Routes that carry traffic right now: the default plus any with apps (and those up for a speed test).
+    /// Routes that carry traffic right now: the default plus any with apps, any the profile in use lists that carries
+    /// domains or networks (and those up for a speed test).
     pub fn active_routes(&self) -> Vec<&Route> {
         self.routes
             .iter()
             .filter(|r| {
-                r.id == self.default_route || self.testing.contains(&r.id) || self.apps.values().any(|v| *v == r.id)
+                r.id == self.default_route
+                    || self.testing.contains(&r.id)
+                    || self.apps.values().any(|v| *v == r.id)
+                    || (!r.destinations.is_empty() && self.added.contains(&r.id))
             })
             .collect()
     }
@@ -900,6 +946,9 @@ pub enum Link {
     Ovpn { server: Server, profile: OvpnProfile },
     #[serde(rename = "app.unbraid.data.SsLink")]
     Ss { server: Server, profile: SsProfile },
+    /// A FortiGate SSL VPN gateway, through the engine's own client.
+    #[serde(rename = "app.unbraid.data.FortiLink")]
+    Forti { server: Server, profile: FortiProfile },
     /// Goes out through the built-in Tailscale client's exit node.
     #[serde(rename = "app.unbraid.data.TsLink")]
     Ts { server: Server },
@@ -908,9 +957,11 @@ pub enum Link {
 impl Link {
     pub fn server(&self) -> &Server {
         match self {
-            Link::Wg { server, .. } | Link::Ovpn { server, .. } | Link::Ss { server, .. } | Link::Ts { server } => {
-                server
-            }
+            Link::Wg { server, .. }
+            | Link::Ovpn { server, .. }
+            | Link::Ss { server, .. }
+            | Link::Forti { server, .. }
+            | Link::Ts { server } => server,
         }
     }
 }

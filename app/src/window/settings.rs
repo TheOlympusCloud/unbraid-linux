@@ -54,7 +54,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, HomeConfig, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, HomeConfig, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -242,6 +242,12 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_import_file(|kind, prefix| {
         with(|win| import_file(win, &kind, Some(prefix.as_str()).filter(|p| !p.is_empty())));
     });
+    p.on_import_fortinet(|| {
+        with(|win| {
+            win.settings.borrow_mut().import_error = None;
+            win.ui.import_draft.send_modify(importer::Draft::fortinet);
+        });
+    });
     p.on_import_shadowsocks(|| {
         with(|win| {
             win.settings.borrow_mut().import_error = None;
@@ -314,9 +320,9 @@ pub(super) fn wire(w: &AppWindow) {
     imp.on_cancel(|| {
         with(|win| win.ui.import_draft.send_modify(importer::Draft::clear));
     });
-    imp.on_edited(|name, user, pass, link| {
+    imp.on_edited(|name, user, pass, link, realm, certs| {
         with(|win| {
-            win.ui.import_draft.send_modify(|d| d.edited(&name, &user, &pass, &link));
+            win.ui.import_draft.send_modify(|d| d.edited(&name, &user, &pass, &link, &realm, &certs));
             // At once: the prompt's fields are typed in.
             show_importer(win);
         });
@@ -481,6 +487,11 @@ pub(super) fn show_importer(win: &Win) {
             danger: v.danger,
             ready: v.ready,
             name: text(&v.name),
+            user: text(&v.user),
+            pass: text(&v.pass),
+            link: text(&v.link),
+            realm: text(&v.realm),
+            certs: text(&v.certs),
             warning: text(&v.warning),
             error: text(&v.error),
         });

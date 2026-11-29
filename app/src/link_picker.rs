@@ -117,6 +117,11 @@ pub fn pick<'p>(
                 },
                 profile: ss.clone(),
             })
+        } else if let Some(f) = &r.forti {
+            Ok(Link::Forti {
+                server: Server { name: f.name.clone(), host: f.gateway.clone(), ..Server::default() },
+                profile: f.clone(),
+            })
         } else if let Some(node) = &r.ts_exit {
             Ok(Link::Ts { server: Server { name: r.name(), host: node.clone(), ..Server::default() } })
         } else {

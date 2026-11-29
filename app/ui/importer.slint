@@ -1,10 +1,12 @@
-// Importing a server of your own: the prompts that name a WireGuard file, take an OpenVPN file's login, or take a
-// Shadowsocks link. They stay open on a bad input and say why, keeping what was typed.
+// Importing a server of your own: the prompts that name a WireGuard file, take an OpenVPN file's login, take a
+// Shadowsocks link, or take a FortiGate gateway and its login. They stay open on a bad input and say why, keeping what
+// was typed.
 
 import { Ink, Sub, Caption } from "theme.slint";
 import { Prompt, DialogField } from "inputs.slint";
 
-// The prompt open: [kind] "wg", "ovpn" or "ss", "" none; [name] what the name starts as.
+// The prompt open: [kind] "wg", "ovpn", "ss" or "forti", "" none; [name] what the name starts as, and the FortiGate
+// prompt's other fields as an openfortivpn config filled them in ([link] its gateway).
 export struct ImportPrompt {
     kind: string,
     title: string,
@@ -13,6 +15,11 @@ export struct ImportPrompt {
     danger: bool,
     ready: bool,
     name: string,
+    user: string,
+    pass: string,
+    link: string,
+    realm: string,
+    certs: string,
     warning: string,
     error: string,
 }
@@ -24,8 +31,8 @@ export global ImporterPage {
     callback import();
     // Cancel, Esc or a click beside: the prompt closes, and what was typed is forgotten.
     callback cancel();
-    // A field was edited: everything typed so far.
-    callback edited(name: string, user: string, pass: string, link: string);
+    // A field was edited: everything typed so far (a FortiGate gateway in [link]).
+    callback edited(name: string, user: string, pass: string, link: string, realm: string, certs: string);
 }
 
 // The window's last child, so the prompt covers everything.
@@ -34,10 +41,12 @@ export component ImportDialogs inherits Rectangle {
     private property <string> user;
     private property <string> pass;
     private property <string> link;
+    private property <string> realm;
+    private property <string> certs;
     private property <string> kind: ImporterPage.prompt.kind;
 
     function edited() {
-        ImporterPage.edited(self.name, self.user, self.pass, self.link);
+        ImporterPage.edited(self.name, self.user, self.pass, self.link, self.realm, self.certs);
     }
 
     if root.kind != "": Prompt {
@@ -47,9 +56,11 @@ export component ImportDialogs inherits Rectangle {
         enabled: ImporterPage.prompt.ready;
         init => {
             root.name = ImporterPage.prompt.name;
-            root.user = "";
-            root.pass = "";
-            root.link = "";
+            root.user = ImporterPage.prompt.user;
+            root.pass = ImporterPage.prompt.pass;
+            root.link = ImporterPage.prompt.link;
+            root.realm = ImporterPage.prompt.realm;
+            root.certs = ImporterPage.prompt.certs;
         }
         confirmed => {
             ImporterPage.import();
@@ -70,9 +81,17 @@ export component ImportDialogs inherits Rectangle {
                 root.edited();
             }
         }
+        if root.kind == "forti": DialogField {
+            label: "Gateway";
+            placeholder: "vpn.example.com:10443";
+            value <=> root.link;
+            changed => {
+                root.edited();
+            }
+        }
         DialogField {
-            label: root.kind == "ss" ? "Name (optional)" : "Name";
-            placeholder: root.kind == "wg" ? "e.g. Home VPS" : root.kind == "ovpn" ? "e.g. Office" : "e.g. Outline";
+            label: root.kind == "ss" || root.kind == "forti" ? "Name (optional)" : "Name";
+            placeholder: root.kind == "wg" ? "e.g. Home VPS" : root.kind == "ovpn" ? "e.g. Office" : root.kind == "forti" ? "e.g. Work" : "e.g. Outline";
             value <=> root.name;
             changed => {
                 root.edited();
@@ -82,20 +101,39 @@ export component ImportDialogs inherits Rectangle {
             text: "Leave the login empty if the config has its own.";
             wrap: word-wrap;
         }
-        if root.kind == "ovpn": DialogField {
+        if root.kind == "ovpn" || root.kind == "forti": DialogField {
             label: "Username";
             value <=> root.user;
             changed => {
                 root.edited();
             }
         }
-        if root.kind == "ovpn": DialogField {
+        if root.kind == "ovpn" || root.kind == "forti": DialogField {
             label: "Password";
             secret: true;
             value <=> root.pass;
             changed => {
                 root.edited();
             }
+        }
+        if root.kind == "forti": DialogField {
+            label: "Realm (optional)";
+            value <=> root.realm;
+            changed => {
+                root.edited();
+            }
+        }
+        if root.kind == "forti": DialogField {
+            label: "Trusted certificate (optional)";
+            placeholder: "SHA-256, as openfortivpn's trusted-cert";
+            value <=> root.certs;
+            changed => {
+                root.edited();
+            }
+        }
+        if root.kind == "forti": Sub {
+            text: "Leave it empty when the gateway's certificate is signed by an authority this computer trusts.";
+            wrap: word-wrap;
         }
         if ImporterPage.prompt.warning != "": Caption {
             text: ImporterPage.prompt.warning;

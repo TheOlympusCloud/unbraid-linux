@@ -20,16 +20,17 @@ You bring the VPN. unbraid has no servers of its own and works with the accounts
 You can sign in with NordVPN (NordLynx, OpenVPN, Double VPN and Onion over VPN), Mullvad, Private Internet Access,
 IVPN or ExpressVPN. For Proton VPN (Free included) and Surfshark you add your WireGuard key once, and for Windscribe and
 AirVPN you paste one WireGuard config from their website. After that you choose from the servers your plan includes.
-You can also import your own WireGuard or OpenVPN config, paste a Shadowsocks key, or join a Tailscale tailnet (a
-self-hosted Headscale works as well).
+You can also import your own WireGuard or OpenVPN config, paste a Shadowsocks key, add a FortiGate SSL VPN gateway
+(the work VPN FortiClient and openfortivpn connect to), or join a Tailscale tailnet (a self-hosted Headscale works as
+well).
 
 Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan.
 
 ## How it works on Linux
 
 ```
-apps -> TUN -> unbraid-engine -> rules: DNS, home, LAN, the app's route, default
-                                 |- one WireGuard, OpenVPN or Shadowsocks exit per location
+apps -> TUN -> unbraid-engine -> rules: DNS, your domains and networks, home, LAN, the app's route, default
+                                 |- one WireGuard, OpenVPN, Shadowsocks or FortiGate exit per location
                                  |- Tailscale node (home)
                                  '- direct
 ```
@@ -93,6 +94,14 @@ packages to `dist/arch/`.
 cd dist/arch && makepkg -si
 sudo systemctl enable --now unbraid-engine
 ```
+
+A FortiGate SSL VPN can also run inside unbraid, as a server of your own: Settings, Providers & servers, Add connection,
+FortiGate SSL VPN, or import your openfortivpn config file there (its host, port, username, password, realm and
+`trusted-cert` are read; routing, DNS and pppd settings are left out, because unbraid decides what goes through the
+tunnel). The engine connects with its own FortiGate client, so neither openfortivpn nor pppd runs. A trusted certificate
+is the SHA-256 that openfortivpn shows and takes in `trusted-cert`; without one, the gateway's certificate must be signed
+by an authority your computer trusts. Two-factor codes, single sign-on (SAML) and signing in with a certificate aren't
+supported yet. Apps on its route ask the DNS servers the gateway gives.
 
 A VPN that reaches a work or school network, such as FortiClient, openfortivpn or one set up in NetworkManager, works
 beside unbraid: names under its domain are looked up on its DNS server. If it routes only the work networks (a split
@@ -172,6 +181,21 @@ there gets a number, so nothing is overwritten), and a notification says so. Onl
 or those your tailnet's access rules allow, and the tailnet must allow sending files at all: on Tailscale, turn on Send
 Files in the admin console.
 
+### Domains and networks through a route
+
+Any route can carry chosen domains and networks for every app, before the app's own route: a work FortiGate for
+`corp.example.com` and `10.20.0.0/16`, a WireGuard server of your own for `git.example.org`, while each app keeps its
+exit for everything else. Right-click a route on Routes (or open it) and choose Domains and networks. A domain covers
+the names under it; a network is an IPv4 range of /8 or narrower. Their lookups, other than the addresses, go to that
+route's DNS (a FortiGate's own, which knows the work names), and their connections through it, ahead of your local
+network and home tunnels. It applies while the profile in use lists the route, which then stays connected even with no
+app on it; while the route can't connect, they are refused rather than sent another way. A network your computer
+reaches directly, such as the Wi-Fi's own, goes there around the engine whatever its route.
+
+For Tailscale, Settings, Local & home access, Advanced, Home subnets and domains through Tailscale takes domains beside
+the subnets: their lookups go to your tailnet's DNS (MagicDNS, and the nameserver the Tailscale admin console sets for
+that domain) and their connections through Tailscale, while Reach your tailnet is on.
+
 ## Build
 
 You need Rust 1.99 or later and Go 1.26 (Go fetches the exact toolchain itself through `GOTOOLCHAIN`). The packages
@@ -192,7 +216,8 @@ the binary names no folder of your computer and a build of the same commit with 
 builds without a network. The patches stop the engine from writing the running configuration, which holds private keys,
 to disk, give an OpenVPN tunnel a resolver inside it when its server pushes none, let the app's connection checks look
 up their servers through the tunnel being checked, look up a name under another network's own domain (a work VPN's) on
-that network, through it, and name the daemon `unbraid-engine`. To try the app without installing it, run the engine
+that network, through it, check a FortiGate's certificate against openfortivpn's `trusted-cert`, and name the daemon
+`unbraid-engine`. It is built with sing-box's OpenConnect support, whose FortiGate client the FortiGate servers use. To try the app without installing it, run the engine
 and point the app at it:
 
 ```bash
@@ -272,5 +297,5 @@ unbraid includes or downloads work by other people under their own licences. [TH
 them, and the full texts ship inside the app (Settings, Licences; generated by `engine/notices.sh` from the Go modules
 that are actually linked).
 
-unbraid is an independent project and isn't affiliated with or endorsed by the VPN providers named here, Tailscale or
-SagerNet. Product names belong to their owners.
+unbraid is an independent project and isn't affiliated with or endorsed by the VPN providers named here, Tailscale,
+Fortinet or SagerNet. Product names belong to their owners.

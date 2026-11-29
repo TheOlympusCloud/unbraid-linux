@@ -460,6 +460,8 @@ pub fn id_of(r: &Route) -> String {
         [vec!["ovpn".to_string()], manual::ovpn_servers(o)].concat()
     } else if let Some(ss) = &r.ss {
         vec!["ss".into(), ss.server.clone(), ss.port.to_string()]
+    } else if let Some(f) = &r.forti {
+        vec!["forti".into(), f.gateway.to_lowercase()]
     } else if let Some(ts) = &r.ts_exit {
         vec!["ts".into(), ts.clone()]
     } else {
