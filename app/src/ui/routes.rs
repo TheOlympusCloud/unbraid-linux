@@ -69,6 +69,8 @@ pub enum Act {
     #[default]
     ChangeLocation,
     Rename,
+    /// Opens the route's domains and networks, which it carries for every app.
+    Destinations,
     MakeDefault,
     MakeDirectDefault,
     AssignInApps,
@@ -358,6 +360,8 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, id: &str) -> (Ve
         menu.push(action(Act::Rename, "Rename…"));
         sheet.actions.push(action(Act::Rename, "Rename"));
     }
+    menu.push(action(Act::Destinations, "Domains and networks…"));
+    sheet.actions.push(action(Act::Destinations, "Domains and networks"));
     if id != s.default_route {
         let others = also_in(s, id).join(", ");
         menu.push(action(Act::MakeDefault, "Make default"));
@@ -475,8 +479,12 @@ pub fn view(i: &Inputs) -> RoutesView {
             name: route.map_or_else(|| "Direct".into(), Route::name),
             place: route.map_or_else(|| "Skips the VPN".into(), |r| place(r, live)),
             server: String::new(),
-            apps_label: apps_label(&pkgs, &labels),
-            no_apps: pkgs.is_empty(),
+            // A route only domains or networks use says which.
+            apps_label: match route.map(|r| r.destinations.join(", ")).filter(|d| pkgs.is_empty() && !d.is_empty()) {
+                Some(d) => format!("For every app: {d}"),
+                None => apps_label(&pkgs, &labels),
+            },
+            no_apps: pkgs.is_empty() && route.is_none_or(|r| r.destinations.is_empty()),
             apps,
             more,
             wide: exit.ip && exit.text.contains(':'),
@@ -536,7 +544,7 @@ pub fn view(i: &Inputs) -> RoutesView {
                     .unwrap_or_default()
             )
         };
-        let subnets = s.home.subnets.join(", ");
+        let subnets = [s.home.subnets.as_slice(), s.home.domains.as_slice()].concat().join(", ");
         HomeRow {
             sub: if subnets.trim().is_empty() { via } else { format!("{via} · {subnets}") },
             login_url: vpn.ts_login_url.clone().filter(|_| s.home.tailscale).unwrap_or_default(),
@@ -802,23 +810,31 @@ mod tests {
         assert_eq!("Terminal, code", v.exceptions[2].apps_label);
     }
 
-    /// The route menu offers what the sheet does: on the default route, Change location and Direct as the default; on
-    /// another, its removal names the saved profiles it goes from too.
+    /// The route menu offers what the sheet does: on the default route, Change location, Direct as the default and its
+    /// domains and networks; on another, its removal names the saved profiles it goes from too. A route only domains
+    /// or networks use says which.
     #[test]
     fn menus_and_sheets() {
         let v = Fixture::new(set_up()).view(None);
         let texts = |a: &[RouteAction]| a.iter().map(|x| x.text.clone()).collect::<Vec<_>>();
-        assert_eq!(vec!["Change location…", "Make Direct the default"], texts(&v.default_route.menu));
         assert_eq!(
-            ("Netherlands", vec!["Change location".to_string(), "Make Direct the default".into()]),
+            vec!["Change location…", "Make Direct the default", "Domains and networks…"],
+            texts(&v.default_route.menu)
+        );
+        assert_eq!(
+            (
+                "Netherlands",
+                vec!["Change location".to_string(), "Make Direct the default".into(), "Domains and networks".into()]
+            ),
             (v.default_route.sheet.title.as_str(), texts(&v.default_route.sheet.actions))
         );
         assert_eq!(
-            vec!["Change location…", "Make default", "Remove route, also from Home"],
+            vec!["Change location…", "Domains and networks…", "Make default", "Remove route, also from Home"],
             texts(&v.exceptions[0].menu)
         );
+        assert_eq!(Act::Destinations, v.exceptions[0].menu[1].act);
         assert_eq!("Its apps will use the default route. It also goes from Home.", v.exceptions[0].sheet.note);
-        assert!(v.exceptions[0].menu[2].danger);
+        assert!(v.exceptions[0].menu[3].danger);
         assert_eq!(vec!["Make default"], texts(&v.exceptions[2].menu));
         assert_eq!("Apps here skip the VPN. Assign them in Apps.", v.exceptions[2].sheet.lead);
         // An imported route can be renamed; Direct as the default sends its apps' choice to Apps.
@@ -830,8 +846,17 @@ mod tests {
         assert_eq!(vec!["Assign apps to Direct in Apps"], texts(&v.default_route.menu));
         let lab = v.exceptions.iter().find(|r| r.id == "lab").unwrap();
         assert_eq!(("WireGuard", "WG"), (lab.place.as_str(), lab.code.as_str()));
-        assert_eq!(vec!["Change location…", "Rename…", "Make default", "Remove route"], texts(&lab.menu));
+        assert_eq!(
+            vec!["Change location…", "Rename…", "Domains and networks…", "Make default", "Remove route"],
+            texts(&lab.menu)
+        );
         assert_eq!(vec!["Pause 5 minutes", "Pause 15 minutes", "Pause 1 hour", "Disconnect"], texts(&v.power.actions));
+        let mut s = set_up();
+        s.apps.retain(|_, r| r != "lab");
+        s.added.push("lab".into());
+        s.routes.iter_mut().filter(|r| r.id == "lab").for_each(|r| r.destinations = vec!["corp.example.com".into()]);
+        let lab = Fixture::new(s).view(None).exceptions.into_iter().find(|r| r.id == "lab").unwrap();
+        assert_eq!(("For every app: corp.example.com", false), (lab.apps_label.as_str(), lab.no_apps));
     }
 
     /// A profile not in use is shown as a draft: its overline says so, the use bar offers Use, its routes are its own,

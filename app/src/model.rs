@@ -263,6 +263,10 @@ pub struct Route {
     /// The saved [`OwnServer`] whose config `wg`/`ovpn`/`ss` is a copy of, so renaming or removing it reaches this route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own: Option<String>,
+    /// Domains (each with the names under it) and IPv4 networks this route carries for every app, before any app's own
+    /// route, while the profile in use lists it ([`crate::compiler::destinations`] writes them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<String>,
 }
 
 impl Route {
@@ -279,6 +283,7 @@ impl Route {
             hue: 0,
             filter: None,
             own: None,
+            destinations: vec![],
         }
     }
 
@@ -359,6 +364,10 @@ pub struct Home {
     /// A Headscale server's DNS suffix the user allowed to answer every app's lookups under it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts_suffix_allowed: Option<String>,
+    /// Domains reached through Tailscale, e.g. a company's behind a subnet router: their lookups (names under them too)
+    /// go to the tailnet's DNS and their connections through Tailscale, whichever app makes them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -809,12 +818,16 @@ impl Setup {
         self.apps.get(pkg).cloned().unwrap_or_else(|| self.default_route.clone())
     }
 
-    /// Routes that carry traffic right now: the default plus any with apps (and those up for a speed test).
+    /// Routes that carry traffic right now: the default plus any with apps, any the profile in use lists that carries
+    /// domains or networks (and those up for a speed test).
     pub fn active_routes(&self) -> Vec<&Route> {
         self.routes
             .iter()
             .filter(|r| {
-                r.id == self.default_route || self.testing.contains(&r.id) || self.apps.values().any(|v| *v == r.id)
+                r.id == self.default_route
+                    || self.testing.contains(&r.id)
+                    || self.apps.values().any(|v| *v == r.id)
+                    || (!r.destinations.is_empty() && self.added.contains(&r.id))
             })
             .collect()
     }

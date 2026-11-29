@@ -29,7 +29,7 @@ Routes can mix providers. One app can use Mullvad in Sweden while another uses N
 ## How it works on Linux
 
 ```
-apps -> TUN -> unbraid-engine -> rules: DNS, home, LAN, the app's route, default
+apps -> TUN -> unbraid-engine -> rules: DNS, your domains and networks, home, LAN, the app's route, default
                                  |- one WireGuard, OpenVPN, Shadowsocks or FortiGate exit per location
                                  |- Tailscale node (home)
                                  '- direct
@@ -180,6 +180,21 @@ the send can be cancelled. Files your devices send to this computer are saved in
 there gets a number, so nothing is overwritten), and a notification says so. Only your own devices can send you files,
 or those your tailnet's access rules allow, and the tailnet must allow sending files at all: on Tailscale, turn on Send
 Files in the admin console.
+
+### Domains and networks through a route
+
+Any route can carry chosen domains and networks for every app, before the app's own route: a work FortiGate for
+`corp.example.com` and `10.20.0.0/16`, a WireGuard server of your own for `git.example.org`, while each app keeps its
+exit for everything else. Right-click a route on Routes (or open it) and choose Domains and networks. A domain covers
+the names under it; a network is an IPv4 range of /8 or narrower. Their lookups, other than the addresses, go to that
+route's DNS (a FortiGate's own, which knows the work names), and their connections through it, ahead of your local
+network and home tunnels. It applies while the profile in use lists the route, which then stays connected even with no
+app on it; while the route can't connect, they are refused rather than sent another way. A network your computer
+reaches directly, such as the Wi-Fi's own, goes there around the engine whatever its route.
+
+For Tailscale, Settings, Local & home access, Advanced, Home subnets and domains through Tailscale takes domains beside
+the subnets: their lookups go to your tailnet's DNS (MagicDNS, and the nameserver the Tailscale admin console sets for
+that domain) and their connections through Tailscale, while Reach your tailnet is on.
 
 ## Build
 

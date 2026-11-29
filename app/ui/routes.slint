@@ -13,7 +13,7 @@ import { ProfilesPage, ProfilesScreen, ProfileSheet, UseBar, UseBarView, NotSet 
 export { Phase }
 
 // What an item of a route's menu or sheet, or of the power sheet, does.
-export enum Act { change-location, rename, make-default, make-direct-default, assign-in-apps, remove, drop, pause, disconnect }
+export enum Act { change-location, rename, destinations, make-default, make-direct-default, assign-in-apps, remove, drop, pause, disconnect }
 
 // One item of a menu or a sheet; [danger] ones are in the bad ink. [minutes] for a pause.
 export struct RouteAction {
@@ -135,6 +135,10 @@ export global RoutesPage {
     callback make-default(id: string);
     callback assign-in-apps();
     callback rename-route(id: string, name: string);
+    // The domains and networks route [id] carries for every app: as saved, whether typed ones can be, and saving them.
+    pure callback destinations-of(id: string) -> string;
+    pure callback valid-destinations(text: string) -> bool;
+    callback set-destinations(id: string, text: string);
     callback remove-route(id: string);
     // Takes route [id] out of the profile shown (not in use) only.
     callback drop-route(id: string);
@@ -272,6 +276,7 @@ component RouteMenu inherits ClickMenu {
             text: a.text;
             color: a.danger ? Ink.bad : Ink.text;
             icon: a.act == Act.change-location || a.act == Act.rename ? Icons.edit
+                : a.act == Act.destinations ? Icons.routes
                 : a.act == Act.make-default ? Icons.star
                 : a.act == Act.make-direct-default ? Icons.direct
                 : a.act == Act.assign-in-apps ? Icons.apps : Icons.close;
@@ -1065,6 +1070,9 @@ export component RoutesScreen inherits Rectangle {
     // The route being renamed ("" for none) and its new name.
     private property <string> renaming;
     private property <string> new-name;
+    // The route whose domains and networks are being edited ("" for none), and what's typed.
+    private property <string> carrying;
+    private property <string> carried;
     // Bumped to scroll the list back to its top (Routes clicked again while shown).
     private property <int> tops;
     // Where the tour's stops point: the power button and the default route's card, in the window.
@@ -1080,6 +1088,9 @@ export component RoutesScreen inherits Rectangle {
         } else if a.act == Act.rename {
             root.new-name = name;
             root.renaming = id;
+        } else if a.act == Act.destinations {
+            root.carried = RoutesPage.destinations-of(id);
+            root.carrying = id;
         } else if a.act == Act.make-default {
             RoutesPage.make-default(id);
         } else if a.act == Act.make-direct-default {
@@ -1343,6 +1354,40 @@ export component RoutesScreen inherits Rectangle {
             label: "Name";
             placeholder: "e.g. Home VPS";
             value <=> root.new-name;
+        }
+    }
+    if root.carrying != "": Prompt {
+        x: -root.absolute-position.x;
+        y: -root.absolute-position.y;
+        width: root.absolute-position.x + root.width;
+        height: root.absolute-position.y + root.height;
+        title: "Domains and networks";
+        confirm: "Save";
+        enabled: RoutesPage.valid-destinations(root.carried);
+        confirmed => {
+            RoutesPage.set-destinations(root.carrying, root.carried);
+            root.carrying = "";
+        }
+        dismissed => {
+            root.carrying = "";
+        }
+        Sub {
+            text: "Every app reaches these through this route, before its own, while the profile in use lists it. A domain covers the names under it.";
+            wrap: word-wrap;
+        }
+        DialogField {
+            label: "Domains and networks";
+            placeholder: "corp.example.com, 10.20.0.0/16";
+            value <=> root.carried;
+        }
+        if RoutesPage.valid-destinations(root.carried): Caption {
+            text: "Separate several with commas.";
+            wrap: word-wrap;
+        }
+        if !RoutesPage.valid-destinations(root.carried): Caption {
+            text: "Domains like corp.example.com, or IPv4 networks like 10.20.0.0/16 (/8 or narrower)";
+            color: Ink.bad;
+            wrap: word-wrap;
         }
     }
 }

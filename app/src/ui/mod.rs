@@ -1444,6 +1444,23 @@ impl Ui {
         });
     }
 
+    /// Saves the domains and networks typed for route `id` (nothing while they can't be, see
+    /// [`crate::compiler::destinations`]); the profile in use keeps listing the route, so they keep applying.
+    pub fn set_destinations(&self, id: &str, text: &str) {
+        let Some(d) = crate::compiler::destinations(text) else { return };
+        if self.store.current().route(Some(id)).is_none() {
+            return;
+        }
+        self.store.edit(|s| {
+            let mut s = s.clone();
+            s.routes.iter_mut().filter(|r| r.id == id).for_each(|r| r.destinations = d.clone());
+            s
+        });
+        if !d.is_empty() {
+            self.keep(id);
+        }
+    }
+
     pub fn remove_route(&self, id: &str) {
         self.store.edit(|s| {
             if s.routes.len() <= 1 && s.default_route == id {
@@ -2139,6 +2156,26 @@ mod tests {
         assert!(!w.ui.use_profile_outside("Home"));
         assert!(w.ui.limit_ask.borrow().is_none());
         assert_eq!(Some("Home".into()), in_use());
+    }
+
+    /// A route's domains and networks: saved as typed when they can be, the profile in use then lists the route (so
+    /// they keep applying once no app uses it) and it connects; what can't be saved changes nothing.
+    #[test]
+    fn a_route_carries_domains_and_networks() {
+        let w = world(base(), &[("nord", "{}")]);
+        w.ui.set_destinations("us", "Corp.example.com, 10.20.3.4/16");
+        let s = w.setup();
+        assert_eq!(
+            vec!["corp.example.com".to_string(), "10.20.0.0/16".into()],
+            s.route(Some("us")).unwrap().destinations
+        );
+        assert!(s.added.contains(&"us".to_string()) && s.active_routes().iter().any(|r| r.id == "us"));
+        w.ui.set_destinations("us", "corp.example.com 0.0.0.0/0");
+        assert_eq!(2, w.setup().route(Some("us")).unwrap().destinations.len(), "refused whole");
+        w.ui.set_destinations("gone", "corp.example.com");
+        assert!(w.setup().route(Some("gone")).is_none());
+        w.ui.set_destinations("us", "");
+        assert!(w.setup().route(Some("us")).unwrap().destinations.is_empty());
     }
 
     /// Tailscale has one exit node at a time: an exit route is retargeted rather than another added. While a profile

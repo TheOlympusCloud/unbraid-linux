@@ -1,8 +1,8 @@
 //! The engine's config for a setup: one tunnel per exit, apps routed by their program, DNS through each exit.
 //!
-//! Order of decisions for every connection: DNS → home networks → LAN → the app's route → default route. Written as
-//! for Android, where apps on Direct are left out of the VPN by the system; under lockdown (no app left out, as on
-//! Linux) they are routed through `direct` instead. [`crate::linux_pass`] then makes it the config the Linux engine runs.
+//! Order of decisions for every connection: DNS → the routes' own networks → home networks → LAN → the routes' own
+//! domains → the app's route → default route. Written as for Android, where apps on Direct are left out of the VPN by
+//! the system; under lockdown (no app left out, as on Linux) they are routed through `direct` instead. [`crate::linux_pass`] then makes it the config the Linux engine runs.
 
 use crate::error::{Error, Result};
 use crate::fortinet;
@@ -247,9 +247,33 @@ pub fn compile(i: &Input) -> Result<String> {
             }
     });
     per_app.values_mut().for_each(|p| p.sort());
+    // Domains and networks the user sends through a route, or the tailnet, whichever app reaches them. A route without
+    // a tunnel now refuses them rather than let another route carry them; the tailnet's domains apply only while it can
+    // be reached.
+    let mut carried: Vec<Carried> = vec![];
+    if home_ts && !s.home.domains.is_empty() {
+        carried.push(Carried {
+            domains: s.home.domains.clone(),
+            cidrs: vec![],
+            dns: "dns-tailnet".into(),
+            out: Some(TS_TAG.into()),
+        });
+    }
+    for r in s.active_routes().into_iter().filter(|r| !r.destinations.is_empty()) {
+        let (cidrs, domains) = r.destinations.iter().cloned().partition(|d| ipv4(d).is_some());
+        let out = (!i.blocked.contains(&r.id)).then(|| tag(&r.id));
+        carried.push(Carried { domains, cidrs, dns: dns_for(&r.id), out });
+    }
     // Destination rules that beat any app rule. Repeated after every resolve, because fake-IP connections only get a
     // real address there.
     let mut network = vec![];
+    // First: the user chose these networks, over the home tunnels' ranges and the local network's.
+    for Carried { cidrs, out, .. } in carried.iter().filter(|c| !c.cidrs.is_empty()) {
+        network.push(match out {
+            Some(t) => json!({"ip_cidr": cidrs, "outbound": t}),
+            None => json!({"ip_cidr": cidrs, "action": "reject", "no_drop": true}),
+        });
+    }
     if let Some(cidrs) = home_wg.map(home_cidrs).filter(|c| !c.is_empty()) {
         network.push(json!({"ip_cidr": cidrs, "outbound": "home-wg"}));
     }
@@ -314,6 +338,14 @@ pub fn compile(i: &Input) -> Result<String> {
         dns_rules.push(json!({"domain_suffix": ["local", "lan", "home.arpa", "fritz.box"], "server": "local"}));
     }
     dns_rules.push(json!({"query_type": ["A", "AAAA"], "server": "fake", "rewrite_ttl": 1}));
+    // Their addresses are fake ones too, so each connection still names its domain; its other lookups (HTTPS, SRV, TXT…)
+    // go to the DNS of the route that carries it, whichever app asks.
+    for Carried { domains, dns, out, .. } in carried.iter().filter(|c| !c.domains.is_empty()) {
+        dns_rules.push(match out {
+            Some(_) => json!({"domain_suffix": domains, "server": dns}),
+            None => json!({"domain_suffix": domains, "action": "reject"}),
+        });
+    }
     // Other query types (HTTPS, SVCB, TXT…) go to the asking app's own exit, never the ISP.
     for (id, pkgs) in &per_app {
         dns_rules.push(if i.blocked.contains(id) {
@@ -341,8 +373,9 @@ pub fn compile(i: &Input) -> Result<String> {
     if s.prefs.lan && !i.lockdown {
         // LAN never enters the tunnel: the system sends it straight to the network. Home subnets reached through a
         // tunnel stay routed, because the more specific route wins.
-        let home =
-            [if home_ts { home_subnets(s) } else { vec![] }, home_wg.map(home_cidrs).unwrap_or_default()].concat();
+        let mine = carried.iter().flat_map(|t| t.cidrs.iter().filter(|c| is_private(c)).cloned()).collect();
+        let home = [if home_ts { home_subnets(s) } else { vec![] }, home_wg.map(home_cidrs).unwrap_or_default(), mine]
+            .concat();
         let routed = [vec!["0.0.0.0/0".to_string()], home.clone()].concat();
         tun["route_address"] = json!(routed);
         // Exclusions apply after inclusions, so an exclusion equal to a home prefix would win.
@@ -439,6 +472,16 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     }
     rules.extend(network.iter().cloned());
+    // The user's domains beat any app's route: looked up on their route's DNS, then out through it.
+    for Carried { domains, dns, out, .. } in carried.iter().filter(|c| !c.domains.is_empty()) {
+        match out {
+            Some(t) => {
+                rules.push(json!({"domain_suffix": domains, "action": "resolve", "server": dns}));
+                rules.push(json!({"domain_suffix": domains, "outbound": t}));
+            }
+            None => rules.push(json!({"domain_suffix": domains, "action": "reject", "no_drop": true})),
+        }
+    }
     // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
     // can't carry them before the sign-in. Other apps keep their own exits, and once signed in these sites follow the
     // exit too (the engine's own control traffic never needs the rule).
@@ -531,6 +574,50 @@ pub fn canonical(cidr: &str) -> Option<String> {
     let (a, len) = ipv4(cidr)?;
     let v = if len == 0 { 0 } else { a & ((0xFFFF_FFFFu64 << (32 - len)) & 0xFFFF_FFFF) };
     Some(format!("{}.{}.{}.{}/{len}", v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255))
+}
+
+/// Domains and networks a route (or the tailnet) carries for every app: the DNS that answers for them, and its tunnel's
+/// tag, none while it has no tunnel.
+struct Carried {
+    domains: Vec<String>,
+    cidrs: Vec<String>,
+    dns: String,
+    out: Option<String>,
+}
+
+/// Networks no route may take: this computer, the engine's fake addresses, multicast and the reserved rest.
+const NEVER: [&str; 4] = ["0.0.0.0/8", "127.0.0.0/8", "198.18.0.0/15", "224.0.0.0/3"];
+
+/// Whether IPv4 ranges `a` and `b` share an address.
+fn overlaps(a: &str, b: &str) -> bool {
+    let (Some((x, l)), Some((y, m))) = (ipv4(a), ipv4(b)) else { return false };
+    let n = l.min(m);
+    n == 0 || (x ^ y) >> (32 - n) == 0
+}
+
+/// The domains and networks typed for a route (commas or spaces between them), as they're saved: a domain in lower
+/// case without "*." or a final dot, covering the names under it; a network as its start ("10.1.2.3/16" is
+/// "10.1.0.0/16", an address alone a /32); each once. None while one is neither a domain of two labels or more nor an
+/// IPv4 network of /8 or narrower outside [`NEVER`]. Empty clears them.
+pub fn destinations(text: &str) -> Option<Vec<String>> {
+    let mut out = IndexSet::new();
+    for t in text.split([',', ' ', '\t', '\n', '\r']).filter(|t| !t.is_empty()) {
+        let t = t.to_lowercase();
+        if t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '/') {
+            let c = canonical(&if t.contains('/') { t } else { format!("{t}/32") })?;
+            if ipv4(&c)?.1 < 8 || NEVER.iter().any(|n| overlaps(n, &c)) {
+                return None;
+            }
+            out.insert(c);
+        } else {
+            let d = t.strip_prefix("*.").unwrap_or(&t).trim_end_matches('.');
+            if d.len() > 253 || !DOMAIN.is_match(d) {
+                return None;
+            }
+            out.insert(d.to_string());
+        }
+    }
+    Some(out.into_iter().collect())
 }
 
 /// Home subnets behind Tailscale, private only, as the system will route them.
@@ -2434,6 +2521,118 @@ PersistentKeepalive = 25
             link_key(&link()),
             link_key(&Link::Forti { server: sv("fg"), profile: FortiProfile { realm: String::new(), ..forti() } })
         );
+    }
+
+    /// Domains and networks typed for a route: saved in one form each, and refused whole while one is neither a domain
+    /// of two labels or more nor an IPv4 network of /8 or narrower that isn't this computer's, fake or multicast.
+    #[test]
+    fn destinations_typed() {
+        assert_eq!(
+            Some(strs(&["corp.example.com", "10.20.0.0/16", "203.0.113.7/32", "git.example.org"])),
+            destinations("Corp.Example.com., 10.20.3.4/16 203.0.113.7\n*.git.example.org corp.example.com")
+        );
+        assert_eq!(Some(vec![]), destinations("  "));
+        for bad in [
+            "internal",
+            "com",
+            "10.0.0.0/7",
+            "0.0.0.0/0",
+            "127.0.0.1",
+            "198.18.5.0/24",
+            "239.1.1.1",
+            "1.2.3",
+            "a_b.example",
+        ] {
+            assert_eq!(None, destinations(&format!("corp.example.com {bad}")), "{bad}");
+        }
+    }
+
+    /// A route's domains and networks go through it whichever app reaches them: its networks before the home tunnels
+    /// and the local network, its domains looked up on its DNS and sent out through it before any app's rule, their
+    /// other lookups to its DNS. Only while the profile in use lists the route; refused while it has no tunnel.
+    #[test]
+    fn destinations_go_through_their_route() {
+        let work = Route {
+            destinations: strs(&["corp.example.com", "10.20.0.0/16"]),
+            ..route("wk", Location::country("nord", 81, "DE", "Germany"), 3)
+        };
+        let listed = Setup { added: strs(&["wk"]), ..plus(example(), vec![work.clone()], &[]) };
+        let c = compiled(&listed);
+        let (route, dns) = (rules(&c), dns_rules(&c));
+        let net = route.iter().position(|r| r["ip_cidr"] == json!(["10.20.0.0/16"])).unwrap();
+        assert_eq!("r-wk", route[net]["outbound"]);
+        let home = route.iter().position(|r| r["outbound"] == "home-ts" && r.get("ip_cidr").is_some()).unwrap();
+        let lan = route.iter().position(|r| r["outbound"] == "direct" && r.get("ip_cidr").is_some()).unwrap();
+        let resolve = route
+            .iter()
+            .position(|r| r["domain_suffix"] == json!(["corp.example.com"]) && r["action"] == "resolve")
+            .unwrap();
+        let app = route.iter().position(|r| r.get("package_name").is_some()).unwrap();
+        assert!(net < home && home < lan && lan < resolve && resolve < app, "{net} {home} {lan} {resolve} {app}");
+        assert_eq!("dns-r-wk", route[resolve]["server"]);
+        assert_eq!(json!({"domain_suffix": ["corp.example.com"], "outbound": "r-wk"}), route[resolve + 1]);
+        let fake = dns.iter().position(|r| r["server"] == "fake").unwrap();
+        assert_eq!(json!({"domain_suffix": ["corp.example.com"], "server": "dns-r-wk"}), dns[fake + 1]);
+        // Repeated after each app's lookup, as the home networks are.
+        let after = route.iter().rposition(|r| r["ip_cidr"] == json!(["10.20.0.0/16"])).unwrap();
+        assert!(after > app);
+
+        let blocked = with_blocked(&listed, true, &["wk"]);
+        assert!(rules(&blocked).contains(&json!({"ip_cidr": ["10.20.0.0/16"], "action": "reject", "no_drop": true})));
+        assert!(
+            rules(&blocked)
+                .contains(&json!({"domain_suffix": ["corp.example.com"], "action": "reject", "no_drop": true}))
+        );
+        assert!(dns_rules(&blocked).contains(&json!({"domain_suffix": ["corp.example.com"], "action": "reject"})));
+        assert!(endpoint_tags(&blocked).iter().all(|t| t != "r-wk"));
+
+        // Not listed by the profile in use, used by no app: not connected, and nothing of it applies.
+        let unlisted = plus(example(), vec![work], &[]);
+        assert!(unlisted.active_routes().iter().all(|r| r.id != "wk"));
+        let c = compiled(&unlisted);
+        assert!(
+            rules(&c).iter().chain(dns_rules(&c)).all(|r| r.get("domain_suffix") != Some(&json!(["corp.example.com"])))
+        );
+    }
+
+    /// The tailnet's domains: looked up on its DNS and sent through Tailscale before any app's route, while it can be
+    /// reached; nothing of them while it's off.
+    #[test]
+    fn domains_go_through_tailscale() {
+        let domains = strs(&["corp.example.com", "nas.home.example"]);
+        let with = |tailscale: bool| Setup {
+            home: Home { tailscale, domains: domains.clone(), ..example().home },
+            ..example()
+        };
+        let c = compiled(&with(true));
+        let route = rules(&c);
+        let resolve =
+            route.iter().position(|r| r["domain_suffix"] == json!(domains) && r["action"] == "resolve").unwrap();
+        assert_eq!("dns-tailnet", route[resolve]["server"]);
+        assert_eq!(json!({"domain_suffix": domains, "outbound": "home-ts"}), route[resolve + 1]);
+        assert!(resolve < route.iter().position(|r| r.get("package_name").is_some()).unwrap());
+        let c = compiled(&with(false));
+        assert!(rules(&c).iter().chain(dns_rules(&c)).all(|r| r.get("domain_suffix") != Some(&json!(domains))));
+    }
+
+    /// Off lockdown (Android's way), a private network a route carries is routed into the TUN instead of bypassing it
+    /// with the local network.
+    #[test]
+    fn a_private_destination_enters_the_tunnel() {
+        let work =
+            Route { destinations: strs(&["10.20.0.0/16", "203.0.113.0/24"]), ..route("wk", Location::default(), 3) };
+        let c = compiled(&plus(example(), vec![work], &[("com.c", "wk")]));
+        let tun = &c["inbounds"][0];
+        assert!(has(&tun["route_address"], "10.20.0.0/16") && !has(&tun["route_address"], "203.0.113.0/24"));
+    }
+
+    #[test]
+    fn golden_destinations() {
+        let fg = Route { destinations: strs(&["corp.example.com", "10.20.0.0/16"]), ..g_fg() };
+        let se = Route { destinations: strs(&["git.example.org"]), ..g_se() };
+        let home = Home { tailscale: true, domains: strs(&["nas.home.example"]), ..Home::default() };
+        let s = Setup { home, added: strs(&["fg"]), ..g_setup(vec![g_nl(), fg, se], "nl", &[("firefox", "se")]) };
+        golden("destinations", Golden { ts_suffix: Some("tail1234.ts.net"), ..g(s) });
     }
 
     #[test]

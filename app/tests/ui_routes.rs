@@ -60,6 +60,7 @@ fn action(a: &logic::RouteAction) -> RouteAction {
     let act = match a.act {
         logic::Act::ChangeLocation => Act::ChangeLocation,
         logic::Act::Rename => Act::Rename,
+        logic::Act::Destinations => Act::Destinations,
         logic::Act::MakeDefault => Act::MakeDefault,
         logic::Act::MakeDirectDefault => Act::MakeDirectDefault,
         logic::Act::AssignInApps => Act::AssignInApps,
@@ -398,11 +399,33 @@ fn route_menu_and_sheet() {
         at(&px, 1280, 100, 400)
     );
     assert_eq!(SURFACE, at(&px, 1280, 640, 700), "the sheet's surface at the bottom");
-    assert_eq!([0x9a, 0xa5, 0xad], at(&px, 1280, 640, 611), "the drag handle");
+    assert_eq!([0x9a, 0xa5, 0xad], at(&px, 1280, 640, 555), "the drag handle");
     shot.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
     shot.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Escape.into() });
     let px = shoot(&shot, 1280, 800, Duration::from_secs(1));
     assert_eq!(GROUND, at(&px, 1280, 600, 700), "Esc closed the sheet");
+}
+
+/// The route menu's Domains and networks opens its prompt filled with what the route carries, checked as typed.
+#[test]
+fn route_destinations_prompt() {
+    headless();
+    let dir = shots_dir();
+    let shot = routes_shot(&set_up(), None, &listed(), false, true);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let a = asked.clone();
+    let page = RoutesPage::get(&shot);
+    page.on_destinations_of(move |id| {
+        *a.borrow_mut() = id.to_string();
+        "corp.example.com, 10.20.0.0/16".into()
+    });
+    page.on_valid_destinations(|t| unbraid::compiler::destinations(&t).is_some());
+    shoot(&shot, 1280, 800, Duration::from_secs(20));
+    click(&shot, 568.0, 398.0, PointerEventButton::Right);
+    click(&shot, 680.0, 505.0, PointerEventButton::Left);
+    assert_eq!("nl", asked.borrow().as_str(), "the default route's own list");
+    let px = render(&shot, 1280, 800, &dir.join("routes-destinations.png"));
+    assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the prompt");
 }
 
 /// A profile shown but not in use, empty: the use bar and Not set; the Profiles page; a new profile's sheet.

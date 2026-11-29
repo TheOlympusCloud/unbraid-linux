@@ -34,6 +34,7 @@ fn action(a: &logic::RouteAction) -> RouteAction {
     let act = match a.act {
         logic::Act::ChangeLocation => Act::ChangeLocation,
         logic::Act::Rename => Act::Rename,
+        logic::Act::Destinations => Act::Destinations,
         logic::Act::MakeDefault => Act::MakeDefault,
         logic::Act::MakeDirectDefault => Act::MakeDirectDefault,
         logic::Act::AssignInApps => Act::AssignInApps,
@@ -133,6 +134,14 @@ pub(super) fn wire(w: &AppWindow) {
     });
     page.on_rename_route(|id, name| {
         with(|win| win.ui.rename_route(&id, &name));
+    });
+    page.on_destinations_of(|id| {
+        let s = crate::app::store().current();
+        text(&s.route(Some(&id)).map(|r| r.destinations.join(", ")).unwrap_or_default())
+    });
+    page.on_valid_destinations(|t| crate::compiler::destinations(&t).is_some());
+    page.on_set_destinations(|id, t| {
+        with(|win| win.ui.set_destinations(&id, &t));
     });
     page.on_remove_route(|id| {
         with(|win| win.ui.remove_route(&id));
