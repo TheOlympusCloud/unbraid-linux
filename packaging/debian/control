@@ -14,6 +14,6 @@ Description: split tunneling VPN client: every app its own exit
  one country, another app from a second and everything else from a third.
  Tailscale is built in. You bring the VPN: NordVPN, Mullvad, PIA, IVPN,
  ExpressVPN, Proton VPN, Surfshark, Windscribe, AirVPN, or your own WireGuard,
- OpenVPN or Shadowsocks servers.
+ OpenVPN, Shadowsocks or FortiGate SSL VPN servers.
  .
  The tunnels run in the unbraid-engine system service, built on sing-box.

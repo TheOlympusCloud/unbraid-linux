@@ -13,7 +13,7 @@ import { ImporterPage } from "importer.slint";
 export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, home-config, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
-    add-provider, import-file, shadowsocks, save-filter, sign-out-tailscale, ts-server, send-files, cancel-send, subnets,
+    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, send-files, cancel-send, subnets,
     delete-stats, limit, sign-out, rename-server, remove-server
 }
 
@@ -157,6 +157,7 @@ export global SettingsPage {
     // A config file to import: [kind] "wg", "ovpn" or "any"; [prefix] names it "<prefix> · <file>".
     callback import-file(kind: string, prefix: string);
     callback import-shadowsocks();
+    callback import-fortinet();
     callback sign-out-tailscale();
     callback set-tailscale-server(url: string, key: string);
     // Opens the file chooser for files to send to tailnet device [id]; stops the send that runs.
@@ -237,6 +238,8 @@ export global SettingsPage {
             self.import-file(r.arg, r.value);
         } else if r.act == SettingsAct.shadowsocks {
             self.import-shadowsocks();
+        } else if r.act == SettingsAct.fortinet {
+            self.import-fortinet();
         } else if r.act == SettingsAct.save-filter {
             self.save-filter(r.arg, a);
         } else if r.act == SettingsAct.sign-out-tailscale {

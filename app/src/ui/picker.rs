@@ -1187,7 +1187,8 @@ mod tests {
         );
         assert_eq!(("Server or device", false, ""), (v.placeholder.as_str(), v.fields, v.options.as_str()));
         w.setup.home.tailscale = true;
-        w.setup.servers = vec![OwnServer { id: "s1".into(), wg: w.setup.routes[3].wg.clone(), ovpn: None, ss: None }];
+        w.setup.servers =
+            vec![OwnServer { id: "s1".into(), wg: w.setup.routes[3].wg.clone(), ovpn: None, ss: None, forti: None }];
         w.setup.routes[3].own = Some("s1".into());
         let v = w.view("lab", &p);
         assert_eq!(
@@ -1259,7 +1260,8 @@ mod tests {
         w.setup.home.tailscale = true;
         assert!(w.open("default").mine);
         w.setup.home.tailscale = false;
-        w.setup.servers = vec![OwnServer { id: "s1".into(), wg: w.setup.routes[3].wg.clone(), ovpn: None, ss: None }];
+        w.setup.servers =
+            vec![OwnServer { id: "s1".into(), wg: w.setup.routes[3].wg.clone(), ovpn: None, ss: None, forti: None }];
         assert!(w.open("").mine);
     }
 

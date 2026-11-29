@@ -15,7 +15,8 @@ connects to, and why.
 
 ## What it connects to
 
-- **Your VPN servers:** the provider servers your routes use, or your own WireGuard, OpenVPN or Shadowsocks servers.
+- **Your VPN servers:** the provider servers your routes use, or your own WireGuard, OpenVPN, Shadowsocks or FortiGate
+  servers. A FortiGate gets your login there, and gives the DNS servers that its route's apps then ask.
   As with any VPN, they carry the traffic of the apps you route through them.
 - **Your VPN provider's service**, when you sign in and to fetch its servers. A login only ever goes to its own
   provider.

@@ -5,6 +5,7 @@
 //! Linux) they are routed through `direct` instead. [`crate::linux_pass`] then makes it the config the Linux engine runs.
 
 use crate::error::{Error, Result};
+use crate::fortinet;
 use crate::manual::{self, require};
 use crate::model::{DIRECT, Dns, Home, Link, Route, Setup, WgPeer, by_name};
 use crate::providers::{MTU_MAX, MTU_MIN};
@@ -191,6 +192,8 @@ pub fn compile(i: &Input) -> Result<String> {
     let is_ovpn = |id: &str| matches!(i.links.get(id), Some(Link::Ovpn { .. }));
     // A route on its OpenVPN server's pushed DNS asks that tunnel's one DNS server (the engine allows one per tunnel).
     let ovpn_dns = |id: &str| is_ovpn(id) && s.route(Some(id)).is_some_and(pushed_dns);
+    // A FortiGate route asks the DNS its gateway pushes, which knows the work network's names, unless the filter takes over.
+    let forti_dns = |id: &str| !filter_routes && matches!(i.links.get(id), Some(Link::Forti { .. }));
     // A filter reached by name, on an imported OpenVPN route, is looked up with that tunnel's pushed DNS (it may only be known there).
     let ovpn_boot = |id: &str| {
         filter_routes
@@ -205,6 +208,8 @@ pub fn compile(i: &Input) -> Result<String> {
             "local".into()
         } else if ovpn_dns(id) {
             format!("dns-ovpn-{}", tag(id))
+        } else if forti_dns(id) {
+            format!("dns-oc-{}", tag(id))
         } else {
             format!("dns-r-{id}")
         }
@@ -261,7 +266,7 @@ pub fn compile(i: &Input) -> Result<String> {
     let mut servers =
         vec![json!({"type": "fakeip", "tag": "fake", "inet4_range": block}), json!({"type": "local", "tag": "local"})];
     let mut boots = HashSet::new(); // one lookup server per tunnel: the engine allows one OpenVPN DNS server per endpoint
-    for r in active.iter().filter(|r| !ovpn_dns(&r.id)) {
+    for r in active.iter().filter(|r| !ovpn_dns(&r.id) && !forti_dns(&r.id)) {
         let (t, own_tag) = (tag(&r.id), format!("dns-r-{}", r.id));
         let own = json!({"type": "udp", "tag": own_tag, "server": dns_server(s, r, i.links.get(&r.id)), "detour": t});
         match &filter {
@@ -291,6 +296,9 @@ pub fn compile(i: &Input) -> Result<String> {
     for t in active.iter().filter(|r| ovpn_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
         // A server that pushes no DNS at all is answered by Quad9 through the same tunnel (an engine patch).
         servers.push(json!({"type": "openvpn", "tag": format!("dns-ovpn-{t}"), "endpoint": t, "accept_default_resolvers": true, "fallback_server": "9.9.9.9"}));
+    }
+    for t in active.iter().filter(|r| forti_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
+        servers.push(json!({"type": "openconnect", "tag": format!("dns-oc-{t}"), "endpoint": t, "accept_default_resolvers": true}));
     }
     if home_ts {
         servers.push(
@@ -367,6 +375,7 @@ pub fn compile(i: &Input) -> Result<String> {
                 let pushed = active.iter().any(|a| tag(&a.id) == t && (ovpn_dns(&a.id) || ovpn_boot(&a.id)));
                 endpoints.push(Value::Object(if pushed { open_vpn(e) } else { e }));
             }
+            Link::Forti { profile, .. } => endpoints.push(Value::Object(fortinet::endpoint(&t, profile)?)),
             Link::Ss { .. } | Link::Ts { .. } => {}
         }
     }
@@ -407,7 +416,7 @@ pub fn compile(i: &Input) -> Result<String> {
     // would reach the computer, its network and the home network through another route.
     let mut tunnels: Vec<String> = owners
         .iter()
-        .filter(|r| matches!(i.links.get(&r.id), Some(Link::Wg { .. } | Link::Ovpn { .. })))
+        .filter(|r| matches!(i.links.get(&r.id), Some(Link::Wg { .. } | Link::Ovpn { .. } | Link::Forti { .. })))
         .map(|r| tag(&r.id))
         .collect();
     tunnels.extend(home_wg.map(|_| "home-wg".to_string()));
@@ -747,6 +756,16 @@ pub(crate) fn link_key(l: &Link) -> String {
             sha(p.plugin_opts.as_deref().unwrap_or("")),
         ]
         .join("|"),
+        // One gateway with one login is one tunnel; a realm or certificate apart is another.
+        Link::Forti { profile: p, .. } => [
+            "forti".into(),
+            p.gateway.to_lowercase(),
+            p.username.clone(),
+            sha(&p.password),
+            p.realm.clone(),
+            p.trusted_cert.join(","),
+        ]
+        .join("|"),
         Link::Ts { .. } => "ts".into(),
     }
 }
@@ -791,7 +810,9 @@ pub fn clashes(s: &Setup, links: &IndexMap<String, Link>) -> IndexSet<String> {
 pub(crate) mod tests {
     use super::*;
     use crate::manual::parse_ovpn;
-    use crate::model::{Filter, Location, OWN, OvpnProfile, Prefs, Server, SsProfile, VERSION, own_dns, stable_id};
+    use crate::model::{
+        Filter, FortiProfile, Location, OWN, OvpnProfile, Prefs, Server, SsProfile, VERSION, own_dns, stable_id,
+    };
     use crate::providers::PROTECT;
     use crate::providers::nord;
     use crate::providers::nord_api::parse_servers;
@@ -2352,6 +2373,67 @@ PersistentKeepalive = 25
         };
         let routes = vec![Route { ss: Some(ss), ..Route::new("ss", Location::default()) }, g_nl()];
         golden("shadowsocks", g(g_setup(routes, "ss", &[("firefox", "nl"), ("spotify", DIRECT), ("steam", DIRECT)])));
+    }
+
+    pub(crate) fn forti() -> FortiProfile {
+        FortiProfile {
+            name: "Work".into(),
+            gateway: "vpn.example.com:10443".into(),
+            username: "ana".into(),
+            password: "fgpw".into(),
+            realm: "staff".into(),
+            trusted_cert: strs(&["e46d4aff08ba6914e64daa85bc6112a422fa7ce16631bff0b592a28556f993db"]),
+        }
+    }
+
+    fn g_fg() -> Route {
+        Route { forti: Some(forti()), hue: 6, ..Route::new("fg", Location::default()) }
+    }
+
+    #[test]
+    fn golden_fortinet() {
+        golden("fortinet", g(g_setup(vec![g_nl(), g_fg()], "nl", &[("org.mozilla.Thunderbird", "fg")])));
+    }
+
+    /// A FortiGate route runs the engine's FortiGate client and asks the DNS its gateway pushes, unless unbraid's filter
+    /// takes over the routes' DNS; it takes no connection a peer opens, and two routes on one login share a tunnel.
+    #[test]
+    fn a_fortigate_route_runs_its_gateway_client() {
+        let fg = |id: &str| Route { forti: Some(forti()), ..Route::new(id, Location::default()) };
+        let s = plus(example(), vec![fg("fg"), fg("fg2")], &[("com.work", "fg"), ("com.mail", "fg2")]);
+        let link = || Link::Forti { server: sv("fg"), profile: forti() };
+        let mut l = links(&s);
+        l.insert("fg".into(), link());
+        l.insert("fg2".into(), link());
+        let c = json(&Input { links: l.clone(), ..input(&s) });
+        let e = single(c["endpoints"].as_array().unwrap(), |e| e["type"] == "openconnect");
+        assert_eq!(
+            ("r-fg", "fortinet", "https://vpn.example.com:10443/staff"),
+            (e["tag"].as_str().unwrap(), e["flavor"].as_str().unwrap(), e["server"].as_str().unwrap())
+        );
+        assert_eq!(
+            &json!({"type": "openconnect", "tag": "dns-oc-r-fg", "endpoint": "r-fg", "accept_default_resolvers": true}),
+            dns_server(&c, "dns-oc-r-fg")
+        );
+        let work = single(dns_rules(&c), |r| has(&r["package_name"], "com.work"));
+        assert_eq!("dns-oc-r-fg", work["server"]);
+        let mail = single(dns_rules(&c), |r| has(&r["package_name"], "com.mail"));
+        assert_eq!("dns-oc-r-fg", mail["server"], "the second route rides the first one's tunnel");
+        assert!(has(&rules(&c)[0]["inbound"], "r-fg"), "{}", rules(&c)[0]);
+        assert!(servers(&c).iter().all(|x| x["tag"] != "dns-r-fg"));
+        let filtered = Setup {
+            prefs: Prefs {
+                filter: Filter { id: Some("quad9".into()), routes: true, ..Filter::default() },
+                ..s.prefs.clone()
+            },
+            ..s.clone()
+        };
+        let c = json(&Input { links: l, ..input(&filtered) });
+        assert!(servers(&c).iter().all(|x| x["type"] != "openconnect"), "the filter answers instead");
+        assert_ne!(
+            link_key(&link()),
+            link_key(&Link::Forti { server: sv("fg"), profile: FortiProfile { realm: String::new(), ..forti() } })
+        );
     }
 
     #[test]

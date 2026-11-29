@@ -12,6 +12,7 @@ pub mod desktop_settings;
 pub mod engine;
 pub mod error;
 pub mod exit_check;
+pub mod fortinet;
 pub mod health;
 pub mod http;
 pub mod instance;

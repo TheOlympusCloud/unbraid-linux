@@ -1,7 +1,8 @@
-//! Importing a WireGuard, OpenVPN or Shadowsocks server of your own, from a file or a pasted link: what's checked before
-//! a prompt asks for a name or a login, what each prompt says, and the server it saves.
+//! Importing a WireGuard, OpenVPN, Shadowsocks or FortiGate server of your own, from a file, a pasted link or typed in:
+//! what's checked before a prompt asks for a name or a login, what each prompt says, and the server it saves.
 
 use crate::error::Error;
+use crate::fortinet;
 use crate::manual::{ovpn_weakness, parse_ovpn, parse_ss, ss_weakness};
 use crate::model::OwnServer;
 use crate::wg_conf;
@@ -44,6 +45,9 @@ pub struct Draft {
     pub link: Option<String>,
     /// A valid WireGuard config waiting for its name.
     pub wg: Option<String>,
+    /// A FortiGate server being typed (or read from an openfortivpn config): its gateway, realm and trusted
+    /// certificates as typed; the login is `user` and `pass`.
+    pub forti: Option<Forti>,
     /// What the user calls this server, prefilled from the file name.
     pub name: String,
     /// Why the open prompt's last import failed.
@@ -54,6 +58,14 @@ pub struct Draft {
     /// read the same way.
     pub kind: String,
     pub prefix: Option<String>,
+}
+
+/// The FortiGate prompt's own fields, as typed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Forti {
+    pub gateway: String,
+    pub realm: String,
+    pub certs: String,
 }
 
 impl Draft {
@@ -74,6 +86,12 @@ impl Draft {
         self.link = Some(String::new());
     }
 
+    /// The FortiGate prompt, empty.
+    pub fn fortinet(&mut self) {
+        self.clear();
+        self.forti = Some(Forti::default());
+    }
+
     /// A file was picked and read (`text`, none if it couldn't be), `file` its [`file_name`]. A broken config fails
     /// here, before the user is asked to name it: the importer's error. Otherwise its prompt opens.
     pub fn picked(&mut self, text: Option<&str>, file: &str) -> Option<String> {
@@ -84,6 +102,16 @@ impl Draft {
         if self.kind == "wg" || (self.kind == "any" && text.to_lowercase().contains("[interface]")) {
             let checked = wg_conf::parse(text, &name).and_then(|p| wg_conf::require_full_tunnel(&p));
             checked.map(|()| self.wg = Some(text.into())).err().map(message)
+        } else if self.kind == "any" && fortinet::looks_like(text) {
+            // An openfortivpn config: its prompt opens filled in, the login asked for where the file has none.
+            fortinet::read(text, &name)
+                .map(|p| {
+                    (self.user, self.pass) = (p.username, p.password);
+                    let certs = p.trusted_cert.join(", ");
+                    self.forti = Some(Forti { gateway: p.gateway, realm: p.realm, certs });
+                })
+                .err()
+                .map(message)
         } else {
             // A placeholder login: everything but the login is checked before the prompt asks for a name and login.
             parse_ovpn(text, &name, "check", "check").map(|_| self.ovpn = Some((text.into(), name))).err().map(message)
@@ -109,7 +137,7 @@ impl Draft {
     /// `error`, the prompt staying open with what was typed). The window saves the server, also on the route the
     /// import is for, then clears the clipboard of [`Draft::secrets`] once it's written, and closes the prompt.
     pub fn import(&mut self) -> Option<OwnServer> {
-        let server = |wg, ovpn, ss| OwnServer { id: String::new(), wg, ovpn, ss };
+        let server = |wg, ovpn, ss| OwnServer { id: String::new(), wg, ovpn, ss, forti: None };
         let made = if let Some(text) = self.wg.clone() {
             wg_conf::parse(&text, &self.named("WireGuard")).map(|p| Some(server(Some(p), None, None)))
         } else if let Some((text, name)) = self.ovpn.clone() {
@@ -118,6 +146,10 @@ impl Draft {
         } else if let Some(link) = self.link.clone() {
             parse_ss(link.trim(), &self.named(""))
                 .map(|p| self.accepted(ss_weakness(&p)).then(|| server(None, None, Some(p))))
+        } else if let Some(f) = self.forti.clone() {
+            let host = fortinet::gateway(&f.gateway).map(|(h, _)| h).unwrap_or_default();
+            fortinet::typed(&self.named(&host), &f.gateway, &self.user, &self.pass, &f.realm, &f.certs)
+                .map(|p| Some(OwnServer { forti: Some(p), ..server(None, None, None) }))
         } else {
             Ok(None)
         };
@@ -131,12 +163,20 @@ impl Draft {
     /// the clipboard may be the user's only copy.
     pub fn secrets(&self) -> Vec<String> {
         let ovpn = self.ovpn.iter().flat_map(|(text, _)| [text.clone(), self.pass.clone()]);
-        self.wg.iter().cloned().chain(ovpn).chain(self.link.iter().cloned()).filter(|s| !s.is_empty()).collect()
+        let forti = self.forti.iter().map(|_| self.pass.clone());
+        let mut out: Vec<String> =
+            self.wg.iter().cloned().chain(ovpn).chain(forti).chain(self.link.iter().cloned()).collect();
+        out.retain(|s| !s.is_empty());
+        out.dedup();
+        out
     }
 
-    /// A field of the open prompt was edited: its error goes, and a changed link drops the warning too.
-    pub fn edited(&mut self, name: &str, user: &str, pass: &str, link: &str) {
-        if self.link.as_deref().is_some_and(|l| l != link) {
+    /// A field of the open prompt was edited: its error goes, and a changed link drops the warning too. The FortiGate
+    /// prompt's gateway comes in `link`.
+    pub fn edited(&mut self, name: &str, user: &str, pass: &str, link: &str, realm: &str, certs: &str) {
+        if let Some(f) = &mut self.forti {
+            *f = Forti { gateway: link.into(), realm: realm.into(), certs: certs.into() };
+        } else if self.link.as_deref().is_some_and(|l| l != link) {
             self.warning = None;
             self.link = Some(link.into());
         }
@@ -145,7 +185,8 @@ impl Draft {
     }
 }
 
-/// The prompt open: `kind` "wg" (a name), "ovpn" (a name and a login) or "ss" (a link and a name), "" none.
+/// The prompt open: `kind` "wg" (a name), "ovpn" (a name and a login), "ss" (a link and a name) or "forti" (a gateway,
+/// a name, a login, a realm and certificates), "" none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PromptView {
     pub kind: String,
@@ -156,8 +197,13 @@ pub struct PromptView {
     pub danger: bool,
     /// Import can be clicked.
     pub ready: bool,
-    /// The name it starts with.
+    /// The name it starts with, and the FortiGate prompt's other fields (`link` its gateway), filled in from a file.
     pub name: String,
+    pub user: String,
+    pub pass: String,
+    pub link: String,
+    pub realm: String,
+    pub certs: String,
     /// "Weak security: …", and why the last import failed; "" none.
     pub warning: String,
     pub error: String,
@@ -169,8 +215,12 @@ pub fn prompt(d: &Draft) -> PromptView {
         _ if d.wg.is_some() => ("wg", "Name this server", "Shown on your routes and in Apps. You can rename it later."),
         _ if d.ovpn.is_some() => ("ovpn", "OpenVPN server", ""),
         _ if d.link.is_some() => ("ss", "Shadowsocks link", ""),
+        _ if d.forti.is_some() => {
+            ("forti", "FortiGate SSL VPN", "The gateway FortiClient or openfortivpn connects to, and your login there.")
+        }
         _ => return PromptView::default(),
     };
+    let forti = d.forti.clone().unwrap_or_default();
     let warned = kind != "wg" && d.warning.is_some();
     PromptView {
         kind: kind.into(),
@@ -178,8 +228,14 @@ pub fn prompt(d: &Draft) -> PromptView {
         text: text.into(),
         confirm: if warned { "Import anyway" } else { "Import" }.into(),
         danger: warned,
-        ready: d.link.as_deref().is_none_or(|l| !l.trim().is_empty()),
+        ready: d.link.as_deref().is_none_or(|l| !l.trim().is_empty())
+            && d.forti.as_ref().is_none_or(|f| !f.gateway.trim().is_empty()),
         name: d.name.clone(),
+        user: if kind == "forti" { d.user.clone() } else { String::new() },
+        pass: if kind == "forti" { d.pass.clone() } else { String::new() },
+        link: forti.gateway,
+        realm: forti.realm,
+        certs: forti.certs,
         warning: d.warning.as_ref().filter(|_| kind != "wg").map(|w| format!("Weak security: {w}")).unwrap_or_default(),
         error: d.error.clone().unwrap_or_default(),
     }
@@ -195,6 +251,46 @@ mod tests {
         format!(
             "[Interface]\nPrivateKey = {KEY}\nAddress = 10.8.0.2/32\n\n[Peer]\nPublicKey = {KEY}\nEndpoint = 203.0.113.7:51820\nAllowedIPs = {allowed}\n"
         )
+    }
+
+    /// FortiGate: typed in from Add connection, or an openfortivpn config file opening the same prompt filled in (its
+    /// password asked for when the file has none). A bad gateway keeps the prompt open with why; the password is what
+    /// may sit on the clipboard.
+    #[test]
+    fn fortigate_server() {
+        let mut d = Draft::default();
+        d.fortinet();
+        let p = prompt(&d);
+        assert_eq!(("forti", false), (p.kind.as_str(), p.ready), "no gateway yet");
+        d.edited("", "ana", "pw", "vpn example", "", "");
+        assert!(prompt(&d).ready);
+        assert_eq!(None, d.import());
+        assert!(d.error.as_deref().is_some_and(|e| e.contains("gateway")), "{:?}", d.error);
+        d.edited("", "ana", "pw", "vpn.example.com:10443", "staff", "");
+        assert_eq!(None, d.error);
+        let f = d.import().expect("saved").forti.expect("a FortiGate server");
+        assert_eq!(
+            ("vpn.example.com", "vpn.example.com:10443", "staff"),
+            (f.name.as_str(), f.gateway.as_str(), f.realm.as_str())
+        );
+        assert_eq!(vec!["pw".to_string()], d.secrets());
+
+        let cert = "e46d4aff08ba6914e64daa85bc6112a422fa7ce16631bff0b592a28556f993db";
+        d.file("any", None);
+        let config =
+            format!("host = vpn.example.com\nport = 8443\nusername = ana\ntrusted-cert = {cert}\nset-dns = 0\n");
+        assert_eq!(None, d.picked(Some(&config), "config"));
+        let p = prompt(&d);
+        assert_eq!(
+            ("forti", "vpn.example.com:8443", "ana", "", cert, "config"),
+            (p.kind.as_str(), p.link.as_str(), p.user.as_str(), p.pass.as_str(), p.certs.as_str(), p.name.as_str())
+        );
+        d.edited("Work", &p.user, "pw", &p.link, &p.realm, &p.certs);
+        let f = d.import().unwrap().forti.unwrap();
+        assert_eq!(("Work", vec![cert.to_string()]), (f.name.as_str(), f.trusted_cert));
+        d.file("any", None);
+        let refused = d.picked(Some("host = vpn.example.com\nuser-cert = /etc/me.pem\n"), "config");
+        assert!(refused.is_some_and(|e| e.contains("certificate")));
     }
 
     /// Files over 64 KB aren't read at all; a file's name, without its extension, names the server.
@@ -234,7 +330,7 @@ mod tests {
             ("wg", "Name this server", "lab", "Import", true),
             (p.kind.as_str(), p.title.as_str(), p.name.as_str(), p.confirm.as_str(), p.ready)
         );
-        d.edited("  My VPS  ", "", "", "");
+        d.edited("  My VPS  ", "", "", "", "", "");
         let s = d.import().expect("saved");
         assert_eq!(("My VPS", "WireGuard"), (s.name().as_str(), s.kind()));
         assert_eq!(vec![wg("0.0.0.0/0")], d.secrets());
@@ -260,16 +356,16 @@ mod tests {
         let mut d = Draft::default();
         d.shadowsocks();
         assert!(!prompt(&d).ready, "nothing to import yet");
-        d.edited("", "", "", &link);
+        d.edited("", "", "", &link, "", "");
         assert_eq!(None, d.import());
         let p = prompt(&d);
         assert_eq!(("Import anyway", true), (p.confirm.as_str(), p.danger));
         assert!(p.warning.starts_with("Weak security: ") && p.warning.contains("aes-256-cfb"), "{}", p.warning);
         let s = d.import().expect("imported anyway");
         assert_eq!("Outline", s.name());
-        d.edited("", "", "", &format!("{link} "));
+        d.edited("", "", "", &format!("{link} "), "", "");
         assert_eq!(None, d.warning);
-        d.edited("", "", "", "ss://nonsense");
+        d.edited("", "", "", "ss://nonsense", "", "");
         assert_eq!(None, d.import());
         assert!(prompt(&d).error.len() > 5, "the reason stays in the prompt");
     }

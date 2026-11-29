@@ -12,6 +12,7 @@ regenerates that file after an engine build.
 | [sing-box](https://github.com/SagerNet/sing-box) 1.14.4, its Linux daemon, with the patches in `engine/patches/` | The VPN engine | GPL-3.0-or-later |
 | [wireguard-go](https://github.com/sagernet/wireguard-go) (SagerNet fork) | WireGuard inside the engine | MIT, Copyright WireGuard LLC |
 | [Tailscale](https://github.com/tailscale/tailscale) | The built-in Tailscale client | BSD-3-Clause |
+| [sing-openconnect](https://github.com/sagernet/sing-openconnect) and [Pion DTLS](https://github.com/pion/dtls) | The FortiGate SSL VPN client | GPL-3.0-or-later; Pion MIT |
 | [gVisor](https://github.com/google/gvisor) | The engine's network stack | Apache-2.0 |
 | Go standard library and runtime | Part of the engine | BSD-3-Clause |
 | Go modules linked into the engine | Protocols, crypto and networking in sing-box | Each module's own licence, listed with its full text in `notices.txt` |

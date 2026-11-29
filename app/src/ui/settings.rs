@@ -55,6 +55,7 @@ const MLAB: (&str, &str) = ("Measurement Lab (M-Lab)", "Speed-test servers, used
 fn trademarks() -> String {
     format!(
         "NordVPN, Mullvad, Proton VPN, Surfshark, ExpressVPN, Private Internet Access, IVPN, Windscribe, AirVPN, Tailscale, WireGuard, \
+         Fortinet, FortiGate, FortiClient, \
          sing-box and M-Lab are names or trademarks of their owners, used only to say what {APP} works with. {APP} is independent: none \
          of them made, endorse or support it. Your provider accounts stay under their own terms. \"WireGuard\" and the \"WireGuard\" \
          logo are registered trademarks of Jason A. Donenfeld."
@@ -129,6 +130,8 @@ pub enum Act {
     /// Imports a config file: `arg` "wg", "ovpn" or "any", `value` the name it's prefixed with.
     ImportFile,
     Shadowsocks,
+    /// Opens the FortiGate SSL VPN prompt.
+    Fortinet,
     /// Saves filter `arg` ("nextdns" or "own") with the typed value.
     SaveFilter,
     SignOutTailscale,
@@ -593,7 +596,7 @@ fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         .collect();
     let mine = Group {
         button: "Add connection".into(),
-        caption: "A provider sign-in, a WireGuard or OpenVPN file, or a Shadowsocks link. Tailscale exit nodes are under Tailscale.".into(),
+        caption: "A provider sign-in, a WireGuard or OpenVPN file, a Shadowsocks link, or a FortiGate gateway. Tailscale exit nodes are under Tailscale.".into(),
         ..group(if servers.is_empty() { "" } else { "My servers" }, servers)
     };
     (vec![group("VPN providers", rows), mine], providers_dialogs(i))
@@ -617,6 +620,9 @@ fn providers_dialogs(i: &Inputs) -> Vec<Dialog> {
                     .act(Act::ImportFile, "any")
                     .end(End::Chevron),
                 row("Shadowsocks link", "Paste an ss:// access key").act(Act::Shadowsocks, "").end(End::Chevron),
+                row("FortiGate SSL VPN", "A work gateway, as in FortiClient or an openfortivpn config")
+                    .act(Act::Fortinet, "")
+                    .end(End::Chevron),
                 row("Provider without an app here?", format!("{}: download, then import", guides.join(", ")))
                     .act(Act::Dialog, "guides")
                     .end(End::Chevron),
@@ -1582,7 +1588,7 @@ mod tests {
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
-                servers: vec![OwnServer { id: "s1".into(), wg: Some(lab), ovpn: None, ss: None }],
+                servers: vec![OwnServer { id: "s1".into(), wg: Some(lab), ovpn: None, ss: None, forti: None }],
                 ..Setup::default()
             };
             World {
@@ -1658,7 +1664,8 @@ mod tests {
         assert!(v.dialogs.iter().any(|d| d.key == "server:s1" && d.text == "WireGuard · used by 1 route"));
         let add = v.dialogs.iter().find(|d| d.key == "add").unwrap();
         assert_eq!("Mullvad, Private Internet Access, IVPN, Proton VPN and more", add.rows[0].sub);
-        assert_eq!("PureVPN, CyberGhost: download, then import", add.rows[3].sub);
+        assert_eq!((Act::Fortinet, "FortiGate SSL VPN"), (add.rows[3].act, add.rows[3].title.as_str()));
+        assert_eq!("PureVPN, CyberGhost: download, then import", add.rows[4].sub);
     }
 
     /// Signed in to nothing, the list says how to start; with no server of its own, Add connection stands alone.

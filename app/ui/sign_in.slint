@@ -7,7 +7,7 @@ import { Metrics, Tappable, Screen, SectionLabel, GroupRow, RowKind, Primary, Se
 import { Chevron, PillField, CaptionRow } from "inputs.slint";
 
 // A way in without a provider.
-export enum Other { file, shadowsocks, tailscale }
+export enum Other { file, shadowsocks, fortinet, tailscale }
 
 // A provider not signed in yet, and what its form asks for ("Username · Password").
 export struct ProviderRow {
@@ -71,6 +71,7 @@ export global SignInPage {
     callback pick(id: string);
     callback import-file();
     callback shadowsocks();
+    callback fortinet();
     callback tailscale-only();
     // Back, or Esc in the form: the provider's half-filled form is forgotten.
     callback back(id: string);
@@ -275,6 +276,8 @@ export component SignInScreen inherits Rectangle {
                                 SignInPage.import-file();
                             } else if o.other == Other.shadowsocks {
                                 SignInPage.shadowsocks();
+                            } else if o.other == Other.fortinet {
+                                SignInPage.fortinet();
                             } else {
                                 SignInPage.tailscale-only();
                             }

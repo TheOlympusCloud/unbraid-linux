@@ -227,6 +227,9 @@ pub fn place(r: &Route, live: &IndexMap<String, Server>) -> String {
     if r.ss.is_some() {
         return "Shadowsocks".into();
     }
+    if r.forti.is_some() {
+        return "FortiGate".into();
+    }
     if r.ts_exit.is_some() {
         return "Tailscale exit".into();
     }

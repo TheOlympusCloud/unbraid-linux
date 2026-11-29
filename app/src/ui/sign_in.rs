@@ -50,6 +50,8 @@ pub enum Other {
     #[default]
     File,
     Shadowsocks,
+    /// A FortiGate SSL VPN gateway, typed in.
+    Fortinet,
     /// Tailscale alone: on the first run only.
     Tailscale,
 }
@@ -143,8 +145,9 @@ pub fn submit(i: &Inputs) -> Option<IndexMap<String, String>> {
 pub fn view(i: &Inputs) -> SignInView {
     let other = |other, title: &str, sub: &str| OtherRow { other, title: title.into(), sub: sub.into() };
     let mut others = vec![
-        other(Other::File, "Import a config file", "WireGuard .conf or OpenVPN .ovpn"),
+        other(Other::File, "Import a config file", "WireGuard .conf, OpenVPN .ovpn or an openfortivpn config"),
         other(Other::Shadowsocks, "Shadowsocks link", "Paste an ss:// access key"),
+        other(Other::Fortinet, "FortiGate SSL VPN", "A work gateway, as in FortiClient"),
     ];
     if !i.adding {
         others.push(other(Other::Tailscale, "Tailscale only", "No VPN provider, just your tailnet"));
@@ -273,7 +276,7 @@ mod tests {
             rows
         );
         assert_eq!(
-            vec![Other::File, Other::Shadowsocks, Other::Tailscale],
+            vec![Other::File, Other::Shadowsocks, Other::Fortinet, Other::Tailscale],
             v.others.iter().map(|o| o.other).collect::<Vec<_>>()
         );
         assert_eq!("", v.form.id);
@@ -290,7 +293,7 @@ mod tests {
         let v = view(&w.inputs());
         assert_eq!(("Providers & servers", "Add provider", true), (v.overline.as_str(), v.title.as_str(), v.closable));
         assert_eq!("Mullvad", v.providers[0].name);
-        assert_eq!(2, v.others.len());
+        assert_eq!(3, v.others.len());
     }
 
     /// A form: its fields with their hints, ready once each is filled, sent as typed; not while one is under way.

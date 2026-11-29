@@ -70,7 +70,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, HomeConfig, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, HomeConfig, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -202,7 +202,7 @@ impl World {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
-            servers: vec![OwnServer { id: "s1".into(), wg: Some(lab), ovpn: None, ss: None }],
+            servers: vec![OwnServer { id: "s1".into(), wg: Some(lab), ovpn: None, ss: None, forti: None }],
             ..Setup::default()
         };
         // As a computer without an autostart entry has it: off, its two choices showing what turning it on keeps.
@@ -474,10 +474,9 @@ fn dialogs_and_import() {
     let shot = World::new().shot(false, true);
     let mut d = Draft::default();
     d.shadowsocks();
-    d.edited("", "", "", "ss://YWVzLTI1Ni1jZmI6cHc@198.51.100.4:8388#Outline");
+    d.edited("", "", "", "ss://YWVzLTI1Ni1jZmI6cHc@198.51.100.4:8388#Outline", "", "");
     assert_eq!(None, d.import());
-    let p = ilogic::prompt(&d);
-    ImporterPage::get(&shot).set_prompt(ImportPrompt {
+    let prompt = |p: &ilogic::PromptView| ImportPrompt {
         kind: text(&p.kind),
         title: text(&p.title),
         text: text(&p.text),
@@ -485,10 +484,27 @@ fn dialogs_and_import() {
         danger: p.danger,
         ready: p.ready,
         name: text(&p.name),
+        user: text(&p.user),
+        pass: text(&p.pass),
+        link: text(&p.link),
+        realm: text(&p.realm),
+        certs: text(&p.certs),
         warning: text(&p.warning),
         error: text(&p.error),
-    });
+    };
+    ImporterPage::get(&shot).set_prompt(prompt(&ilogic::prompt(&d)));
     let px = render(&shot, 1280, 800, &dir.join("settings-import.png"));
     assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the Shadowsocks prompt");
     assert!(calls.borrow().is_empty());
+    drop(shot);
+
+    // An openfortivpn config opens the FortiGate prompt filled in.
+    let shot = World::new().shot(false, true);
+    let mut d = Draft::default();
+    d.file("any", None);
+    let config = "host = vpn.example.com\nport = 10443\nusername = ana\nrealm = staff\n";
+    assert_eq!(None, d.picked(Some(config), "work"));
+    ImporterPage::get(&shot).set_prompt(prompt(&ilogic::prompt(&d)));
+    let px = render(&shot, 1280, 800, &dir.join("settings-import-fortigate.png"));
+    assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the FortiGate prompt");
 }
