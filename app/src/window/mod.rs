@@ -283,11 +283,17 @@ fn screen(at: winit::dpi::PhysicalPosition<i32>, size: winit::dpi::PhysicalSize<
     }
 }
 
-/// Ends the app: what is still to be saved, then its connection (up to 10 s), off the window's thread and the runtime.
+/// Ends the app: what is still to be saved, then its connection (up to 10 s) and the answers to requests under way (up
+/// to 5 s), off the window's thread and the runtime.
 pub fn quit() {
     with(|win| win.save_place());
     std::thread::spawn(|| {
         end();
+        // A request under way (a connect --wait that saw the connection fail) gets its answer first.
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while instance::answering() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         std::process::exit(0)
     });
 }

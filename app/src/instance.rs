@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// How a start runs: its line for a running unbraid ("" = start for the background), and its options.
@@ -39,6 +40,14 @@ const MAX_LINE: u64 = 4096;
 const MAX_REQUEST: u64 = 1 << 20;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Lines being answered. An unbraid that quits writes their answers first: a `connect --wait` hears why it failed.
+static ANSWERING: AtomicUsize = AtomicUsize::new(0);
+
+/// Some line is still being answered.
+pub fn answering() -> bool {
+    ANSWERING.load(Ordering::SeqCst) > 0
+}
+
 /// Serves later starts; false if another instance already does. The instance holds a lock beside the socket for as
 /// long as it runs: of two starts at once, only one serves.
 pub fn serve(path: &Path, handle: Arc<dyn Fn(&str) -> String + Send + Sync>) -> bool {
@@ -66,14 +75,18 @@ pub fn serve(path: &Path, handle: Arc<dyn Fn(&str) -> String + Send + Sync>) -> 
                     continue;
                 }
                 let h = handle.clone();
+                ANSWERING.fetch_add(1, Ordering::SeqCst);
                 let answer = move |mut ch: UnixStream| {
                     let a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(line.trim_end_matches('\n'))))
                         .unwrap_or_else(|_| "error".into());
                     let _ = ch.write_all(format!("{a}\n").as_bytes());
+                    ANSWERING.fetch_sub(1, Ordering::SeqCst);
                 };
                 // A request may take a while (a sign-in, a speed test): it doesn't hold up the launcher or the next one.
                 if request {
-                    let _ = std::thread::Builder::new().name("request".into()).spawn(move || answer(ch));
+                    if std::thread::Builder::new().name("request".into()).spawn(move || answer(ch)).is_err() {
+                        ANSWERING.fetch_sub(1, Ordering::SeqCst);
+                    }
                 } else {
                     answer(ch);
                 }
@@ -154,6 +167,7 @@ mod tests {
             move || send(&path, "{\"slow\":1}")
         });
         std::thread::sleep(Duration::from_millis(200));
+        assert!(answering(), "a quitting unbraid waits for it");
         let start = std::time::Instant::now();
         assert_eq!(Some("got 4".into()), send(&path, "ping"));
         assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
