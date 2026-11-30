@@ -745,7 +745,7 @@ fn ask(socket: &Path, request: &Request, no_start: bool) -> Reply {
     }
     match &request.cmd {
         Cmd::Status => return serve::off(),
-        Cmd::Disconnect | Cmd::Quit => return Reply::ok(format!("{APP} isn't running")),
+        Cmd::Disconnect | Cmd::Pause { .. } | Cmd::Quit => return Reply::ok(format!("{APP} isn't running")),
         _ if no_start => return Reply::fail(NOT_RUNNING, format!("{APP} isn't running")),
         _ => {}
     }

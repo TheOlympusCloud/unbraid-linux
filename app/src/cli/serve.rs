@@ -17,38 +17,82 @@ use indexmap::IndexMap;
 use serde_json::json;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// One request at a time: each may show a profile on the shared model for its own change.
+/// One change at a time. The launcher's words (connect, disconnect, pause, status) never take it: they don't wait
+/// behind a slow command.
 static TURN: Mutex<()> = Mutex::new(());
 
 /// How long a request waits for what runs off its thread: a sign-in, a catalogue, a sign-out.
 const WAIT: Duration = Duration::from_secs(60);
 
-/// Does `req` on `ui`, the window's model, and answers it. With `--profile` the request sees and edits that saved
-/// profile, as the window does while it shows one; the window gets back the profile it showed.
+/// Does `req` on `ui`, the window's model, and answers it. Only route and app changes see the profile `--profile`
+/// names, as the window does while it shows one, and only for the length of the change itself.
 pub fn answer(ui: &Arc<Ui>, req: Request) -> Reply {
-    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let s = ui.store().current();
-    let before = ui.viewing.borrow().clone();
-    match &req.profile {
-        Some(p) if !s.profiles.iter().any(|x| x.name == *p) => return no_profile(p),
-        p => {
-            ui.viewing.send_replace(p.clone().filter(|p| Some(p) != s.profile.as_ref()));
+    // As the window's thread does for the speed test: what the model starts with tokio::spawn runs on the app's runtime.
+    let _inside = ui.rt().enter();
+    match &req.cmd {
+        Cmd::Connect { wait } => return connect(ui, *wait),
+        Cmd::Disconnect => {
+            ui.disconnect();
+            return Reply::ok("");
         }
+        Cmd::Pause { minutes } => {
+            return match instance::pause_minutes(minutes.as_deref().unwrap_or("")) {
+                Some(m) => {
+                    ui.pause(m);
+                    Reply::ok("")
+                }
+                None => Reply::fail(USAGE, instance::PAUSE_REFUSED.trim_start_matches("error: ")),
+            };
+        }
+        Cmd::Status => return status(ui),
+        _ => {}
     }
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let asked = ui.limit_ask.borrow().clone();
     let mut r = run(ui, &req);
     if let Err(e) = settle(ui, req.over_limit, &asked) {
         r = e;
     }
-    let s = ui.store().current();
-    ui.viewing
-        .send_replace(before.filter(|b| Some(b) != s.profile.as_ref() && s.profiles.iter().any(|p| p.name == *b)));
     ui.store().flush();
     if r.code == OK && *ui.store().unsaved.borrow() {
         r.text = format!("{}\nCouldn't save this: it is lost when unbraid quits.", r.text).trim().into();
         r.code = FAILED;
     }
     r
+}
+
+/// `f`, after which the window shows again the profile it showed (if it still can): the model shows a profile it
+/// makes or can't use yet. Nothing is sent to the window when nothing moved.
+fn keep_view<T>(ui: &Arc<Ui>, f: impl FnOnce() -> T) -> T {
+    let before = ui.viewing.borrow().clone();
+    let r = f();
+    let s = ui.store().current();
+    let back = before.filter(|b| Some(b) != s.profile.as_ref() && s.profiles.iter().any(|p| p.name == *b));
+    ui.viewing.send_if_modified(|v| std::mem::replace(v, back.clone()) != back);
+    r
+}
+
+/// A route or app change `f` on profile `p` (none: the one in use), as the window makes it while showing that
+/// profile, with the answer to a provider's limit it may raise. Its lookups and waits come before: the window shows
+/// another profile only for the change itself.
+fn change(ui: &Arc<Ui>, req: &Request, f: impl FnOnce() -> Reply) -> Reply {
+    keep_view(ui, || {
+        let s = ui.store().current();
+        let want = req.profile.clone().filter(|p| Some(p) != s.profile.as_ref());
+        ui.viewing.send_if_modified(|v| std::mem::replace(v, want.clone()) != want);
+        let asked = ui.limit_ask.borrow().clone();
+        let r = f();
+        settle(ui, req.over_limit, &asked).map_or_else(|e| e, |()| r)
+    })
+}
+
+/// The setup as profile `p` routes it (none: the one in use), and whether `p` exists.
+fn as_shown(ui: &Arc<Ui>, p: Option<&str>) -> Result<Setup, Reply> {
+    let s = ui.store().current();
+    match p {
+        Some(p) if !s.profiles.iter().any(|x| x.name == p) => Err(no_profile(p)),
+        p => Ok(s.view_as(p)),
+    }
 }
 
 /// A change that would take a provider over its limit waits on an answer, which the window asks for: here it's the
@@ -72,7 +116,7 @@ fn settle(ui: &Arc<Ui>, over_limit: Option<OverLimit>, asked: &Option<Arc<LimitA
         (None, share) => Err(Reply::fail(
             ASK,
             format!(
-                "{}\nNothing changed. Again with --over-limit apply{}",
+                "{}\nNot done. Again with --over-limit apply{}",
                 ask.text,
                 share
                     .as_ref()
@@ -85,23 +129,11 @@ fn settle(ui: &Arc<Ui>, over_limit: Option<OverLimit>, asked: &Option<Arc<LimitA
 fn run(ui: &Arc<Ui>, req: &Request) -> Reply {
     match &req.cmd {
         Cmd::Show | Cmd::Quit | Cmd::Completions { .. } | Cmd::Man { .. } => Reply::fail(USAGE, "not a request"),
+        Cmd::Connect { .. } | Cmd::Disconnect | Cmd::Pause { .. } | Cmd::Status => unreachable!("answered first"),
         Cmd::Profile(ProfileArgs { cmd: None, .. }) => Reply::fail(USAGE, "unbraid profile NAME opens the window"),
-        Cmd::Connect { wait } => connect(ui, *wait),
-        Cmd::Disconnect => {
-            ui.disconnect();
-            Reply::ok("")
-        }
-        Cmd::Pause { minutes } => match instance::pause_minutes(minutes.as_deref().unwrap_or("")) {
-            Some(m) => {
-                ui.pause(m);
-                Reply::ok("")
-            }
-            None => Reply::fail(USAGE, instance::PAUSE_REFUSED.trim_start_matches("error: ")),
-        },
-        Cmd::Status => status(ui),
-        Cmd::Profile(ProfileArgs { cmd: Some(c), .. }) => profile(ui, c),
+        Cmd::Profile(ProfileArgs { cmd: Some(c), .. }) => profile(ui, c, req),
         Cmd::Route(c) => route(ui, c, req),
-        Cmd::App(c) => app(ui, c),
+        Cmd::App(c) => app(ui, c, req),
         Cmd::Locations(a) => locations(ui, a),
         Cmd::Favorite(c) => favorite(ui, c),
         Cmd::Provider(c) => provider(ui, c),
@@ -268,7 +300,7 @@ fn status(ui: &Arc<Ui>) -> Reply {
 
 // ---- profiles ------------------------------------------------------------------------------------------------------
 
-fn profile(ui: &Arc<Ui>, c: &ProfileCmd) -> Reply {
+fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
     let s = ui.store().current();
     let exists = |n: &str| s.profiles.iter().any(|p| p.name == n);
     match c {
@@ -298,10 +330,12 @@ fn profile(ui: &Arc<Ui>, c: &ProfileCmd) -> Reply {
             Reply::ok(text).with(json!(data))
         }
         ProfileCmd::Use { name } if !exists(name) => no_profile(name),
-        ProfileCmd::Use { name } => {
+        ProfileCmd::Use { name } => keep_view(ui, || {
+            let asked = ui.limit_ask.borrow().clone();
             ui.use_profile(name);
+            settle(ui, req.over_limit, &asked)?;
             let s = ui.store().current();
-            if s.profile.as_deref() == Some(name.as_str()) || ui.limit_ask.borrow().is_some() {
+            Ok(if s.profile.as_deref() == Some(name.as_str()) {
                 Reply::ok("")
             } else if s.profiles.iter().any(|p| p.name == *name && !p.ready()) {
                 Reply::fail(
@@ -310,8 +344,9 @@ fn profile(ui: &Arc<Ui>, c: &ProfileCmd) -> Reply {
                 )
             } else {
                 Reply::fail(FAILED, format!("Couldn't switch to {name}"))
-            }
-        }
+            })
+        })
+        .unwrap_or_else(|e| e),
         ProfileCmd::New { name, empty } => match s.profile_name(name, None) {
             None => Reply::fail(
                 FAILED,
@@ -321,7 +356,7 @@ fn profile(ui: &Arc<Ui>, c: &ProfileCmd) -> Reply {
                 Reply::fail(FAILED, format!("{} profiles at most", crate::model::MAX_PROFILES))
             }
             Some(n) => {
-                ui.new_profile(name, *empty);
+                keep_view(ui, || ui.new_profile(name, *empty));
                 Reply::ok(format!("Saved {n}")).with(json!({ "name": n }))
             }
         },
@@ -528,11 +563,13 @@ fn route_json(s: &Setup, r: &Route, apps: usize) -> Value {
 }
 
 fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
-    let s = ui.shown();
+    let s = match as_shown(ui, req.profile.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     match c {
         RouteCmd::List => {
-            let viewing = ui.viewing.borrow().clone();
-            let hidden = s.hidden_routes(viewing.as_deref());
+            let hidden = ui.store().current().hidden_routes(req.profile.as_deref());
             let shown: Vec<&Route> = s.routes.iter().filter(|r| !hidden.contains(&r.id)).collect();
             let apps = |id: &str| s.apps.values().filter(|v| *v == id).count();
             let rows: Vec<Vec<String>> = shown
@@ -561,38 +598,29 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 Ok(t) => t,
                 Err(r) => return r,
             };
-            let id = match t {
-                Target::Loc(l) if *default => {
-                    let asked = ui.limit_ask.borrow().clone();
-                    ui.choose_default(&l);
-                    // The reply names the route made: once the limit's answer has made it.
-                    if let Err(e) = settle(ui, req.over_limit, &asked) {
-                        return e;
-                    }
-                    ui.shown().default_route
-                }
-                Target::Loc(l) => ui.add_route(&l),
-                Target::Own(v) => {
-                    let id = ui.use_server(if *default { "default" } else { "" }, &v);
-                    if *default {
-                        ui.set_default(&id);
-                    }
-                    id
-                }
-                Target::Node { ip, name } => match ui.ts_lock(&ip) {
-                    Some(r) => return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r)),
-                    None => {
-                        ui.add_ts_exit(if *default { "default" } else { "" }, &ip, name.as_deref());
-                        ui.shown()
-                            .routes
+            change(ui, req, || {
+                // A new route, then the default if asked: the window's New route and Make default.
+                let id = match t {
+                    Target::Loc(l) => ui.add_route(&l),
+                    Target::Own(v) => ui.use_server("", &v),
+                    Target::Node { ip, name } => {
+                        if let Some(r) = ui.ts_lock(&ip) {
+                            return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                        }
+                        ui.add_ts_exit("", &ip, name.as_deref());
+                        let s = ui.shown();
+                        s.routes
                             .iter()
                             .find(|r| r.ts_exit.as_deref() == Some(ip.as_str()))
                             .map(|r| r.id.clone())
                             .unwrap_or_default()
                     }
-                },
-            };
-            Reply::ok(id.clone()).with(json!({ "id": id }))
+                };
+                if *default {
+                    ui.set_default(&id);
+                }
+                Reply::ok(id.clone()).with(json!({ "id": id }))
+            })
         }
         RouteCmd::Set { route: key, place: p } => {
             let r = match find_route(&s, key) {
@@ -603,20 +631,22 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 Ok(t) => t,
                 Err(e) => return e,
             };
-            let own = ui.own_route(&r);
-            match t {
-                Target::Loc(l) => ui.set_location(&own, &l),
-                Target::Own(v) => {
-                    ui.use_server(&own, &v);
-                }
-                Target::Node { ip, name } => {
-                    if let Some(r) = ui.ts_lock(&ip) {
-                        return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+            change(ui, req, || {
+                let own = ui.own_route(&r);
+                match t {
+                    Target::Loc(l) => ui.set_location(&own, &l),
+                    Target::Own(v) => {
+                        ui.use_server(&own, &v);
                     }
-                    ui.add_ts_exit(&own, &ip, name.as_deref());
+                    Target::Node { ip, name } => {
+                        if let Some(r) = ui.ts_lock(&ip) {
+                            return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                        }
+                        ui.add_ts_exit(&own, &ip, name.as_deref());
+                    }
                 }
-            }
-            Reply::ok(own.clone()).with(json!({ "id": own }))
+                Reply::ok(own.clone()).with(json!({ "id": own }))
+            })
         }
         RouteCmd::Default { route: key } => {
             let id = if key.eq_ignore_ascii_case(DIRECT) {
@@ -627,8 +657,10 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                     Err(e) => return e,
                 }
             };
-            ui.set_default(&id);
-            Reply::ok("")
+            change(ui, req, || {
+                ui.set_default(&id);
+                Reply::ok("")
+            })
         }
         RouteCmd::Rename { route: key, name } => match find_route(&s, key) {
             Err(e) => e,
@@ -660,8 +692,10 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                     "Domains like corp.example.com, or IPv4 networks like 10.20.0.0/16 (/8 or narrower, not this computer's own or multicast)",
                 );
             };
-            ui.set_destinations(&r.id, &text);
-            Reply::ok("").with(json!({ "destinations": d }))
+            change(ui, req, || {
+                ui.set_destinations(&r.id, &text);
+                Reply::ok("").with(json!({ "destinations": d }))
+            })
         }
         RouteCmd::Protection { route: key, setting } => match find_route(&s, key) {
             Err(e) => e,
@@ -699,10 +733,10 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
         }
         RouteCmd::Drop { route: key } => match find_route(&s, key) {
             Err(e) => e,
-            Ok(r) => {
+            Ok(r) => change(ui, req, || {
                 ui.drop_route(&r.id);
                 Reply::ok("")
-            }
+            }),
         },
     }
 }
@@ -839,7 +873,7 @@ fn find_app<'a>(apps: &'a [apps_logic::AppInfo], key: &str) -> Result<&'a apps_l
     }
 }
 
-fn app(ui: &Arc<Ui>, c: &AppCmd) -> Reply {
+fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
     if let AppCmd::AddProgram { file } = c {
         let before = ui.notice.borrow().clone();
         return match ui.rt().block_on(ui.add_program(file.clone())) {
@@ -851,11 +885,14 @@ fn app(ui: &Arc<Ui>, c: &AppCmd) -> Reply {
             }
         };
     }
+    let s = match as_shown(ui, req.profile.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
     let apps = match installed(ui) {
         Ok(a) => a,
         Err(e) => return e,
     };
-    let s = ui.shown();
     match c {
         AppCmd::List { all } => {
             // An app that runs as another's program takes that one's route, as the window shows it.
@@ -903,21 +940,25 @@ fn app(ui: &Arc<Ui>, c: &AppCmd) -> Reply {
                 );
             }
             if p.given() {
-                let target = format!("app:{}", a.pkg);
-                match place(ui, p) {
+                let (target, t) = match place(ui, p) {
                     Err(e) => return e,
-                    Ok(Target::Loc(l)) => ui.add_route_for(&a.pkg, &l),
-                    Ok(Target::Own(v)) => {
-                        ui.use_server(&target, &v);
-                    }
-                    Ok(Target::Node { ip, name }) => {
-                        if let Some(r) = ui.ts_lock(&ip) {
-                            return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                    Ok(t) => (format!("app:{}", a.pkg), t),
+                };
+                return change(ui, req, || {
+                    match t {
+                        Target::Loc(l) => ui.add_route_for(&a.pkg, &l),
+                        Target::Own(v) => {
+                            ui.use_server(&target, &v);
                         }
-                        ui.add_ts_exit(&target, &ip, name.as_deref());
+                        Target::Node { ip, name } => {
+                            if let Some(r) = ui.ts_lock(&ip) {
+                                return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                            }
+                            ui.add_ts_exit(&target, &ip, name.as_deref());
+                        }
                     }
-                }
-                return Reply::ok("");
+                    Reply::ok("")
+                });
             }
             let r = r.as_deref().unwrap_or("default");
             let to = match r {
@@ -928,8 +969,10 @@ fn app(ui: &Arc<Ui>, c: &AppCmd) -> Reply {
                     Err(e) => return e,
                 },
             };
-            ui.assign(&a.pkg, to.as_deref());
-            Reply::ok("")
+            change(ui, req, || {
+                ui.assign(&a.pkg, to.as_deref());
+                Reply::ok("")
+            })
         }
         AppCmd::Filter { app: key, switch } => {
             let a = match find_app(&apps, key) {
@@ -1035,7 +1078,7 @@ fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
             }
             Reply::ok(text).with(data)
         }
-        ProviderCmd::SignIn { provider: id, input, .. } => sign_in(ui, id, input),
+        ProviderCmd::SignIn { provider: id, fields, input, .. } => sign_in(ui, id, fields, input),
         ProviderCmd::SignOut { provider: id } => {
             let Some(p) = find_provider(id) else { return no_provider(id) };
             if !accounts.contains_key(p.id()) {
@@ -1093,7 +1136,7 @@ fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
 
 /// Signs in as the window's form does, then answers with how it went: signed in, the provider's question (exit code
 /// 4: answer it with the field it names), or why not.
-fn sign_in(ui: &Arc<Ui>, id: &str, input: &[(String, String)]) -> Reply {
+fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String)]) -> Reply {
     let Some(p) = find_provider(id) else { return no_provider(id) };
     let id = p.id();
     if ui.store().current_accounts().contains_key(id) {
@@ -1113,6 +1156,14 @@ fn sign_in(ui: &Arc<Ui>, id: &str, input: &[(String, String)]) -> Reply {
     let known: Vec<String> = p.fields().into_iter().chain(asked.clone()).map(|f| f.key).collect();
     if let Some(k) = typed.keys().find(|k| !known.contains(k)) {
         return Reply::fail(USAGE, format!("{} asks for {}, not {k}", p.name(), known.join(", ")));
+    }
+    // The question's field is known only here: a secret answer given on the command line is refused as the form's are.
+    if let Some(f) = asked.filter(|f| f.secret && typed_in.iter().any(|t| t.split('=').next() == Some(f.key.as_str())))
+    {
+        return Reply::fail(
+            USAGE,
+            format!("{} is secret: give it with --stdin {} or --field-file {}=FILE", f.key, f.key, f.key),
+        );
     }
     ui.sign_in(id, typed);
     until(Duration::from_secs(1), || {
@@ -1605,17 +1656,18 @@ fn statistics(ui: &Arc<Ui>, c: &StatsCmd) -> Reply {
 }
 
 fn speed(ui: &Arc<Ui>, a: &SpeedTestArgs) -> Reply {
-    if !ui.store().mlab_consent() {
-        if !a.agree_mlab {
-            return Reply::fail(
-                ASK,
-                "The speed test uses M-Lab's servers, which publish each test's results and your exit's address (https://www.measurementlab.net/privacy/). Agree with --agree-mlab",
-            );
-        }
-        ui.store().set_mlab_consent(true);
+    if !ui.store().mlab_consent() && !a.agree_mlab {
+        return Reply::fail(
+            ASK,
+            "The speed test uses M-Lab's servers, which publish each test's results and your exit's address (https://www.measurementlab.net/privacy/). Agree with --agree-mlab",
+        );
     }
     if ui.vpn().borrow().phase != Phase::On {
         return Reply::fail(FAILED, "Connect first: an exit is tested through the running connection");
+    }
+    // Agreed to only for a test that runs.
+    if !ui.store().mlab_consent() {
+        ui.store().set_mlab_consent(true);
     }
     let s = ui.live().running().unwrap_or_else(|| ui.store().current());
     let exit = match a.route.as_deref() {
@@ -1832,6 +1884,151 @@ mod tests {
         assert_eq!(NOT_FOUND, p(ProfileCmd::Remove { name: "Trip".into() }).code);
         let list = p(ProfileCmd::List);
         assert_eq!(1, list.data.as_array().unwrap().len());
+    }
+
+    /// On the profile in use, a route added with --default is the default, for a provider's place and a Tailscale
+    /// exit alike; over the provider's limit it waits for --over-limit like any change.
+    #[test]
+    fn a_route_added_as_default_is_the_default() {
+        let w = nord(base());
+        let r = ask(&w, Cmd::Route(RouteCmd::Add { place: at("de"), default: true }));
+        assert_eq!(OK, r.code, "{}", r.text);
+        let de = r.data["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            (de.as_str(), Some("DE")),
+            (w.setup().default_route.as_str(), w.setup().route(Some(&de)).and_then(|r| r.loc.country_code.as_deref()))
+        );
+        let node = Place { tailscale_exit: Some("100.64.0.9".into()), ..Place::default() };
+        let r = ask(&w, Cmd::Route(RouteCmd::Add { place: node, default: true }));
+        assert_eq!(OK, r.code, "{}", r.text);
+        let ts = w.setup().default_route;
+        assert_eq!(Some("100.64.0.9"), w.setup().route(Some(&ts)).and_then(|r| r.ts_exit.as_deref()));
+
+        let mut s = base();
+        s.opts.insert("nord".into(), IndexMap::from([(LIMIT_OPT.to_string(), "1".to_string())]));
+        s.default_route = DIRECT.into();
+        s.apps = IndexMap::from([("firefox".to_string(), "us".to_string())]);
+        let w = nord(s);
+        let add = || Cmd::Route(RouteCmd::Add { place: at("de"), default: true });
+        assert_eq!(ASK, ask(&w, add()).code, "a second NordVPN route in use");
+        assert_eq!(DIRECT, w.setup().default_route);
+        let r = answer(&w.ui, Request { cmd: add(), profile: None, over_limit: Some(OverLimit::Apply) });
+        assert_eq!(OK, r.code, "{}", r.text);
+        assert_eq!(r.data["id"].as_str(), Some(w.setup().default_route.as_str()));
+    }
+
+    /// Only route and app changes touch the profile the window shows, and only that one moment: reads, other
+    /// commands and a route list for a profile leave it alone, without a single notification.
+    #[test]
+    fn the_window_keeps_its_profile() {
+        let mut s = base();
+        s.profiles = vec![Profile::new("Home", "nl"), Profile::new("Work", "us")];
+        s.profile = Some("Home".into());
+        let w = nord(s);
+        w.ui.view(Some("Work"));
+        let mut seen = w.ui.viewing.subscribe();
+        seen.borrow_and_update();
+        for cmd in [
+            Cmd::Dns(DnsCmd::List),
+            Cmd::Status,
+            Cmd::Route(RouteCmd::List),
+            Cmd::Profile(ProfileArgs { name: None, cmd: Some(ProfileCmd::List) }),
+            Cmd::Settings(SettingsCmd::Lan { switch: Switch::On }),
+        ] {
+            assert_eq!(OK, ask(&w, cmd).code);
+        }
+        let r = ask_as(&w, "Work", Cmd::Route(RouteCmd::List));
+        assert_eq!(json!("us"), r.data["default"], "Work's routes, read without showing it");
+        assert!(!seen.has_changed().unwrap(), "the window was never told to show another profile");
+        assert_eq!(OK, ask_as(&w, "Work", Cmd::Route(RouteCmd::Default { route: "nl".into() })).code);
+        assert!(!seen.has_changed().unwrap(), "Work changed as shown");
+        assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Default { route: "us".into() })).code);
+        assert_eq!(Some("Work"), w.ui.viewing.borrow().as_deref(), "back on Work after a change to the one in use");
+        let s = w.setup();
+        assert_eq!(
+            ("us", "nl"),
+            (s.default_route.as_str(), s.profiles.iter().find(|p| p.name == "Work").unwrap().default_route.as_str())
+        );
+    }
+
+    /// The launcher's words don't wait for the turn a slow command holds.
+    #[test]
+    fn the_launchers_words_never_wait() {
+        let w = nord(base());
+        let _slow = TURN.lock().unwrap();
+        for cmd in
+            [Cmd::Disconnect, Cmd::Pause { minutes: Some("15".into()) }, Cmd::Status, Cmd::Connect { wait: false }]
+        {
+            let (ui, (tx, rx)) = (w.ui.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || tx.send(answer(&ui, Request { cmd, profile: None, over_limit: None }).code));
+            assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "answered while a slow command runs");
+        }
+    }
+
+    /// The speed test is started as the window starts it, on the app's runtime, also from a request's own thread.
+    #[test]
+    fn a_speed_test_starts_from_a_request() {
+        let w = nord(base());
+        crate::app::set_store(w.ui.store().clone());
+        w.ui.store().set_mlab_consent(true);
+        w.live.state.send_modify(|v| v.phase = Phase::On);
+        crate::vpn::live().tags.write().unwrap().insert("nl".into(), "test-nl".into());
+        // Without the engine's way into the exit the test fails at once: no network is asked.
+        let r = std::thread::spawn({
+            let ui = w.ui.clone();
+            move || {
+                answer(
+                    &ui,
+                    Request {
+                        cmd: Cmd::SpeedTest(SpeedTestArgs {
+                            route: Some("nl".into()),
+                            anywhere: false,
+                            agree_mlab: false,
+                        }),
+                        profile: None,
+                        over_limit: None,
+                    },
+                )
+            }
+        })
+        .join()
+        .expect("no panic on the request's thread");
+        crate::vpn::live().tags.write().unwrap().shift_remove("nl");
+        assert_eq!(FAILED, r.code, "{}", r.text);
+        assert!(r.text.contains("couldn't finish"), "{}", r.text);
+    }
+
+    /// A question's secret field isn't taken from the command line either.
+    #[test]
+    fn a_secret_answer_stays_off_the_command_line() {
+        let w = nord(base());
+        let field = crate::providers::Field::new("code", "Code");
+        let c = crate::error::Challenge { message: "Type the code".into(), field, image: None, keep: IndexMap::new() };
+        w.ui.forms.send_modify(|f| {
+            f.challenges.insert("mullvad".into(), c);
+        });
+        let sign_in = |fields: Vec<String>| {
+            Cmd::Provider(ProviderCmd::SignIn {
+                provider: "mullvad".into(),
+                input: fields.iter().map(|f| f.split_once('=').map(|(k, v)| (k.into(), v.into())).unwrap()).collect(),
+                fields,
+                files: vec![],
+                stdin: None,
+                qr: vec![],
+            })
+        };
+        let r = ask(&w, sign_in(vec!["code=123456".into()]));
+        assert_eq!(USAGE, r.code, "{}", r.text);
+        assert!(r.text.contains("--stdin code"), "{}", r.text);
+    }
+
+    /// The M-Lab consent is kept only for a test that runs.
+    #[test]
+    fn the_mlab_consent_waits_for_a_test() {
+        let w = nord(base());
+        let r = ask(&w, Cmd::SpeedTest(SpeedTestArgs { route: None, anywhere: false, agree_mlab: true }));
+        assert_eq!(FAILED, r.code, "not connected: {}", r.text);
+        assert!(!w.ui.store().mlab_consent());
     }
 
     /// Over a provider's connection limit nothing changes without an answer; --over-limit apply gives it.
