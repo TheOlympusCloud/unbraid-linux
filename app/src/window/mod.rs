@@ -21,7 +21,7 @@ use crate::instance::{self, Args};
 use crate::model::Setup;
 use crate::ui::{Ui, tour};
 use crate::vpn::{self, VpnState};
-use crate::{APP, VERSION_NAME, app, desktop, stats as recorded, tray};
+use crate::{APP, VERSION_NAME, app, cli, desktop, stats as recorded, tray};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{
     CloseRequestResponse, ComponentHandle, Global, LogicalPosition, LogicalSize, ModelRc, SharedString, VecModel,
@@ -100,6 +100,8 @@ static WANTED: Mutex<Option<String>> = Mutex::new(None);
 /// The desktop's own dark (true) or light, while the theme follows it; none when it states none.
 static SYSTEM_DARK: Mutex<Option<bool>> = Mutex::new(None);
 static TRAY: OnceLock<tray::Tray> = OnceLock::new();
+/// The window's model, for the command line's requests (they come on other threads).
+static MODEL: OnceLock<Arc<Ui>> = OnceLock::new();
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -235,7 +237,7 @@ pub fn run(args: &Args, socket: &Path) {
     let _ = slint::set_xdg_app_id(APP); // the launcher entry's StartupWMClass and the desktop's app id
     start_tray();
     // A connect that can't happen yet (setup unfinished) shows the window too.
-    if ds::shows_at_start(args.background, args.connect, &args.command, tray_shown()) {
+    if !args.hidden && ds::shows_at_start(args.background, args.connect, &args.command, tray_shown()) {
         VISIBLE.store(true, Ordering::SeqCst);
     }
     if args.connect || args.command == "connect" {
@@ -248,6 +250,7 @@ pub fn run(args: &Args, socket: &Path) {
     // The theme before the first frame, so the window doesn't open in the other one.
     *locked(&SYSTEM_DARK) = desktop::system_dark();
     let win = open();
+    let _ = MODEL.set(win.ui.clone());
     follow_theme();
     // A new install's first start opens on its introduction.
     intro::start(&win, VISIBLE.load(Ordering::SeqCst));
@@ -301,13 +304,7 @@ fn end() {
 
 /// Everything for a command line connect: the welcome done, the VPN disclosure accepted, and a provider or a server.
 fn ready() -> bool {
-    let s = app::store().current();
-    tour::welcomed()
-        && tour::vpn_ok()
-        && (!app::store().current_accounts().is_empty()
-            || s.routes.iter().any(|r| r.imported())
-            || !s.servers.is_empty()
-            || s.home.tailscale)
+    cli::serve::unready(&app::store().current(), &app::store().current_accounts()).is_none()
 }
 
 /// Shows the window, from any thread.
@@ -318,6 +315,9 @@ pub fn show() {
 
 /// One command from a later start, the launcher or the command line.
 pub fn handle(line: &str) -> String {
+    if line.starts_with('{') {
+        return request(line);
+    }
     let line = line.trim();
     let (cmd, arg) = line.split_once(' ').map_or((line, ""), |(c, a)| (c, a.trim()));
     match cmd {
@@ -350,7 +350,7 @@ pub fn handle(line: &str) -> String {
             show();
             "ok".into()
         }
-        "status" => status(&vpn::live().state(), &vpn::live().summary.borrow()),
+        "status" => cli::serve::status_line(&vpn::live().state(), &vpn::live().summary.borrow()),
         "quit" => {
             quit();
             "ok".into()
@@ -359,16 +359,44 @@ pub fn handle(line: &str) -> String {
     }
 }
 
-/// The command line's `status`: the phase, what runs, and the error on a line of its own.
-pub fn status(v: &VpnState, summary: &str) -> String {
-    let phase = match v.phase {
-        vpn::Phase::Off => "off",
-        vpn::Phase::Connecting => "connecting",
-        vpn::Phase::On => "on",
-        vpn::Phase::Paused => "paused",
+/// A request from the command line, answered as JSON. What concerns the window itself is done here, the rest on the
+/// window's model ([`cli::serve`]), which waits for the window to open.
+fn request(line: &str) -> String {
+    let reply = match serde_json::from_str::<cli::Request>(line) {
+        Err(e) => cli::Reply::fail(cli::USAGE, format!("{APP} couldn't read that request: {e}")),
+        Ok(req) => match &req.cmd {
+            cli::Cmd::Show => {
+                show();
+                cli::Reply::ok("")
+            }
+            cli::Cmd::Quit => {
+                quit();
+                cli::Reply::ok("")
+            }
+            cli::Cmd::Profile(cli::ProfileArgs { name: Some(n), cmd: None }) => {
+                cli::Reply::ok(handle(&format!("profile {n}")))
+            }
+            cmd => {
+                let connect = matches!(cmd, cli::Cmd::Connect { .. });
+                let end = std::time::Instant::now() + Duration::from_secs(20);
+                while MODEL.get().is_none() && std::time::Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                match MODEL.get() {
+                    None => cli::Reply::fail(cli::NOT_RUNNING, format!("{APP} is still starting")),
+                    Some(ui) => {
+                        let r = cli::serve::answer(ui, req);
+                        // As the launcher's Connect always did: a setup to finish shows the window.
+                        if connect && r.code == cli::ASK {
+                            show();
+                        }
+                        r
+                    }
+                }
+            }
+        },
     };
-    let summary = if summary.is_empty() { String::new() } else { format!(" · {summary}") };
-    format!("{phase}{summary}{}", v.error.as_ref().map(|e| format!("\n{e}")).unwrap_or_default())
+    serde_json::to_string(&reply).unwrap_or_else(|_| "error".into())
 }
 
 fn tray_shown() -> bool {

@@ -1,5 +1,6 @@
 //! One unbraid at a time: a second start, the launcher's actions and the command line ask the running one over a local
-//! socket in the user's runtime folder (it alone drives the engine). A line in, a line out.
+//! socket in the user's runtime folder (it alone drives the engine). A line in, a line out: a word, or the command
+//! line's JSON request ([`crate::cli`]).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -7,59 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const USAGE: &str = "Usage: unbraid [command]
-
-  (none)            open the window (or bring the running one to the front)
-  connect           connect, starting unbraid in the background if needed
-  disconnect        end the connection
-  pause [minutes]   pause for 5 to 60 minutes (15 by default; 0 = until resumed)
-  profile <name>    open Routes on a saved profile (switching needs Use there)
-  status            print the connection state
-  quit              disconnect and close unbraid
-  --background      start without a window (for starting at login); with --connect, connect too
-  --version";
-
-const COMMANDS: [&str; 9] = ["", "show", "connect", "disconnect", "pause", "profile", "status", "quit", "ping"];
-
-/// What the command line asked for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// How a start runs: its line for a running unbraid ("" = start for the background), and its options.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
-    /// The command and its argument, as one line for the running instance ("" = start for the background).
     pub command: String,
     pub background: bool,
     pub connect: bool,
-    pub help: bool,
-    pub version: bool,
-}
-
-impl Args {
-    pub fn parse(args: &[String]) -> Args {
-        let has = |f: &str| args.iter().any(|a| a == f);
-        let words: Vec<&str> =
-            args.iter().filter(|a| !a.starts_with("--") && a.as_str() != "-h").map(String::as_str).collect();
-        let command = if words.is_empty() {
-            if has("--background") { String::new() } else { "show".into() }
-        } else {
-            words.join(" ")
-        };
-        Args {
-            command,
-            background: has("--background"),
-            connect: has("--connect"),
-            help: has("--help") || has("-h"),
-            version: has("--version"),
-        }
-    }
-
-    /// The first word is one this program knows.
-    pub fn known(&self) -> bool {
-        COMMANDS.contains(&self.command.split(' ').next().unwrap_or(""))
-    }
-
-    /// A command only a running unbraid can carry out: without one there is nothing to do.
-    pub fn needs_running(&self) -> bool {
-        matches!(self.command.split(' ').next().unwrap_or(""), "disconnect" | "pause" | "quit" | "status")
-    }
+    /// No window at all, even without a tray: a start the command line asked for.
+    pub hidden: bool,
 }
 
 /// The running app's socket, in the user's runtime folder.
@@ -77,8 +33,10 @@ pub fn send(path: &Path, line: &str) -> Option<String> {
     Some(answer.trim().to_string())
 }
 
-/// The longest line a later start sends, and how long it may take to send it.
+/// The longest word a later start sends, the longest request the command line sends (a config file, a login), and how
+/// long either may take to send.
 const MAX_LINE: u64 = 4096;
+const MAX_REQUEST: u64 = 1 << 20;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Serves later starts; false if another instance already does. The instance holds a lock beside the socket for as
@@ -100,22 +58,32 @@ pub fn serve(path: &Path, handle: Arc<dyn Fn(&str) -> String + Send + Sync>) -> 
                 // away rather than holding up every later one.
                 let _ = ch.set_read_timeout(Some(READ_TIMEOUT));
                 let mut line = String::new();
-                let read = BufReader::new((&ch).take(MAX_LINE)).read_line(&mut line);
-                if !matches!(read, Ok(n) if (n as u64) < MAX_LINE || line.ends_with('\n')) {
+                let read = BufReader::new((&ch).take(MAX_REQUEST)).read_line(&mut line);
+                let request = line.starts_with('{');
+                let cap = if request { MAX_REQUEST } else { MAX_LINE };
+                if !matches!(read, Ok(n) if (n as u64) < cap || (n as u64) == cap && line.ends_with('\n')) {
                     let _ = ch.write_all(b"error\n");
                     continue;
                 }
                 let h = handle.clone();
-                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(line.trim_end_matches('\n'))))
-                    .unwrap_or_else(|_| "error".into());
-                let _ = ch.write_all(format!("{answer}\n").as_bytes());
+                let answer = move |mut ch: UnixStream| {
+                    let a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(line.trim_end_matches('\n'))))
+                        .unwrap_or_else(|_| "error".into());
+                    let _ = ch.write_all(format!("{a}\n").as_bytes());
+                };
+                // A request may take a while (a sign-in, a speed test): it doesn't hold up the launcher or the next one.
+                if request {
+                    let _ = std::thread::Builder::new().name("request".into()).spawn(move || answer(ch));
+                } else {
+                    answer(ch);
+                }
             }
         })
         .is_ok()
 }
 
 /// A pause's minutes as `pause [minutes]` gives them: 15 when left out, 0 (until resumed) or 5 to 60; anything else is
-/// refused, as USAGE says.
+/// refused, as `unbraid pause --help` says.
 pub fn pause_minutes(arg: &str) -> Option<i32> {
     match arg.trim() {
         "" => Some(15),
@@ -130,7 +98,7 @@ pub const PAUSE_REFUSED: &str = "error: pause takes 0 (until resumed) or 5 to 60
 mod tests {
     use super::*;
 
-    /// Only what USAGE offers is taken: no negative, oversized or partial pauses reach the connection.
+    /// Only what `--help` offers is taken: no negative, oversized or partial pauses reach the connection.
     #[test]
     fn pause_takes_only_the_minutes_usage_offers() {
         assert_eq!(Some(15), pause_minutes(""));
@@ -140,23 +108,6 @@ mod tests {
         for bad in ["1", "4", "61", "-1", "-15", "99999999999999999999", "15m", "x", "1.5"] {
             assert_eq!(None, pause_minutes(bad), "{bad}");
         }
-    }
-
-    fn args(a: &[&str]) -> Args {
-        Args::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn the_command_line_reads_as_before() {
-        assert_eq!("show", args(&[]).command);
-        assert_eq!("", args(&["--background"]).command);
-        let a = args(&["--background", "--connect"]);
-        assert!(a.background && a.connect && a.known());
-        assert_eq!("pause 30", args(&["pause", "30"]).command);
-        assert!(args(&["pause", "30"]).needs_running());
-        assert!(!args(&["frobnicate"]).known());
-        assert!(args(&["-h"]).help);
-        assert!(args(&["--version"]).version);
     }
 
     /// Of starts at once, one serves; a client that never ends its line, or sends too long a one, doesn't hold up the
@@ -179,6 +130,35 @@ mod tests {
         // Turned away (whether the client still reads the answer depends on what it left unread), never handled.
         assert!(!send(&path, &"x".repeat(MAX_LINE as usize)).is_some_and(|a| a.starts_with("got")));
         assert_eq!(Some("got ping".into()), send(&path, "ping"));
+    }
+
+    /// The command line's requests may be long (a config file) and slow (a sign-in): they're taken up to their own
+    /// cap, and a slow one doesn't hold up the next start. A word that long is still turned away.
+    #[test]
+    fn requests_are_long_and_slow_words_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = socket(dir.path());
+        assert!(serve(
+            &path,
+            Arc::new(|line: &str| {
+                if line.starts_with("{\"slow") {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                format!("got {}", line.len())
+            })
+        ));
+        let big = format!("{{\"x\":\"{}\"}}", "a".repeat(100_000));
+        assert_eq!(Some(format!("got {}", big.len())), send(&path, &big));
+        let slow = std::thread::spawn({
+            let path = path.clone();
+            move || send(&path, "{\"slow\":1}")
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let start = std::time::Instant::now();
+        assert_eq!(Some("got 4".into()), send(&path, "ping"));
+        assert!(start.elapsed() < Duration::from_secs(2), "took {:?}", start.elapsed());
+        assert_eq!(Some("got 10".into()), slow.join().unwrap());
+        assert!(!send(&path, &"x".repeat(10_000)).is_some_and(|a| a.starts_with("got")));
     }
 
     /// A later start reaches the running one; a socket left by one that was killed doesn't stop a new one serving.

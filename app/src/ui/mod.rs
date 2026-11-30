@@ -330,6 +330,19 @@ impl Ui {
         self.live.state.subscribe()
     }
 
+    /// The store, the connection and the runtime this model works on, for the command line's requests.
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    pub(crate) fn live(&self) -> &'static Live {
+        self.live
+    }
+
+    pub(crate) fn rt(&self) -> &Handle {
+        &self.rt
+    }
+
     // ---- Tailscale's node, catalogs and the exit checks --------------------------------------------------------------
 
     pub fn check_tailscale(self: &Arc<Self>) {
@@ -1775,7 +1788,7 @@ impl Ui {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The connection, as these tests have it: commands do nothing, work that needs the VPN off runs unless
@@ -1829,16 +1842,16 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Instant;
 
-    /// A window's model on a store, a runtime and a connection of its own.
-    struct World {
-        ui: Arc<Ui>,
-        live: &'static Live,
+    /// A window's model on a store, a runtime and a connection of its own (the command line's tests use it too).
+    pub(crate) struct World {
+        pub(crate) ui: Arc<Ui>,
+        pub(crate) live: &'static Live,
         rt: tokio::runtime::Runtime,
         _dir: tempfile::TempDir,
     }
 
     impl World {
-        fn setup(&self) -> Setup {
+        pub(crate) fn setup(&self) -> Setup {
             self.ui.store.current()
         }
     }
@@ -1851,7 +1864,7 @@ mod tests {
     }
 
     /// `setup` with `accounts` signed in, each with a catalogue just saved, so nothing is fetched.
-    fn world(setup: Setup, accounts: &[(&str, &str)]) -> World {
+    pub(crate) fn world(setup: Setup, accounts: &[(&str, &str)]) -> World {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path(), Box::new(|| Ok([5; 32])));
         store.update(|_| setup.clone());
@@ -1881,15 +1894,15 @@ mod tests {
         held(&TURN)
     }
 
-    fn nl() -> Route {
+    pub(crate) fn nl() -> Route {
         Route::new("nl", Location::country("nord", 153, "NL", "Netherlands"))
     }
 
-    fn us() -> Route {
+    pub(crate) fn us() -> Route {
         Route { hue: 1, ..Route::new("us", Location::country("nord", 228, "US", "United States")) }
     }
 
-    fn base() -> Setup {
+    pub(crate) fn base() -> Setup {
         Setup { routes: vec![nl(), us()], default_route: "nl".into(), ..Setup::default() }
     }
 

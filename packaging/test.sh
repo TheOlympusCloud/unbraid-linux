@@ -68,6 +68,15 @@ check() {
         sleep 8
         XDG_RUNTIME_DIR=/tmp/run unbraid status
         echo "window: up"
+        # The command line reaches the running app; its manual and completions are installed. The container images of
+        # Ubuntu and Arch have dpkg and pacman leave out every manual page.
+        XDG_RUNTIME_DIR=/tmp/run unbraid route list --json | grep -q "\"ok\":true" || { echo "the command line got no answer"; exit 1; }
+        { test -s /usr/share/man/man1/unbraid-route-add.1.gz || grep -qs "^path-exclude=/usr/share/man/" /etc/dpkg/dpkg.cfg.d/* \
+            || grep -qs "^NoExtract.*usr/share/man/" /etc/pacman.conf; } \
+            && test -s /usr/share/bash-completion/completions/unbraid \
+            && test -s /usr/share/fish/vendor_completions.d/unbraid.fish && ls /usr/share/zsh/*/_unbraid >/dev/null \
+            || { echo "the command line misses its manual or completions"; exit 1; }
+        echo "command line: answers; manual and completions installed"
         touch /dist/test/'"$name"'.up
         sleep 25
     ' > "$OUT/$name.log" 2>&1 &
@@ -97,7 +106,7 @@ debian() {
     check "$name"
     run "$root" "apt-get -o APT::Sandbox::User=root -y -qq purge unbraid >/dev/null && ! test -e /usr/lib/unbraid && ! test -e /usr/bin/unbraid && ! test -e /var/lib/unbraid-engine && ! dpkg -s unbraid >/dev/null 2>&1 && echo removed" > "$OUT/$name-remove.log" 2>&1 \
         || { cat "$OUT/$name-remove.log"; return 1; }
-    echo "PASS $name: $(grep -h -E '^(Version|libraries|unbraid|engine|app|window|removed)' "$OUT/$name-install.log" "$OUT/$name.log" "$OUT/$name-remove.log" | tr '\n' ';')"
+    echo "PASS $name: $(grep -h -E '^(Version|libraries|unbraid|engine|app|window|command line|removed)' "$OUT/$name-install.log" "$OUT/$name.log" "$OUT/$name-remove.log" | tr '\n' ';')"
 }
 
 # A release too old for the app: apt must refuse the package over its C library, never install a broken one.
@@ -131,7 +140,7 @@ arch() {
     check "$name"
     run "$root" "pacman -R --noconfirm unbraid >/dev/null 2>&1 && ! test -e /usr/lib/unbraid && ! test -e /usr/bin/unbraid && ! pacman -Q unbraid >/dev/null 2>&1 && echo removed" > "$OUT/$name-remove.log" 2>&1 \
         || { cat "$OUT/$name-remove.log"; return 1; }
-    echo "PASS $name: $(grep -h -E '^(unbraid [0-9]|libraries|engine|app|window|removed)' "$OUT/$name-install.log" "$OUT/$name.log" "$OUT/$name-remove.log" | tr '\n' ';')"
+    echo "PASS $name: $(grep -h -E '^(unbraid [0-9]|libraries|engine|app|window|command line|removed)' "$OUT/$name-install.log" "$OUT/$name.log" "$OUT/$name-remove.log" | tr '\n' ';')"
 }
 
 for target in "${@:-debian-12 debian-13 ubuntu-24.04 archlinux}"; do
