@@ -346,6 +346,9 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, id: &str) -> (Ve
         menu.push(action(Act::MakeDirectDefault, "Make Direct the default"));
         sheet.actions.push(action(Act::MakeDirectDefault, "Make Direct the default"));
     }
+    // A profile not in use edits its own copy of a shared route ([`crate::ui::Ui::set_destinations`]).
+    menu.push(action(Act::Destinations, "Domains and networks…"));
+    sheet.actions.push(action(Act::Destinations, "Domains and networks"));
     if let Some(d) = draft {
         if id != shown.default_route {
             menu.push(action(Act::MakeDefault, "Make default"));
@@ -360,8 +363,6 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, id: &str) -> (Ve
         menu.push(action(Act::Rename, "Rename…"));
         sheet.actions.push(action(Act::Rename, "Rename"));
     }
-    menu.push(action(Act::Destinations, "Domains and networks…"));
-    sheet.actions.push(action(Act::Destinations, "Domains and networks"));
     if id != s.default_route {
         let others = also_in(s, id).join(", ");
         menu.push(action(Act::MakeDefault, "Make default"));
@@ -847,7 +848,7 @@ mod tests {
         let lab = v.exceptions.iter().find(|r| r.id == "lab").unwrap();
         assert_eq!(("WireGuard", "WG"), (lab.place.as_str(), lab.code.as_str()));
         assert_eq!(
-            vec!["Change location…", "Rename…", "Domains and networks…", "Make default", "Remove route"],
+            vec!["Change location…", "Domains and networks…", "Rename…", "Make default", "Remove route"],
             texts(&lab.menu)
         );
         assert_eq!(vec!["Pause 5 minutes", "Pause 15 minutes", "Pause 1 hour", "Disconnect"], texts(&v.power.actions));
@@ -883,10 +884,10 @@ mod tests {
         let v = Fixture::new(s).view(Some("Trip"));
         let it = &v.exceptions[0];
         assert_eq!(
-            vec!["Change location…", "Make default", "Remove from Trip"],
+            vec!["Change location…", "Domains and networks…", "Make default", "Remove from Trip"],
             it.menu.iter().map(|a| a.text.as_str()).collect::<Vec<_>>()
         );
-        assert_eq!(Act::Drop, it.menu[2].act);
+        assert_eq!(Act::Drop, it.menu[3].act);
         assert_eq!("Its apps in Trip will use its default route. The route stays for other profiles.", it.sheet.note);
         assert!(v.use_bar.unwrap().ready);
     }

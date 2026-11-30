@@ -82,7 +82,7 @@ or build it (below).
 Debian, Ubuntu, Linux Mint and their derivatives:
 
 ```bash
-sudo apt install ./unbraid_2.8.2-3_amd64.deb
+sudo apt install ./unbraid_2.8.2-4_amd64.deb
 ```
 
 The engine service is enabled and started for you.
@@ -186,7 +186,9 @@ Files in the admin console.
 Any route can carry chosen domains and networks for every app, before the app's own route: a work FortiGate for
 `corp.example.com` and `10.20.0.0/16`, a WireGuard server of your own for `git.example.org`, while each app keeps its
 exit for everything else. Right-click a route on Routes (or open it) and choose Domains and networks. A domain covers
-the names under it; a network is an IPv4 range of /8 or narrower. Their lookups, other than the addresses, go to that
+the names under it; a network is an IPv4 range of /8 or narrower. Where two routes' domains or networks overlap, the
+more specific one wins (`corp.example.com` beats `example.com`, `10.20.0.0/16` beats `10.0.0.0/8`). In a profile not
+in use, they go on that profile's own copy of the route. Their lookups, other than the addresses, go to that
 route's DNS (a FortiGate's own, which knows the work names), and their connections through it, ahead of your local
 network and home tunnels. It applies while the profile in use lists the route, which then stays connected even with no
 app on it; while the route can't connect, they are refused rather than sent another way. A network your computer

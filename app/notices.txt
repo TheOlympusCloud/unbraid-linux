@@ -3234,10 +3234,11 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 3. This notice may not be removed or altered from any source distribution.
 
-=== curve25519-dalek 5.0.0
+=== curve25519-dalek 5.1.0
 Licence: BSD-3-Clause
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -4107,7 +4108,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-=== form_urlencoded 1.2.2
+=== form_urlencoded 1.2.3
 Licence: MIT OR Apache-2.0
 --- LICENSE-APACHE
 Licensed under the Apache License, Version 2.0 (full text at the end).
@@ -12033,7 +12034,7 @@ Licence: ISC
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-=== url 2.5.8
+=== url 2.5.9
 Licence: MIT OR Apache-2.0
 --- LICENSE-APACHE
 Licensed under the Apache License, Version 2.0 (full text at the end).

@@ -1445,19 +1445,22 @@ impl Ui {
     }
 
     /// Saves the domains and networks typed for route `id` (nothing while they can't be, see
-    /// [`crate::compiler::destinations`]); the profile in use keeps listing the route, so they keep applying.
+    /// [`crate::compiler::destinations`]); the profile shown keeps listing the route, so they keep applying. A profile
+    /// not in use first gets its own copy of a route it shares ([`Ui::own_route`]): the live setup and the other
+    /// profiles keep theirs.
     pub fn set_destinations(&self, id: &str, text: &str) {
         let Some(d) = crate::compiler::destinations(text) else { return };
         if self.store.current().route(Some(id)).is_none() {
             return;
         }
+        let id = self.own_route(id);
         self.store.edit(|s| {
             let mut s = s.clone();
             s.routes.iter_mut().filter(|r| r.id == id).for_each(|r| r.destinations = d.clone());
             s
         });
         if !d.is_empty() {
-            self.keep(id);
+            self.keep(&id);
         }
     }
 
@@ -2176,6 +2179,29 @@ mod tests {
         assert!(w.setup().route(Some("gone")).is_none());
         w.ui.set_destinations("us", "");
         assert!(w.setup().route(Some("us")).unwrap().destinations.is_empty());
+    }
+
+    /// In a profile not in use, a shared route's domains and networks go on that profile's own copy of it: nothing
+    /// live moves, and the profile in use lists nothing new.
+    #[test]
+    fn a_draft_sets_destinations_on_its_own_copy() {
+        let mut s = base();
+        s.apps = apps(&[("firefox", "us")]);
+        let w = world(s.save_as("Home").add("Travel", false), &[("nord", "{}")]);
+        w.ui.view(Some("Travel"));
+        w.ui.set_destinations("us", "corp.example.com");
+        let s = w.setup();
+        assert!(s.route(Some("us")).unwrap().destinations.is_empty(), "the live route keeps none");
+        assert!(s.active_routes().iter().all(|r| r.destinations.is_empty()), "nothing live moves");
+        assert!(s.added.is_empty() && profile(&s, "Home").added.is_empty());
+        let travel = profile(&s, "Travel");
+        let copy = travel.apps.get("firefox").unwrap();
+        assert_ne!("us", copy);
+        assert_eq!(vec!["corp.example.com".to_string()], s.route(Some(copy)).unwrap().destinations);
+        assert!(travel.added.contains(copy), "the copy stays listed in Travel");
+        // Clearing them in the draft leaves the live route alone too.
+        w.ui.set_destinations(copy, "");
+        assert!(w.setup().route(Some(copy)).unwrap().destinations.is_empty());
     }
 
     /// Tailscale has one exit node at a time: an exit route is retargeted rather than another added. While a profile
