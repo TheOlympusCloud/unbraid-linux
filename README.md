@@ -169,6 +169,34 @@ unbraid profile Work        # open Routes on a saved profile; Use there switches
 unbraid quit
 ```
 
+### The command line
+
+Everything the window sets up can be set up from a terminal too: providers, your own servers, Tailscale, routes and
+their domains and networks, apps, profiles, protection and the app's settings. The running unbraid carries out each
+command exactly as the window does it, so a change shows in the window at once, and the other way round. A command
+starts unbraid in the background when it isn't running (it needs your desktop session, as the window does).
+
+```bash
+echo "$MULLVAD_ACCOUNT" | unbraid provider sign-in mullvad --stdin account
+unbraid locations mullvad --country se                   # countries, cities and servers to route through
+unbraid route add --provider mullvad --country se --city Gothenburg
+unbraid server import ~/work.conf --name Work            # WireGuard, OpenVPN or openfortivpn config
+unbraid server fortigate --gateway vpn.example.com:443 --username me --password-file ~/.forti
+unbraid route add --own Work
+unbraid route destinations Work --set "corp.example.com 10.20.0.0/16"
+unbraid app set firefox Sweden                            # a route by id or name, default or direct
+unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
+unbraid tailscale send my-phone ~/photo.jpg
+unbraid dns set adguard && unbraid dns routes on
+unbraid route list --json                                 # every command: --json, --help
+```
+
+Secrets (accounts, keys, passwords, auth keys, Shadowsocks keys) are read from stdin or a file, never from the command
+line, where other users can see them. Nothing asks a question: what needs your answer first, such as a provider's
+connection limit, a weak cipher, a sign-in's second step or erasing statistics, stops with exit code 4 and says which
+option gives it. `unbraid --help` lists the exit codes. The package installs the manual (`man unbraid`,
+`man unbraid-route-add`) and completions for bash, zsh and fish; `unbraid completions <shell>` prints them.
+
 Starting and connecting at login (Settings, Desktop) is the Linux counterpart of Android's Always-on.
 Before you log in, while paused and if unbraid stops, apps use your normal connection.
 

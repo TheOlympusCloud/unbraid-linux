@@ -5,6 +5,7 @@ pub mod app;
 pub mod apps;
 pub mod autostart;
 pub mod catalog;
+pub mod cli;
 pub mod clock;
 pub mod compiler;
 pub mod desktop;

@@ -32,6 +32,7 @@ regenerates that file after an engine build.
 | [rqrr](https://github.com/WanzenBug/rqrr) | Reads QR codes from a picture at sign-in | MIT or Apache-2.0, and ISC |
 | [ksni](https://github.com/iovxw/ksni) and [zbus](https://github.com/dbus2/zbus) | The tray icon, and the desktop's portals and notifications | Unlicense; MIT |
 | [resvg](https://github.com/linebender/resvg) | Drawing SVG icons | Apache-2.0 or MIT |
+| [clap](https://github.com/clap-rs/clap), with clap_complete and clap_mangen | The command line, its help, shell completions and manual pages | MIT or Apache-2.0 |
 | About 350 more Rust crates | What the above build on | MIT, Apache-2.0, BSD, ISC, Zlib, Unicode and others, each in the app's full licence texts |
 | [Big Shoulders Display](https://github.com/xotypeco/big_shoulders) | Font | SIL Open Font License 1.1 |
 | [Onest](https://github.com/googlefonts/onest) | Font | SIL Open Font License 1.1 |

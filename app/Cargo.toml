@@ -46,6 +46,10 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 thiserror = "2"
 libc = "0.2"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+# The command line: its parser, help, shell completions and manual page from one definition.
+clap = { version = "4.6.7", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+clap_complete = "4.6.12"
+clap_mangen = "0.3.4"
 
 [build-dependencies]
 tonic-prost-build = "0.14.9"
