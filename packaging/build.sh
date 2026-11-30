@@ -43,12 +43,25 @@ stage() {
   install -Dm644 app/ui/unbraid.svg "$r/usr/share/icons/hicolor/scalable/apps/unbraid.svg"
   install -Dm644 app/assets/intro/intro.webm "$r/usr/share/unbraid/intro.webm"
   install -Dm644 THIRD-PARTY.md "$r/usr/share/unbraid/THIRD-PARTY.md"
+  # The command line's completions and manual pages, which the program makes from its own definitions.
+  local bin="$TARGET/release/unbraid"
+  mkdir -p "$r/usr/share/bash-completion/completions" "$r/usr/share/fish/vendor_completions.d" "$r/usr/share/man/man1"
+  "$bin" completions bash > "$r/usr/share/bash-completion/completions/unbraid"
+  "$bin" completions fish > "$r/usr/share/fish/vendor_completions.d/unbraid.fish"
+  "$bin" man "$r/usr/share/man/man1"
+  gzip -9n "$r"/usr/share/man/man1/*.1
+  chmod 644 "$r/usr/share/bash-completion/completions/unbraid" "$r/usr/share/fish/vendor_completions.d/unbraid.fish" "$r"/usr/share/man/man1/*
+}
+# zsh's completions: each distribution looks in its own folder.
+zsh() {
+  install -Dm644 /dev/stdin "$1/_unbraid" < <("$TARGET/release/unbraid" completions zsh)
 }
 
 rm -rf "$DIST" && mkdir -p "$DIST"
 
 D=$DIST/deb
 stage "$D"
+zsh "$D/usr/share/zsh/vendor-completions"
 install -Dm644 packaging/debian/copyright "$D/usr/share/doc/unbraid/copyright"
 mkdir -p "$D/DEBIAN"
 sed -e "s/@VERSION@/$VERSION/" -e "s/@PKGREL@/$PKGREL/" -e "s/@SIZE@/$(du -sk "$D" | cut -f1)/" packaging/debian/control > "$D/DEBIAN/control"
@@ -58,6 +71,7 @@ rm -rf "$D"
 
 A=$DIST/arch
 stage "$A/stage"
+zsh "$A/stage/usr/share/zsh/site-functions"
 install -Dm644 LICENSE "$A/stage/usr/share/licenses/unbraid/LICENSE"
 tar -C "$A/stage" --owner=0 --group=0 -czf "$A/unbraid-$VERSION-x86_64.tar.gz" usr
 rm -rf "$A/stage"
