@@ -1460,10 +1460,10 @@ impl Ui {
     /// Saves the domains and networks typed for route `id` (nothing while they can't be, see
     /// [`crate::compiler::destinations`]); the profile shown keeps listing the route, so they keep applying. A profile
     /// not in use first gets its own copy of a route it shares ([`Ui::own_route`]): the live setup and the other
-    /// profiles keep theirs.
+    /// profiles keep theirs. The same list again changes nothing.
     pub fn set_destinations(&self, id: &str, text: &str) {
         let Some(d) = crate::compiler::destinations(text) else { return };
-        if self.store.current().route(Some(id)).is_none() {
+        if self.store.current().route(Some(id)).is_none_or(|r| r.destinations == d) {
             return;
         }
         let id = self.own_route(id);
@@ -2202,6 +2202,9 @@ pub(crate) mod tests {
         s.apps = apps(&[("firefox", "us")]);
         let w = world(s.save_as("Home").add("Travel", false), &[("nord", "{}")]);
         w.ui.view(Some("Travel"));
+        let before = w.setup();
+        w.ui.set_destinations("us", "");
+        assert_eq!(before, w.setup(), "saved unchanged: no copy");
         w.ui.set_destinations("us", "corp.example.com");
         let s = w.setup();
         assert!(s.route(Some("us")).unwrap().destinations.is_empty(), "the live route keeps none");

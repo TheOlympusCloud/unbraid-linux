@@ -82,7 +82,7 @@ or build it (below).
 Debian, Ubuntu, Linux Mint and their derivatives:
 
 ```bash
-sudo apt install ./unbraid_2.8.2-4_amd64.deb
+sudo apt install ./unbraid_2.8.2-5_amd64.deb
 ```
 
 The engine service is enabled and started for you.
