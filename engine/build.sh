@@ -18,8 +18,9 @@ PIN=c005f35300ce76427dc285481ec5695f5b179cd2
 git checkout -q -f $PIN && git clean -qfd
 [ "$(git rev-parse HEAD)" = $PIN ] || { echo "sing-box checkout is not v1.14.4"; exit 1; }
 git apply "$ROOT"/engine/patches/sing-box-*.patch
-# go1.26.11: upstream builds 1.14.4 with go1.26.10; .11 carries the standard library's fix for GO-2026-6859 (net/http).
-export GOTOOLCHAIN=go1.26.11 CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH
+# go1.26.12: upstream builds 1.14.4 with go1.26.10; .11 fixed GO-2026-6859 (net/http), .12 GO-2026-7037/7039/7049/7051/7052
+# (net/http, mime/multipart).
+export GOTOOLCHAIN=go1.26.12 CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH
 TAGS=with_gvisor,with_wireguard,with_utls,with_tailscale,ts_omit_logtail,ts_omit_cachenetmap,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0
 LDFLAGS="-X github.com/sagernet/sing-box/constant.Version=1.14.4 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="
 if [ "${1:-}" = source ]; then
