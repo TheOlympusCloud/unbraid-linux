@@ -1354,7 +1354,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
-=== ab_glyph 0.2.32
+=== ab_glyph 0.2.33
 Licence: Apache-2.0
 Licensed under the Apache License, Version 2.0 (full text at the end).
 
@@ -7971,7 +7971,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-=== owned_ttf_parser 0.25.1
+=== owned_ttf_parser 0.25.3
 Licence: Apache-2.0
 Licensed under the Apache License, Version 2.0 (full text at the end).
 
@@ -8328,7 +8328,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-=== pin-project-lite 0.2.17
+=== pin-project-lite 0.2.19
 Licence: Apache-2.0 OR MIT
 --- LICENSE-APACHE
 Licensed under the Apache License, Version 2.0 (full text at the end).
@@ -10484,7 +10484,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-=== serde 1.0.229
+=== serde 1.0.230
 Licence: MIT OR Apache-2.0
 --- LICENSE-APACHE
 Licensed under the Apache License, Version 2.0 (full text at the end).
@@ -10513,7 +10513,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-=== serde_core 1.0.229
+=== serde_core 1.0.230
 Licence: MIT OR Apache-2.0
 --- LICENSE-APACHE
 Licensed under the Apache License, Version 2.0 (full text at the end).
@@ -10542,7 +10542,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-=== serde_json 1.0.154
+=== serde_json 1.0.157
 Licence: MIT OR Apache-2.0
 --- LICENSE-APACHE
 Licensed under the Apache License, Version 2.0 (full text at the end).
@@ -15602,7 +15602,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
-=== github.com/pion/dtls/v3 v3.1.5
+=== github.com/pion/dtls/v3 v3.1.14
 MIT License
 
 Copyright (c) 2026 The Pion community <https://pion.ly>
@@ -15624,7 +15624,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-=== github.com/pion/transport/v4 v4.0.2
+=== github.com/pion/transport/v5 v5.0.0
 MIT License
 
 Copyright (c) 2026 The Pion community <https://pion.ly>
@@ -15638,7 +15638,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 === github.com/pires/go-proxyproto v0.8.1
 Licensed under the Apache License, Version 2.0 (full text at the end).
 
-=== github.com/pkg/sftp v1.13.10
+=== github.com/pkg/sftp v1.13.13
 Copyright (c) 2013, Dave Cheney
 All rights reserved.
 
@@ -16687,7 +16687,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-=== golang.org/x/crypto v0.58.0
+=== golang.org/x/crypto v0.60.0
 Copyright 2009 The Go Authors.
 
 Redistribution and use in source and binary forms, with or without
@@ -16774,7 +16774,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-=== golang.org/x/net v0.62.0
+=== golang.org/x/net v0.64.0
 Copyright 2009 The Go Authors.
 
 Redistribution and use in source and binary forms, with or without
@@ -16861,7 +16861,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-=== golang.org/x/sys v0.49.0
+=== golang.org/x/sys v0.50.0
 Copyright 2009 The Go Authors.
 
 Redistribution and use in source and binary forms, with or without
@@ -16890,7 +16890,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-=== golang.org/x/term v0.47.0
+=== golang.org/x/term v0.48.0
 Copyright 2009 The Go Authors.
 
 Redistribution and use in source and binary forms, with or without
