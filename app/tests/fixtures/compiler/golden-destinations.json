@@ -57,9 +57,23 @@
                 "server": "local"
             },
             {
+                "type": "logical",
+                "mode": "and",
                 "server": "local",
-                "preferred_by": [
-                    "local"
+                "rules": [
+                    {
+                        "preferred_by": [
+                            "local"
+                        ]
+                    },
+                    {
+                        "domain_suffix": [
+                            "nas.home.example",
+                            "corp.example.com",
+                            "git.example.org"
+                        ],
+                        "invert": true
+                    }
                 ]
             },
             {
