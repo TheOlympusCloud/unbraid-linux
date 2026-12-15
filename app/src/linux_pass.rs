@@ -9,6 +9,7 @@
 //! - Every connection is matched to its process, so statistics can name the app.
 //! - A name under a domain one of the computer's networks gives (a work VPN's, through systemd-resolved or
 //!   resolv.conf) gets its real address from that network, asked through it: the engine's `local` server knows them.
+//!   A domain the user sends through a route stays on that route.
 
 use crate::apps::Matchers;
 use indexmap::IndexSet;
@@ -22,7 +23,21 @@ pub fn config(json: &str, apps: impl Fn(&str) -> Matchers, own: Option<&str>) ->
     let mut dns_rules = rules(&c["dns"]["rules"], &apps);
     // Ahead of the fake addresses, which would send such a name to an exit that doesn't know it.
     let fake = dns_rules.iter().position(|r| r["server"] == "fake").unwrap_or(dns_rules.len());
-    dns_rules.insert(fake, json!({"preferred_by": ["local"], "server": "local"}));
+    // Except the domains the user sends through a route (the rules after the fake addresses that name some): a real
+    // address from the network would carry no name, so the connection would miss its route.
+    let routed: Vec<Value> =
+        dns_rules[fake..].iter().filter_map(|r| r["domain_suffix"].as_array()).flatten().cloned().collect();
+    dns_rules.insert(
+        fake,
+        if routed.is_empty() {
+            json!({"preferred_by": ["local"], "server": "local"})
+        } else {
+            json!({"type": "logical", "mode": "and", "server": "local", "rules": [
+                {"preferred_by": ["local"]},
+                {"domain_suffix": routed, "invert": true},
+            ]})
+        },
+    );
     c["dns"]["rules"] = Value::Array(dns_rules);
     for i in c["inbounds"].as_array_mut().into_iter().flatten() {
         if let Some(i) = i.as_object_mut() {
@@ -271,6 +286,24 @@ mod tests {
         let at = dns.iter().position(|r| r["preferred_by"] == json!(["local"])).unwrap();
         assert_eq!("local", dns[at]["server"]);
         assert_eq!(Some(at + 1), dns.iter().position(|r| r["server"] == "fake"));
+    }
+
+    /// A domain the user sends through a route stays on it when a network gives it too (a work FortiGate's domain,
+    /// also the office network's search domain): looked up there, it would get its real address and no route.
+    #[test]
+    fn route_domains_stay_off_network_lookups() {
+        let mut s = setup();
+        s.routes[1].destinations = vec!["corp.example.com".into(), "10.20.0.0/16".into()];
+        let c = linux(&s, Some(OWN));
+        let dns = c["dns"]["rules"].as_array().unwrap();
+        let fake = dns.iter().position(|r| r["server"] == "fake").unwrap();
+        assert_eq!(
+            json!({"type": "logical", "mode": "and", "server": "local", "rules": [
+                {"preferred_by": ["local"]},
+                {"domain_suffix": ["corp.example.com"], "invert": true},
+            ]}),
+            dns[fake - 1]
+        );
     }
 
     #[test]

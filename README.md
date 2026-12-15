@@ -63,12 +63,12 @@ Some apps leave part of their networking to a desktop service (KDE's file worker
 accounts); that part follows the default route.
 
 DNS is answered with fake addresses and looked up again on the exit the app really uses, so a site sees the country you
-picked for that app, and the lookups your router would have seen go through the engine too. A name under a domain one
-of your networks gives, such as a work VPN's own domain, is the exception: no exit knows it, so it is looked up on that
-network, through it. Linux can't leave single apps out of a tunnel, so Direct apps pass through the engine and leave
-directly. Traffic to a network the computer has a route of its own for, such as your local network or a work VPN's
-networks, goes there as the system routes it, around the engine. Only the default route and the routes your apps use
-are connected.
+picked for that app, and the lookups your router would have seen go through the engine too. A name under a domain one of
+your networks gives, such as a work VPN's own domain, is the exception: no exit knows it, so it is looked up on that
+network, through it, unless you send that domain through a route (Domains and networks through a route, below). Linux
+can't leave single apps out of a tunnel, so Direct apps pass through the engine and leave directly. Traffic to a network
+the computer has a route of its own for, such as your local network or a work VPN's networks, goes there as the system
+routes it, around the engine. Only the default route and the routes your apps use are connected.
 
 For NordVPN, unbraid picks a server from the provider's low-load recommendations when it connects, unless you pinned
 one. Server lists come from each provider's public API where there is one, and otherwise from
