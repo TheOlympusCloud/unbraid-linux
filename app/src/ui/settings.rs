@@ -2013,9 +2013,10 @@ mod tests {
                 && !valid("tsserver", "http://hs.example.com")
         );
         assert!(valid("filter:own", "tls://dns.example.com") && !valid("filter:own", "dns.example.com"));
-        let long = |n| "https://dns.example.com/dns-query ".repeat(n);
         assert!(valid("filter:own", "9.9.9.9, tls://dns.example.com") && !valid("filter:own", "9.9.9.9, nope"));
-        assert_eq!(long(3), clean("filter:own", &long(3)));
+        let three = ["a", "b", "c"].map(|c| format!("https://{}.example.com/dns-query", c.repeat(60))).join(", ");
+        assert!(three.len() > 200 && valid("filter:own", &three));
+        assert_eq!(three, clean("filter:own", &three));
         assert!(valid("filter:nextdns", "abc123") && !valid("filter:nextdns", "abc 123"));
         assert!(!valid("server:s1", "  ") && valid("server:s1", "VPS"));
         assert_eq!(40, clean("server:s1", &"x".repeat(50)).len());

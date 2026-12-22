@@ -234,9 +234,11 @@ that domain) and their connections through Tailscale, while Reach your tailnet i
 ### Your own DNS servers
 
 Settings, Protection, Your own servers takes up to three, separated by commas: DNS over HTTPS (`https://…`), DNS over
-TLS (`tls://…`) or a plain IPv4 address. They are asked in that order. When one fails, or says nothing for a second and
-a half, the next is asked too, and the one that failed is asked last for the next 30 seconds. A server that answers has
-the last word: a name it blocks isn't asked of the next one.
+TLS (`tls://…`) or a plain IPv4 address. They are asked in that order. When one can't resolve a name (SERVFAIL), the next
+is asked for it. When one can't be reached, or says nothing for a second and a half, the next is asked too, and the
+failed one goes last for 30 seconds, or until its answer comes. Any other answer is final: a name a server blocks isn't
+asked of the next one. While a server goes last, though, the others answer first, so a name only it blocks can get
+through.
 
 ## Build
 
