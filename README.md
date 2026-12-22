@@ -208,7 +208,7 @@ Tailscale's own Taildrop does: click one, pick one or more files, and they are s
 the send can be cancelled. Files your devices send to this computer are saved in your Downloads folder (a name already
 there gets a number, so nothing is overwritten), and a notification says so. Only your own devices can send you files,
 or those your tailnet's access rules allow, and the tailnet must allow sending files at all: on Tailscale, turn on Send
-Files in the admin console.
+Files in the admin console. A file is refused if it would leave less than 1 GB free on the disk the engine keeps it on.
 
 ### Domains and networks through a route
 
@@ -247,7 +247,7 @@ need `dpkg-deb`, `fakeroot`, Python 3, and `cargo install --locked cargo-audit@0
 stops on a crate with an advisory not reviewed in `app/.cargo/audit.toml`, and the app's binary carries its crate list.
 
 ```bash
-engine/build.sh                                   # builds engine/out/unbraid-engine from sing-box v1.14.4 with the patches in engine/patches/
+engine/build.sh                                   # builds engine/out/unbraid-engine from sing-box v1.14.7 with the patches in engine/patches/
 cargo run --release --manifest-path app/Cargo.toml   # runs the app from source (with a running engine; see below)
 packaging/build.sh                                # writes the .deb and the Arch PKGBUILD to dist/
 ```
@@ -257,12 +257,14 @@ the binary names no folder of your computer and a build of the same commit with 
 
 `engine/build.sh` keeps its work files in `~/.cache/unbraid-engine`; set `WORK` to use another folder. For a release,
 `engine/build.sh source FILE.tar.xz` writes the engine's complete source, with every Go module it builds with, so it
-builds without a network. The patches stop the engine from writing the running configuration, which holds private keys,
-to disk, give an OpenVPN tunnel a resolver inside it when its server pushes none, let the app's connection checks look
-up their servers through the tunnel being checked, look up a name under another network's own domain (a work VPN's) on
-that network, through it, check a FortiGate's certificate against openfortivpn's `trusted-cert`, and name the daemon
-`unbraid-engine`. It is built with sing-box's OpenConnect support, whose FortiGate client the FortiGate servers use. To try the app without installing it, run the engine
-and point the app at it:
+builds without a network. The patches in `engine/patches/upstream` are the Android app's, for sing-box and two of its
+modules (sing-tun and gVisor), taken unmodified; this app's own go on top. Together they stop the engine from writing
+the running configuration, which holds private keys, to disk, give an OpenVPN tunnel a resolver inside it when its
+server pushes none, let the app's connection checks look up their servers through the tunnel being checked, look up a
+name under another network's own domain (a work VPN's) on that network, through it, check a FortiGate's certificate
+against openfortivpn's `trusted-cert`, and name the daemon `unbraid-engine`. It is built with sing-box's OpenConnect
+support, whose FortiGate client the FortiGate servers use. To try the app without installing it, run the engine and
+point the app at it:
 
 ```bash
 sudo engine/out/unbraid-engine run --working-directory /var/lib/unbraid-engine --socket /run/unbraid-engine/engine.sock

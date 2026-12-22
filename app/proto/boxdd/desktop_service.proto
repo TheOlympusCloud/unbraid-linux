@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package desktop;
 option go_package = "github.com/sagernet/sing-box/experimental/boxdd;main";
-// Unbraid: Java classes for the app; the file is otherwise sing-box v1.14.4's.
+// Unbraid: Java classes for the app; the file is otherwise sing-box v1.14.7's.
 option java_package = "app.unbraid.engine.desktop";
 option java_multiple_files = true;
 
