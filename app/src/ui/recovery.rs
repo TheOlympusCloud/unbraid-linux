@@ -2,7 +2,7 @@
 //! Nothing changes on disk until one of them works.
 
 use super::*;
-use crate::store::Trouble;
+use crate::store::{SETUP, Trouble};
 use crate::{keyring, paths};
 
 pub const TITLE: &str = "unbraid couldn't open your saved settings.";
@@ -13,19 +13,27 @@ pub const STILL: &str = "Still couldn't open them.";
 /// Why `store`'s saved settings can't be opened, for the user; none while they are open.
 pub fn why(store: &Store) -> Option<String> {
     let trouble = (*store.unreadable.borrow())?;
-    let folder = paths::shown(store.dir());
+    let (dir, folder) = (store.dir(), paths::shown(store.dir()));
     let kept = "Until then nothing is changed or removed.";
     Some(match trouble {
         Trouble::Newer => "These settings were saved by a newer unbraid. Update unbraid, or start fresh.".into(),
-        Trouble::Key if !keyring::in_file(store.dir()) => format!(
+        Trouble::Key if keyring::in_file(dir) => format!(
+            "The key to them, a file in {folder}, is missing or damaged. If you have a backup, put it back and try again. {kept}"
+        ),
+        Trouble::Key if keyring::noted(dir).unwrap_or(false) => format!(
             "The desktop keyring didn't give unbraid the key to them. It may be locked: unlock it, then try again. {kept}"
         ),
         Trouble::Key => format!(
-            "The key to them, a file in {folder}, is missing or damaged. If you have a backup, put it back and try again. {kept}"
+            "unbraid can't find the key to them. key.where in {folder}, which says where it is, is gone, and the desktop keyring didn't give it. Unlock the keyring, or put back the folder from a backup, then try again. {kept}"
         ),
-        Trouble::File => format!(
-            "A file in {folder} is damaged, or another key sealed it. If you have a backup, put it back and try again. {kept}"
-        ),
+        Trouble::File(name) => {
+            let older = store.older_setup().filter(|_| name == SETUP).map_or(String::new(), |copy| {
+                format!("{copy} beside it is your setup from before the update: you can copy it over {name}. Start fresh deletes it too. ")
+            });
+            format!(
+                "{name} in {folder} is damaged, or another key sealed it. If you have a backup, put it back and try again. {older}{kept}"
+            )
+        }
     })
 }
 
@@ -82,7 +90,7 @@ mod tests {
         let good = w.broken();
         let ui = w.ui.clone();
         assert!(!*ui.signed_in.borrow());
-        assert!(why(&ui.store).unwrap().contains("is damaged"));
+        assert!(why(&ui.store).unwrap().contains("setup.bin in"));
         assert!(!ui.rt.block_on(ui.try_again()));
         assert!(!*ui.signed_in.borrow());
         std::fs::write(ui.store.dir().join("setup.bin"), good).unwrap();
@@ -92,6 +100,28 @@ mod tests {
         // Asked again once they are open, a reset removes nothing.
         ui.rt.block_on(ui.start_fresh()).unwrap();
         assert!(*ui.signed_in.borrow() && ui.store.current_accounts().contains_key("nord"));
+    }
+
+    /// Each case has its own way on: the keyring to unlock only where it may have the key, the copy from before the
+    /// update only for the file it can stand in for.
+    #[test]
+    fn why_names_what_helps() {
+        let w = world(base(), &[]);
+        let store = &w.ui.store;
+        let file = |f: &str| store.dir().join(f);
+        let says = |t: Trouble| {
+            store.unreadable.send_replace(Some(t));
+            why(store).unwrap()
+        };
+        std::fs::write(file("key.where"), "keyring").unwrap();
+        assert!(says(Trouble::Key).contains("may be locked"));
+        std::fs::remove_file(file("key.where")).unwrap();
+        assert!(says(Trouble::Key).contains("key.where in") && !says(Trouble::Key).contains("may be locked"));
+        std::fs::write(file("key"), "").unwrap();
+        assert!(says(Trouble::Key).contains("missing or damaged"));
+        std::fs::write(file("setup.bin.v1"), "sealed").unwrap();
+        assert!(says(Trouble::File(SETUP)).contains("setup.bin.v1"));
+        assert!(!says(Trouble::File("accounts.bin")).contains("setup.bin"));
     }
 
     /// Start fresh is refused, with everything kept, while the Tailscale sign-in or the connection stands in its way.
