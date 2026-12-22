@@ -1,0 +1,1903 @@
+Changes to sing-box v1.14.7 (GNU GPL v3.0 or later), made by the unbraid authors, last on 2026-12-05:
+(a) box.go and adapter/endpoint/manager.go close endpoints whose constructor built a device or stack, even when
+the box never initialized them: CloseConstructed runs last on Close and on a failed box.New, for WireGuard,
+OpenVPN and the WireGuard device stack. (b) daemon/started_service.go leases the running instance to each
+handler, refused unless started, and ends that lease at once on a reload, a stop or a client that left; a stop or
+reload waits up to two seconds (instanceUseLimit) for the calls still using the instance it took away and then
+closes it itself; calls that outlast the wait leave it to the last of them, never closed while one holds it.
+(c) common/stun/stun.go closes its socket when the context ends, so a test returns at once instead of retrying,
+and daemon/started_service.go StartSTUNTest refuses an outbound that carries TCP only.
+(d) a WireGuard stack whose address cannot be added is stopped.
+
+Why: without a lease a reload or a stop could hand a handler a nil instance or close the instance while the handler
+still used it, and a panic in a handler ends the whole process and the VPN with it. An endpoint built in a
+constructor but never initialized kept its sockets and network stacks alive, and a stop or a reload waited seconds
+for a STUN check that could not be answered.
+
+Tests: TestInstanceInUseIsNotClosed, TestInstanceReadAfterStopIsRefused, TestSTUNInFlightIsCutShort,
+TestCallPastTheLimitClosesLate, TestRunReturnsWhenCancelledMidExchange, TestCheckConfigReleasesWireGuardStack,
+TestFailedRouteRuleOutboundReleasesEndpoints, and 11 more (common/stun/stun_cancel_test.go,
+daemon/instance_inflight_test.go, daemon/instance_race_test.go, experimental/libbox/endpoint_cleanup_test.go, the
+last with build tags with_gvisor && with_wireguard && with_openvpn).
+
+diff --git a/adapter/endpoint/manager.go b/adapter/endpoint/manager.go
+index c4abc31..aba3fcc 100644
+--- a/adapter/endpoint/manager.go
++++ b/adapter/endpoint/manager.go
+@@ -71,9 +71,33 @@ func (m *Manager) Create(ctx context.Context, router adapter.Router, logger log.
+ 	defer m.access.Unlock()
+ 	_, loaded := m.endpointByTag[tag]
+ 	if loaded {
++		closeConstructed(endpoint)
+ 		return E.New("duplicate endpoint tag: ", tag)
+ 	}
+ 	m.endpoints = append(m.endpoints, endpoint)
+ 	m.endpointByTag[tag] = endpoint
+ 	return nil
+ }
++
++// Unbraid: some endpoints build their network stack or device in the constructor but registered its cleanup only in
++// their initialize stage, so a box closed before that stage (a configuration check, a start that failed earlier, a
++// constructor error further on) left them running. Such endpoints implement CloseConstructed, which releases what
++// the constructor built and runs at most once, so calling it after the endpoint's own cleanup is harmless.
++type constructedCloser interface {
++	CloseConstructed() error
++}
++
++func closeConstructed(endpoint adapter.Endpoint) {
++	if closer, isCloser := endpoint.(constructedCloser); isCloser {
++		_ = closer.CloseConstructed()
++	}
++}
++
++// CloseConstructed releases what the constructors of all created endpoints built. The box calls it last when it
++// closes, and when it fails to build.
++func (m *Manager) CloseConstructed() error {
++	for _, endpoint := range m.Endpoints() {
++		closeConstructed(endpoint)
++	}
++	return nil
++}
+diff --git a/box.go b/box.go
+index 7d77557..42c2ddf 100644
+--- a/box.go
++++ b/box.go
+@@ -107,7 +107,7 @@ func Context(
+ 	return ctx
+ }
+ 
+-func New(options Options) (*Box, error) {
++func New(options Options) (_ *Box, resultErr error) {
+ 	createdAt := time.Now()
+ 	ctx := options.Context
+ 	if ctx == nil {
+@@ -206,6 +206,15 @@ func New(options Options) (*Box, error) {
+ 	internalServices = append(internalServices, netnsManager)
+ 	dnsOptions := common.PtrValueOrDefault(options.DNS)
+ 	endpointManager := endpoint.NewManager(endpointRegistry)
++	// Unbraid: endpoints built before a later step fails are released here; see Manager.CloseConstructed.
++	defer func() {
++		if resultErr != nil {
++			_ = endpointManager.CloseConstructed()
++		}
++	}()
++	// Unbraid: created before any endpoint exists and before every later step of New that can fail, and added first so it runs last on Close, after the endpoints' own cleanup (then a no-op).
++	scope := adapter.NewScope(ctx, logFactory.Logger())
++	scope.Add(endpointManager.CloseConstructed)
+ 	inboundManager := inbound.NewManager(inboundRegistry, endpointManager)
+ 	outboundManager := outbound.NewManager(outboundRegistry, endpointManager, routeOptions.Final)
+ 	dnsTransportManager := dns.NewTransportManager(dnsTransportRegistry, outboundManager, dnsOptions.Final)
+@@ -494,7 +503,7 @@ func New(options Options) (*Box, error) {
+ 		logger:              logFactory.Logger(),
+ 		internalService:     internalServices,
+ 		ntpService:          ntpService,
+-		scope:               adapter.NewScope(ctx, logFactory.Logger()),
++		scope:               scope,
+ 	}, nil
+ }
+ 
+diff --git a/common/stun/stun.go b/common/stun/stun.go
+index 027da3b..f31b7ca 100644
+--- a/common/stun/stun.go
++++ b/common/stun/stun.go
+@@ -437,6 +437,13 @@ func Run(options Options) (*Result, error) {
+ 	defer func() {
+ 		_ = packetConn.Close()
+ 	}()
++	// Unbraid: when the context ends, close the socket at once: a read or write waiting on the network returns
++	// instead of running through its retries, and nothing more is sent.
++	socket := packetConn
++	stopClose := context.AfterFunc(ctx, func() {
++		_ = socket.Close()
++	})
++	defer stopClose()
+ 	if deadline.NeedAdditionalReadDeadline(packetConn) {
+ 		packetConn = deadline.NewPacketConn(bufio.NewPacketConn(packetConn))
+ 	}
+@@ -455,6 +462,9 @@ func Run(options Options) (*Result, error) {
+ 	txID := newTransactionID()
+ 	resp, latency, err := roundTrip(packetConn, serverSocksaddr, txID, nil, rto)
+ 	if err != nil {
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
+ 		return nil, E.Cause(err, "binding request")
+ 	}
+ 
+@@ -501,9 +511,14 @@ func Run(options Options) (*Result, error) {
+ 		LatencyMs:    result.LatencyMs,
+ 	})
+ 
+-	result.NATMapping = detectNATMapping(
++	natMapping := detectNATMapping(
+ 		packetConn, serverSocksaddr.Port, externalAddr, otherAddr, rto,
+ 	)
++	// Unbraid: a test cut short by its context returns what it measured before, not a reading of the closed socket.
++	if ctx.Err() != nil {
++		return result, nil
++	}
++	result.NATMapping = natMapping
+ 
+ 	reportProgress(Progress{
+ 		Phase:        PhaseNATMapping,
+@@ -526,7 +541,12 @@ func Run(options Options) (*Result, error) {
+ 		NATMapping:   result.NATMapping,
+ 	})
+ 
+-	result.NATFiltering = detectNATFiltering(packetConn, serverSocksaddr, rto)
++	natFiltering := detectNATFiltering(packetConn, serverSocksaddr, rto)
++	// Unbraid: a test cut short by its context returns what it measured before, not a reading of the closed socket.
++	if ctx.Err() != nil {
++		return result, nil
++	}
++	result.NATFiltering = natFiltering
+ 
+ 	reportProgress(Progress{
+ 		Phase:        PhaseDone,
+diff --git a/common/stun/stun_cancel_test.go b/common/stun/stun_cancel_test.go
+new file mode 100644
+index 0000000..35729af
+--- /dev/null
++++ b/common/stun/stun_cancel_test.go
+@@ -0,0 +1,109 @@
++package stun
++
++import (
++	"context"
++	"net"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++// A server that takes every request and never answers; it counts what it got.
++func silentServer(t *testing.T) (addr string, requests *atomic.Int32, first <-chan struct{}) {
++	t.Helper()
++	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	requests = new(atomic.Int32)
++	got := make(chan struct{})
++	go func() {
++		buf := make([]byte, 1500)
++		for {
++			if _, _, err := conn.ReadFrom(buf); err != nil {
++				return
++			}
++			if requests.Add(1) == 1 {
++				close(got)
++			}
++		}
++	}()
++	return conn.LocalAddr().String(), requests, got
++}
++
++type plainDialer struct{}
++
++func (plainDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	var d net.Dialer
++	return d.DialContext(ctx, network, destination.String())
++}
++
++func (plainDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		return nil, err
++	}
++	return udpConn{conn}, nil
++}
++
++// Run addresses the server with the engine's own address type; a plain socket wants a UDP address.
++type udpConn struct{ net.PacketConn }
++
++func (c udpConn) WriteTo(b []byte, addr net.Addr) (int, error) {
++	if socksaddr, ok := addr.(M.Socksaddr); ok {
++		addr = socksaddr.UDPAddr()
++	}
++	return c.PacketConn.WriteTo(b, addr)
++}
++
++// A test waiting for an answer that never comes returns as soon as its context ends, not after its retries
++// (0.5 + 1 + 2 seconds), and sends nothing after that.
++func TestRunReturnsWhenCancelledMidExchange(t *testing.T) {
++	assertCancelledMidExchange(t, Options{Dialer: plainDialer{}})
++}
++
++// The same with an IP-literal server address and no dialer: the engine resolves the address itself instead of taking
++// one from a dialer, and must still stop at once.
++func TestRunReturnsWhenCancelledWithIPLiteralServer(t *testing.T) {
++	assertCancelledMidExchange(t, Options{})
++}
++
++func assertCancelledMidExchange(t *testing.T, options Options) {
++	t.Helper()
++	addr, requests, first := silentServer(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	options.Server = addr
++	options.Context = ctx
++	done := make(chan error, 1)
++	go func() {
++		_, err := Run(options)
++		done <- err
++	}()
++	select {
++	case <-first:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the request never reached the server")
++	}
++	start := time.Now()
++	cancel()
++	select {
++	case err := <-done:
++		if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
++			t.Fatalf("returned %v after the cancel", elapsed)
++		}
++		if err != context.Canceled {
++			t.Fatalf("want context.Canceled, got %v", err)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("did not return after the cancel")
++	}
++	sent := requests.Load()
++	time.Sleep(1200 * time.Millisecond) // past the first retransmit only (0.5 s): the second is at 1.5 s
++	if later := requests.Load(); later != sent {
++		t.Fatalf("%d more requests after the test returned", later-sent)
++	}
++}
+diff --git a/daemon/instance_inflight_test.go b/daemon/instance_inflight_test.go
+new file mode 100644
+index 0000000..91ec5c9
+--- /dev/null
++++ b/daemon/instance_inflight_test.go
+@@ -0,0 +1,344 @@
++package daemon
++
++import (
++	"context"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/log"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// A test outbound: its UDP sockets are real, and it records when a socket is opened, when a read is waiting, when
++// that read has finished unwinding, and when its instance closes it, so a test can check the order of the last two.
++type probeOptions struct {
++	Network string `json:"network,omitempty"`
++}
++
++type probeEvent struct {
++	probe int32
++	what  string
++}
++
++// How long a read keeps running after its socket was closed: the call is still inside the engine for that long.
++const probeUnwind = 100 * time.Millisecond
++
++var (
++	probeCount   atomic.Int32
++	probeAccess  sync.Mutex
++	probeEvents  []probeEvent
++	probeReading chan struct{}
++)
++
++func resetProbes(t *testing.T) {
++	probeAccess.Lock()
++	probeEvents = nil
++	probeReading = make(chan struct{})
++	probeAccess.Unlock()
++	probeCount.Store(0)
++}
++
++func probeRecord(probe int32, what string) {
++	probeAccess.Lock()
++	defer probeAccess.Unlock()
++	probeEvents = append(probeEvents, probeEvent{probe, what})
++	if what == "reading" {
++		select {
++		case <-probeReading:
++		default:
++			close(probeReading)
++		}
++	}
++}
++
++// probeSaw reports the position of the first event, or -1.
++func probeSaw(probe int32, what string) int {
++	probeAccess.Lock()
++	defer probeAccess.Unlock()
++	for i, event := range probeEvents {
++		if event == (probeEvent{probe, what}) {
++			return i
++		}
++	}
++	return -1
++}
++
++type probe struct {
++	outbound.Adapter
++	id int32
++}
++
++func newProbe(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options probeOptions) (adapter.Outbound, error) {
++	network := []string{N.NetworkTCP, N.NetworkUDP}
++	if options.Network != "" {
++		network = []string{options.Network}
++	}
++	return &probe{outbound.NewAdapter("test-probe", tag, network, nil), probeCount.Add(1)}, nil
++}
++
++func (p *probe) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	if stage == adapter.StartStateStart {
++		scope.Add(func() error {
++			probeRecord(p.id, "engine closed")
++			return nil
++		})
++	}
++	return nil
++}
++
++func (*probe) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
++	return nil, os.ErrInvalid
++}
++
++func (p *probe) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		return nil, err
++	}
++	probeRecord(p.id, "listen")
++	return &probeConn{conn, p.id}, nil
++}
++
++type probeConn struct {
++	net.PacketConn
++	probe int32
++}
++
++// The engine addresses packets with its own address type; a plain socket wants a UDP address.
++func (c *probeConn) WriteTo(b []byte, addr net.Addr) (int, error) {
++	if socksaddr, ok := addr.(M.Socksaddr); ok {
++		addr = socksaddr.UDPAddr()
++	}
++	return c.PacketConn.WriteTo(b, addr)
++}
++
++func (c *probeConn) ReadFrom(b []byte) (int, net.Addr, error) {
++	probeRecord(c.probe, "reading")
++	n, addr, err := c.PacketConn.ReadFrom(b)
++	if err != nil && !os.IsTimeout(err) {
++		time.Sleep(probeUnwind)
++		probeRecord(c.probe, "read returned")
++	}
++	return n, addr, err
++}
++
++// A UDP server that never answers; it counts the requests it got.
++func silentSTUNServer(t *testing.T) (addr string, requests *atomic.Int32) {
++	t.Helper()
++	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	requests = new(atomic.Int32)
++	go func() {
++		buf := make([]byte, 1500)
++		for {
++			if _, _, err := conn.ReadFrom(buf); err != nil {
++				return
++			}
++			requests.Add(1)
++		}
++	}()
++	return conn.LocalAddr().String(), requests
++}
++
++// A stream whose client does not read: Send waits until the client leaves, as gRPC's does once its window is full.
++type stuckStream[Res any] struct {
++	testStream[Res]
++	entered chan struct{}
++	once    sync.Once
++}
++
++func (s *stuckStream[Res]) Send(*Res) error {
++	s.once.Do(func() { close(s.entered) })
++	<-s.ctx.Done()
++	return s.ctx.Err()
++}
++
++var closers = []struct {
++	name string
++	run  func(s *StartedService, config string) error
++}{
++	{"Stop", func(s *StartedService, _ string) error { return s.CloseService() }},
++	{"Reload", func(s *StartedService, config string) error { return s.StartOrReloadService(s.ctx, config, nil) }},
++}
++
++func waitFor(t *testing.T, ch <-chan struct{}, what string) {
++	t.Helper()
++	select {
++	case <-ch:
++	case <-time.After(waitLimit):
++		t.Fatal(what)
++	}
++}
++
++// A stop or reload arriving while a STUN test waits for an answer that never comes: the test is cut short at once
++// (not after its retries), the stop or reload takes well under the limit, the instance is closed only after the
++// call's read has returned, and the cancelled call sends nothing more.
++func TestSTUNInFlightIsCutShort(t *testing.T) {
++	for _, closer := range closers {
++		t.Run(closer.name, func(t *testing.T) {
++			resetProbes(t)
++			s, config := startTestService(t)
++			server, requests := silentSTUNServer(t)
++			callCtx, cancelCall := context.WithCancel(context.Background())
++			defer cancelCall()
++			callDone := make(chan error, 1)
++			go func() {
++				callDone <- s.StartSTUNTest(&STUNTestRequest{OutboundTag: "probe", Server: server}, stream[STUNTestProgress](callCtx))
++			}()
++			waitFor(t, probeReading, "the STUN test never started reading")
++			deadline := time.Now().Add(waitLimit)
++			for requests.Load() == 0 && time.Now().Before(deadline) {
++				time.Sleep(time.Millisecond)
++			}
++			if requests.Load() == 0 {
++				t.Fatal("the request never reached the server")
++			}
++
++			start := time.Now()
++			if err := closer.run(s, config); err != nil {
++				t.Fatal(err)
++			}
++			elapsed := time.Since(start)
++			t.Logf("%s took %v with a STUN test in flight", closer.name, elapsed)
++			if elapsed >= instanceUseLimit {
++				t.Fatalf("%s took %v, the limit is %v", closer.name, elapsed, instanceUseLimit)
++			}
++			select {
++			case <-callDone:
++			case <-time.After(time.Second):
++				t.Fatal("the STUN test did not return")
++			}
++			returned, closed := probeSaw(1, "read returned"), probeSaw(1, "engine closed")
++			if returned < 0 || closed < 0 {
++				t.Fatalf("read returned at %d, engine closed at %d: want both", returned, closed)
++			}
++			if closed < returned {
++				t.Fatal("the instance was closed while the call was still reading")
++			}
++			sent := requests.Load()
++			time.Sleep(1200 * time.Millisecond) // past the first retransmit only: the next is at 1.5 s
++			if later := requests.Load(); later != sent {
++				t.Fatalf("%d more requests after the call was cut short", later-sent)
++			}
++		})
++	}
++}
++
++// A call held past the limit by a client that does not read: the stop goes on at the limit, and the instance stays
++// open until that call ends, then closes. A reload cannot start the next instance before that (it needs the cache
++// file the old one holds), and finishes once the call ended.
++func TestCallPastTheLimitClosesLate(t *testing.T) {
++	saved := instanceUseLimit
++	instanceUseLimit = 300 * time.Millisecond
++	t.Cleanup(func() { instanceUseLimit = saved })
++	for _, closer := range closers {
++		t.Run(closer.name, func(t *testing.T) {
++			resetProbes(t)
++			s, config := startTestService(t)
++			server, requests := silentSTUNServer(t)
++			callCtx, cancelCall := context.WithCancel(context.Background())
++			defer cancelCall()
++			client := &stuckStream[STUNTestProgress]{testStream: stream[STUNTestProgress](callCtx), entered: make(chan struct{})}
++			callDone := make(chan error, 1)
++			go func() {
++				callDone <- s.StartSTUNTest(&STUNTestRequest{OutboundTag: "probe", Server: server}, client)
++			}()
++			waitFor(t, client.entered, "the STUN test never reported progress")
++
++			start := time.Now()
++			closerDone := make(chan error, 1)
++			go func() { closerDone <- closer.run(s, config) }()
++			if closer.name == "Stop" {
++				select {
++				case err := <-closerDone:
++					if err != nil {
++						t.Fatal(err)
++					}
++				case <-time.After(waitLimit):
++					t.Fatal("the stop did not go on at the limit")
++				}
++				elapsed := time.Since(start)
++				t.Logf("stop took %v with a limit of %v", elapsed, instanceUseLimit)
++				if elapsed < instanceUseLimit || elapsed > instanceUseLimit+time.Second {
++					t.Fatalf("stop took %v, want the limit %v", elapsed, instanceUseLimit)
++				}
++			} else {
++				time.Sleep(instanceUseLimit + 500*time.Millisecond)
++			}
++			if probeSaw(1, "engine closed") >= 0 {
++				t.Fatal("the instance was closed while a call still held it")
++			}
++
++			cancelCall()
++			select {
++			case <-callDone:
++			case <-time.After(waitLimit):
++				t.Fatal("the call did not return after its client left")
++			}
++			deadline := time.Now().Add(waitLimit)
++			for probeSaw(1, "engine closed") < 0 && time.Now().Before(deadline) {
++				time.Sleep(10 * time.Millisecond)
++			}
++			if probeSaw(1, "engine closed") < 0 {
++				t.Fatal("the instance was never closed after the call ended")
++			}
++			if closer.name == "Reload" {
++				select {
++				case err := <-closerDone:
++					if err != nil {
++						t.Fatal(err)
++					}
++				case <-time.After(waitLimit):
++					t.Fatal("the reload did not finish")
++				}
++			}
++			if n := requests.Load(); n != 0 {
++				t.Fatalf("%d requests sent by a call whose instance was stopping", n)
++			}
++		})
++	}
++}
++
++// A STUN test on an outbound that carries TCP only is refused before anything is sent.
++func TestSTUNRefusesOutboundWithoutUDP(t *testing.T) {
++	resetProbes(t)
++	s, _ := startTestService(t)
++	server, requests := silentSTUNServer(t)
++	err := s.StartSTUNTest(&STUNTestRequest{OutboundTag: "tcp-only", Server: server}, stream[STUNTestProgress](context.Background()))
++	if status.Code(err) != codes.FailedPrecondition {
++		t.Fatalf("want FailedPrecondition, got %v", err)
++	}
++	if probeSaw(2, "listen") >= 0 || requests.Load() != 0 {
++		t.Fatal("a socket was opened or a request sent")
++	}
++}
++
++// A call whose client already left gets no lease: no socket is opened, nothing is sent.
++func TestCallFromGoneClientDoesNothing(t *testing.T) {
++	resetProbes(t)
++	s, _ := startTestService(t)
++	server, requests := silentSTUNServer(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	// waitForStarted returns at once for a started service, whatever the context.
++	err := s.StartSTUNTest(&STUNTestRequest{OutboundTag: "probe", Server: server}, stream[STUNTestProgress](ctx))
++	if status.Code(err) != codes.Canceled {
++		t.Fatalf("want Canceled, got %v", err)
++	}
++	if probeSaw(1, "listen") >= 0 || requests.Load() != 0 {
++		t.Fatal("a socket was opened or a request sent")
++	}
++}
+diff --git a/daemon/instance_race_test.go b/daemon/instance_race_test.go
+new file mode 100644
+index 0000000..894eb38
+--- /dev/null
++++ b/daemon/instance_race_test.go
+@@ -0,0 +1,367 @@
++package daemon
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/certificate"
++	"github.com/sagernet/sing-box/adapter/endpoint"
++	"github.com/sagernet/sing-box/adapter/inbound"
++	"github.com/sagernet/sing-box/adapter/outbound"
++	"github.com/sagernet/sing-box/adapter/service"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/dns/transport/local"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/protocol/direct"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++const waitLimit = 10 * time.Second
++
++// Stand-in gRPC streams. Sends are dropped; a bidirectional stream hands out its first message once, then ends.
++type testStream[Res any] struct {
++	grpc.ServerStream
++	ctx context.Context
++}
++
++func (s testStream[Res]) Context() context.Context { return s.ctx }
++func (testStream[Res]) Send(*Res) error            { return nil }
++
++type testBidiStream[Req, Res any] struct {
++	testStream[Res]
++	first *Req
++}
++
++func (s *testBidiStream[Req, Res]) Recv() (*Req, error) {
++	first := s.first
++	s.first = nil
++	if first == nil {
++		return nil, io.EOF
++	}
++	return first, nil
++}
++
++func stream[Res any](ctx context.Context) testStream[Res] { return testStream[Res]{ctx: ctx} }
++
++func bidi[Req, Res any](ctx context.Context, first *Req) *testBidiStream[Req, Res] {
++	return &testBidiStream[Req, Res]{stream[Res](ctx), first}
++}
++
++// A service that, while a gate is set, holds the box's start until the test releases it: a reload then stays parked
++// with the next instance published and not started.
++type startGate struct {
++	entered, release chan struct{}
++	enterOnce        sync.Once
++}
++
++var (
++	gateAccess  sync.Mutex
++	currentGate *startGate
++)
++
++type gateService struct{ ctx context.Context }
++
++func (gateService) Type() string { return "test-gate" }
++func (gateService) Tag() string  { return "gate" }
++
++func (g gateService) Start(stage adapter.StartStage, _ *adapter.Scope) error {
++	gateAccess.Lock()
++	gate := currentGate
++	gateAccess.Unlock()
++	if stage != adapter.StartStateStart || gate == nil {
++		return nil
++	}
++	gate.enterOnce.Do(func() { close(gate.entered) })
++	select {
++	case <-gate.release:
++	case <-g.ctx.Done():
++	}
++	return nil
++}
++
++func testConfig(t *testing.T) string {
++	t.Helper()
++	config, err := json.Marshal(map[string]any{
++		"log":          map[string]any{"disabled": true},
++		"experimental": map[string]any{"cache_file": map[string]any{"path": filepath.Join(t.TempDir(), "cache.db")}},
++		"outbounds": []any{
++			map[string]any{"type": "direct", "tag": "direct"},
++			map[string]any{"type": "test-probe", "tag": "probe"},
++			map[string]any{"type": "test-probe", "tag": "tcp-only", "network": "tcp"},
++		},
++		"services": []any{map[string]any{"type": "test-gate", "tag": "gate"}},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return string(config)
++}
++
++// startTestService starts a real service with a per-test cache file; config is what a reload uses again.
++func startTestService(t *testing.T) (s *StartedService, config string) {
++	t.Helper()
++	// The include package imports this one, so the test registers just what its configuration uses.
++	outbounds := outbound.NewRegistry()
++	direct.RegisterOutbound(outbounds)
++	outbound.Register[probeOptions](outbounds, "test-probe", newProbe)
++	transports := dns.NewTransportRegistry()
++	local.RegisterTransport(transports)
++	services := service.NewRegistry()
++	service.Register[struct{}](services, "test-gate", func(ctx context.Context, _ log.ContextLogger, _ string, _ struct{}) (adapter.Service, error) {
++		return gateService{ctx}, nil
++	})
++	ctx := box.Context(context.Background(), inbound.NewRegistry(), outbounds, endpoint.NewRegistry(), transports,
++		services, certificate.NewRegistry())
++	s = NewStartedService(ServiceOptions{Context: ctx, LogMaxLines: 16})
++	config = testConfig(t)
++	if err := s.StartOrReloadService(ctx, config, nil); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		_ = s.CloseService()
++		s.Close()
++	})
++	return s, config
++}
++
++func hook(t *testing.T, target *func(), run func()) {
++	var once sync.Once
++	*target = func() { once.Do(run) }
++	t.Cleanup(func() { *target = func() {} })
++}
++
++// Every handler that uses the running instance, with a request that reaches that use.
++var instanceReaders = []struct {
++	name string
++	call func(s *StartedService, ctx context.Context) error
++}{
++	{"SubscribeConnections", func(s *StartedService, ctx context.Context) error {
++		return s.SubscribeConnections(&SubscribeConnectionsRequest{}, stream[ConnectionEvents](ctx))
++	}},
++	{"StartNetworkQualityTest", func(s *StartedService, ctx context.Context) error {
++		return s.StartNetworkQualityTest(&NetworkQualityTestRequest{ConfigURL: "http://127.0.0.1:1/config"}, stream[NetworkQualityTestProgress](ctx))
++	}},
++	{"StartSTUNTest", func(s *StartedService, ctx context.Context) error {
++		return s.StartSTUNTest(&STUNTestRequest{Server: "127.0.0.1:3478"}, stream[STUNTestProgress](ctx))
++	}},
++	{"StartTailscalePing", func(s *StartedService, ctx context.Context) error {
++		return s.StartTailscalePing(&TailscalePingRequest{}, stream[TailscalePingResponse](ctx))
++	}},
++	{"SetTailscaleExitNode", func(s *StartedService, ctx context.Context) error {
++		_, err := s.SetTailscaleExitNode(ctx, &SetTailscaleExitNodeRequest{EndpointTag: "ts"})
++		return err
++	}},
++	{"TailscaleLogout", func(s *StartedService, ctx context.Context) error {
++		_, err := s.TailscaleLogout(ctx, &TailscaleLogoutRequest{EndpointTag: "ts"})
++		return err
++	}},
++	{"GetTailscaleCertificate", func(s *StartedService, ctx context.Context) error {
++		_, err := s.GetTailscaleCertificate(ctx, &TailscaleCertificateRequest{EndpointTag: "ts"})
++		return err
++	}},
++	{"StartTailscaleSSHSession", func(s *StartedService, ctx context.Context) error {
++		start := &TailscaleSSHClientMessage{Message: &TailscaleSSHClientMessage_Start{Start: &TailscaleSSHStart{EndpointTag: "ts"}}}
++		return s.StartTailscaleSSHSession(bidi[TailscaleSSHClientMessage, TailscaleSSHServerMessage](ctx, start))
++	}},
++	{"SubmitOpenConnectAuthResponse", func(s *StartedService, ctx context.Context) error {
++		_, err := s.SubmitOpenConnectAuthResponse(ctx, &OpenConnectAuthResponseSubmission{EndpointTag: "oc"})
++		return err
++	}},
++	{"CancelOpenConnectAuthChallenge", func(s *StartedService, ctx context.Context) error {
++		_, err := s.CancelOpenConnectAuthChallenge(ctx, &OpenConnectAuthChallengeCancel{EndpointTag: "oc"})
++		return err
++	}},
++	{"SubmitOpenVPNChallengeResponse", func(s *StartedService, ctx context.Context) error {
++		_, err := s.SubmitOpenVPNChallengeResponse(ctx, &OpenVPNChallengeSubmission{EndpointTag: "ovpn"})
++		return err
++	}},
++	{"CancelOpenVPNChallenge", func(s *StartedService, ctx context.Context) error {
++		_, err := s.CancelOpenVPNChallenge(ctx, &OpenVPNChallengeCancel{EndpointTag: "ovpn"})
++		return err
++	}},
++	{"MarkTaildropInboxRead", func(s *StartedService, ctx context.Context) error {
++		_, err := s.MarkTaildropInboxRead(ctx, &MarkTaildropInboxReadRequest{})
++		return err
++	}},
++	{"SendTaildropFiles", func(s *StartedService, ctx context.Context) error {
++		start := &TaildropSendClientMessage{Message: &TaildropSendClientMessage_Start{Start: &TaildropSendStart{
++			EndpointTag: "ts", Files: []*TaildropOutgoingFile{{Name: "a.txt", Size: 1}},
++		}}}
++		return s.SendTaildropFiles(bidi[TaildropSendClientMessage, TaildropSendServerMessage](ctx, start))
++	}},
++	{"DownloadTaildropFile", func(s *StartedService, ctx context.Context) error {
++		return s.DownloadTaildropFile(&DownloadTaildropFileRequest{}, stream[DownloadTaildropFileChunk](ctx))
++	}},
++	{"DeleteTaildropFile", func(s *StartedService, ctx context.Context) error {
++		_, err := s.DeleteTaildropFile(ctx, &DeleteTaildropFileRequest{})
++		return err
++	}},
++	{"CancelTaildropReceiving", func(s *StartedService, ctx context.Context) error {
++		_, err := s.CancelTaildropReceiving(ctx, &CancelTaildropReceivingRequest{})
++		return err
++	}},
++}
++
++// callWithin runs a handler and gives up waiting after waitLimit (a handler that went on to use the instance can
++// stream until its client leaves); the call's context ends with the test.
++func callWithin(t *testing.T, call func(s *StartedService, ctx context.Context) error, s *StartedService) error {
++	t.Helper()
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	done := make(chan error, 1)
++	go func() { done <- call(s, ctx) }()
++	select {
++	case err := <-done:
++		return err
++	case <-time.After(waitLimit):
++		t.Fatal("the handler did not return: it went on to use the instance")
++		return nil
++	}
++}
++
++// A stop that lands after the handler saw the service started, before it reads the instance: refuse, not panic.
++func TestInstanceReadAfterStopIsRefused(t *testing.T) {
++	for _, reader := range instanceReaders {
++		t.Run(reader.name, func(t *testing.T) {
++			s, _ := startTestService(t)
++			hook(t, &beforeInstanceRead, func() { _ = s.CloseService() })
++			if err := callWithin(t, reader.call, s); status.Code(err) != codes.Unavailable {
++				t.Fatalf("want Unavailable, got %v", err)
++			}
++		})
++	}
++}
++
++// A reload parked with the next instance published but not started, when the handler reads it: refuse.
++func TestInstanceReadDuringReloadIsRefused(t *testing.T) {
++	for _, reader := range instanceReaders {
++		t.Run(reader.name, func(t *testing.T) {
++			s, config := startTestService(t)
++			gate := &startGate{entered: make(chan struct{}), release: make(chan struct{})}
++			gateAccess.Lock()
++			currentGate = gate
++			gateAccess.Unlock()
++			reloaded := make(chan error, 1)
++			var releaseOnce sync.Once
++			release := func() { releaseOnce.Do(func() { close(gate.release) }) }
++			t.Cleanup(func() {
++				gateAccess.Lock()
++				currentGate = nil
++				gateAccess.Unlock()
++				release()
++			})
++			hook(t, &beforeInstanceRead, func() {
++				go func() { reloaded <- s.StartOrReloadService(s.ctx, config, nil) }()
++				select {
++				case <-gate.entered:
++				case err := <-reloaded:
++					t.Errorf("reload finished without starting the next instance: %v", err)
++				case <-time.After(waitLimit):
++					t.Error("reload never reached the next instance's start")
++				}
++			})
++			err := callWithin(t, reader.call, s)
++			release()
++			if status.Code(err) != codes.Unavailable {
++				t.Errorf("want Unavailable, got %v", err)
++			}
++			select {
++			case err := <-reloaded:
++				if err != nil {
++					t.Fatal(err)
++				}
++			case <-time.After(waitLimit):
++				t.Fatal("reload did not finish")
++			}
++		})
++	}
++}
++
++// A stop or reload that begins while a handler uses the instance waits for the handler to finish with it, and the
++// handler's long work (a test, a ping) is cut short so the wait stays short.
++func TestInstanceInUseIsNotClosed(t *testing.T) {
++	closers := []struct {
++		name string
++		run  func(s *StartedService, config string) error
++	}{
++		{"Stop", func(s *StartedService, _ string) error { return s.CloseService() }},
++		{"Reload", func(s *StartedService, config string) error { return s.StartOrReloadService(s.ctx, config, nil) }},
++	}
++	for _, closer := range closers {
++		for _, reader := range instanceReaders {
++			t.Run(closer.name+"/"+reader.name, func(t *testing.T) {
++				s, config := startTestService(t)
++				callCtx, cancelCall := context.WithCancel(context.Background())
++				defer cancelCall()
++				busy := make(chan struct{})
++				hook(t, &instanceUseBusy, func() { close(busy) })
++				var closeErr error
++				closerDone := make(chan struct{})
++				leased := false
++				hook(t, &instanceLeased, func() {
++					leased = true
++					go func() {
++						closeErr = closer.run(s, config)
++						close(closerDone)
++						// A stream that outlives its lease (the connections stream) ends with its client.
++						cancelCall()
++					}()
++					select {
++					case <-busy:
++					case <-closerDone:
++						t.Error("the instance was closed while a handler held it")
++					case <-time.After(waitLimit):
++						t.Error("the stop or reload neither waited nor finished")
++					}
++				})
++				callDone := make(chan error, 1)
++				go func() { callDone <- reader.call(s, callCtx) }()
++				select {
++				case <-callDone:
++				case <-time.After(waitLimit):
++					t.Fatal("the handler did not return after the stop or reload began")
++				}
++				if !leased {
++					t.Fatal("the handler never took the instance")
++				}
++				select {
++				case <-closerDone:
++				case <-time.After(waitLimit):
++					t.Fatal("the stop or reload did not finish after the handler returned")
++				}
++				if closeErr != nil {
++					t.Fatal(closeErr)
++				}
++			})
++		}
++	}
++}
++
++// With nothing landing in between, the handlers get past the check and fail on their own terms.
++func TestInstanceReadWhenStartedProceeds(t *testing.T) {
++	s, _ := startTestService(t)
++	if err := s.StartSTUNTest(&STUNTestRequest{OutboundTag: "missing"}, stream[STUNTestProgress](context.Background())); status.Code(err) != codes.NotFound {
++		t.Fatalf("STUN: want NotFound for an unknown outbound, got %v", err)
++	}
++	if _, err := s.TailscaleLogout(context.Background(), &TailscaleLogoutRequest{EndpointTag: "ts"}); status.Code(err) != codes.NotFound {
++		t.Fatalf("logout: want NotFound for an unknown endpoint, got %v", err)
++	}
++	// Every lease ended with its call: a stop does not wait.
++	stopped := make(chan struct{})
++	go func() { _ = s.CloseService(); close(stopped) }()
++	select {
++	case <-stopped:
++	case <-time.After(waitLimit):
++		t.Fatal("stop waited for a lease no handler holds")
++	}
++}
+diff --git a/daemon/started_service.go b/daemon/started_service.go
+index e24020a..8cc5e45 100644
+--- a/daemon/started_service.go
++++ b/daemon/started_service.go
+@@ -76,6 +76,9 @@ type StartedService struct {
+ 	clashModeObserver       *observable.Observer[struct{}]
+ 	notificationSubscriber  *observable.Subscriber[*NotificationEvent]
+ 	notificationObserver    *observable.Observer[*NotificationEvent]
++
++	// Unbraid: the calls using the running instance (see leaseInstance); nil unless it is started.
++	instanceLeases *instanceLeases
+ }
+ 
+ type ServiceOptions struct {
+@@ -207,6 +210,133 @@ func (s *StartedService) waitForStarted(ctx context.Context) error {
+ 	}
+ }
+ 
++// Unbraid: waitForStarted reports that the service started, but a reload or a stop can land before the handler reads
++// the instance, leaving it nil (or the next one, not started yet), and it can close the instance while the handler
++// still uses it. A panic in a handler ends the whole process, and the VPN with it. So a handler takes a lease: the
++// instance is read under the lock and refused unless it is started, and the instance is closed only after every
++// lease on it has ended. The lease's context ends as soon as a reload or stop begins (or the client leaves), and the
++// work done under a lease waits on the network only through that context (a STUN test closes its socket when it
++// ends), so the call returns at once instead of holding the stop up. A call whose client has already left gets no
++// lease, so it never starts its work. Call release once the handler no longer uses the instance; calling it again
++// does nothing.
++func (s *StartedService) leaseInstance(ctx context.Context) (instance *Instance, leaseCtx context.Context, release func(), err error) {
++	beforeInstanceRead()
++	if ctx.Err() != nil {
++		return nil, nil, nil, status.FromContextError(ctx.Err()).Err()
++	}
++	s.serviceAccess.RLock()
++	leases := s.instanceLeases
++	if s.instance == nil || s.serviceStatus == nil || s.serviceStatus.Status != ServiceStatus_STARTED || leases == nil {
++		s.serviceAccess.RUnlock()
++		return nil, nil, nil, status.Error(codes.Unavailable, "service not started")
++	}
++	// A reload or stop ends the leases only after it took them away under the write lock, so this one counts.
++	leases.take()
++	instance = s.instance
++	leaseCtx, cancel := context.WithCancel(ctx)
++	stop := context.AfterFunc(leases.ctx, cancel)
++	s.serviceAccess.RUnlock()
++	var once sync.Once
++	release = func() {
++		once.Do(func() {
++			stop()
++			cancel()
++			leases.give()
++		})
++	}
++	instanceLeased()
++	return instance, leaseCtx, release, nil
++}
++
++// Unbraid: how long a reload or stop waits for the calls still using the instance it takes away. Their contexts end
++// first and everything they wait on ends with them, so they return within milliseconds. Past this limit (only a
++// client that stops reading its stream can hold a call that long) the reload or stop goes on, and the instance is
++// closed by the last of those calls when it ends: never while one still uses it.
++var instanceUseLimit = 2 * time.Second
++
++// instanceLeases counts the calls using one started instance.
++type instanceLeases struct {
++	ctx    context.Context
++	cancel context.CancelFunc
++	access sync.Mutex
++	held   int
++	taken  bool
++	idle   chan struct{} // closed once the instance was taken away and no call holds it
++}
++
++func newInstanceLeases() *instanceLeases {
++	ctx, cancel := context.WithCancel(context.Background())
++	return &instanceLeases{ctx: ctx, cancel: cancel, idle: make(chan struct{})}
++}
++
++func (l *instanceLeases) take() {
++	l.access.Lock()
++	l.held++
++	l.access.Unlock()
++}
++
++func (l *instanceLeases) give() {
++	l.access.Lock()
++	l.held--
++	if l.taken && l.held == 0 {
++		close(l.idle)
++	}
++	l.access.Unlock()
++}
++
++// end cancels every lease and reports whether a call still holds one.
++func (l *instanceLeases) end() (busy bool) {
++	l.cancel()
++	l.access.Lock()
++	defer l.access.Unlock()
++	l.taken = true
++	if l.held == 0 {
++		close(l.idle)
++		return false
++	}
++	return true
++}
++
++// takeInstanceLeases detaches the leases of the instance being taken away. Call with serviceAccess held.
++func (s *StartedService) takeInstanceLeases() *instanceLeases {
++	leases := s.instanceLeases
++	s.instanceLeases = nil
++	return leases
++}
++
++// retireInstance closes an instance that was just taken away, after its leases ended: it waits for them up to
++// instanceUseLimit, and past that leaves the close to the last of them. Call without serviceAccess held.
++func (s *StartedService) retireInstance(instance *Instance, leases *instanceLeases) {
++	if leases != nil && leases.end() {
++		instanceUseBusy()
++		timer := time.NewTimer(instanceUseLimit)
++		defer timer.Stop()
++		select {
++		case <-leases.idle:
++		case <-timer.C:
++			s.WriteMessage(log.LevelWarn, "a call still uses the stopped instance: it is closed when that call ends")
++			go func() {
++				<-leases.idle
++				if instance != nil {
++					_ = instance.Close()
++				}
++			}()
++			return
++		}
++	}
++	if instance != nil {
++		_ = instance.Close()
++	}
++}
++
++// Unbraid: no-ops in the build. Tests replace them to land a reload or a stop exactly before the instance is read,
++// while a lease is held, and to see a reload or stop wait for a lease.
++var (
++	beforeInstanceRead = func() {}
++	instanceLeased     = func() {}
++	instanceUseBusy    = func() {}
++)
++
+ func (s *StartedService) followInstance(ctx context.Context, run func(ctx context.Context, instance *Instance) error) error {
+ 	statusSubscription, statusDone, err := s.serviceStatusObserver.Subscribe()
+ 	if err != nil {
+@@ -261,13 +391,14 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
+ 	if oldInstance != nil {
+ 		s.instance = nil
+ 		s.updateStatus(ServiceStatus_STOPPING)
++		leases := s.takeInstanceLeases()
+ 		s.serviceAccess.Unlock()
+ 		oomRecorder := service.FromContext[*oomkiller.Recorder](s.ctx)
+ 		if oomRecorder != nil {
+ 			oomRecorder.BeginReload()
+ 			defer oomRecorder.EndReload()
+ 		}
+-		_ = oldInstance.Close()
++		s.retireInstance(oldInstance, leases)
+ 		runtimeDebug.FreeOSMemory()
+ 		s.serviceAccess.Lock()
+ 	}
+@@ -310,6 +441,7 @@ func (s *StartedService) StartOrReloadService(ctx context.Context, profileConten
+ 		return err
+ 	}
+ 	s.startedAt = time.Now()
++	s.instanceLeases = newInstanceLeases()
+ 	s.updateStatus(ServiceStatus_STARTED)
+ 	s.serviceAccess.Unlock()
+ 	runtimeDebug.FreeOSMemory()
+@@ -339,10 +471,9 @@ func (s *StartedService) CloseService() error {
+ 	}
+ 	s.instance = nil
+ 	s.updateStatus(ServiceStatus_STOPPING)
++	leases := s.takeInstanceLeases()
+ 	s.serviceAccess.Unlock()
+-	if instance != nil {
+-		_ = instance.Close()
+-	}
++	s.retireInstance(instance, leases)
+ 	s.serviceAccess.Lock()
+ 	s.startedAt = time.Time{}
+ 	s.updateStatus(ServiceStatus_IDLE)
+@@ -797,11 +928,14 @@ func (s *StartedService) SubscribeConnections(request *SubscribeConnectionsReque
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
+-
++	boxService, _, release, err := s.leaseInstance(server.Context())
++	if err != nil {
++		return err
++	}
++	// Unbraid: the lease covers reading the instance. The stream then reads only the traffic manager's in-memory
++	// tables, which closing the instance does not free, so it does not hold the lease (and a reload) for its life.
+ 	trafficManager := boxService.trafficManager
++	release()
+ 	if trafficManager == nil {
+ 		return status.Error(codes.Unimplemented, "connection tracking not available")
+ 	}
+@@ -1494,9 +1628,11 @@ func (s *StartedService) StartNetworkQualityTest(
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(server.Context())
++	if err != nil {
++		return err
++	}
++	defer release()
+ 
+ 	outbound, err := resolveOutbound(boxService, request.OutboundTag)
+ 	if err != nil {
+@@ -1518,11 +1654,13 @@ func (s *StartedService) StartNetworkQualityTest(
+ 		NewMeasurementClient: measurementClientFactory,
+ 		Serial:               request.Serial,
+ 		MaxRuntime:           time.Duration(request.MaxRuntimeSeconds) * time.Second,
+-		Context:              server.Context(),
++		Context:              ctx,
+ 		OnProgress: func(p networkquality.Progress) {
+ 			_ = server.Send(NewNetworkQualityTestProgress(p))
+ 		},
+ 	})
++	httpClient.CloseIdleConnections()
++	release()
+ 	if nqErr != nil {
+ 		return server.Send(&NetworkQualityTestProgress{
+ 			IsFinal: true,
+@@ -1540,14 +1678,22 @@ func (s *StartedService) StartSTUNTest(
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(server.Context())
++	if err != nil {
++		return err
++	}
++	defer release()
+ 
+ 	outbound, err := resolveOutbound(boxService, request.OutboundTag)
+ 	if err != nil {
+ 		return err
+ 	}
++	// Unbraid: the test sends UDP through the outbound, so refuse one that carries TCP only (a Shadowsocks route
++	// with a plugin): its UDP would go to the server past the plugin. This reads the instance the call holds, so a
++	// test that outlived a reload still sees the outbound as the new configuration defines it.
++	if !common.Contains(outbound.Network(), N.NetworkUDP) {
++		return status.Error(codes.FailedPrecondition, "outbound carries no UDP: "+outbound.Tag())
++	}
+ 
+ 	dnsServer, stunServer := splitSTUNServer(request.Server)
+ 	resolvedDialer := dialer.NewResolveDialer(boxService.ctx, outbound, true, dnsServer, adapter.DNSQueryOptions{}, 0)
+@@ -1555,11 +1701,12 @@ func (s *StartedService) StartSTUNTest(
+ 	result, stunErr := stun.Run(stun.Options{
+ 		Server:  stunServer,
+ 		Dialer:  resolvedDialer,
+-		Context: server.Context(),
++		Context: ctx,
+ 		OnProgress: func(p stun.Progress) {
+ 			_ = server.Send(NewSTUNTestProgress(p))
+ 		},
+ 	})
++	release()
+ 	if stunErr != nil {
+ 		return server.Send(&STUNTestProgress{
+ 			IsFinal: true,
+@@ -1692,16 +1839,18 @@ func (s *StartedService) StartTailscalePing(
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(server.Context())
++	if err != nil {
++		return err
++	}
++	defer release()
+ 
+ 	provider, _, err := resolveTailscaleProvider(boxService, request.EndpointTag)
+ 	if err != nil {
+ 		return err
+ 	}
+ 
+-	return provider.StartTailscalePing(server.Context(), request.PeerIP, func(result *adapter.TailscalePingResult) {
++	return provider.StartTailscalePing(ctx, request.PeerIP, func(result *adapter.TailscalePingResult) {
+ 		_ = server.Send(&TailscalePingResponse{
+ 			LatencyMs:      result.LatencyMs,
+ 			IsDirect:       result.IsDirect,
+@@ -1719,9 +1868,11 @@ func (s *StartedService) SetTailscaleExitNode(ctx context.Context, request *SetT
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
+ 	if err != nil {
+@@ -1743,9 +1894,11 @@ func (s *StartedService) TailscaleLogout(ctx context.Context, request *Tailscale
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
+ 	if err != nil {
+@@ -1767,9 +1920,11 @@ func (s *StartedService) GetTailscaleCertificate(ctx context.Context, request *T
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	endpoint, err := resolveTailscaleEndpoint(boxService, request.EndpointTag)
+ 	if err != nil {
+@@ -1862,9 +2017,11 @@ func (s *StartedService) SubmitOpenConnectAuthResponse(ctx context.Context, requ
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	endpoint, err := resolveEndpoint[adapter.OpenConnectEndpoint](boxService, request.EndpointTag, C.TypeOpenConnect, "OpenConnect client")
+ 	if err != nil {
+@@ -1899,9 +2056,11 @@ func (s *StartedService) CancelOpenConnectAuthChallenge(ctx context.Context, req
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	endpoint, err := resolveEndpoint[adapter.OpenConnectEndpoint](boxService, request.EndpointTag, C.TypeOpenConnect, "OpenConnect client")
+ 	if err != nil {
+@@ -2002,9 +2161,11 @@ func (s *StartedService) SubmitOpenVPNChallengeResponse(ctx context.Context, req
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	endpoint, err := resolveEndpoint[adapter.OpenVPNEndpoint](boxService, request.EndpointTag, C.TypeOpenVPNClient, "OpenVPN client")
+ 	if err != nil {
+@@ -2026,9 +2187,11 @@ func (s *StartedService) CancelOpenVPNChallenge(ctx context.Context, request *Op
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	endpoint, err := resolveEndpoint[adapter.OpenVPNEndpoint](boxService, request.EndpointTag, C.TypeOpenVPNClient, "OpenVPN client")
+ 	if err != nil {
+diff --git a/daemon/started_service_taildrop.go b/daemon/started_service_taildrop.go
+index 66db972..8f1223e 100644
+--- a/daemon/started_service_taildrop.go
++++ b/daemon/started_service_taildrop.go
+@@ -151,9 +151,11 @@ func (s *StartedService) MarkTaildropInboxRead(ctx context.Context, request *Mar
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	provider, _, err := resolveTailscaleProvider(boxService, request.EndpointTag)
+ 	if err != nil {
+@@ -174,10 +176,8 @@ func (s *StartedService) SendTaildropFiles(
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
+ 
++	// Unbraid: the first message waits for the client, so the lease is taken after it (see leaseInstance).
+ 	firstMessage, err := server.Recv()
+ 	if err != nil {
+ 		return err
+@@ -189,6 +189,11 @@ func (s *StartedService) SendTaildropFiles(
+ 	if len(start.Files) == 0 {
+ 		return status.Error(codes.InvalidArgument, "no files to send")
+ 	}
++	boxService, leaseCtx, release, err := s.leaseInstance(streamCtx)
++	if err != nil {
++		return err
++	}
++	defer release()
+ 	provider, _, err := resolveTailscaleProvider(boxService, start.EndpointTag)
+ 	if err != nil {
+ 		return err
+@@ -201,7 +206,7 @@ func (s *StartedService) SendTaildropFiles(
+ 		_ = server.Send(message)
+ 	}
+ 
+-	chunkSource := &taildropChunkReader{server: server}
++	chunkSource := &taildropChunkReader{server: server, ctx: leaseCtx}
+ 	chunkSource.reportReceived = func(receivedBytes int64) {
+ 		sendMessage(&TaildropSendServerMessage{
+ 			Message: &TaildropSendServerMessage_ReceivedBytes{ReceivedBytes: receivedBytes},
+@@ -211,7 +216,7 @@ func (s *StartedService) SendTaildropFiles(
+ 		fileIndex := int32(index)
+ 		chunkSource.beginFile()
+ 		var lastProgress time.Time
+-		err = provider.SendTaildropFile(streamCtx, start.PeerStableID, file.Name, file.Size, chunkSource, func(sentBytes int64) {
++		err = provider.SendTaildropFile(leaseCtx, start.PeerStableID, file.Name, file.Size, chunkSource, func(sentBytes int64) {
+ 			now := time.Now()
+ 			if now.Sub(lastProgress) < TaildropProgressMinInterval {
+ 				return
+@@ -241,6 +246,8 @@ func (s *StartedService) SendTaildropFiles(
+ 
+ type taildropChunkReader struct {
+ 	server         grpc.BidiStreamingServer[TaildropSendClientMessage, TaildropSendServerMessage]
++	ctx            context.Context
++	pending        chan taildropReceived
+ 	buffer         []byte
+ 	fileDone       bool
+ 	fileReceived   int64
+@@ -249,6 +256,31 @@ type taildropChunkReader struct {
+ 	acknowledged   int64
+ }
+ 
++type taildropReceived struct {
++	message *TaildropSendClientMessage
++	err     error
++}
++
++// Unbraid: a receive waits for the client, which a reload or a stop cannot interrupt. Give up when the lease ends,
++// so the transfer stops and the instance can close; a receive still in flight is collected by the next call (one at
++// a time on the stream) or ends when the handler returns.
++func (r *taildropChunkReader) recv() (*TaildropSendClientMessage, error) {
++	if r.pending == nil {
++		r.pending = make(chan taildropReceived, 1)
++		go func(pending chan<- taildropReceived) {
++			message, err := r.server.Recv()
++			pending <- taildropReceived{message, err}
++		}(r.pending)
++	}
++	select {
++	case received := <-r.pending:
++		r.pending = nil
++		return received.message, received.err
++	case <-r.ctx.Done():
++		return nil, r.ctx.Err()
++	}
++}
++
+ func (r *taildropChunkReader) beginFile() {
+ 	r.fileDone = false
+ 	r.fileReceived = 0
+@@ -259,7 +291,7 @@ func (r *taildropChunkReader) Read(destination []byte) (int, error) {
+ 		if r.fileDone {
+ 			return 0, io.EOF
+ 		}
+-		message, err := r.server.Recv()
++		message, err := r.recv()
+ 		if err != nil {
+ 			return 0, err
+ 		}
+@@ -288,7 +320,7 @@ func (r *taildropChunkReader) finishFile(declaredSize int64) error {
+ 		if len(r.buffer) > 0 {
+ 			return status.Error(codes.InvalidArgument, "file changed while sending")
+ 		}
+-		message, err := r.server.Recv()
++		message, err := r.recv()
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -318,9 +350,11 @@ func (s *StartedService) DownloadTaildropFile(
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, _, release, err := s.leaseInstance(server.Context())
++	if err != nil {
++		return err
++	}
++	defer release()
+ 
+ 	provider, _, err := resolveTailscaleProvider(boxService, request.EndpointTag)
+ 	if err != nil {
+@@ -330,6 +364,8 @@ func (s *StartedService) DownloadTaildropFile(
+ 	if err != nil {
+ 		return taildropError(err)
+ 	}
++	// Unbraid: the rest only reads the opened file, which stays valid after the instance closes.
++	release()
+ 	defer file.Close()
+ 	err = server.Send(&DownloadTaildropFileChunk{Size: size})
+ 	if err != nil {
+@@ -358,9 +394,11 @@ func (s *StartedService) DeleteTaildropFile(ctx context.Context, request *Delete
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	provider, _, err := resolveTailscaleProvider(boxService, request.EndpointTag)
+ 	if err != nil {
+@@ -378,9 +416,11 @@ func (s *StartedService) CancelTaildropReceiving(ctx context.Context, request *C
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
++	boxService, ctx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer release()
+ 
+ 	provider, _, err := resolveTailscaleProvider(boxService, request.EndpointTag)
+ 	if err != nil {
+diff --git a/daemon/started_service_tailscale_ssh.go b/daemon/started_service_tailscale_ssh.go
+index bc8b372..930e3df 100644
+--- a/daemon/started_service_tailscale_ssh.go
++++ b/daemon/started_service_tailscale_ssh.go
+@@ -36,10 +36,8 @@ func (s *StartedService) StartTailscaleSSHSession(
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.serviceAccess.RLock()
+-	boxService := s.instance
+-	s.serviceAccess.RUnlock()
+ 
++	// Unbraid: the first message waits for the client, so the lease is taken after it (see leaseInstance).
+ 	firstMessage, err := server.Recv()
+ 	if err != nil {
+ 		return err
+@@ -55,6 +53,11 @@ func (s *StartedService) StartTailscaleSSHSession(
+ 		hostKeys = append(hostKeys, key)
+ 	}
+ 
++	boxService, leaseCtx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return err
++	}
++	defer release()
+ 	endpoint, err := resolveTailscaleEndpoint(boxService, start.EndpointTag)
+ 	if err != nil {
+ 		return err
+@@ -82,7 +85,9 @@ func (s *StartedService) StartTailscaleSSHSession(
+ 		return nil
+ 	}
+ 
+-	peerConn, err := endpoint.DialContext(ctx, N.NetworkTCP, peerAddr)
++	peerConn, err := endpoint.DialContext(leaseCtx, N.NetworkTCP, peerAddr)
++	// Unbraid: the session then only uses this connection; once the instance closes, it fails like a dropped one.
++	release()
+ 	if err != nil {
+ 		return finishWithError(E.Cause(err, "dial peer").Error())
+ 	}
+diff --git a/experimental/libbox/endpoint_cleanup_test.go b/experimental/libbox/endpoint_cleanup_test.go
+new file mode 100644
+index 0000000..8ba2117
+--- /dev/null
++++ b/experimental/libbox/endpoint_cleanup_test.go
+@@ -0,0 +1,195 @@
++//go:build with_gvisor && with_wireguard && with_openvpn
++
++package libbox
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"runtime"
++	"runtime/pprof"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	box "github.com/sagernet/sing-box"
++)
++
++// A placeholder WireGuard peer: an all-zero key and a local address, never contacted (the endpoint is not started).
++const cleanupTestEndpoint = `{"type":"wireguard","tag":"wg","address":["10.0.0.2/32"],"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peers":[{"address":"127.0.0.1","port":51820,"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["0.0.0.0/0"]}]}`
++
++// liveGoroutines returns all live goroutines and those running inside a userspace network stack.
++func liveGoroutines() (all int, stacks int) {
++	var dump strings.Builder
++	_ = pprof.Lookup("goroutine").WriteTo(&dump, 2)
++	for _, goroutine := range strings.Split(dump.String(), "\n\n") {
++		if strings.TrimSpace(goroutine) == "" {
++			continue
++		}
++		all++
++		if strings.Contains(goroutine, "/gvisor/pkg/") {
++			stacks++
++		}
++	}
++	return
++}
++
++// assertNoGrowth runs round 40 times and fails when goroutines, or network-stack goroutines, keep growing.
++func assertNoGrowth(t *testing.T, round func(t *testing.T)) {
++	round(t) // warm up lazily started globals
++	runtime.GC()
++	beforeAll, beforeStacks := liveGoroutines()
++	const rounds = 40
++	for i := 0; i < rounds; i++ {
++		round(t)
++	}
++	var afterAll, afterStacks int
++	for deadline := time.Now().Add(5 * time.Second); ; {
++		runtime.GC()
++		afterAll, afterStacks = liveGoroutines()
++		if (afterAll <= beforeAll+4 && afterStacks <= beforeStacks) || time.Now().After(deadline) {
++			break
++		}
++		time.Sleep(50 * time.Millisecond)
++	}
++	t.Logf("%d rounds: goroutines %d -> %d, network-stack goroutines %d -> %d", rounds, beforeAll, afterAll, beforeStacks, afterStacks)
++	if afterAll > beforeAll+4 || afterStacks > beforeStacks {
++		t.Fatalf("goroutines grew from %d to %d (network stack %d to %d)", beforeAll, afterAll, beforeStacks, afterStacks)
++	}
++}
++
++func TestCheckConfigReleasesWireGuardStack(t *testing.T) {
++	config := `{"log":{"disabled":true},"endpoints":[` + cleanupTestEndpoint + `]}`
++	assertNoGrowth(t, func(t *testing.T) {
++		if err := CheckConfig(config); err != nil {
++			t.Fatal(err)
++		}
++	})
++}
++
++// The OpenVPN client builds its device and network stack the same way. Static-key mode, placeholder key material,
++// never contacted (the endpoint is not started).
++func cleanupTestOpenVPNEndpoint(t *testing.T) string {
++	t.Helper()
++	lines := []string{"-----BEGIN OpenVPN Static key V1-----"}
++	for i := 0; i < 16; i++ {
++		lines = append(lines, strings.Repeat("0", 32))
++	}
++	lines = append(lines, "-----END OpenVPN Static key V1-----")
++	key, err := json.Marshal(lines)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return `{"type":"openvpn-client","tag":"ovpn","server":"127.0.0.1","server_port":1194,` +
++		`"mode":"static_key","network":"udp","address":["10.8.0.2/30"],"peer_address":"10.8.0.1","topology":"p2p",` +
++		`"static_key":` + string(key) + `,"key_direction":"client","cipher":"AES-256-CBC","auth":"SHA256"}`
++}
++
++func TestCheckConfigReleasesOpenVPNStack(t *testing.T) {
++	config := `{"log":{"disabled":true},"endpoints":[` + cleanupTestOpenVPNEndpoint(t) + `]}`
++	assertNoGrowth(t, func(t *testing.T) {
++		if err := CheckConfig(config); err != nil {
++			t.Fatal(err)
++		}
++	})
++}
++
++// A configuration that fails after an endpoint was built (here: a second endpoint without a key) releases it.
++func TestFailedCheckConfigReleasesWireGuardStack(t *testing.T) {
++	broken := `{"type":"wireguard","tag":"broken","address":["10.0.0.3/32"],"peers":[{"address":"127.0.0.1","port":51820,"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","allowed_ips":["0.0.0.0/0"]}]}`
++	config := `{"log":{"disabled":true},"endpoints":[` + cleanupTestEndpoint + `,` + broken + `]}`
++	assertNoGrowth(t, func(t *testing.T) {
++		if err := CheckConfig(config); err == nil || !strings.Contains(err.Error(), "private key") {
++			t.Fatalf("want a missing key error, got %v", err)
++		}
++	})
++}
++
++// Upstream validates DNS rule server references at the end of box.New, after the endpoints exist: a rule naming an
++// unknown server fails there, and both endpoints that were built are released.
++func TestFailedDNSRuleServerReleasesEndpoints(t *testing.T) {
++	config := `{"log":{"disabled":true},"dns":{"servers":[{"tag":"remote","type":"udp","server":"127.0.0.1"}],` +
++		`"rules":[{"domain":["example.com"],"action":"route","server":"missing"}]},` +
++		`"endpoints":[` + cleanupTestEndpoint + `,` + cleanupTestOpenVPNEndpoint(t) + `]}`
++	assertNoGrowth(t, func(t *testing.T) {
++		err := CheckConfig(config)
++		if err == nil || !strings.Contains(err.Error(), "server not found") {
++			t.Fatalf("want a missing DNS server error, got %v", err)
++		}
++	})
++}
++
++// The same for a route rule naming an unknown outbound, validated even later in box.New.
++func TestFailedRouteRuleOutboundReleasesEndpoints(t *testing.T) {
++	config := `{"log":{"disabled":true},` +
++		`"route":{"rules":[{"domain":["example.com"],"action":"route","outbound":"missing"}]},` +
++		`"endpoints":[` + cleanupTestEndpoint + `,` + cleanupTestOpenVPNEndpoint(t) + `]}`
++	assertNoGrowth(t, func(t *testing.T) {
++		err := CheckConfig(config)
++		if err == nil || !strings.Contains(err.Error(), "outbound not found") {
++			t.Fatalf("want a missing outbound error, got %v", err)
++		}
++	})
++}
++
++// A WireGuard stack whose constructor fails part way (here: the same address twice) is released too.
++func TestFailedStackConstructorReleasesStack(t *testing.T) {
++	endpoint := strings.Replace(cleanupTestEndpoint, `"address":["10.0.0.2/32"]`, `"address":["10.0.0.2/32","10.0.0.2/32"]`, 1)
++	config := `{"log":{"disabled":true},"endpoints":[` + endpoint + `]}`
++	assertNoGrowth(t, func(t *testing.T) {
++		if err := CheckConfig(config); err == nil {
++			t.Fatal("duplicate local address accepted")
++		}
++	})
++}
++
++// A start that fails before the endpoints' initialize stage (the cache file cannot be opened) releases them.
++func TestStartFailingAtCacheFileReleasesWireGuardStack(t *testing.T) {
++	// The cache file's folder is a regular file, so opening the database fails.
++	blocker := filepath.Join(t.TempDir(), "not-a-folder")
++	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	cachePath := strconv.Quote(filepath.Join(blocker, "cache.db"))
++	config := `{"log":{"disabled":true},"experimental":{"cache_file":{"enabled":true,"path":` + cachePath + `}},"endpoints":[` + cleanupTestEndpoint + `]}`
++	assertNoGrowth(t, func(t *testing.T) {
++		ctx := baseContext(nil)
++		options, err := parseConfig(ctx, config)
++		if err != nil {
++			t.Fatal(err)
++		}
++		instance, err := box.New(box.Options{Context: ctx, Options: options})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = instance.Start(); err == nil || !strings.Contains(err.Error(), "cache") {
++			t.Fatalf("start: want a cache file error, got %v", err)
++		}
++		// The caller closes again after a failed start, as the service does: that must stay harmless.
++		_ = instance.Close()
++	})
++}
++
++// A successful start and stop closes the stack once, through the endpoint's own cleanup and the box's.
++func TestStartedBoxReleasesWireGuardStackOnce(t *testing.T) {
++	config := `{"log":{"disabled":true},"endpoints":[` + cleanupTestEndpoint + `]}`
++	assertNoGrowth(t, func(t *testing.T) {
++		ctx := baseContext(nil)
++		options, err := parseConfig(ctx, config)
++		if err != nil {
++			t.Fatal(err)
++		}
++		instance, err := box.New(box.Options{Context: ctx, Options: options})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = instance.Start(); err != nil {
++			t.Fatal(err)
++		}
++		if err = instance.Close(); err != nil {
++			t.Fatal(err)
++		}
++		_ = instance.Close()
++	})
++}
+diff --git a/protocol/openvpn/client.go b/protocol/openvpn/client.go
+index 98f8f27..65f7d8a 100644
+--- a/protocol/openvpn/client.go
++++ b/protocol/openvpn/client.go
+@@ -57,6 +57,8 @@ type ClientEndpoint struct {
+ 	statusAccess   sync.Mutex
+ 	statusUpdated  chan struct{}
+ 	terminalError  string
++	closeOnce      sync.Once
++	closeErr       error
+ }
+ 
+ type clientState struct {
+@@ -601,11 +603,7 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
+ 			c.notifyStatusUpdated()
+ 			return nil
+ 		})
+-		scope.Add(c.device.Close)
+-		scope.Add(func() error {
+-			c.cancelLoop()
+-			return nil
+-		})
++		scope.Add(c.CloseConstructed)
+ 	case adapter.StartStatePostStart:
+ 		var loopGroup sync.WaitGroup
+ 		scope.Add(func() error {
+@@ -855,3 +853,14 @@ func openVPNDomainMatches(suffix string, domain string) bool {
+ 	}
+ 	return normalizedDomain == normalizedSuffix || strings.HasSuffix(normalizedDomain, "."+normalizedSuffix)
+ }
++
++// Unbraid: NewClientEndpoint builds the device and its network stack, so the box closes them even when this endpoint
++// was never initialized; once only, whichever of the two cleanups runs first. Same order as before: the loop context
++// is cancelled, then the device closed.
++func (c *ClientEndpoint) CloseConstructed() error {
++	c.closeOnce.Do(func() {
++		c.cancelLoop()
++		c.closeErr = c.device.Close()
++	})
++	return c.closeErr
++}
+diff --git a/protocol/wireguard/endpoint.go b/protocol/wireguard/endpoint.go
+index 32b1c07..e9b5c27 100644
+--- a/protocol/wireguard/endpoint.go
++++ b/protocol/wireguard/endpoint.go
+@@ -47,6 +47,8 @@ type Endpoint struct {
+ 	endpoint       *wireguard.Endpoint
+ 	bindAccess     sync.Mutex
+ 	started        atomic.Bool
++	closeOnce      sync.Once
++	closeErr       error
+ }
+ 
+ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WireGuardEndpointOptions) (adapter.Endpoint, error) {
+@@ -139,7 +141,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
+ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	switch stage {
+ 	case adapter.StartStateInitialize:
+-		scope.Add(w.endpoint.Close)
++		scope.Add(w.CloseConstructed)
+ 	case adapter.StartStateStart:
+ 		return w.endpoint.Start(false)
+ 	case adapter.StartStatePostStart:
+@@ -158,6 +160,15 @@ func (w *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	return nil
+ }
+ 
++// Unbraid: NewEndpoint builds the network stack, so the box closes it even when this endpoint was never
++// initialized; once only, whichever of the two cleanups runs first.
++func (w *Endpoint) CloseConstructed() error {
++	w.closeOnce.Do(func() {
++		w.closeErr = w.endpoint.Close()
++	})
++	return w.closeErr
++}
++
+ func (w *Endpoint) MultiplexEnabled() bool {
+ 	return true
+ }
+diff --git a/transport/wireguard/device_stack.go b/transport/wireguard/device_stack.go
+index 3321ef8..cd2f19f 100644
+--- a/transport/wireguard/device_stack.go
++++ b/transport/wireguard/device_stack.go
+@@ -74,6 +74,9 @@ func newStackDevice(options DeviceOptions) (*stackDevice, error) {
+ 		}
+ 		gErr := ipStack.AddProtocolAddress(tun.DefaultNIC, protoAddr, stack.AddressProperties{})
+ 		if gErr != nil {
++			// Unbraid: the stack already runs its goroutines; stop them, nobody else holds it.
++			ipStack.Close()
++			ipStack.Wait()
+ 			return nil, E.New("parse local address ", protoAddr.AddressWithPrefix, ": ", gErr.String())
+ 		}
+ 	}

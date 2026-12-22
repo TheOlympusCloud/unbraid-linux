@@ -9,11 +9,13 @@ regenerates that file after an engine build.
 
 | Component | Used for | Licence |
 |---|---|---|
-| [sing-box](https://github.com/SagerNet/sing-box) 1.14.4, its Linux daemon, with the patches in `engine/patches/` | The VPN engine | GPL-3.0-or-later |
+| [sing-box](https://github.com/SagerNet/sing-box) 1.14.7, its Linux daemon, with the patches in `engine/patches/` | The VPN engine | GPL-3.0-or-later |
 | [wireguard-go](https://github.com/sagernet/wireguard-go) (SagerNet fork) | WireGuard inside the engine | MIT, Copyright WireGuard LLC |
 | [Tailscale](https://github.com/tailscale/tailscale) | The built-in Tailscale client | BSD-3-Clause |
 | [sing-openconnect](https://github.com/sagernet/sing-openconnect) and [Pion DTLS](https://github.com/pion/dtls) | The FortiGate SSL VPN client | GPL-3.0-or-later; Pion MIT |
-| [gVisor](https://github.com/google/gvisor) | The engine's network stack | Apache-2.0 |
+| [sing-tun](https://github.com/SagerNet/sing-tun), with the patches in `engine/patches/upstream/` | The engine's network interface | GPL-3.0-or-later |
+| [gVisor](https://github.com/google/gvisor) (SagerNet fork), with the patches in `engine/patches/upstream/` | The engine's network stack | Apache-2.0 |
+| [go-srp](https://github.com/ProtonMail/go-srp) | The sign-in proof for Proton accounts, inside the engine | MIT, Copyright Proton Technologies AG |
 | Go standard library and runtime | Part of the engine | BSD-3-Clause |
 | Go modules linked into the engine | Protocols, crypto and networking in sing-box | Each module's own licence, listed with its full text in `notices.txt` |
 | [uTLS](https://github.com/metacubex/utls) | TLS fingerprints | BSD-3-Clause, with parts under LGPL-3.0 (with a static-linking exception) and MIT |

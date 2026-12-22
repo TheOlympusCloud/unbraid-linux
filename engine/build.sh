@@ -1,6 +1,7 @@
 #!/bin/bash
-# Reproducible build of engine/out/unbraid-engine: sing-box v1.14.4's Linux daemon (experimental/boxdd) with unbraid's
+# Reproducible build of engine/out/unbraid-engine: sing-box v1.14.7's Linux daemon (experimental/boxdd) with unbraid's
 # patches, the same build tags as the Android engine, and the daemon renamed so it never collides with a stock one.
+# The patches are the Android app's own (engine/patches/upstream, taken unmodified as a set) with this app's on top.
 # `engine/build.sh test` also runs the tests the patches bring, and builds the CLI the upstream unit tests check configs with.
 # `engine/build.sh source FILE.tar.xz` writes the engine's complete source for a release instead (below).
 set -euo pipefail
@@ -10,19 +11,35 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK=${WORK:-$HOME/.cache/unbraid-engine}
 ARCH=${GOARCH:-amd64}
 mkdir -p "$WORK" && cd "$WORK"
-[ -d sing-box ] || git clone -q --depth 1 --branch v1.14.4 https://github.com/SagerNet/sing-box.git
+[ -d sing-box ] || git clone -q --depth 1 --branch v1.14.7 https://github.com/SagerNet/sing-box.git
 cd sing-box
-# Pinned: v1.14.4 = c005f35300ce76427dc285481ec5695f5b179cd2. A checkout left by an older pin moves to it.
-PIN=c005f35300ce76427dc285481ec5695f5b179cd2
-[ "$(git rev-parse HEAD)" = $PIN ] || git fetch -q --depth 1 origin tag v1.14.4
+# Pinned: v1.14.7 = 36c518d82febfc36a2ce65ab5557ab14948e9afa. A checkout left by an older pin moves to it.
+PIN=36c518d82febfc36a2ce65ab5557ab14948e9afa
+[ "$(git rev-parse HEAD)" = $PIN ] || git fetch -q --depth 1 origin tag v1.14.7
 git checkout -q -f $PIN && git clean -qfd
-[ "$(git rev-parse HEAD)" = $PIN ] || { echo "sing-box checkout is not v1.14.4"; exit 1; }
-git apply "$ROOT"/engine/patches/sing-box-*.patch
-# go1.26.12: upstream builds 1.14.4 with go1.26.10; .11 fixed GO-2026-6859 (net/http), .12 GO-2026-7037/7039/7049/7051/7052
-# (net/http, mime/multipart).
+[ "$(git rev-parse HEAD)" = $PIN ] || { echo "sing-box checkout is not v1.14.7"; exit 1; }
+# go1.26.12: upstream builds 1.14.7 with go1.26.11; .12 fixed GO-2026-7037/7039/7049/7051/7052 (net/http, mime/multipart).
 export GOTOOLCHAIN=go1.26.12 CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH
 TAGS=with_gvisor,with_wireguard,with_utls,with_tailscale,ts_omit_logtail,ts_omit_cachenetmap,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird,with_openvpn,with_openconnect,badlinkname,tfogo_checklinkname0
-LDFLAGS="-X github.com/sagernet/sing-box/constant.Version=1.14.4 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="
+LDFLAGS="-X github.com/sagernet/sing-box/constant.Version=1.14.7 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid="
+# Patches the sing-box tree in the current folder, and the two modules the Android app patches too: copies of them in
+# .unbraid-src/, which go.mod then points to.
+patch_tree() {
+  local name dir patch
+  git apply "$ROOT"/engine/patches/upstream/sing-box-*.patch "$ROOT"/engine/patches/sing-box-*.patch
+  rm -rf .unbraid-src && mkdir .unbraid-src
+  for name in sing-tun gvisor; do
+    dir=.unbraid-src/$name
+    go mod download "github.com/sagernet/$name"
+    cp -R "$(go list -m -f '{{.Dir}}' "github.com/sagernet/$name")" "$dir" && chmod -R u+w "$dir"
+    for patch in "$ROOT/engine/patches/upstream/$name"-*.patch; do
+      git apply --directory="$dir" "$patch"
+      # git skips paths it takes for outside the tree without an error, so the result is checked.
+      git apply --reverse --check --directory="$dir" "$patch"
+    done
+    go mod edit -replace "github.com/sagernet/$name=./$dir"
+  done
+}
 if [ "${1:-}" = source ]; then
   # The patched tree with every Go module it builds with (`go mod vendor`), so a release's source builds without
   # SagerNet's GitHub or the Go module proxy. Made apart from this checkout: a vendor/ here would change its builds.
@@ -32,8 +49,9 @@ if [ "${1:-}" = source ]; then
   git archive $PIN | tar -xf - -C "$S"
   # Left out: cronet-go, Chromium's network stack as prebuilt libraries for 29 platforms (1.6 GB), which only the naive
   # outbound uses. The engine is built without it, and the check below fails if that changes.
-  (cd "$S" && git apply "$ROOT"/engine/patches/sing-box-*.patch && go mod vendor && rm -r vendor/github.com/sagernet/cronet-go)
-  cp "$ROOT"/engine/patches/sing-box-*.patch "$S/unbraid-patches/"
+  # .unbraid-src goes too: vendor/ holds the patched code.
+  (cd "$S" && patch_tree && go mod vendor && rm -r vendor/github.com/sagernet/cronet-go .unbraid-src)
+  cp -r "$ROOT"/engine/patches/. "$S/unbraid-patches/"
   cat > "$S/UNBRAID.md" <<END
 # unbraid's engine, its complete source
 
@@ -41,10 +59,11 @@ The source of \`unbraid-engine\`, the system service of unbraid for Linux
 (https://github.com/TheOlympusCloud/unbraid-linux), from that repository's commit
 $(git -C "$ROOT" rev-parse HEAD).
 
-It is sing-box v1.14.4 (https://github.com/SagerNet/sing-box, commit $PIN), modified by
-unbraid on $(git -C "$ROOT" log -1 --format=%cs): the patches in \`unbraid-patches/\` are applied here.
+It is sing-box v1.14.7 (https://github.com/SagerNet/sing-box, commit $PIN), modified by
+unbraid on $(git -C "$ROOT" log -1 --format=%cs): the patches in \`unbraid-patches/\` are applied here,
+first those in \`upstream/\`, then the others. The \`sing-tun-*\` and \`gvisor-*\` ones are applied to those modules in \`vendor/\`.
 \`vendor/\` holds every Go module it builds with, so it builds without a network. It leaves out cronet-go, prebuilt
-libraries that only sing-box's naive outbound uses: this engine is built without that outbound. With Go 1.26.11:
+libraries that only sing-box's naive outbound uses: this engine is built without that outbound. With Go 1.26.12:
 
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-mod=vendor go build -trimpath -buildvcs=false \\
       -tags "$TAGS" \\
@@ -69,8 +88,18 @@ END
   ls -l "$OUT"
   exit 0
 fi
+patch_tree
 if [ "${1:-}" = test ]; then
-  go test -tags "$TAGS" -ldflags "-checklinkname=0" ./daemon/ ./protocol/openvpn/ ./protocol/tailscale/ ./experimental/boxdd/ ./dns/transport/ ./dns/transport/local/ ./protocol/openconnect/ -run 'STUN|Resolver|Fallback|Failover|Unbraid|LinuxPeer'
+  # Every test the patches bring, in the packages they bring it to, and sing-box's own for what they change.
+  tests() { # MODULE PATCH...: the packages of MODULE these patches bring tests to
+    local module=$1 names packages; shift
+    names=$(sed -n 's/^+func \(Test[A-Za-z0-9_]*\)(.*/^\1$/p' "$@" | paste -sd'|')
+    mapfile -t packages < <(sed -n "s|^+++ b/\(.*\)/[^/]*_test\.go.*|$module/\1|p; s|^+++ b/[^/]*_test\.go.*|$module|p" "$@" | sort -u)
+    go test -tags "$TAGS" -ldflags "-checklinkname=0" -run "$names|STUN|Resolver|Fallback|Failover|LinuxPeer" "${packages[@]}"
+  }
+  tests github.com/sagernet/sing-box "$ROOT"/engine/patches/upstream/sing-box-*.patch "$ROOT"/engine/patches/sing-box-*.patch
+  tests github.com/sagernet/sing-tun "$ROOT"/engine/patches/upstream/sing-tun-*.patch
+  tests github.com/sagernet/gvisor "$ROOT"/engine/patches/upstream/gvisor-*.patch
   # The upstream unit tests' own `sing-box check` (KeyProvidersTest): the same patched engine as a plain CLI, never shipped.
   go build -o "$ROOT/engine/out/sing-box-cli" -trimpath -buildvcs=false -tags "$TAGS" -ldflags "-checklinkname=0 -s -w" ./cmd/sing-box
 fi

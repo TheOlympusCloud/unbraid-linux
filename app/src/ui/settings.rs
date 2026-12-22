@@ -27,7 +27,7 @@ pub const PICK_HOME_CONFIG: &str = "Choose your router's WireGuard config";
 
 /// What the app re-uses, by name, licence and holder; the full texts are `notices.txt`.
 const CREDITS: [(&str, &str); 16] = [
-    ("sing-box 1.14.4", "GPL-3.0-or-later · nekohasekai (SagerNet). The engine (its Linux daemon), with small patches"),
+    ("sing-box 1.14.7", "GPL-3.0-or-later · nekohasekai (SagerNet). The engine (its Linux daemon), with small patches"),
     ("Tailscale", "BSD-3-Clause · Tailscale Inc. and contributors"),
     ("wireguard-go", "MIT · WireGuard LLC"),
     ("gVisor", "Apache-2.0 · The gVisor Authors"),
@@ -1934,7 +1934,7 @@ mod tests {
         assert!(
             built.contains(&"Slint")
                 && built.contains(&"rqrr")
-                && built.contains(&"sing-box 1.14.4")
+                && built.contains(&"sing-box 1.14.7")
                 && !built.iter().any(|t| t.contains("Compose"))
         );
         assert_eq!(Some(&"All licence texts"), built.last());
