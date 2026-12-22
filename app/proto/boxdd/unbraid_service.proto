@@ -1,0 +1,73 @@
+syntax = "proto3";
+
+// Unbraid: what its Android app calls in libbox and sing-box's own services don't offer, by libbox's names. The app
+// keeps a copy of this file in app/proto/boxdd, which its client is made from.
+package unbraid;
+option go_package = "github.com/sagernet/sing-box/experimental/boxdd;main";
+
+import "google/protobuf/empty.proto";
+
+// The running engine, served by the daemon to the user who owns it.
+service EngineService {
+  // Stand-in addresses left before lookups of new names fail.
+  rpc FakeIPRemaining(google.protobuf.Empty) returns (FakeIPCount) {}
+  // The DNS settings the tailnet's administrator set.
+  rpc TailscaleDNSConfig(TailscaleDNSRequest) returns (TailscaleDNS) {}
+  // Receiving files, on or off until the daemon ends, whatever starts or stops meanwhile. Off also ends running uploads.
+  rpc SetTaildropReceiveAllowed(TaildropReceive) returns (google.protobuf.Empty) {}
+}
+
+// Signing in to a provider, served by the app's own worker: it comes before anybody owns the daemon, and an account's
+// password has no business in a system service.
+service SignInService {
+  rpc Kyber1024KeyPair(google.protobuf.Empty) returns (KyberKeyPair) {}
+  rpc Kyber1024PSK(KyberExchange) returns (KyberPSK) {}
+  rpc ProtonSignInProof(ProtonSignIn) returns (ProtonProof) {}
+}
+
+message FakeIPCount {
+  int32 remaining = 1; // -1 while the engine runs no stand-in addresses
+}
+
+message TailscaleDNSRequest {
+  string endpoint_tag = 1;
+}
+
+message TailscaleDNS {
+  string json = 1; // {"available":false} while there is nothing to read
+}
+
+message TaildropReceive {
+  bool allowed = 1;
+}
+
+// Round-3 Kyber-1024 (not ML-KEM), base64.
+message KyberKeyPair {
+  string public_key = 1;
+  string private_key = 2;
+}
+
+message KyberExchange {
+  string private_key = 1;
+  string ciphertext = 2;
+}
+
+message KyberPSK {
+  string psk = 1; // the WireGuard preshared key, base64
+}
+
+message ProtonSignIn {
+  int32 version = 1;
+  string username = 2;
+  bytes password = 3;
+  string salt = 4;
+  string modulus = 5; // signed by Proton, as its API gives it
+  string server_ephemeral = 6;
+}
+
+// Base64, as Proton's API takes and gives them.
+message ProtonProof {
+  string client_ephemeral = 1;
+  string client_proof = 2;
+  string expected_server_proof = 3;
+}

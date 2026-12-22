@@ -304,9 +304,10 @@ modules (sing-tun and gVisor), taken unmodified; this app's own go on top. Toget
 the running configuration, which holds private keys, to disk, give an OpenVPN tunnel a resolver inside it when its
 server pushes none, let the app's connection checks look up their servers through the tunnel being checked, look up a
 name under another network's own domain (a work VPN's) on that network, through it, check a FortiGate's certificate
-against openfortivpn's `trusted-cert`, and name the daemon `unbraid-engine`. It is built with sing-box's OpenConnect
-support, whose FortiGate client the FortiGate servers use. To try the app without installing it, run the engine and
-point the app at it:
+against openfortivpn's `trusted-cert`, offer the app the calls the Android app makes in its engine library (those for
+signing in to a provider run in the app's own unprivileged worker, not in the service), and name the daemon
+`unbraid-engine`. It is built with sing-box's OpenConnect support, whose FortiGate client the FortiGate servers use. To
+try the app without installing it, run the engine and point the app at it:
 
 ```bash
 sudo engine/out/unbraid-engine run --working-directory /var/lib/unbraid-engine --socket /run/unbraid-engine/engine.sock

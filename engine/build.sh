@@ -97,6 +97,8 @@ END
 fi
 patch_tree
 if [ "${1:-}" = test ]; then
+  # The app's client is made from a copy of the patch's service.
+  cmp "$ROOT/app/proto/boxdd/unbraid_service.proto" experimental/boxdd/unbraid_service.proto
   # Every test the patches bring, in the packages they bring it to, and sing-box's own for what they change.
   tests() { # MODULE PATCH...: the packages of MODULE these patches bring tests to
     local module=$1 names packages; shift
