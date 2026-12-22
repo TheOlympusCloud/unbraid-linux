@@ -41,6 +41,12 @@ fn apps(k: &str) -> Matchers {
     }
 }
 
+/// The user this runs as: the engine tells this computer's own connections by it.
+fn user() -> u32 {
+    // SAFETY: getuid has no preconditions and always succeeds.
+    unsafe { libc::getuid() }
+}
+
 /// The JSON files in `dir`, by name.
 fn configs(dir: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = std::fs::read_dir(dir)
@@ -67,7 +73,7 @@ async fn engine_accepts_every_linux_config() {
     let android: Vec<(String, String)> = configs(&Path::new(OUT).join("compiled"))
         .into_iter()
         .chain(raw_golden)
-        .map(|(n, c)| (n, linux_pass::config(&c, apps, Some("/usr/lib/unbraid/bin/unbraid"))))
+        .map(|(n, c)| (n, linux_pass::config(&c, apps, Some("/usr/lib/unbraid/bin/unbraid"), user())))
         .collect();
     let linux: Vec<(String, String)> =
         configs(&Path::new(OUT).join("compiled-linux")).into_iter().chain(linux_golden).collect();
@@ -231,6 +237,7 @@ async fn each_program_leaves_through_its_own_exit() {
         &compile(&input).unwrap(),
         |k| Matchers { paths: vec![k.into()], ..Matchers::default() },
         None,
+        user(),
     ))
     .unwrap();
     // At debug level the engine logs each connection's process and the rule it matched: kept for a failure, below.
@@ -302,7 +309,8 @@ async fn the_next_dns_server_answers_for_a_silent_one() {
         Filter { id: Some(OWN.into()), value: "127.0.0.1, 127.0.0.2".into(), direct: true, ..Filter::default() };
     let setup = Setup { default_route: DIRECT.into(), prefs: Prefs { filter, ..Prefs::default() }, ..Setup::default() };
     let input = Input::new(setup, Default::default(), "app.unbraid", true, "tailscale", "cache.db");
-    let mut config: Value = serde_json::from_str(&linux_pass::config(&compile(&input).unwrap(), apps, None)).unwrap();
+    let mut config: Value =
+        serde_json::from_str(&linux_pass::config(&compile(&input).unwrap(), apps, None, user())).unwrap();
     for (tag, port) in ["1-dns-filter", "2-dns-filter"].iter().zip(ports) {
         let server = config["dns"]["servers"].as_array_mut().unwrap().iter_mut().find(|s| s["tag"] == *tag).unwrap();
         server["server"] = json!("127.0.0.1");

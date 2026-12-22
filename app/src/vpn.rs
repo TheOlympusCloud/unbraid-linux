@@ -1589,7 +1589,9 @@ async fn compile(i: &Input, own: &Option<String>) -> Result<String> {
     let (i, own) = (i.clone(), own.clone());
     blocking(move || {
         let routed: Vec<&str> = i.setup.apps.keys().map(String::as_str).collect();
-        Ok(linux_pass::config(&compiler::compile(&i)?, |key| apps::matchers(key, &routed), own.as_deref()))
+        // SAFETY: getuid has no preconditions and always succeeds.
+        let user = unsafe { libc::getuid() };
+        Ok(linux_pass::config(&compiler::compile(&i)?, |key| apps::matchers(key, &routed), own.as_deref(), user))
     })
     .await
 }
