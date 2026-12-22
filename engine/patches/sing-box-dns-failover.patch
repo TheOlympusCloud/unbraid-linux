@@ -1,0 +1,297 @@
+diff --git a/dns/transport/unbraid_failover.go b/dns/transport/unbraid_failover.go
+new file mode 100644
+index 0000000..9f443b1
+--- /dev/null
++++ b/dns/transport/unbraid_failover.go
+@@ -0,0 +1,151 @@
++package transport
++
++import (
++	"context"
++	"sync/atomic"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/log"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/service"
++
++	mDNS "github.com/miekg/dns"
++)
++
++const (
++	// Unbraid: how long a server may stay silent before the next one is asked too; three fit in the 5 s of a lookup.
++	failoverWait = 1500 * time.Millisecond
++	// Unbraid: how long a server that failed or stayed silent is asked last, so it doesn't slow every lookup.
++	failoverRest = 30 * time.Second
++)
++
++type FailoverDNSServerOptions struct {
++	Servers []string `json:"servers"`
++}
++
++// Unbraid: the user's own DNS servers, asked in their order until one answers. SERVFAIL counts as a failure; any other
++// answer is final, because a filter blocks with one (NXDOMAIN, REFUSED…) and the next server would unblock the name.
++type FailoverTransport struct {
++	dns.TransportAdapter
++	manager adapter.DNSTransportManager
++	servers []*failoverServer
++}
++
++type failoverServer struct {
++	tag       string
++	transport adapter.DNSTransport
++	restUntil atomic.Int64
++}
++
++type failoverResult struct {
++	server   *failoverServer
++	response *mDNS.Msg
++	err      error
++}
++
++func RegisterFailover(registry *dns.TransportRegistry) {
++	dns.RegisterTransport[FailoverDNSServerOptions](registry, "failover", NewFailover)
++}
++
++func NewFailover(ctx context.Context, logger log.ContextLogger, tag string, options FailoverDNSServerOptions) (adapter.DNSTransport, error) {
++	if len(options.Servers) == 0 {
++		return nil, E.New("missing servers")
++	}
++	t := &FailoverTransport{
++		TransportAdapter: dns.NewTransportAdapter("failover", tag, options.Servers),
++		manager:          service.FromContext[adapter.DNSTransportManager](ctx),
++	}
++	for _, server := range options.Servers {
++		t.servers = append(t.servers, &failoverServer{tag: server})
++	}
++	return t, nil
++}
++
++func (t *FailoverTransport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	if stage != adapter.StartStateStart {
++		return nil
++	}
++	for _, server := range t.servers {
++		transport, loaded := t.manager.Transport(server.tag)
++		if !loaded {
++			return E.New("DNS server not found: ", server.tag)
++		}
++		server.transport = transport
++	}
++	return nil
++}
++
++// Reset does nothing: the servers are the manager's own, which resets them.
++func (t *FailoverTransport) Reset() {
++}
++
++func (t *FailoverTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
++	go func() {
++		callback(t.Exchange(ctx, message))
++	}()
++}
++
++func (t *FailoverTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	servers := t.order()
++	results := make(chan failoverResult, len(servers))
++	silent := time.NewTimer(failoverWait)
++	defer silent.Stop()
++	var asked, answered int
++	askNext := func() {
++		server := servers[asked]
++		asked++
++		silent.Reset(failoverWait)
++		server.transport.ExchangeAsync(ctx, message.Copy(), func(response *mDNS.Msg, err error) {
++			results <- failoverResult{server, response, err}
++		})
++	}
++	askNext()
++	for {
++		select {
++		case result := <-results:
++			answered++
++			if result.err == nil && result.response.Rcode != mDNS.RcodeServerFailure {
++				result.server.restUntil.Store(0)
++				return result.response, nil
++			}
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			result.server.rest()
++			if asked < len(servers) {
++				askNext()
++			} else if answered == asked {
++				return result.response, result.err
++			}
++		case <-silent.C:
++			servers[asked-1].rest()
++			if asked < len(servers) {
++				askNext()
++			}
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++}
++
++// order is the user's, the resting servers last.
++func (t *FailoverTransport) order() []*failoverServer {
++	now := time.Now().UnixNano()
++	var ready, resting []*failoverServer
++	for _, server := range t.servers {
++		if server.restUntil.Load() > now {
++			resting = append(resting, server)
++		} else {
++			ready = append(ready, server)
++		}
++	}
++	return append(ready, resting...)
++}
++
++func (s *failoverServer) rest() {
++	s.restUntil.Store(time.Now().Add(failoverRest).UnixNano())
++}
+diff --git a/dns/transport/unbraid_failover_test.go b/dns/transport/unbraid_failover_test.go
+new file mode 100644
+index 0000000..dbc7eea
+--- /dev/null
++++ b/dns/transport/unbraid_failover_test.go
+@@ -0,0 +1,122 @@
++package transport
++
++import (
++	"context"
++	"errors"
++	"slices"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/dns"
++
++	mDNS "github.com/miekg/dns"
++)
++
++// Unbraid: a server that answers with rcode, fails (-1) or stays silent (-2).
++type failoverFake struct {
++	dns.TransportAdapter
++	rcode int
++	asked *[]string
++}
++
++func (f *failoverFake) Start(adapter.StartStage, *adapter.Scope) error { return nil }
++
++func (f *failoverFake) Reset() {}
++
++func (f *failoverFake) Exchange(context.Context, *mDNS.Msg) (*mDNS.Msg, error) {
++	panic("the failover asks with ExchangeAsync")
++}
++
++func (f *failoverFake) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
++	*f.asked = append(*f.asked, f.Tag())
++	switch f.rcode {
++	case -1:
++		callback(nil, errors.New("connection refused"))
++	case -2:
++		go func() {
++			<-ctx.Done()
++			callback(nil, ctx.Err())
++		}()
++	default:
++		callback(new(mDNS.Msg).SetRcode(message, f.rcode), nil)
++	}
++}
++
++func TestFailoverOrder(t *testing.T) {
++	const fails, silent = -1, -2
++	for _, test := range []struct {
++		name   string
++		rcodes []int
++		rcode  int // -1: an error
++		asked  []string
++		waited time.Duration
++		next   []string // the servers the lookup right after asks
++	}{
++		{"the first answers", []int{mDNS.RcodeSuccess, mDNS.RcodeSuccess}, mDNS.RcodeSuccess, []string{"a"}, 0, []string{"a"}},
++		{"a blocked name stays blocked", []int{mDNS.RcodeNameError, mDNS.RcodeSuccess}, mDNS.RcodeNameError, []string{"a"}, 0, []string{"a"}},
++		{"a refused name stays refused", []int{mDNS.RcodeRefused, mDNS.RcodeSuccess}, mDNS.RcodeRefused, []string{"a"}, 0, []string{"a"}},
++		{"the first fails", []int{fails, mDNS.RcodeSuccess}, mDNS.RcodeSuccess, []string{"a", "b"}, 0, []string{"b"}},
++		{"the first can't resolve", []int{mDNS.RcodeServerFailure, mDNS.RcodeSuccess}, mDNS.RcodeSuccess, []string{"a", "b"}, 0, []string{"b"}},
++		{"two are silent", []int{silent, silent, mDNS.RcodeSuccess}, mDNS.RcodeSuccess, []string{"a", "b", "c"}, 2 * failoverWait, []string{"c"}},
++		{"all fail", []int{fails, fails}, -1, []string{"a", "b"}, 0, []string{"a", "b"}},
++		{"all are silent", []int{silent, silent}, -1, []string{"a", "b"}, 5 * time.Second, []string{"a", "b"}},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				var asked []string
++				failover := &FailoverTransport{}
++				for i, rcode := range test.rcodes {
++					tag := string(rune('a' + i))
++					failover.servers = append(failover.servers, &failoverServer{
++						tag:       tag,
++						transport: &failoverFake{dns.NewTransportAdapter("fake", tag, nil), rcode, &asked},
++					})
++				}
++				lookup := func() (*mDNS.Msg, error) {
++					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++					defer cancel()
++					return failover.Exchange(ctx, new(mDNS.Msg).SetQuestion("example.com.", mDNS.TypeA))
++				}
++				start := time.Now()
++				response, err := lookup()
++				if (err != nil) != (test.rcode < 0) || err == nil && response.Rcode != test.rcode {
++					t.Fatalf("want rcode %d, got %v, err %v", test.rcode, response, err)
++				}
++				if waited := time.Since(start); waited != test.waited {
++					t.Fatalf("want %v waited, got %v", test.waited, waited)
++				}
++				if !slices.Equal(asked, test.asked) {
++					t.Fatalf("want %v asked, got %v", test.asked, asked)
++				}
++				asked = nil
++				lookup()
++				if !slices.Equal(asked, test.next) {
++					t.Fatalf("right after, want %v asked, got %v", test.next, asked)
++				}
++				// Rested, the first is asked first again.
++				time.Sleep(failoverRest + time.Second)
++				asked = nil
++				lookup()
++				if asked[0] != "a" {
++					t.Fatalf("rested, want the first asked again, got %v", asked)
++				}
++			})
++		})
++	}
++}
++
++// Unbraid: a lookup its caller gives up on says nothing against the server.
++func TestFailoverCancelled(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		var asked []string
++		server := &failoverServer{tag: "a", transport: &failoverFake{dns.NewTransportAdapter("fake", "a", nil), -2, &asked}}
++		failover := &FailoverTransport{servers: []*failoverServer{server}}
++		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
++		defer cancel()
++		if _, err := failover.Exchange(ctx, new(mDNS.Msg)); err == nil || server.restUntil.Load() != 0 {
++			t.Fatalf("want an error and no rest, got %v, rest until %d", err, server.restUntil.Load())
++		}
++	})
++}
+diff --git a/include/registry.go b/include/registry.go
+index 9bb9220..34f4b6e 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -125,6 +125,7 @@ func DNSTransportRegistry() *dns.TransportRegistry {
+ 	transport.RegisterUDP(registry)
+ 	transport.RegisterTLS(registry)
+ 	transport.RegisterHTTPS(registry)
++	transport.RegisterFailover(registry) // Unbraid
+ 	hosts.RegisterTransport(registry)
+ 	local.RegisterTransport(registry)
+ 	mdns.RegisterTransport(registry)

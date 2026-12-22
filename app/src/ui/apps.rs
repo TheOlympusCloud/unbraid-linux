@@ -474,11 +474,12 @@ pub fn view(
             // A Direct app's lookups: outside unbraid (the computer's DNS) or through it, with unbraid's filter. A setting of
             // every profile, so not offered while editing a profile not in use.
             let f = &setup.prefs.filter;
-            if let Some(server) = f.server().filter(|_| explicit.is_some_and(|r| r == DIRECT) && !draft) {
+            let servers: Vec<String> = f.servers().into_iter().map(|d| d.name).collect();
+            if !servers.is_empty() && explicit.is_some_and(|r| r == DIRECT) && !draft {
                 d.lookups = true;
                 d.lookups_on = f.through(&a.pkg);
                 d.lookups_sub = if d.lookups_on {
-                    format!("Through {APP}, with {}. The app can see a VPN is on", server.name)
+                    format!("Through {APP}, with {}. The app can see a VPN is on", servers.join(", "))
                 } else {
                     format!("Outside {APP}, with the computer's DNS")
                 };

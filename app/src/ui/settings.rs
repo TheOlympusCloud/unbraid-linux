@@ -476,7 +476,7 @@ fn signed_in(i: &Inputs) -> Vec<&'static dyn Provider> {
 
 /// unbraid's filter on VPN routes replaces each provider's own blocking: those switches show off, their choice kept.
 fn custom_dns(s: &Setup) -> bool {
-    s.prefs.filter.server().is_some() && s.prefs.filter.routes
+    !s.prefs.filter.servers().is_empty() && s.prefs.filter.routes
 }
 
 pub fn view(i: &Inputs) -> SettingsView {
@@ -1105,7 +1105,7 @@ fn behaviour_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
 fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let s = i.setup;
     let f = &s.prefs.filter;
-    let dns = f.server();
+    let dns = f.servers();
     // Each filter once, alphabetical, with what it blocks in its own words; none is suggested.
     let mut rows = vec![
         row("None", "Each provider's own blocking, set on its page. Direct apps use the computer's DNS")
@@ -1122,15 +1122,20 @@ fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         }
     }));
     let own = f.id.as_deref() == Some(OWN);
-    let plain = dns.as_ref().is_none_or(|d| d.tls.is_none() && d.path.is_none());
     let own_sub = if own {
-        format!("{}{}", f.value, if plain { " · not encrypted" } else { "" })
+        let plain = dns.iter().filter(|d| d.tls.is_none() && d.path.is_none()).count();
+        let note = match plain {
+            n if n == dns.len() => " · not encrypted",
+            0 => "",
+            _ => " · not all encrypted",
+        };
+        format!("{}{note}", f.value)
     } else {
         "https://… (DNS over HTTPS) or tls://… (DNS over TLS)".into()
     };
-    rows.push(row("Your own server", own_sub).act(Act::Dialog, "filter:own").choice(own));
+    rows.push(row("Your own servers", own_sub).act(Act::Dialog, "filter:own").choice(own));
     let mut groups = vec![group("unbraid's filter", rows)];
-    if dns.is_some() {
+    if !dns.is_empty() {
         let blocking: Vec<String> = signed_in(i)
             .into_iter()
             .filter_map(|pr| {
@@ -1193,10 +1198,10 @@ fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         ),
         filter_prompt(
             OWN,
-            "Your own server",
-            "A DNS over HTTPS address (https://dns.example.com/dns-query), DNS over TLS (tls://dns.example.com), or a plain IPv4 address, which isn't encrypted.",
-            "Server",
-            "https://dns.example.com/dns-query",
+            "Your own servers",
+            "Up to three, separated by commas and asked in that order: when one doesn't answer, the next one does. Each is a DNS over HTTPS address (https://dns.example.com/dns-query), DNS over TLS (tls://dns.example.com), or a plain IPv4 address, which isn't encrypted.",
+            "Servers",
+            "https://dns.example.com/dns-query, 192.0.2.53",
         ),
     ];
     (groups, dialogs)
@@ -1456,7 +1461,7 @@ pub fn valid(key: &str, a: &str) -> bool {
     match key {
         "filter:own" => own_dns(a).is_some(),
         "filter:nextdns" => {
-            Filter { id: Some("nextdns".into()), value: a.into(), ..Filter::default() }.server().is_some()
+            !Filter { id: Some("nextdns".into()), value: a.into(), ..Filter::default() }.servers().is_empty()
         }
         "tsserver" => a.trim().is_empty() || HTTPS_URL.is_match(a.trim()),
         "subnets" => home_subnets(a).is_some(),
@@ -1467,12 +1472,12 @@ pub fn valid(key: &str, a: &str) -> bool {
 }
 
 /// What a dialog's field keeps of what's typed: a limit's digits (three at most), a server's name (40 characters), a
-/// filter's address (200).
+/// filter's profile or addresses (600).
 pub fn clean(key: &str, text: &str) -> String {
     match key {
         k if k.starts_with("limit:") => text.chars().filter(char::is_ascii_digit).take(3).collect(),
         k if k.starts_with("server:") => text.chars().take(40).collect(),
-        k if k.starts_with("filter:") => text.chars().take(200).collect(),
+        k if k.starts_with("filter:") => text.chars().take(600).collect(),
         _ => text.into(),
     }
 }
@@ -1522,7 +1527,7 @@ pub fn set_filter(s: &Setup, id: Option<&str>) -> Setup {
     with_filter(s, |f| f.id = id.map(str::to_string))
 }
 
-/// NextDNS with its profile, or the user's own server (`id` [`OWN`]), as typed.
+/// NextDNS with its profile, or the user's own servers (`id` [`OWN`]), as typed.
 pub fn save_filter(s: &Setup, id: &str, value: &str) -> Setup {
     with_filter(s, |f| {
         f.id = Some(id.into());
@@ -1889,6 +1894,20 @@ mod tests {
         );
     }
 
+    /// The user's own servers as typed, with a word when their lookups can be read on the way.
+    #[test]
+    fn own_servers_row() {
+        let sub = |value: &str| {
+            let mut w = World::new().at(&["dns"]);
+            w.setup = save_filter(&w.setup, OWN, value);
+            let rows = w.view().groups.remove(0).rows;
+            rows.into_iter().find(|r| r.title == "Your own servers" && r.checked).unwrap().sub
+        };
+        assert_eq!("9.9.9.9, 1.1.1.1 · not encrypted", sub("9.9.9.9, 1.1.1.1"));
+        assert_eq!("tls://dns.example.com, 1.1.1.1 · not all encrypted", sub("tls://dns.example.com, 1.1.1.1"));
+        assert_eq!("tls://dns.example.com", sub("tls://dns.example.com"));
+    }
+
     /// Saved statistics show their size and can be deleted; the stats page says nothing of them before there are any.
     #[test]
     fn stats_history() {
@@ -1994,6 +2013,9 @@ mod tests {
                 && !valid("tsserver", "http://hs.example.com")
         );
         assert!(valid("filter:own", "tls://dns.example.com") && !valid("filter:own", "dns.example.com"));
+        let long = |n| "https://dns.example.com/dns-query ".repeat(n);
+        assert!(valid("filter:own", "9.9.9.9, tls://dns.example.com") && !valid("filter:own", "9.9.9.9, nope"));
+        assert_eq!(long(3), clean("filter:own", &long(3)));
         assert!(valid("filter:nextdns", "abc123") && !valid("filter:nextdns", "abc 123"));
         assert!(!valid("server:s1", "  ") && valid("server:s1", "VPS"));
         assert_eq!(40, clean("server:s1", &"x".repeat(50)).len());

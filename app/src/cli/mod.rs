@@ -580,7 +580,8 @@ pub enum HomeCmd {
 pub enum DnsCmd {
     /// The filters, the one in use marked, and where it applies
     List,
-    /// Use a filter, or "none" for each provider's own blocking. NextDNS takes your profile ID, "own" your server
+    /// Use a filter, or "none" for each provider's own blocking. NextDNS takes your profile ID, "own" your
+    /// servers: up to three, commas between them, each asked when the one before it doesn't answer
     Set {
         filter: String,
         #[arg(long)]

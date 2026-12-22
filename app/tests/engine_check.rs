@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,7 +18,7 @@ use unbraid::engine_api::daemon::started_service_client::StartedServiceClient;
 use unbraid::engine_api::desktop::StartServiceRequest;
 use unbraid::engine_api::desktop::desktop_service_client::DesktopServiceClient;
 use unbraid::linux_pass;
-use unbraid::model::{DIRECT, Link, Location, Route, Server, Setup, SsProfile};
+use unbraid::model::{DIRECT, Filter, Link, Location, OWN, Prefs, Route, Server, Setup, SsProfile};
 
 const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
 
@@ -273,4 +273,59 @@ async fn each_program_leaves_through_its_own_exit() {
     }
     std::fs::write(Path::new(OUT).join("engine-routing.log"), lines.join("\n")).unwrap();
     assert_eq!(vec!["127.0.0.2", "127.0.0.3", "127.0.0.1"], got);
+}
+
+/// Two DNS servers of the user's own, the first silent: the second answers, in the real engine. As above, a local proxy
+/// stands in for the TUN; the servers' ports are the test's, as the app's are always 53.
+#[tokio::test]
+async fn the_next_dns_server_answers_for_a_silent_one() {
+    let Some(bin) = engine().filter(|_| Path::new("/usr/bin/curl").exists()) else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (echo, proxy) = (echo(), port());
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let answers = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ports = [&silent, &answers].map(|s| s.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        let mut b = [0; 512];
+        while let Ok((n, from)) = answers.recv_from(&mut b) {
+            // The question again (its type and class end 4 bytes after the name's 0), answered with 127.0.0.1.
+            let end = 12 + b[12..n].iter().position(|x| *x == 0).unwrap() + 5;
+            let mut r = [&b[..2], &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0], &b[12..end]].concat();
+            r.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            let _ = answers.send_to(&r, from);
+        }
+    });
+    let filter =
+        Filter { id: Some(OWN.into()), value: "127.0.0.1, 127.0.0.2".into(), direct: true, ..Filter::default() };
+    let setup = Setup { default_route: DIRECT.into(), prefs: Prefs { filter, ..Prefs::default() }, ..Setup::default() };
+    let input = Input::new(setup, Default::default(), "app.unbraid", true, "tailscale", "cache.db");
+    let mut config: Value = serde_json::from_str(&linux_pass::config(&compile(&input).unwrap(), apps, None)).unwrap();
+    for (tag, port) in ["1-dns-filter", "2-dns-filter"].iter().zip(ports) {
+        let server = config["dns"]["servers"].as_array_mut().unwrap().iter_mut().find(|s| s["tag"] == *tag).unwrap();
+        server["server"] = json!("127.0.0.1");
+        server["server_port"] = json!(port);
+    }
+    config["inbounds"] = json!([{"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}]);
+    let app = daemon(&bin, tmp.path(), "dns");
+    start(&app, config.to_string()).await;
+    let get = |name: &str| {
+        let out = Command::new("/usr/bin/curl")
+            .args(["-s", "--max-time", "10", "--proxy", &format!("socks5h://127.0.0.1:{proxy}")])
+            .arg(format!("http://{name}:{echo}/"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert_eq!("127.0.0.1", get("one.example.org"));
+    // The silent one was asked first, and is left alone for the next name.
+    let mut b = [0; 512];
+    silent.set_nonblocking(true).unwrap();
+    let mut asked = || std::iter::from_fn(|| silent.recv(&mut b).ok()).count();
+    assert!(asked() > 0);
+    assert_eq!("127.0.0.1", get("two.example.org"));
+    assert_eq!(0, asked());
 }

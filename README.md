@@ -188,6 +188,7 @@ unbraid app set firefox Sweden                            # a route by id or nam
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid tailscale send my-phone ~/photo.jpg
 unbraid dns set adguard && unbraid dns routes on
+unbraid dns set own --value "https://dns.example.com/dns-query, 9.9.9.9"  # up to three, asked in this order
 unbraid route list --json                                 # every command: --json, --help
 ```
 
@@ -225,6 +226,13 @@ reaches directly, such as the Wi-Fi's own, goes there around the engine whatever
 For Tailscale, Settings, Local & home access, Advanced, Home subnets and domains through Tailscale takes domains beside
 the subnets: their lookups go to your tailnet's DNS (MagicDNS, and the nameserver the Tailscale admin console sets for
 that domain) and their connections through Tailscale, while Reach your tailnet is on.
+
+### Your own DNS servers
+
+Settings, Protection, Your own servers takes up to three, separated by commas: DNS over HTTPS (`https://…`), DNS over
+TLS (`tls://…`) or a plain IPv4 address. They are asked in that order. When one fails, or says nothing for a second and
+a half, the next is asked too, and the one that failed is asked last for the next 30 seconds. A server that answers has
+the last word: a name it blocks isn't asked of the next one.
 
 ## Build
 

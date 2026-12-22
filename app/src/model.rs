@@ -978,7 +978,8 @@ pub const OWN: &str = "own";
 pub struct Filter {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// NextDNS: the profile ID. Own server: https://host/path (DoH), tls://host (DoT) or a plain IPv4 address.
+    /// NextDNS: the profile ID. Own servers, as [`own_dns`] reads them: https://host/path (DoH), tls://host (DoT) or a
+    /// plain IPv4 address, up to [`OWN_MAX`], asked in this order.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub value: String,
     /// VPN routes ask the filter, through their own tunnel, instead of their provider's resolver or blocking.
@@ -998,33 +999,32 @@ pub struct Filter {
 impl Filter {
     /// Whether Direct app `pkg` passes through unbraid for the filter.
     pub fn through(&self, pkg: &str) -> bool {
-        self.server().is_some() && self.apps.get(pkg).copied().unwrap_or(self.direct_apps)
+        !self.servers().is_empty() && self.apps.get(pkg).copied().unwrap_or(self.direct_apps)
     }
 
-    /// The resolver to ask, or none when none is set or it can't be used.
-    pub fn server(&self) -> Option<Dns> {
+    /// The resolvers to ask, in order (several only for the user's own), or none when none is set or it can't be used.
+    pub fn servers(&self) -> Vec<Dns> {
         match self.id.as_deref() {
-            None => None,
-            Some(OWN) => own_dns(&self.value),
+            None => vec![],
+            Some(OWN) => own_dns(&self.value).unwrap_or_default(),
             Some("nextdns") => {
                 let p = self.value.trim();
                 if !NEXTDNS.is_match(p) {
-                    return None;
+                    return vec![];
                 }
-                filter_by_id("nextdns").map(|d| Dns {
-                    path: Some(format!("/{p}")),
-                    private_dns: Some(format!("{p}.dns.nextdns.io")),
-                    ..d
-                })
+                filter_by_id("nextdns")
+                    .map(|d| Dns { path: Some(format!("/{p}")), private_dns: Some(format!("{p}.dns.nextdns.io")), ..d })
+                    .into_iter()
+                    .collect()
             }
-            Some(id) => filter_by_id(id),
+            Some(id) => filter_by_id(id).into_iter().collect(),
         }
     }
 }
 
 /// A filtering resolver: `ip` port `port`; `path` none = DNS over TLS, else over HTTPS; `tls` none with no path = plain
 /// DNS. `private_dns`: Android's Private DNS name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Dns {
     pub id: String,
     pub name: String,
@@ -1104,10 +1104,20 @@ fn host_name(s: &str) -> bool {
     (1..=253).contains(&s.chars().count()) && HOST.is_match(s)
 }
 
-/// The user's own server: "https://host[:port]/path", "tls://host[:port]" or a plain IPv4 address (not encrypted). A host
-/// name is looked up through the same route (see the compiler); none when it isn't one of these.
-pub fn own_dns(text: &str) -> Option<Dns> {
-    let t = text.trim();
+/// Own servers at most: a lookup asks the next one after 1.5 s of silence and lasts 5 s in all.
+pub const OWN_MAX: usize = 3;
+
+/// The user's own servers (commas or spaces between them), in the order they're asked, each once. None while one isn't
+/// a server, or there are none or more than [`OWN_MAX`].
+pub fn own_dns(text: &str) -> Option<Vec<Dns>> {
+    let all: Option<IndexSet<Dns>> =
+        text.split([',', ' ', '\t', '\n', '\r']).filter(|t| !t.is_empty()).map(own_server).collect();
+    all.filter(|l| (1..=OWN_MAX).contains(&l.len())).map(|l| l.into_iter().collect())
+}
+
+/// One of the user's own servers: "https://host[:port]/path", "tls://host[:port]" or a plain IPv4 address (not
+/// encrypted). A host name is looked up through the same route (see the compiler); none when it isn't one of these.
+fn own_server(t: &str) -> Option<Dns> {
     if is_ipv4(t) {
         return Some(Dns {
             id: OWN.into(),

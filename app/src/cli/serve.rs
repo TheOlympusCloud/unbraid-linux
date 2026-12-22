@@ -979,7 +979,7 @@ fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            if s.prefs.filter.server().is_none() {
+            if s.prefs.filter.servers().is_empty() {
                 return Reply::fail(FAILED, "Choose a DNS filter first: unbraid dns set");
             }
             if s.prefs.filter.through(&a.pkg) != switch.on() {
@@ -1506,7 +1506,7 @@ fn dns(ui: &Arc<Ui>, c: &DnsCmd) -> Reply {
             rows.push(vec![
                 if f.id.as_deref() == Some(OWN) { "*".into() } else { String::new() },
                 OWN.into(),
-                "Your own server".into(),
+                "Your own servers".into(),
                 "As it's set up".into(),
             ]);
             let text = format!(
@@ -1530,7 +1530,7 @@ fn dns(ui: &Arc<Ui>, c: &DnsCmd) -> Reply {
                         return Reply::fail(
                             USAGE,
                             if i == OWN {
-                                "Your server: https://host/path, tls://host or an IPv4 address"
+                                "Your servers, up to three with commas between them: https://host/path, tls://host or an IPv4 address each"
                             } else {
                                 "Your NextDNS profile ID, as its setup page shows it"
                             },
@@ -1541,7 +1541,7 @@ fn dns(ui: &Arc<Ui>, c: &DnsCmd) -> Reply {
                 (OWN | "nextdns", None) => {
                     return Reply::fail(
                         USAGE,
-                        "It needs --value: your NextDNS profile ID, or your own server's address",
+                        "It needs --value: your NextDNS profile ID, or your own servers' addresses",
                     );
                 }
                 (i, _) if filters().iter().any(|d| d.id == i) => ui.store().edit(|x| logic::set_filter(x, Some(i))),
@@ -2098,6 +2098,8 @@ mod tests {
         };
         assert_eq!(USAGE, set("nextdns", None).code);
         assert_eq!(USAGE, set("own", Some("ftp://x")).code);
+        assert_eq!(OK, set("own", Some("10.0.0.53, tls://dns.example.org")).code);
+        assert_eq!(2, w.setup().prefs.filter.servers().len());
         assert_eq!(NOT_FOUND, set("nope", None).code);
         assert_eq!(OK, set("adguard", None).code);
         assert_eq!(Some("adguard"), w.setup().prefs.filter.id.as_deref());
