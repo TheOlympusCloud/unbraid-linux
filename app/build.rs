@@ -4,6 +4,7 @@ fn main() {
         "proto/daemon/started_service.proto",
         "proto/daemon/managed_service.proto",
         "proto/boxdd/desktop_service.proto",
+        "proto/boxdd/unbraid_service.proto",
     ];
     for f in files {
         println!("cargo:rerun-if-changed={f}");

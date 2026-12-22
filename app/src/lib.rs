@@ -53,6 +53,9 @@ pub mod engine_api {
     pub mod desktop {
         tonic::include_proto!("desktop");
     }
+    pub mod unbraid {
+        tonic::include_proto!("unbraid");
+    }
 }
 
 /// The app's name as people see it, in the window title, the sidebar, the launcher and About.
