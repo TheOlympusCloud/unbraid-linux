@@ -19,7 +19,7 @@ const ATTRS: [&str; 4] = ["application", "unbraid", "kind", "store-key"];
 /// Which key the store asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
-    /// The one that sealed what is saved. Without it this fails: a new key couldn't open any of it.
+    /// The one that sealed what is saved. When it can't be had this fails: a new key couldn't open any of it.
     Saved,
     /// Nothing is sealed yet: the kept key, or a new one.
     Any,
@@ -35,38 +35,47 @@ pub fn key(dir: &Path, ask: Ask) -> Result<[u8; 32]> {
 /// [`key`] through `tool`, which may take up to `seconds` to answer.
 pub fn key_using(dir: &Path, ask: Ask, tool: &str, seconds: u64) -> Result<[u8; 32]> {
     let lookup = [&["lookup"][..], &ATTRS[..]].concat();
-    let at = dir.join(WHERE);
     if ask == Ask::New {
         for f in [WHERE, FILE] {
             let _ = fs::remove_file(dir.join(f));
         }
     }
-    let kept = if at.exists() { Some(fs::read_to_string(&at)?) } else { None };
-    match kept.as_deref().map(str::trim) {
-        Some("keyring") => decode(&run(tool, &lookup, None, seconds).ok_or_else(|| {
-            Error::State("The desktop keyring didn't give unbraid its key. Unlock it and try again.".into())
-        })?),
-        Some("file") => decode(&fs::read_to_string(dir.join(FILE))?),
-        _ if ask == Ask::Saved => Err(Error::State("The key to the saved settings is missing.".into())),
-        _ => {
-            let key: [u8; 32] = rand::random();
-            let text = STANDARD.encode(key);
-            // Stored, then read back: only a key the keyring really returns may seal anything.
-            let store = [&["store", "--label", "unbraid storage key"][..], &ATTRS[..]].concat();
-            let in_keyring = run(tool, &store, Some(&text), seconds).is_some()
-                && run(tool, &lookup, None, seconds).is_some_and(|t| t.trim() == text);
-            if !in_keyring {
-                private(&dir.join(FILE), &text)?;
-            }
-            private(&at, if in_keyring { "keyring" } else { "file" })?;
-            Ok(key)
+    // Beside sealed files also with the note gone: the key may still be where it was, and a wrong one opens nothing.
+    if ask == Ask::Saved || noted(dir)? {
+        if in_file(dir) {
+            return decode(&fs::read_to_string(dir.join(FILE))?);
         }
+        return decode(&run(tool, &lookup, None, seconds).ok_or_else(|| {
+            Error::State("The desktop keyring didn't give unbraid its key. Unlock it and try again.".into())
+        })?);
     }
+    let key: [u8; 32] = rand::random();
+    let text = STANDARD.encode(key);
+    // Stored, then read back: only a key the keyring really returns may seal anything.
+    let store = [&["store", "--label", "unbraid storage key"][..], &ATTRS[..]].concat();
+    let in_keyring = run(tool, &store, Some(&text), seconds).is_some()
+        && run(tool, &lookup, None, seconds).is_some_and(|t| t.trim() == text);
+    if !in_keyring {
+        private(&dir.join(FILE), &text)?;
+    }
+    private(&dir.join(WHERE), if in_keyring { "keyring" } else { "file" })?;
+    Ok(key)
 }
 
-/// The key sits in a file beside what it seals: there was no desktop keyring when it was made.
+/// `key.where` says where the key is.
+pub fn noted(dir: &Path) -> Result<bool> {
+    let at = dir.join(WHERE);
+    Ok(at.exists() && matches!(fs::read_to_string(at)?.trim(), "keyring" | "file"))
+}
+
+/// The key sits in a file beside what it seals: there was no desktop keyring when it was made. With `key.where` gone
+/// the file itself tells: there is none while the keyring has the key.
 pub fn in_file(dir: &Path) -> bool {
-    fs::read_to_string(dir.join(WHERE)).is_ok_and(|t| t.trim() == "file")
+    match fs::read_to_string(dir.join(WHERE)).as_deref().map(str::trim) {
+        Ok("keyring") => false,
+        Ok("file") => true,
+        _ => dir.join(FILE).exists(),
+    }
 }
 
 /// An AES-256 key, as it was saved (Base64).
@@ -143,9 +152,11 @@ mod tests {
         let k = key_using(&dir, Ask::Any, &tool, 60).unwrap();
         let saved = fs::read(&kept).unwrap();
         fs::remove_file(dir.join("key.where")).unwrap();
-        assert!(key_using(&dir, Ask::Saved, &tool, 60).is_err());
+        // The note of where the key is has gone: it is still found, or this fails.
+        assert_eq!(k, key_using(&dir, Ask::Saved, &tool, 60).unwrap());
+        assert!(key_using(&dir, Ask::Saved, "no-such-tool", 60).is_err());
         assert_eq!(saved, fs::read(&kept).unwrap());
-        assert!(!dir.join("key.where").exists());
+        assert_eq!(0, fs::read_dir(&dir).unwrap().count());
         let new = key_using(&dir, Ask::New, &tool, 60).unwrap();
         assert_ne!(k, new);
         assert_eq!(new, key_using(&dir, Ask::Saved, &tool, 60).unwrap());
@@ -153,6 +164,9 @@ mod tests {
         let file = key_using(&dir, Ask::New, "no-such-tool", 60).unwrap();
         assert!(in_file(&dir));
         assert_eq!(file, key_using(&dir, Ask::Saved, "no-such-tool", 60).unwrap());
+        fs::remove_file(dir.join("key.where")).unwrap();
+        assert!(in_file(&dir));
+        assert_eq!(file, key_using(&dir, Ask::Saved, &tool, 60).unwrap()); // not the one the keyring still has
     }
 
     /// A keyring that never answers (an unlock prompt left open) fails in time instead of holding the app's start.

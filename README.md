@@ -255,6 +255,9 @@ unbraid recovery start-fresh --yes
 
 Until then, every other command that needs your settings stops with exit code 4.
 
+If `setup.bin` is the damaged file and `setup.bin.v1` is beside it, that one is your setup from before the update: copy
+it over `setup.bin`, as under *Going back to 2.8.2* below, and try again. Start fresh deletes it too.
+
 ### Going back to 2.8.2
 
 The first start after an update from 2.8.2 keeps your settings as that version saved them, sealed as before, in

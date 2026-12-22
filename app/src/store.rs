@@ -19,7 +19,7 @@ use tokio::sync::watch;
 /// Where the key comes from: the keyring, or a test's own.
 pub type KeySource = Box<dyn Fn(Ask) -> Result<[u8; 32]> + Send + Sync>;
 
-const SETUP: &str = "setup.bin";
+pub const SETUP: &str = "setup.bin";
 const ACCOUNTS: &str = "accounts.bin";
 const TS_USED: &str = "tailscale.used";
 
@@ -30,8 +30,8 @@ pub enum Trouble {
     Newer,
     /// The key that sealed them can't be had: the keyring is locked or gone.
     Key,
-    /// A file is damaged, or another key sealed it.
-    File,
+    /// This file is damaged, or another key sealed it.
+    File(&'static str),
 }
 
 enum Job {
@@ -123,7 +123,10 @@ impl Store {
     fn read_saved(&self) {
         let new = || Setup { version: VERSION, ..Setup::default() };
         // Once for both files: asking may wait on an unlock prompt.
-        let trouble = if self.sealed() && self.key().is_err() {
+        let trouble = if self.sealed()
+            && let Err(e) = self.key()
+        {
+            crate::log::e("Unbraid", &format!("store: no key: {e}"));
             self.setup.send_replace(new());
             self.accounts.send_replace(IndexMap::new());
             Some(Trouble::Key)
@@ -149,13 +152,13 @@ impl Store {
             version: i64,
         }
         let Some(text) = self.unseal(SETUP)? else { return Ok(None) };
-        let format: Format = serde_json::from_str(&text).map_err(|_| Trouble::File)?;
+        let format: Format = serde_json::from_str(&text).map_err(|_| Trouble::File(SETUP))?;
         if format.version > VERSION.into() {
             return Err(Trouble::Newer);
         }
-        let setup: Setup = serde_json::from_str(&text).map_err(|_| Trouble::File)?;
+        let setup: Setup = serde_json::from_str(&text).map_err(|_| Trouble::File(SETUP))?;
         if setup.version < VERSION {
-            let sealed = fs::read(self.dir.join(SETUP)).map_err(|_| Trouble::File)?;
+            let sealed = fs::read(self.dir.join(SETUP)).map_err(|_| Trouble::File(SETUP))?;
             *self.older.lock().unwrap() = Some((format!("{SETUP}.v{}", setup.version), sealed));
             self.keep_older();
         }
@@ -164,7 +167,7 @@ impl Store {
 
     fn read_accounts(&self) -> std::result::Result<IndexMap<String, String>, Trouble> {
         match self.unseal(ACCOUNTS)? {
-            Some(text) => serde_json::from_str(&text).map_err(|_| Trouble::File),
+            Some(text) => serde_json::from_str(&text).map_err(|_| Trouble::File(ACCOUNTS)),
             None => Ok(self.migrate_nord()),
         }
     }
@@ -178,6 +181,11 @@ impl Store {
             *older = None;
         }
         kept
+    }
+
+    /// The copy [`Store::keep_older`] made last, by its name.
+    pub fn older_setup(&self) -> Option<String> {
+        (0..VERSION).rev().map(|v| format!("{SETUP}.v{v}")).find(|f| self.dir.join(f).exists())
     }
 
     /// The folder it keeps its files in.
@@ -612,16 +620,16 @@ impl Store {
     }
 
     /// What the sealed file `name` holds; none when there is no such file.
-    fn unseal(&self, name: &str) -> std::result::Result<Option<String>, Trouble> {
+    fn unseal(&self, name: &'static str) -> std::result::Result<Option<String>, Trouble> {
         let b = match fs::read(self.dir.join(name)) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Trouble::File),
+            Err(_) => return Err(Trouble::File(name)),
         };
-        let (iv, sealed) = b.split_first_chunk::<12>().ok_or(Trouble::File)?;
+        let (iv, sealed) = b.split_first_chunk::<12>().ok_or(Trouble::File(name))?;
         let cipher = Aes256Gcm::new(&self.key().map_err(|_| Trouble::Key)?.into());
-        let plain = cipher.decrypt(&Nonce::from(*iv), sealed).map_err(|_| Trouble::File)?;
-        String::from_utf8(plain).map(Some).map_err(|_| Trouble::File)
+        let plain = cipher.decrypt(&Nonce::from(*iv), sealed).map_err(|_| Trouble::File(name))?;
+        String::from_utf8(plain).map(Some).map_err(|_| Trouble::File(name))
     }
 }
 
@@ -834,7 +842,7 @@ mod tests {
         saved(dir.path());
         fs::write(dir.path().join(ACCOUNTS), [1, 2, 3]).unwrap();
         let s = store(dir.path());
-        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert_eq!(Some(Trouble::File(ACCOUNTS)), *s.unreadable.borrow());
         assert_eq!("x", s.current().default_route);
         assert!(!s.update(|s| Setup { default_route: "y".into(), ..s.clone() }));
         assert!(!s.reopen());
@@ -845,12 +853,12 @@ mod tests {
         saved(other.path());
         let before = bytes(other.path());
         let s = Store::new(other.path(), Box::new(|_| Ok([9; 32])));
-        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert_eq!(Some(Trouble::File(SETUP)), *s.unreadable.borrow());
         assert_eq!(before, bytes(other.path()));
 
         let folder = tempfile::tempdir().unwrap();
         fs::create_dir(folder.path().join(SETUP)).unwrap();
-        assert_eq!(Some(Trouble::File), *store(folder.path()).unreadable.borrow());
+        assert_eq!(Some(Trouble::File(SETUP)), *store(folder.path()).unreadable.borrow());
     }
 
     /// The keyring gave another key at first: trying again asks for it again, not the one it gave before.
@@ -863,7 +871,7 @@ mod tests {
             dir.path(),
             Box::new(move |_| Ok(if first.swap(false, Ordering::SeqCst) { [9; 32] } else { key() })),
         );
-        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert_eq!(Some(Trouble::File(SETUP)), *s.unreadable.borrow());
         assert!(s.reopen());
         assert_eq!("x", s.current().default_route);
     }
@@ -879,7 +887,7 @@ mod tests {
             fs::write(dir.path().join(f), "x").unwrap();
         }
         let s = store(dir.path());
-        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert_eq!(Some(Trouble::File(SETUP)), *s.unreadable.borrow());
         assert_eq!(nord(), accounts(&s)); // these opened
         assert!(s.start_fresh());
         assert_eq!(None, *s.unreadable.borrow());
@@ -981,7 +989,7 @@ mod tests {
         fs::write(file("nlk.bin"), sealed("k")).unwrap();
         fs::write(file(ACCOUNTS), "garbage").unwrap();
         let s = store(dir.path());
-        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert_eq!(Some(Trouble::File(ACCOUNTS)), *s.unreadable.borrow());
         assert!(accounts(&s).is_empty());
         assert_eq!(b"garbage", &fs::read(file(ACCOUNTS)).unwrap()[..]);
         assert!(file("token.bin").exists() && file("nlk.bin").exists());
@@ -1024,6 +1032,15 @@ mod tests {
         store(dir.path());
         assert_eq!(later, fs::read(&copy).unwrap());
         assert_eq!(later, fs::read(&setup).unwrap()); // a start alone writes nothing over it
+        // Damaged later on, the setup from before the update opens in its place.
+        fs::write(&setup, "garbage").unwrap();
+        let s = store(dir.path());
+        assert_eq!(
+            (Some(Trouble::File(SETUP)), Some("setup.bin.v1".into())),
+            (*s.unreadable.borrow(), s.older_setup())
+        );
+        fs::copy(&copy, &setup).unwrap();
+        assert!(s.reopen() && s.current().routes.len() == 2);
     }
 
     /// Settings saved by a newer version, even in a shape this one can't read, are not opened: kept as they are.

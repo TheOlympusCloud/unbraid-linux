@@ -680,8 +680,11 @@ fn e_settings_that_cant_be_opened() {
     wait_until(&win, "the pages", |w| w.w.get_stage() == 2);
 
     let setup = paths::data().unwrap().join("setup.bin");
+    let copy = setup.with_extension("bin.v1");
     std::fs::write(&setup, "garbage, and long enough").unwrap();
-    shown(Trouble::File);
+    std::fs::write(&copy, "from before the update").unwrap();
+    shown(Trouble::File("setup.bin"));
+    assert!(page.get_why().contains("setup.bin.v1"));
     page.invoke_try_again();
     wait_until(&win, "what failed", |_| page.get_failed() == ui::recovery::STILL);
     assert!(!page.get_busy() && win.w.get_stage() == -1);
@@ -694,5 +697,5 @@ fn e_settings_that_cant_be_opened() {
     assert!(!page.get_asking() && setup.exists());
     page.invoke_start_fresh();
     wait_until(&win, "sign-in", |w| w.w.get_stage() == 1);
-    assert!(!setup.exists() && store.current_accounts().is_empty());
+    assert!(!setup.exists() && !copy.exists() && store.current_accounts().is_empty());
 }

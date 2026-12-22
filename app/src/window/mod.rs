@@ -310,7 +310,8 @@ fn end() {
     });
 }
 
-/// Everything for a command line connect: the welcome done, the VPN disclosure accepted, and a provider or a server.
+/// Everything for a command line connect: the saved settings open, the welcome done, the VPN disclosure accepted, and a
+/// provider or a server.
 fn ready() -> bool {
     cli::connection::unready(app::store()).is_none()
 }

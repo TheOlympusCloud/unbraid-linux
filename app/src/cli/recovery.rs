@@ -33,7 +33,7 @@ pub(super) fn reason(store: &Store) -> Value {
     json!(store.unreadable.borrow().map(|t| match t {
         Trouble::Newer => "newer",
         Trouble::Key => "key",
-        Trouble::File => "file",
+        Trouble::File(_) => "file",
     }))
 }
 
