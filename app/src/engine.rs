@@ -259,25 +259,25 @@ impl Engine {
         deadline(15, self.unbraid().set_taildrop_receive_allowed(timed(r, 15))).await.map(|_| ())
     }
 
-    // Signing in to a provider, by the worker: it needs no connection yet, and keeps passwords in this user's processes.
+    /// Signing in to a provider, by the worker: it needs no connection yet, and keeps passwords in this user's processes.
+    fn sign_in(&self) -> Result<SignInServiceClient<Channel>, Status> {
+        Ok(SignInServiceClient::new(self.worker()?))
+    }
 
     /// A new Round-3 Kyber-1024 key pair (not ML-KEM, which IVPN's servers don't accept).
     pub async fn kyber1024_key_pair(&self) -> Result<KyberKeyPair, Status> {
-        let mut c = SignInServiceClient::new(self.worker()?);
-        deadline(15, c.kyber1024_key_pair(timed((), 15))).await.map(|r| r.into_inner())
+        deadline(15, self.sign_in()?.kyber1024_key_pair(timed((), 15))).await.map(|r| r.into_inner())
     }
 
     /// The WireGuard preshared key in a provider's reply (`ciphertext`) to that pair's public key.
     pub async fn kyber1024_psk(&self, private_key: &str, ciphertext: &str) -> Result<String, Status> {
         let r = KyberExchange { private_key: private_key.into(), ciphertext: ciphertext.into() };
-        let mut c = SignInServiceClient::new(self.worker()?);
-        deadline(15, c.kyber1024_psk(timed(r, 15))).await.map(|r| r.into_inner().psk)
+        deadline(15, self.sign_in()?.kyber1024_psk(timed(r, 15))).await.map(|r| r.into_inner().psk)
     }
 
     /// The proof that signs in to Proton without sending the password; refused if Proton didn't sign the modulus.
     pub async fn proton_sign_in_proof(&self, r: ProtonSignIn) -> Result<ProtonProof, Status> {
-        let mut c = SignInServiceClient::new(self.worker()?);
-        deadline(30, c.proton_sign_in_proof(timed(r, 30))).await.map(|r| r.into_inner())
+        deadline(30, self.sign_in()?.proton_sign_in_proof(timed(r, 30))).await.map(|r| r.into_inner())
     }
 }
 

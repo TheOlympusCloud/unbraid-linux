@@ -2,8 +2,9 @@
 //! (`UNBRAID_ENGINE_BIN`).
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::Duration;
 use tonic::Code;
 use unbraid::engine::Engine;
@@ -31,14 +32,15 @@ impl Drop for Daemon {
 }
 
 fn daemon(bin: &Path, dir: &Path) -> (Daemon, Engine) {
-    let socket = dir.join("engine.sock");
+    let (socket, log) = (dir.join("engine.sock"), dir.join("engine.log"));
+    let output = File::create(&log).unwrap();
     let child = Command::new(bin)
         .args(["run", "--working-directory"])
         .arg(dir)
         .arg("--socket")
         .arg(&socket)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(output.try_clone().unwrap())
+        .stderr(output)
         .spawn()
         .unwrap();
     let daemon = Daemon(child);
@@ -48,7 +50,7 @@ fn daemon(bin: &Path, dir: &Path) -> (Daemon, Engine) {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("the engine didn't start");
+    panic!("the engine didn't start: {}", std::fs::read_to_string(&log).unwrap_or_default());
 }
 
 #[tokio::test]

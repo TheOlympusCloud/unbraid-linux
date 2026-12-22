@@ -10,6 +10,11 @@ fn main() {
         println!("cargo:rerun-if-changed={f}");
     }
     let fds = protox::compile(files, ["proto"]).expect("compile the engine's .proto files");
-    tonic_prost_build::configure().build_server(false).compile_fds(fds).expect("generate the engine client");
+    tonic_prost_build::configure()
+        .build_server(false)
+        // It holds an account's password: printing one, to a log say, doesn't compile.
+        .skip_debug([".unbraid.ProtonSignIn"])
+        .compile_fds(fds)
+        .expect("generate the engine client");
     slint_build::compile("ui/app.slint").expect("compile the UI");
 }
