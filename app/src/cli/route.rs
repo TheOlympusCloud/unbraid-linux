@@ -1,0 +1,371 @@
+//! `unbraid route`: where apps exit, and the domains and networks each route carries.
+
+use super::place::{Target, place, same};
+use super::serve::{as_shown, change, table};
+use super::*;
+use crate::model::{DIRECT, Route, Setup};
+use crate::ui::{Ui, picker};
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteCmd {
+    /// The routes, the default marked, with their apps and domains and networks
+    List,
+    /// Add a route (or reuse the one already exiting there)
+    Add {
+        #[command(flatten)]
+        place: Place,
+        /// Make it the default route
+        #[arg(long)]
+        default: bool,
+    },
+    /// Point a route at another place
+    Set {
+        /// The route: its id, its name, or "default"
+        route: String,
+        #[command(flatten)]
+        place: Place,
+    },
+    /// Make a route the default, the one every app without an exception takes; "direct" for none
+    Default { route: String },
+    /// Rename a route on one of your own servers
+    Rename { route: String, name: String },
+    /// Show or set the domains and networks a route carries for every app
+    Destinations {
+        route: String,
+        /// Domains (with the names under them) and IPv4 networks of /8 or narrower, commas or spaces between them
+        #[arg(long, conflicts_with = "clear")]
+        set: Option<String>,
+        /// Carry none
+        #[arg(long)]
+        clear: bool,
+        /// Look the domains up with this VPN's own DNS, even while unbraid's filter is on VPN routes
+        #[arg(long)]
+        vpn_dns: Option<Switch>,
+    },
+    /// unbraid's DNS filter on this route: on, off, or as its provider's page says
+    Protection { route: String, setting: Protection },
+    /// Remove a route: its apps follow the default
+    Remove { route: String },
+    /// Take a route out of the profile given with --profile (it stays for the others)
+    Drop { route: String },
+}
+
+#[derive(ValueEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Protection {
+    On,
+    Off,
+    Provider,
+}
+
+/// Route `key` in `s`: its id, "default", or its name when no other route has it.
+pub(super) fn find_route<'a>(s: &'a Setup, key: &str) -> Result<&'a Route, Reply> {
+    let key = if key == "default" { s.default_route.as_str() } else { key };
+    if let Some(r) = s.route(Some(key)) {
+        return Ok(r);
+    }
+    let hits: Vec<&Route> = s.routes.iter().filter(|r| same(&r.name(), key)).collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        [] => Err(Reply::fail(NOT_FOUND, format!("No route {key} (unbraid route list)"))),
+        many => Err(Reply::fail(
+            FAILED,
+            format!(
+                "{} routes are called {key}: give one's id ({})",
+                many.len(),
+                many.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ")
+            ),
+        )),
+    }
+}
+
+/// What the command line shows of a route: never its keys or passwords.
+fn route_json(s: &Setup, r: &Route, apps: usize) -> Value {
+    let l = &r.loc;
+    json!({
+        "id": r.id, "name": r.name(), "via": r.source(), "code": r.code(), "default": s.default_route == r.id,
+        "provider": (!r.imported()).then_some(&l.provider), "country": l.country, "country_code": l.country_code,
+        "city": l.city, "server": l.pinned.as_ref().map(|p| &p.name), "group": l.group, "protocol": l.protocol,
+        "own_server": r.own, "tailscale_exit": r.ts_exit, "destinations": r.destinations,
+        "vpn_dns": r.vpn_dns, "protection": r.filter, "protected": s.protects(r), "apps": apps,
+    })
+}
+
+pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
+    let s = match as_shown(ui, req.profile.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    match c {
+        RouteCmd::List => {
+            let hidden = ui.store().current().hidden_routes(req.profile.as_deref());
+            let shown: Vec<&Route> = s.routes.iter().filter(|r| !hidden.contains(&r.id)).collect();
+            let apps = |id: &str| s.apps.values().filter(|v| *v == id).count();
+            let rows: Vec<Vec<String>> = shown
+                .iter()
+                .map(|r| {
+                    let place = if r.imported() { r.source() } else { format!("{} · {}", r.source(), r.loc.label()) };
+                    vec![
+                        if s.default_route == r.id { "*".into() } else { String::new() },
+                        r.id.clone(),
+                        r.name(),
+                        place,
+                        apps(&r.id).to_string(),
+                        r.destinations.join(", "),
+                    ]
+                })
+                .collect();
+            let mut text = table(&["", "ID", "NAME", "VIA", "APPS", "DOMAINS AND NETWORKS"], &rows);
+            if s.default_route == DIRECT {
+                text.push_str("\nDefault: Direct");
+            }
+            let data: Vec<Value> = shown.iter().map(|r| route_json(&s, r, apps(&r.id))).collect();
+            Reply::ok(text).with(json!({ "default": s.default_route, "routes": data }))
+        }
+        RouteCmd::Add { place: p, default } => {
+            let t = match place(ui, p) {
+                Ok(t) => t,
+                Err(r) => return r,
+            };
+            change(ui, req, || {
+                // A new route, then the default if asked: the window's New route and Make default.
+                let id = match t {
+                    Target::Loc(l) => ui.add_route(&l),
+                    Target::Own(v) => ui.use_server("", &v),
+                    Target::Node { ip, name } => {
+                        if let Some(r) = ui.ts_lock(&ip) {
+                            return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                        }
+                        ui.add_ts_exit("", &ip, name.as_deref());
+                        let s = ui.shown();
+                        s.routes
+                            .iter()
+                            .find(|r| r.ts_exit.as_deref() == Some(ip.as_str()))
+                            .map(|r| r.id.clone())
+                            .unwrap_or_default()
+                    }
+                };
+                if *default {
+                    ui.set_default(&id);
+                }
+                Reply::ok(id.clone()).with(json!({ "id": id }))
+            })
+        }
+        RouteCmd::Set { route: key, place: p } => {
+            let r = match find_route(&s, key) {
+                Ok(r) => r.id.clone(),
+                Err(e) => return e,
+            };
+            let t = match place(ui, p) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            change(ui, req, || {
+                let own = ui.own_route(&r);
+                match t {
+                    Target::Loc(l) => ui.set_location(&own, &l),
+                    Target::Own(v) => {
+                        ui.use_server(&own, &v);
+                    }
+                    Target::Node { ip, name } => {
+                        if let Some(r) = ui.ts_lock(&ip) {
+                            return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                        }
+                        ui.add_ts_exit(&own, &ip, name.as_deref());
+                    }
+                }
+                Reply::ok(own.clone()).with(json!({ "id": own }))
+            })
+        }
+        RouteCmd::Default { route: key } => {
+            let id = if key.eq_ignore_ascii_case(DIRECT) {
+                DIRECT.to_string()
+            } else {
+                match find_route(&s, key) {
+                    Ok(r) => r.id.clone(),
+                    Err(e) => return e,
+                }
+            };
+            change(ui, req, || {
+                ui.set_default(&id);
+                Reply::ok("")
+            })
+        }
+        RouteCmd::Rename { route: key, name } => match find_route(&s, key) {
+            Err(e) => e,
+            Ok(r) if !r.imported() => {
+                Reply::fail(FAILED, "Only a route on one of your own servers or a Tailscale exit can be renamed")
+            }
+            Ok(_) if name.trim().is_empty() => Reply::fail(USAGE, "The name is empty"),
+            Ok(r) => {
+                ui.rename_route(&r.id, name);
+                Reply::ok("")
+            }
+        },
+        RouteCmd::Destinations { route: key, set, clear, vpn_dns } => {
+            let r = match find_route(&s, key) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let text = match (set, clear) {
+                (_, true) => String::new(),
+                (Some(t), _) => t.clone(),
+                (None, false) if vpn_dns.is_some() => r.destinations.join(" "),
+                (None, false) => {
+                    let mut shown = r.destinations.join("\n");
+                    if r.vpn_dns && !shown.is_empty() {
+                        shown += "\nLooked up with this VPN's own DNS";
+                    }
+                    return Reply::ok(shown)
+                        .with(json!({ "id": r.id, "destinations": r.destinations, "vpn_dns": r.vpn_dns }));
+                }
+            };
+            let vpn_dns = vpn_dns.map_or(r.vpn_dns, |s| s.on());
+            let Some(d) = crate::compiler::destinations(&text) else {
+                return Reply::fail(
+                    USAGE,
+                    "Domains like corp.example.com, or IPv4 networks like 10.20.0.0/16 (/8 or narrower, not this computer's own or multicast)",
+                );
+            };
+            change(ui, req, || {
+                ui.set_destinations(&r.id, &text, vpn_dns);
+                Reply::ok("").with(json!({ "destinations": d, "vpn_dns": vpn_dns }))
+            })
+        }
+        RouteCmd::Protection { route: key, setting } => match find_route(&s, key) {
+            Err(e) => e,
+            Ok(r) if r.imported() => Reply::fail(
+                FAILED,
+                "Protection is set on a provider's routes; your own servers use the DNS filter (unbraid dns)",
+            ),
+            Ok(r) => {
+                let page = s.opt(&r.loc.provider, providers::PROTECT).as_deref() == Some("on");
+                ui.set_filter(
+                    &r.id,
+                    match setting {
+                        Protection::On => true,
+                        Protection::Off => false,
+                        Protection::Provider => page,
+                    },
+                );
+                Reply::ok("")
+            }
+        },
+        RouteCmd::Remove { route: key } => match find_route(&s, key) {
+            Err(e) => e,
+            Ok(r) => {
+                let id = r.id.clone();
+                ui.remove_route(&id);
+                if ui.store().current().route(Some(&id)).is_some() {
+                    Reply::fail(FAILED, "The last route stays while it's the default: make another the default first")
+                } else {
+                    Reply::ok("")
+                }
+            }
+        },
+        RouteCmd::Drop { .. } if req.profile.is_none() => {
+            Reply::fail(USAGE, "drop takes a route out of a profile: add --profile NAME")
+        }
+        RouteCmd::Drop { route: key } => match find_route(&s, key) {
+            Err(e) => e,
+            Ok(r) => change(ui, req, || {
+                ui.drop_route(&r.id);
+                Reply::ok("")
+            }),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::serve::answer;
+    use crate::cli::serve::tests::{ask, at, nord};
+    use crate::limits::LIMIT_OPT;
+    use crate::ui::tests::base;
+    use indexmap::IndexMap;
+
+    /// The command line adds, points, names and removes routes on the window's own model: the window sees each
+    /// change, made as its picker and menus make it.
+    #[test]
+    fn routes_change_as_the_window_changes_them() {
+        let w = nord(base());
+        let r = ask(
+            &w,
+            Cmd::Route(RouteCmd::Add { place: Place { city: Some("berlin".into()), ..at("de") }, default: false }),
+        );
+        assert_eq!(OK, r.code, "{}", r.text);
+        let id = r.data["id"].as_str().unwrap().to_string();
+        let added = w.setup().route(Some(&id)).cloned().unwrap();
+        assert_eq!((Some("DE"), Some("Berlin")), (added.loc.country_code.as_deref(), added.loc.city.as_deref()));
+
+        assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Default { route: "Germany".into() })).code, "by its name");
+        assert_eq!(id, w.setup().default_route);
+        let list = ask(&w, Cmd::Route(RouteCmd::List));
+        assert_eq!(json!(id), list.data["default"]);
+        assert!(list.text.contains("Germany"), "{}", list.text);
+
+        let edit = |set: Option<&str>, vpn_dns: Option<Switch>| {
+            Cmd::Route(RouteCmd::Destinations {
+                route: id.clone(),
+                set: set.map(str::to_string),
+                clear: false,
+                vpn_dns,
+            })
+        };
+        let set = |t: &str| edit(Some(t), None);
+        assert_eq!(USAGE, ask(&w, set("10.0.0.0/4")).code, "wider than /8");
+        assert_eq!(OK, ask(&w, set("*.Example.com, 10.1.2.3/16")).code);
+        assert_eq!(vec!["example.com", "10.1.0.0/16"], w.setup().route(Some(&id)).unwrap().destinations);
+        assert_eq!("example.com\n10.1.0.0/16", ask(&w, edit(None, None)).text);
+        // Its VPN's own DNS for them: switched without retyping the list, kept when the list changes.
+        assert_eq!(OK, ask(&w, edit(None, Some(Switch::On))).code);
+        assert_eq!(OK, ask(&w, set("example.com")).code);
+        let shown = ask(&w, edit(None, None));
+        assert_eq!(
+            (json!(["example.com"]), json!(true)),
+            (shown.data["destinations"].clone(), shown.data["vpn_dns"].clone())
+        );
+        assert_eq!("example.com\nLooked up with this VPN's own DNS", shown.text);
+
+        assert_eq!(NOT_FOUND, ask(&w, Cmd::Route(RouteCmd::Remove { route: "nowhere".into() })).code);
+        assert_eq!(NOT_FOUND, ask(&w, Cmd::Route(RouteCmd::Add { place: at("Atlantis"), default: false })).code);
+        assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Default { route: "direct".into() })).code);
+        assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Remove { route: id.clone() })).code);
+        assert!(w.setup().route(Some(&id)).is_none());
+    }
+
+    /// On the profile in use, a route added with --default is the default, for a provider's place and a Tailscale
+    /// exit alike; over the provider's limit it waits for --over-limit like any change.
+    #[test]
+    fn a_route_added_as_default_is_the_default() {
+        let w = nord(base());
+        let r = ask(&w, Cmd::Route(RouteCmd::Add { place: at("de"), default: true }));
+        assert_eq!(OK, r.code, "{}", r.text);
+        let de = r.data["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            (de.as_str(), Some("DE")),
+            (w.setup().default_route.as_str(), w.setup().route(Some(&de)).and_then(|r| r.loc.country_code.as_deref()))
+        );
+        let node = Place { tailscale_exit: Some("100.64.0.9".into()), ..Place::default() };
+        let r = ask(&w, Cmd::Route(RouteCmd::Add { place: node, default: true }));
+        assert_eq!(OK, r.code, "{}", r.text);
+        let ts = w.setup().default_route;
+        assert_eq!(Some("100.64.0.9"), w.setup().route(Some(&ts)).and_then(|r| r.ts_exit.as_deref()));
+
+        let mut s = base();
+        s.opts.insert("nord".into(), IndexMap::from([(LIMIT_OPT.to_string(), "1".to_string())]));
+        s.default_route = DIRECT.into();
+        s.apps = IndexMap::from([("firefox".to_string(), "us".to_string())]);
+        let w = nord(s);
+        let add = || Cmd::Route(RouteCmd::Add { place: at("de"), default: true });
+        assert_eq!(ASK, ask(&w, add()).code, "a second NordVPN route in use");
+        assert_eq!(DIRECT, w.setup().default_route);
+        let r = answer(&w.ui, Request { cmd: add(), profile: None, over_limit: Some(OverLimit::Apply) });
+        assert_eq!(OK, r.code, "{}", r.text);
+        assert_eq!(r.data["id"].as_str(), Some(w.setup().default_route.as_str()));
+    }
+}

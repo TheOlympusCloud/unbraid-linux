@@ -1,0 +1,638 @@
+//! Settings: its subjects on the left, the page of the one picked, every row's words and what its click does, and the
+//! dialogs and sheets those rows open.
+
+mod about;
+mod behaviour;
+mod desktop;
+mod dns;
+mod local;
+mod provider;
+mod providers;
+mod stats;
+mod tailscale;
+
+pub use about::{PRIVACY, reflow};
+pub use dns::{save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
+pub use local::{PICK_HOME_CONFIG, home_subnets, remove_home_wg, set_lan, set_subnets};
+pub use provider::provider_opts;
+pub use tailscale::{allow_suffix, set_tailscale, tailscale_sub};
+
+use about::{about_page, legal_page, notices};
+use behaviour::behaviour_page;
+use desktop::desktop_page;
+use dns::dns_page;
+use local::local_page;
+use provider::provider_page;
+use providers::providers_page;
+use stats::stats_page;
+use tailscale::{HTTPS_URL, tailscale_page};
+
+use crate::desktop_settings::Theme;
+use crate::model::{Filter, OWN, Route, Setup, own_dns};
+use crate::providers::{Device, Opt, Provider};
+use crate::taildrop::Sending;
+use crate::ui::status::Tone;
+use crate::vpn::{Phase, VpnState};
+use crate::{APP, VERSION_NAME};
+use indexmap::IndexMap;
+use std::collections::HashSet;
+
+/// What a row, or a dialog's button, does when clicked; `arg` on the row says what it acts on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Act {
+    /// Nothing: a row that only says something.
+    #[default]
+    None,
+    /// Goes to page `arg`, on top of this one.
+    Open,
+    /// Shows subject `arg` on its own, as a click on the left does.
+    Pick,
+    /// Opens `arg` in the browser.
+    Url,
+    /// Opens dialog `arg`.
+    Dialog,
+    /// Opens or closes the page's Advanced settings.
+    Advanced,
+    Tailscale,
+    /// Signs in to Tailscale at `arg`.
+    TsLogin,
+    /// Lets the tailnet's DNS answer for names under `arg`, or stops.
+    Suffix,
+    Lan,
+    /// Picks the home tunnel's config file.
+    HomeConfig,
+    /// A provider setting, `arg` its key: a switch flips, a choice sets `value`.
+    Opt,
+    /// unbraid's filter is `arg` ("" none).
+    Filter,
+    FilterRoutes,
+    FilterDirect,
+    /// Apps set to Direct stay outside unbraid.
+    Outside,
+    /// Apps set to Direct pass through unbraid for the filter.
+    Through,
+    Stats,
+    Login,
+    Connect,
+    Minimised,
+    CloseToTray,
+    RememberWindow,
+    /// The theme named `arg`.
+    Theme,
+    Tour,
+    AddProvider,
+    /// Imports a config file: `arg` "wg", "ovpn" or "any", `value` the name it's prefixed with.
+    ImportFile,
+    Shadowsocks,
+    /// Opens the FortiGate SSL VPN prompt.
+    Fortinet,
+    /// Saves filter `arg` ("nextdns" or "own") with the typed value.
+    SaveFilter,
+    SignOutTailscale,
+    TsServer,
+    /// Sends files to tailnet device `arg` (its Tailscale ID): the file chooser opens.
+    SendFiles,
+    CancelSend,
+    Subnets,
+    DeleteStats,
+    /// Provider `arg`'s own limit, as typed.
+    Limit,
+    /// Signs out of provider `arg`.
+    SignOut,
+    RenameServer,
+    RemoveServer,
+}
+
+/// What ends a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum End {
+    #[default]
+    None,
+    Chevron,
+    /// The provider's status dot, in its tone, then a chevron.
+    Dot,
+    Toggle,
+    Radio,
+    /// Opens in the browser.
+    External,
+    Delete,
+    /// The route's mark: `value` its code, `hue` its colour.
+    Mark,
+    /// Key caps: `value`.
+    Keys,
+    /// A Remove button (`value` its text) beside the row's own click.
+    Remove,
+    /// The Advanced settings' arrow, turned while open.
+    Expand,
+}
+
+/// A row's leading icon, in its squircle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Glyph {
+    #[default]
+    None,
+    VpnKey,
+    Hub,
+    Home,
+    Tunnel,
+    Shield,
+    Layers,
+    Stats,
+    Bolt,
+    Info,
+    File,
+    Phone,
+    Dns,
+    Lan,
+    Router,
+    Power,
+    Routes,
+    Sliders,
+}
+
+/// One row of a group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub act: Act,
+    pub arg: String,
+    pub title: String,
+    pub sub: String,
+    pub icon: Glyph,
+    pub end: End,
+    /// A switch's state, or whether this choice is the one picked.
+    pub checked: bool,
+    /// The title in the accent: a call to act.
+    pub cta: bool,
+    /// The title in the bad ink: it removes something.
+    pub danger: bool,
+    pub tone: Tone,
+    pub value: String,
+    pub hue: i32,
+    /// The title starts with the logo, its slash in the accent: "un/braid by Quiet Crafts" is " by Quiet Crafts".
+    pub wordmark: bool,
+}
+
+impl Default for Row {
+    fn default() -> Self {
+        row("", "")
+    }
+}
+
+fn row(title: impl Into<String>, sub: impl Into<String>) -> Row {
+    Row {
+        act: Act::None,
+        arg: String::new(),
+        title: title.into(),
+        sub: sub.into(),
+        icon: Glyph::None,
+        end: End::None,
+        checked: false,
+        cta: false,
+        danger: false,
+        tone: Tone::Idle,
+        value: String::new(),
+        hue: 0,
+        wordmark: false,
+    }
+}
+
+impl Row {
+    fn act(self, act: Act, arg: impl Into<String>) -> Row {
+        Row { act, arg: arg.into(), ..self }
+    }
+    fn icon(self, icon: Glyph) -> Row {
+        Row { icon, ..self }
+    }
+    fn end(self, end: End) -> Row {
+        Row { end, ..self }
+    }
+    fn switch(self, on: bool) -> Row {
+        Row { end: End::Toggle, checked: on, ..self }
+    }
+    fn choice(self, on: bool) -> Row {
+        Row { end: End::Radio, checked: on, ..self }
+    }
+    fn value(self, value: impl Into<String>) -> Row {
+        Row { value: value.into(), ..self }
+    }
+    fn danger(self) -> Row {
+        Row { danger: true, ..self }
+    }
+    /// A switch that can't be changed here: it shows the state, greyed.
+    fn fixed(self) -> Row {
+        Row { act: Act::None, ..self }
+    }
+}
+
+/// Rows under a section's name ("" for a 16 px gap instead), then an error in the bad ink and a caption.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Group {
+    pub label: String,
+    pub rows: Vec<Row>,
+    /// The collapsible Advanced settings: its first row is the head, the others show while it's open, the head then
+    /// saying `open_sub`.
+    pub advanced: bool,
+    pub open_sub: String,
+    /// The page's main action under the rows (Add connection), as a tonal button; "" none.
+    pub button: String,
+    pub error: String,
+    pub caption: String,
+}
+
+fn group(label: &str, rows: Vec<Row>) -> Group {
+    Group { label: label.into(), rows, ..Group::default() }
+}
+
+fn caption(text: impl Into<String>) -> Group {
+    Group { caption: text.into(), ..Group::default() }
+}
+
+/// The same collapsible group on every page that has settings most people never need, just above its sign-out:
+/// closed it sums up what's set, open it lists `rows` under a warning. None without rows.
+fn advanced(summary: String, rows: Vec<Row>) -> Option<Group> {
+    if rows.is_empty() {
+        return None;
+    }
+    let head = row("Advanced settings", summary).act(Act::Advanced, "").icon(Glyph::Sliders).end(End::Expand);
+    Some(Group {
+        rows: std::iter::once(head).chain(rows).collect(),
+        advanced: true,
+        open_sub: "For when something doesn't work. A wrong choice can stop connections".into(),
+        ..Group::default()
+    })
+}
+
+/// A subject on the left: its page's key, its name and icon, and the name of the group it starts ("" if none).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Subject {
+    pub key: String,
+    pub title: String,
+    pub icon: Glyph,
+    pub group: String,
+}
+
+const SUBJECTS: [(&str, &str, &str, Glyph); 10] = [
+    ("Connections", "providers", "Providers & servers", Glyph::VpnKey),
+    ("", "tailscale", "Tailscale", Glyph::Hub),
+    ("", "local", "Local & home access", Glyph::Home),
+    ("Safety", "behaviour", "VPN behaviour", Glyph::Tunnel),
+    ("", "dns", "Protection", Glyph::Shield),
+    ("This app", "desktop", "Desktop", Glyph::Layers),
+    ("", "stats", "Statistics", Glyph::Stats),
+    ("", "shortcuts", "Keyboard shortcuts", Glyph::Bolt),
+    ("", "about", "About & support", Glyph::Info),
+    ("", "legal", "Legal", Glyph::File),
+];
+
+/// A line of the licences page: a licence's title, or a paragraph of its text (the other one empty). Paragraphs are
+/// apart, so the page lays out only those in view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Licence {
+    pub title: String,
+    pub text: String,
+}
+
+/// A dialog's text field: its name, the hint inside it, what it starts with, and whether it hides what's typed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Input {
+    pub label: String,
+    pub placeholder: String,
+    pub value: String,
+    pub secret: bool,
+}
+
+fn input(label: &str, placeholder: &str, value: impl Into<String>) -> Input {
+    Input { label: label.into(), placeholder: placeholder.into(), value: value.into(), secret: false }
+}
+
+/// A dialog a page opens, by `key`: a prompt (its message, fields and confirm button), or a bottom sheet (`sheet`) of
+/// rows. `confirm` is the confirm button (a sheet's primary button), `other` a second one (title "" none): their title is
+/// the text. Under the fields, `hint` while what's typed is [`valid`], `error` while it isn't. `stays`: the sheet stays
+/// open after its buttons.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Dialog {
+    pub key: String,
+    pub sheet: bool,
+    pub title: String,
+    pub text: String,
+    pub inputs: Vec<Input>,
+    pub hint: String,
+    pub error: String,
+    pub rows: Vec<Row>,
+    pub confirm: Row,
+    pub other: Row,
+    pub stays: bool,
+}
+
+fn prompt(key: impl Into<String>, title: impl Into<String>, text: impl Into<String>, confirm: Row) -> Dialog {
+    Dialog { key: key.into(), title: title.into(), text: text.into(), confirm, ..Dialog::default() }
+}
+
+fn sheet(key: impl Into<String>, title: impl Into<String>, text: impl Into<String>, rows: Vec<Row>) -> Dialog {
+    Dialog { key: key.into(), sheet: true, title: title.into(), text: text.into(), rows, ..Dialog::default() }
+}
+
+/// What Settings reads: the store's setup and accounts, the connection, and what the window keeps about them.
+pub struct Inputs<'a> {
+    pub setup: &'a Setup,
+    pub vpn: &'a VpnState,
+    /// Signed-in providers: id → account.
+    pub accounts: &'a IndexMap<String, String>,
+    /// The pages open, from the subject on the left to the one shown; empty = Providers & servers. It outlives the
+    /// screen, so coming back from Add provider lands where the user left.
+    pub stack: &'a [String],
+    /// A failed action's message (a provider that couldn't release its device, a control server…).
+    pub notice: Option<&'a str>,
+    /// Providers whose saved server list is under a day old ([`crate::store::Store::countries_fresh`]).
+    pub fresh: &'a HashSet<String>,
+    /// When each gluetun list was published, epoch seconds ([`crate::store::Store::catalog_dates`]).
+    pub list_dates: &'a IndexMap<String, i64>,
+    /// Providers whose new key may not reach all their servers yet ([`providers::setting_up`]).
+    pub setting_up: &'a HashSet<String>,
+    /// The setup the engine runs, and its tunnel tags by route ([`crate::vpn::Live`]).
+    pub running: Option<&'a Setup>,
+    pub tags: &'a IndexMap<String, String>,
+    /// The open provider page's settings ([`provider_opts`]), device slot and plan, read off the window's thread;
+    /// empty until read.
+    pub opts: &'a [Opt],
+    pub device: Option<&'a Device>,
+    pub plan: Option<&'a str>,
+    /// A Tailscale node is still kept on this computer, even with Tailscale off.
+    pub ts_stored: bool,
+    /// The last send of files to a tailnet device ([`crate::taildrop::sending`]).
+    pub sending: Option<&'a Sending>,
+    /// Starting at login ([`crate::autostart::Autostart`]): whether, connecting too, and minimised to the tray.
+    pub login: (bool, bool, bool),
+    pub theme: Theme,
+    pub close_to_tray: bool,
+    pub remember_window: bool,
+    /// The statistics file's size in bytes ([`crate::stats::size`]).
+    pub stats_size: u64,
+    /// Where the key that seals the setup sits in a file, home as "~" ([`crate::keyring::in_file`]); none in a keyring.
+    pub key_file: Option<&'a str>,
+    /// Why the home tunnel's config couldn't be imported.
+    pub wg_error: Option<&'a str>,
+    /// Now, epoch ms.
+    pub now: i64,
+}
+
+/// The screen: the subjects, the page shown and the dialogs it can open.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsView {
+    /// "Version 2.8.2", over the subjects.
+    pub version: String,
+    pub subjects: Vec<Subject>,
+    /// The subject picked on the left.
+    pub subject: String,
+    /// The page shown, the line above its title, its title, and whether it has Back.
+    pub page: String,
+    pub over: String,
+    pub title: String,
+    pub back: bool,
+    /// The provider whose page this is, for its settings; "" elsewhere.
+    pub provider: String,
+    pub notice: String,
+    pub groups: Vec<Group>,
+    /// Licences, on their page.
+    pub licences: Vec<Licence>,
+    pub dialogs: Vec<Dialog>,
+}
+
+/// `stack` as it can show: a provider page whose account is gone falls back to the page under it.
+pub fn shown(stack: &[String], accounts: &IndexMap<String, String>) -> Vec<String> {
+    let mut s = stack.to_vec();
+    if s.last()
+        .and_then(|p| p.strip_prefix("provider:"))
+        .is_some_and(|id| crate::providers::get(id).is_none() || !accounts.contains_key(id))
+    {
+        s.pop();
+    }
+    s
+}
+
+fn routes_word(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "route" } else { "routes" })
+}
+
+fn signed_in(i: &Inputs) -> Vec<&'static dyn Provider> {
+    crate::providers::all().into_iter().filter(|p| i.accounts.contains_key(p.id())).collect()
+}
+
+/// unbraid's filter on VPN routes replaces each provider's own blocking: those switches show off, their choice kept.
+fn custom_dns(s: &Setup) -> bool {
+    !s.prefs.filter.servers().is_empty() && s.prefs.filter.routes
+}
+
+pub fn view(i: &Inputs) -> SettingsView {
+    let stack = shown(i.stack, i.accounts);
+    let page = stack.last().cloned().unwrap_or_else(|| "providers".into());
+    let subject = stack.first().cloned().unwrap_or_else(|| "providers".into());
+    let named = |key: &str| SUBJECTS.iter().find(|s| s.1 == key).map_or("", |s| s.2).to_string();
+    let (over, title) = match page.as_str() {
+        "notices" => ("Legal".to_string(), "Licences".to_string()),
+        p if p.starts_with("provider:") => (
+            "Providers & servers".into(),
+            crate::providers::get(&p[9..]).map_or_else(String::new, |pr| pr.name().into()),
+        ),
+        p => ("Settings".into(), named(p)),
+    };
+    let (groups, dialogs) = match page.as_str() {
+        "providers" => providers_page(i),
+        p if p.starts_with("provider:") => provider_page(i, &p[9..]),
+        "tailscale" => tailscale_page(i),
+        "local" => local_page(i),
+        "behaviour" => behaviour_page(i),
+        "dns" => dns_page(i),
+        "stats" => stats_page(i),
+        "legal" => (legal_page(), vec![]),
+        "desktop" => (desktop_page(i), vec![]),
+        "about" => (about_page(i), vec![]),
+        // Shortcuts are the window's own list; licences are below.
+        _ => (vec![], vec![]),
+    };
+    let quiet = ["legal", "notices", "desktop", "shortcuts"].contains(&page.as_str());
+    SettingsView {
+        version: format!("Version {VERSION_NAME}"),
+        subjects: SUBJECTS
+            .iter()
+            .map(|(g, key, title, icon)| Subject {
+                key: key.to_string(),
+                title: title.to_string(),
+                icon: *icon,
+                group: g.to_string(),
+            })
+            .collect(),
+        subject,
+        back: stack.len() > 1,
+        provider: page.strip_prefix("provider:").unwrap_or_default().into(),
+        notice: if quiet { String::new() } else { i.notice.unwrap_or_default().into() },
+        licences: if page == "notices" { notices() } else { vec![] },
+        page,
+        over,
+        title,
+        groups,
+        dialogs,
+    }
+}
+
+/// Whether dialog `key` can save `a`, what's typed in its first field.
+pub fn valid(key: &str, a: &str) -> bool {
+    match key {
+        "filter:own" => own_dns(a).is_some(),
+        "filter:nextdns" => {
+            !Filter { id: Some("nextdns".into()), value: a.into(), ..Filter::default() }.servers().is_empty()
+        }
+        "tsserver" => a.trim().is_empty() || HTTPS_URL.is_match(a.trim()),
+        "subnets" => home_subnets(a).is_some(),
+        k if k.starts_with("limit:") => a.is_empty() || a.parse::<i32>().is_ok_and(|n| (1..=999).contains(&n)),
+        k if k.starts_with("server:") => !a.trim().is_empty(),
+        _ => true,
+    }
+}
+
+/// What a dialog's field keeps of what's typed: a limit's digits (three at most), a server's name (40 characters), a
+/// filter's profile or addresses (600).
+pub fn clean(key: &str, text: &str) -> String {
+    match key {
+        k if k.starts_with("limit:") => text.chars().filter(char::is_ascii_digit).take(3).collect(),
+        k if k.starts_with("server:") => text.chars().take(40).collect(),
+        k if k.starts_with("filter:") => text.chars().take(600).collect(),
+        _ => text.into(),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::model::{Location, OwnServer, WgPeer};
+
+    pub(super) struct World {
+        pub(super) setup: Setup,
+        pub(super) accounts: IndexMap<String, String>,
+        pub(super) stack: Vec<String>,
+        pub(super) vpn: VpnState,
+        pub(super) opts: Vec<Opt>,
+        pub(super) login: (bool, bool, bool),
+        pub(super) size: u64,
+        pub(super) sending: Option<Sending>,
+    }
+
+    impl World {
+        pub(super) fn new() -> World {
+            let lab = WgPeer::new(
+                "Home lab",
+                "k",
+                vec!["10.8.0.2/32".into()],
+                "k",
+                "203.0.113.7:51820",
+                vec!["0.0.0.0/0".into()],
+            );
+            let setup = Setup {
+                routes: vec![
+                    Route::new("nl", Location::country("nord", 153, "NL", "Netherlands")),
+                    Route { hue: 1, ..Route::new("us", Location::country("nord", 228, "US", "United States")) },
+                    Route { hue: 2, ..Route::new("it", Location::country("nord", 106, "IT", "Italy")) },
+                    Route {
+                        wg: Some(lab.clone()),
+                        own: Some("s1".into()),
+                        hue: 3,
+                        ..Route::new("lab", Location::default())
+                    },
+                ],
+                default_route: "nl".into(),
+                apps: [("firefox", "us"), ("spotify", "it")]
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                servers: vec![OwnServer { id: "s1".into(), wg: Some(lab), ovpn: None, ss: None, forti: None }],
+                ..Setup::default()
+            };
+            World {
+                setup,
+                accounts: [("nord".to_string(), "{}".to_string())].into_iter().collect(),
+                stack: vec![],
+                vpn: VpnState::default(),
+                opts: vec![],
+                login: (false, true, true),
+                size: 0,
+                sending: None,
+            }
+        }
+
+        pub(super) fn at(mut self, stack: &[&str]) -> World {
+            self.stack = stack.iter().map(|s| s.to_string()).collect();
+            self
+        }
+
+        pub(super) fn view(&self) -> SettingsView {
+            let (fresh, dates, setting_up, tags) =
+                (["nord".to_string()].into_iter().collect(), IndexMap::new(), HashSet::new(), IndexMap::new());
+            view(&Inputs {
+                setup: &self.setup,
+                vpn: &self.vpn,
+                accounts: &self.accounts,
+                stack: &self.stack,
+                notice: Some("Couldn't reach the control server"),
+                fresh: &fresh,
+                list_dates: &dates,
+                setting_up: &setting_up,
+                running: None,
+                tags: &tags,
+                opts: &self.opts,
+                device: None,
+                plan: None,
+                ts_stored: false,
+                sending: self.sending.as_ref(),
+                login: self.login,
+                theme: Theme::System,
+                close_to_tray: true,
+                remember_window: true,
+                stats_size: self.size,
+                key_file: None,
+                wg_error: None,
+                now: 0,
+            })
+        }
+    }
+
+    pub(super) fn titles(g: &Group) -> Vec<&str> {
+        g.rows.iter().map(|r| r.title.as_str()).collect()
+    }
+
+    /// What each dialog accepts, and keeps of what's typed.
+    #[test]
+    fn dialog_fields() {
+        assert!(valid("limit:nord", "") && valid("limit:nord", "12") && !valid("limit:nord", "0"));
+        assert_eq!("123", clean("limit:nord", "1a2b34"));
+        assert!(
+            valid("tsserver", "")
+                && valid("tsserver", " https://hs.example.com:8080/x ")
+                && !valid("tsserver", "http://hs.example.com")
+        );
+        assert!(valid("filter:own", "tls://dns.example.com") && !valid("filter:own", "dns.example.com"));
+        assert!(valid("filter:own", "9.9.9.9, tls://dns.example.com") && !valid("filter:own", "9.9.9.9, nope"));
+        let three = ["a", "b", "c"].map(|c| format!("https://{}.example.com/dns-query", c.repeat(60))).join(", ");
+        assert!(three.len() > 200 && valid("filter:own", &three));
+        assert_eq!(three, clean("filter:own", &three));
+        assert!(valid("filter:nextdns", "abc123") && !valid("filter:nextdns", "abc 123"));
+        assert!(!valid("server:s1", "  ") && valid("server:s1", "VPS"));
+        assert_eq!(40, clean("server:s1", &"x".repeat(50)).len());
+    }
+
+    /// The page's own changes: Tailscale, LAN, the home tunnel, the device-name suffix and the filter's choices.
+    #[test]
+    fn changes() {
+        let s = Setup::default();
+        assert!(set_tailscale(&s, true).home.tailscale);
+        assert!(!set_lan(&s, false).prefs.lan);
+        assert_eq!(Some("hs.example".to_string()), allow_suffix(&s, "hs.example", true).home.ts_suffix_allowed);
+        assert_eq!(
+            None,
+            allow_suffix(&allow_suffix(&s, "hs.example", true), "hs.example", false).home.ts_suffix_allowed
+        );
+        let f = save_filter(&s, "nextdns", " abc123 ").prefs.filter;
+        assert_eq!((Some("nextdns"), "abc123"), (f.id.as_deref(), f.value.as_str()));
+        assert!(set_filter_direct_apps(&set_filter_direct(&s, true), true).prefs.filter.direct_apps);
+        assert_eq!(None, set_filter(&save_filter(&s, OWN, "9.9.9.9"), None).prefs.filter.id);
+    }
+}

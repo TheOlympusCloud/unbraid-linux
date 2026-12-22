@@ -1,0 +1,166 @@
+//! Where a route can exit, as the commands name it: a provider's place, one of the user's own servers or a Tailscale
+//! exit node.
+
+use super::provider::{find_provider, no_provider};
+use super::serve::{WAIT, until};
+use super::server::find_server;
+use super::tailscale::find_node;
+use super::*;
+use crate::model::{Country, Location, OwnServer};
+use crate::providers::Provider;
+use crate::ui::Ui;
+use crate::ui::picker::{self, NORD_GROUPS};
+use std::sync::Arc;
+
+/// Where a route exits: a provider's place, one of your own servers, or a Tailscale exit node.
+#[derive(Args, Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Place {
+    /// A provider (unbraid provider list): its fastest server, or the place the options below name
+    #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["own", "tailscale_exit"])]
+    pub provider: Option<String>,
+    /// The provider's country, by code or name (unbraid locations PROVIDER)
+    #[arg(long, requires = "provider")]
+    pub country: Option<String>,
+    /// A city in that country
+    #[arg(long, requires = "country")]
+    pub city: Option<String>,
+    /// One server there, by name (unbraid locations PROVIDER --country C --servers)
+    #[arg(long, requires = "country")]
+    pub server: Option<String>,
+    /// NordVPN's server type: p2p, dedicated-ip, double-vpn or onion
+    #[arg(long, requires = "provider")]
+    pub group: Option<String>,
+    /// NordVPN's protocol: nordlynx (the default), openvpn-udp or openvpn-tcp
+    #[arg(long, requires = "provider")]
+    pub protocol: Option<String>,
+    /// One of your own servers, by id or name (unbraid server list)
+    #[arg(long, value_name = "SERVER", conflicts_with = "tailscale_exit")]
+    pub own: Option<String>,
+    /// A Tailscale exit node, by name or tailnet address (unbraid tailscale exit-nodes)
+    #[arg(long, value_name = "NODE")]
+    pub tailscale_exit: Option<String>,
+}
+
+impl Place {
+    pub fn given(&self) -> bool {
+        self.provider.is_some() || self.own.is_some() || self.tailscale_exit.is_some()
+    }
+}
+
+/// Where a route can exit, as the picker hands it on. Made once per request: its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Target {
+    Loc(Location),
+    Own(OwnServer),
+    Node { ip: String, name: Option<String> },
+}
+
+/// A provider signed in, with its account.
+pub(super) fn signed_in(ui: &Arc<Ui>, id: &str) -> Result<(&'static dyn Provider, String), Reply> {
+    let p = find_provider(id).ok_or_else(|| no_provider(id))?;
+    let account = ui.store().current_accounts().get(p.id()).cloned();
+    account.map(|a| (p, a)).ok_or_else(|| {
+        Reply::fail(FAILED, format!("Sign in to {} first: unbraid provider sign-in {}", p.name(), p.id()))
+    })
+}
+
+/// A provider's countries, as the picker reads them: the saved list, else read now.
+pub(super) fn countries(ui: &Arc<Ui>, id: &str, refresh: bool) -> Vec<Country> {
+    until(Duration::from_secs(10), || *ui.catalogs_read.borrow());
+    let have = || ui.countries.borrow().get(id).cloned().unwrap_or_default();
+    if refresh || have().is_empty() {
+        let n = *ui.refreshed.borrow();
+        ui.refresh_countries(id);
+        until(WAIT, || *ui.refreshed.borrow() != n);
+    }
+    have()
+}
+
+pub(super) fn same(a: &str, b: &str) -> bool {
+    crate::model::eq_ignore_case(a.trim(), b.trim())
+}
+
+/// A word as a Nord key: "Double VPN", "double-vpn" and "legacy_double_vpn" are the same.
+fn key_of(word: &str) -> String {
+    word.trim().to_lowercase().replace([' ', '-'], "_")
+}
+
+pub(super) fn nord_group(word: &str) -> Result<Option<String>, Reply> {
+    let w = key_of(word);
+    NORD_GROUPS
+        .iter()
+        .find(|(k, label)| k.is_some_and(|k| k == w || k == format!("legacy_{w}")) || key_of(label) == w)
+        .map(|(k, _)| k.map(str::to_string))
+        .ok_or_else(|| Reply::fail(USAGE, format!("No server type {word}: p2p, dedicated-ip, double-vpn or onion")))
+}
+
+fn nord_protocol(word: &str) -> Result<Option<String>, Reply> {
+    match key_of(word).as_str() {
+        "nordlynx" | "wireguard" => Ok(None),
+        p @ ("openvpn_udp" | "openvpn_tcp") => Ok(Some(p.into())),
+        _ => Err(Reply::fail(USAGE, format!("No protocol {word}: nordlynx, openvpn-udp or openvpn-tcp"))),
+    }
+}
+
+/// The place `p` names, read as the picker shows it: the provider's catalogue, a server it lists, a saved server or a
+/// tailnet node.
+pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
+    if let Some(key) = &p.own {
+        return Ok(Target::Own(find_server(&ui.store().current(), key)?.clone()));
+    }
+    if let Some(key) = &p.tailscale_exit {
+        let nodes = ui.vpn().borrow().ts_exit_nodes.clone();
+        return match find_node(&nodes, key) {
+            Some(n) => Ok(Target::Node { ip: n.ip.clone(), name: Some(n.name.clone()) }),
+            None if picker::valid_node(key) && key.parse::<std::net::Ipv4Addr>().is_ok() => {
+                Ok(Target::Node { ip: key.clone(), name: None })
+            }
+            None => Err(Reply::fail(
+                NOT_FOUND,
+                format!("No exit node {key} (unbraid tailscale exit-nodes; Tailscale lists them while connected)"),
+            )),
+        };
+    }
+    let Some(id) = &p.provider else {
+        return Err(Reply::fail(USAGE, "Name a place: --provider, --own or --tailscale-exit"));
+    };
+    let (pr, account) = signed_in(ui, id)?;
+    let nord = pr.id() == "nord";
+    if !nord && (p.group.is_some() || p.protocol.is_some()) {
+        return Err(Reply::fail(USAGE, "--group and --protocol are NordVPN's"));
+    }
+    let group = p.group.as_deref().map(nord_group).transpose()?.flatten();
+    let protocol = p.protocol.as_deref().map(nord_protocol).transpose()?.flatten();
+    let at = |l: Location| Location { group: group.clone(), protocol: protocol.clone(), ..l };
+    let Some(cw) = &p.country else { return Ok(Target::Loc(at(Location::of(pr.id())))) };
+    let list = countries(ui, pr.id(), false);
+    let Some(c) = list.iter().find(|c| same(&c.code, cw) || same(&c.name, cw)) else {
+        return Err(Reply::fail(
+            NOT_FOUND,
+            format!("{} has no country {cw} (unbraid locations {})", pr.name(), pr.id()),
+        ));
+    };
+    let mut l = at(Location::country(pr.id(), c.id, &c.code, &c.name));
+    if let Some(cw) = &p.city {
+        let Some(t) = c.cities.iter().find(|t| same(&t.name, cw)) else {
+            return Err(Reply::fail(NOT_FOUND, format!("{} has no city {cw} in {}", pr.name(), c.name)));
+        };
+        l = Location { city_id: Some(t.id), city: Some(t.name.clone()), region: t.key.clone(), ..l };
+    }
+    if let Some(name) = &p.server {
+        let list = picker::servers(&l, Some(&account));
+        let Some(v) = list.into_iter().find(|v| same(&v.name, name)) else {
+            return Err(Reply::fail(
+                NOT_FOUND,
+                format!(
+                    "{} lists no server {name} there (unbraid locations {} --country {} --servers)",
+                    pr.name(),
+                    pr.id(),
+                    c.code
+                ),
+            ));
+        };
+        l = Location { pinned: Some(v), ..l };
+    }
+    Ok(Target::Loc(picker::picked(&l)))
+}

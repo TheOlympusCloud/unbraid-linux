@@ -1,0 +1,232 @@
+//! `unbraid tailscale`: the tailnet, its exit nodes, home subnets and sending files.
+
+use super::place::same;
+use super::serve::{on_off, table, until, wait_for};
+use super::*;
+use crate::taildrop;
+use crate::ui::{Ui, settings as logic};
+use crate::vpn::{Phase, TsNode};
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TailscaleCmd {
+    /// Whether unbraid reaches your tailnet, and what the tailnet says
+    Status,
+    /// Reach your tailnet from every app
+    On,
+    /// Stop reaching your tailnet
+    Off,
+    /// The address to open in a browser to sign this computer in to the tailnet
+    Login,
+    /// Skip VPN providers: Tailscale only
+    Only,
+    /// Use a self-hosted control server (Headscale), and an auth key read from stdin or a file
+    Server {
+        /// The control server's https:// address; "default" for Tailscale's own
+        #[arg(long)]
+        url: Option<String>,
+        /// Read an auth key from stdin (signs in without a browser)
+        #[arg(long, conflicts_with = "auth_key_file")]
+        #[serde(skip)]
+        auth_key_stdin: bool,
+        #[arg(long, value_name = "FILE")]
+        #[serde(skip)]
+        auth_key_file: Option<PathBuf>,
+        #[arg(skip)]
+        auth_key: Option<String>,
+    },
+    /// Sign this computer out of its tailnet; Tailscale exit routes go
+    SignOut,
+    /// Show or set the home subnets (private ranges) and domains reached through Tailscale
+    Subnets {
+        /// Subnets and domains, commas or spaces between them
+        #[arg(long, conflicts_with = "clear")]
+        set: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Let the tailnet's DNS answer for the names under its suffix, or stop
+    DnsSuffix { switch: Switch },
+    /// The tailnet's exit nodes
+    ExitNodes,
+    /// The tailnet's devices that take files
+    Devices,
+    /// Send files to a device on the tailnet
+    Send {
+        /// The device: its name or Tailscale ID (unbraid tailscale devices)
+        device: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Wait until they're sent
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Stop the files being sent
+    CancelSend,
+}
+
+pub(super) fn find_node<'a>(nodes: &'a [TsNode], key: &str) -> Option<&'a TsNode> {
+    nodes.iter().find(|n| n.ip == key || n.id == key || same(&n.name, key))
+}
+
+fn nodes_reply(nodes: &[TsNode], what: &str) -> Reply {
+    let rows: Vec<Vec<String>> = nodes
+        .iter()
+        .map(|n| {
+            vec![
+                n.name.clone(),
+                n.ip.clone(),
+                n.id.clone(),
+                on_off(n.online).replace("on", "online").replace("off", "offline"),
+            ]
+        })
+        .collect();
+    let data: Vec<Value> =
+        nodes.iter().map(|n| json!({ "name": n.name, "ip": n.ip, "id": n.id, "online": n.online })).collect();
+    let text = if nodes.is_empty() {
+        format!("No {what}: Tailscale lists them while unbraid is connected")
+    } else {
+        table(&["NAME", "ADDRESS", "ID", ""], &rows)
+    };
+    Reply::ok(text).with(json!(data))
+}
+
+pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
+    let s = ui.store().current();
+    let v = ui.vpn().borrow().clone();
+    match c {
+        TailscaleCmd::Status => {
+            let h = &s.home;
+            let text = format!(
+                "{}\n{}{}{}",
+                logic::tailscale_sub(h.tailscale, v.phase == Phase::On, v.ts_state.as_deref()),
+                h.ts_control_url
+                    .as_deref()
+                    .map_or_else(|| "Tailscale's control server".into(), |u| format!("Control server: {u}")),
+                v.ts_login_url.as_deref().map_or(String::new(), |u| format!("\nSign in: {u}")),
+                if h.subnets.is_empty() && h.domains.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nThrough Tailscale: {}", [h.subnets.clone(), h.domains.clone()].concat().join(", "))
+                },
+            );
+            Reply::ok(text).with(json!({
+                "on": h.tailscale, "state": v.ts_state, "login_url": v.ts_login_url, "control_url": h.ts_control_url,
+                "auth_key_set": h.ts_auth_key.is_some(), "subnets": h.subnets, "domains": h.domains, "dns_suffix": v.ts_suffix,
+                "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": *ui.ts_stored.borrow(),
+            }))
+        }
+        TailscaleCmd::On | TailscaleCmd::Off => {
+            ui.store().edit(|x| logic::set_tailscale(x, matches!(c, TailscaleCmd::On)));
+            Reply::ok("")
+        }
+        TailscaleCmd::Login => match v.ts_login_url {
+            None => Reply::fail(
+                FAILED,
+                if s.home.tailscale {
+                    "No sign-in asked for: Tailscale gives one while unbraid is connected and this computer isn't signed in"
+                } else {
+                    "Tailscale is off: unbraid tailscale on, then connect"
+                },
+            ),
+            Some(u) => {
+                use crate::ts_login::Verdict;
+                // The window's own check: a link to another host is asked about, a bad one refused.
+                let c = crate::ts_login::check(&u, s.home.ts_control_url.as_deref());
+                match (c.verdict, c.url) {
+                    (Verdict::Open, Some(url)) => Reply::ok(url.clone()).with(json!({ "url": url })),
+                    (Verdict::Ask, Some(url)) => {
+                        let host = c.host.unwrap_or_default();
+                        let warning = format!(
+                            "This sign-in link goes to {host}, not your control server: open it only if you trust {host}"
+                        );
+                        Reply::ok(format!("{url}\n{warning}")).with(json!({ "url": url, "warning": warning }))
+                    }
+                    _ => Reply::fail(FAILED, "The tailnet gave a sign-in link unbraid won't open"),
+                }
+            }
+        },
+        TailscaleCmd::Only => {
+            ui.use_tailscale_only();
+            Reply::ok("")
+        }
+        TailscaleCmd::Server { url, auth_key, .. } => {
+            let url = match url.as_deref() {
+                None => s.home.ts_control_url.clone(),
+                Some("default") | Some("") => None,
+                Some(u) if logic::valid("tsserver", u) => Some(u.trim().to_string()),
+                Some(_) => return Reply::fail(USAGE, "Use a full https:// address"),
+            };
+            if url == s.home.ts_control_url && auth_key.is_none() {
+                return Reply::ok("Nothing changed");
+            }
+            ui.set_tailscale_server(url.clone(), auth_key.clone());
+            let (store, key) = (ui.store().clone(), auth_key.clone());
+            wait_for(ui, "Switching servers", move || {
+                let h = store.current().home;
+                h.ts_control_url == url && (key.is_none() || h.ts_auth_key == key)
+            })
+        }
+        TailscaleCmd::SignOut => {
+            ui.sign_out_tailscale();
+            let store = ui.store().clone();
+            wait_for(ui, "Signing out of Tailscale", move || {
+                let h = store.current().home;
+                !h.tailscale && h.ts_auth_key.is_none()
+            })
+        }
+        TailscaleCmd::Subnets { set, clear } => {
+            let text = match (set, clear) {
+                (_, true) => String::new(),
+                (Some(t), _) => t.clone(),
+                (None, false) => {
+                    let all = [s.home.subnets.clone(), s.home.domains.clone()].concat();
+                    return Reply::ok(all.join("\n"))
+                        .with(json!({ "subnets": s.home.subnets, "domains": s.home.domains }));
+                }
+            };
+            if !logic::valid("subnets", &text) {
+                return Reply::fail(USAGE, "Give private ranges in CIDR notation (192.168.1.0/24) and domains");
+            }
+            ui.store().edit(|x| logic::set_subnets(x, &text).unwrap_or_else(|| x.clone()));
+            Reply::ok("")
+        }
+        TailscaleCmd::DnsSuffix { switch } => match v.ts_suffix.or_else(|| ui.store().ts_suffix()) {
+            None => Reply::fail(FAILED, "The tailnet hasn't said its DNS suffix yet: connect with Tailscale on"),
+            Some(suffix) => {
+                ui.store().edit(|x| logic::allow_suffix(x, &suffix, switch.on()));
+                Reply::ok("")
+            }
+        },
+        TailscaleCmd::ExitNodes => nodes_reply(&v.ts_exit_nodes, "exit nodes"),
+        TailscaleCmd::Devices => nodes_reply(&v.ts_targets, "devices that take files"),
+        TailscaleCmd::Send { device, files, wait } => {
+            let Some(n) = find_node(&v.ts_targets, device).cloned() else {
+                return Reply::fail(NOT_FOUND, format!("No device {device} takes files (unbraid tailscale devices)"));
+            };
+            let mut rx = taildrop::sending().subscribe();
+            rx.borrow_and_update();
+            taildrop::send(crate::engine::get(), n.id.clone(), n.name.clone(), files.clone());
+            if !wait {
+                return Reply::ok(format!("Sending to {}", n.name));
+            }
+            if !until(Duration::from_secs(3600), || {
+                taildrop::sending().borrow().as_ref().is_some_and(|x| x.to == n.name && !x.running())
+                    && rx.has_changed().unwrap_or(true)
+            }) {
+                return Reply::fail(FAILED, "Still sending after an hour");
+            }
+            match taildrop::sending().borrow().clone() {
+                Some(x) if x.error.is_none() => Reply::ok(format!("Sent {} to {}", x.files, n.name)),
+                Some(x) => Reply::fail(FAILED, x.error.unwrap_or_default()),
+                None => Reply::fail(FAILED, "The send ended"),
+            }
+        }
+        TailscaleCmd::CancelSend => {
+            taildrop::cancel();
+            Reply::ok("")
+        }
+    }
+}

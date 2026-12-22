@@ -310,7 +310,7 @@ fn end() {
 
 /// Everything for a command line connect: the welcome done, the VPN disclosure accepted, and a provider or a server.
 fn ready() -> bool {
-    cli::serve::unready(&app::store().current(), &app::store().current_accounts()).is_none()
+    cli::connection::unready(&app::store().current(), &app::store().current_accounts()).is_none()
 }
 
 /// Shows the window, from any thread.
@@ -356,7 +356,7 @@ pub fn handle(line: &str) -> String {
             show();
             "ok".into()
         }
-        "status" => cli::serve::status_line(&vpn::live().state(), &vpn::live().summary.borrow()),
+        "status" => cli::connection::status_line(&vpn::live().state(), &vpn::live().summary.borrow()),
         "quit" => {
             quit();
             "ok".into()

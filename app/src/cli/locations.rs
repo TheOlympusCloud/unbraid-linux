@@ -1,0 +1,93 @@
+//! `unbraid locations`: a provider's countries, cities and servers.
+
+use super::place::{countries, nord_group, same, signed_in};
+use super::serve::table;
+use super::*;
+use crate::model::Location;
+use crate::ui::{Ui, picker};
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Args, Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LocationsArgs {
+    /// The provider (unbraid provider list)
+    pub provider: String,
+    /// Only this country, with its cities
+    #[arg(long)]
+    pub country: Option<String>,
+    /// The country's servers too, least loaded first (asks the provider)
+    #[arg(long, requires = "country")]
+    pub servers: bool,
+    /// NordVPN: only countries with this server type (p2p, dedicated-ip, double-vpn, onion)
+    #[arg(long)]
+    pub group: Option<String>,
+    /// Read the provider's list again first
+    #[arg(long)]
+    pub refresh: bool,
+}
+
+pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
+    let (p, account) = match signed_in(ui, &a.provider) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let mut list = countries(ui, p.id(), a.refresh);
+    if let Some(g) = &a.group {
+        let group = match nord_group(g) {
+            Ok(Some(g)) if p.id() == "nord" => g,
+            Ok(_) => return Reply::fail(USAGE, "--group is NordVPN's: p2p, dedicated-ip, double-vpn or onion"),
+            Err(e) => return e,
+        };
+        let Some(allowed) = ui.rt().block_on(ui.nord_group_countries(&group)) else {
+            return Reply::fail(FAILED, "Couldn't read which countries have that server type");
+        };
+        list.retain(|c| allowed.iter().any(|x| same(x, &c.code)));
+    }
+    if list.is_empty() {
+        return Reply::fail(FAILED, format!("{} lists no countries: unbraid provider refresh {}", p.name(), p.id()));
+    }
+    let Some(cw) = &a.country else {
+        let rows: Vec<Vec<String>> = list
+            .iter()
+            .map(|c| {
+                vec![
+                    c.code.clone(),
+                    c.name.clone(),
+                    c.cities.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
+                ]
+            })
+            .collect();
+        let data: Vec<Value> = list
+            .iter()
+            .map(|c| json!({ "code": c.code, "name": c.name, "servers": c.server_count, "cities": c.cities.iter().map(|t| &t.name).collect::<Vec<_>>() }))
+            .collect();
+        return Reply::ok(table(&["CODE", "COUNTRY", "CITIES"], &rows)).with(json!(data));
+    };
+    let Some(c) = list.iter().find(|c| same(&c.code, cw) || same(&c.name, cw)) else {
+        return Reply::fail(NOT_FOUND, format!("{} has no country {cw}", p.name()));
+    };
+    let mut text = format!(
+        "{} {}\nCities: {}",
+        c.code,
+        c.name,
+        c.cities.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")
+    );
+    let mut data =
+        json!({ "code": c.code, "name": c.name, "cities": c.cities.iter().map(|t| &t.name).collect::<Vec<_>>() });
+    if a.servers {
+        let list = picker::servers(&Location::country(p.id(), c.id, &c.code, &c.name), Some(&account));
+        let rows: Vec<Vec<String>> = list
+            .iter()
+            .map(|v| {
+                vec![v.name.clone(), v.city.clone(), if v.load >= 0 { format!("{}%", v.load) } else { String::new() }]
+            })
+            .collect();
+        text = format!("{text}\n{}", table(&["SERVER", "CITY", "LOAD"], &rows));
+        data["servers"] = json!(
+            list.iter()
+                .map(|v| json!({ "name": v.name, "city": v.city, "load": (v.load >= 0).then_some(v.load) }))
+                .collect::<Vec<_>>()
+        );
+    }
+    Reply::ok(text).with(data)
+}
