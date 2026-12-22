@@ -1,0 +1,347 @@
+//! `unbraid provider`: signing in and out, and each provider's settings.
+
+use super::place::{countries, signed_in};
+use super::serve::{table, until, wait_for};
+use super::*;
+use crate::limits::LIMIT_OPT;
+use crate::providers::Provider;
+use crate::ui::{Ui, settings as logic};
+use indexmap::IndexMap;
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderCmd {
+    /// Every provider, the ones signed in marked, and what each sign-in asks for
+    List,
+    /// A provider's sign-in fields, settings, device slot, plan and connection limit
+    Show { provider: String },
+    /// Sign in. Fields that aren't secret: --field KEY=VALUE; secret ones from --stdin KEY or --field-file KEY=FILE
+    SignIn {
+        provider: String,
+        /// A field that isn't secret, as KEY=VALUE (unbraid provider show PROVIDER lists the keys)
+        #[arg(long = "field", value_name = "KEY=VALUE")]
+        fields: Vec<String>,
+        /// A field read from this file: a secret, or a whole config file
+        #[arg(long = "field-file", value_name = "KEY=FILE")]
+        files: Vec<String>,
+        /// The field read from stdin (all of it, a final line break dropped)
+        #[arg(long = "stdin", value_name = "KEY")]
+        stdin: Option<String>,
+        /// A field read from a QR code in this picture
+        #[arg(long = "field-qr", value_name = "KEY=PICTURE")]
+        qr: Vec<String>,
+        #[arg(skip)]
+        input: Vec<(String, String)>,
+    },
+    /// Sign out of a provider: its routes' apps wait until you sign in again or move them
+    SignOut { provider: String },
+    /// Change one of a provider's settings (unbraid provider show PROVIDER lists them), or its connection limit ("limit")
+    Set { provider: String, key: String, value: String },
+    /// Read a provider's countries and servers again
+    Refresh { provider: String },
+}
+
+/// A sign-in's fields as typed: a secret one only from a file or stdin, a QR code's picture by its full path (the
+/// running unbraid reads it).
+pub(super) fn sign_in_input(
+    provider: &str,
+    fields: &[String],
+    files: &[String],
+    stdin: Option<&str>,
+    qr: &[String],
+) -> Result<Vec<(String, String)>, String> {
+    let secret = |key: &str| {
+        providers::all()
+            .into_iter()
+            .find(|p| p.id() == provider || p.name().eq_ignore_ascii_case(provider))
+            .and_then(|p| p.fields().into_iter().find(|f| f.key == key))
+            .is_some_and(|f| f.secret)
+    };
+    let mut input = vec![];
+    for f in fields {
+        let (k, v) = pair(f)?;
+        if secret(&k) {
+            return Err(format!("{k} is secret: give it with --stdin {k} or --field-file {k}=FILE"));
+        }
+        input.push((k, v));
+    }
+    for f in files {
+        let (k, path) = pair(f)?;
+        let text = file_text(Path::new(&path))?;
+        // A one-line secret file ends with a line break that isn't part of it; a config file keeps its own.
+        input.push((k, if text.trim_end().contains('\n') { text } else { text.trim_end_matches(['\n', '\r']).into() }));
+    }
+    if let Some(k) = stdin {
+        let text = stdin_text()?;
+        input.push((
+            k.to_string(),
+            text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text).into(),
+        ));
+    }
+    for f in qr {
+        let (k, path) = pair(f)?;
+        input.push((format!("qr:{k}"), absolute(Path::new(&path))?.to_string_lossy().into_owned()));
+    }
+    Ok(input)
+}
+
+pub(super) fn find_provider(id: &str) -> Option<&'static dyn Provider> {
+    providers::all().into_iter().find(|p| p.id() == id || p.name().eq_ignore_ascii_case(id))
+}
+
+pub(super) fn no_provider(id: &str) -> Reply {
+    Reply::fail(NOT_FOUND, format!("No provider {id} (unbraid provider list)"))
+}
+
+fn fields_json(p: &dyn Provider) -> Vec<Value> {
+    p.fields().iter().map(|f| json!({ "key": f.key, "label": f.label, "secret": f.secret, "file": f.file, "qr": f.qr, "hint": f.hint })).collect()
+}
+
+pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
+    let accounts = ui.store().current_accounts();
+    match c {
+        ProviderCmd::List => {
+            let all = providers::all();
+            let rows: Vec<Vec<String>> = all
+                .iter()
+                .map(|p| {
+                    let fields = p
+                        .fields()
+                        .iter()
+                        .map(|f| if f.secret { format!("{}*", f.key) } else { f.key.clone() })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    vec![
+                        if accounts.contains_key(p.id()) { "*".into() } else { String::new() },
+                        p.id().into(),
+                        p.name().into(),
+                        fields,
+                    ]
+                })
+                .collect();
+            let data: Vec<Value> = all
+                .iter()
+                .map(|p| json!({ "id": p.id(), "name": p.name(), "signed_in": accounts.contains_key(p.id()), "fields": fields_json(*p) }))
+                .collect();
+            Reply::ok(format!(
+                "{}\n* signed in; a field marked * is secret: give it on stdin or in a file",
+                table(&["", "ID", "NAME", "SIGN-IN FIELDS"], &rows)
+            ))
+            .with(json!(data))
+        }
+        ProviderCmd::Show { provider: id } => {
+            let Some(p) = find_provider(id) else { return no_provider(id) };
+            let s = ui.store().current();
+            let mut data = json!({ "id": p.id(), "name": p.name(), "signed_in": accounts.contains_key(p.id()), "fields": fields_json(p), "help": p.help() });
+            let mut text = format!(
+                "{} ({})\nSign-in fields: {}",
+                p.name(),
+                p.id(),
+                p.fields()
+                    .iter()
+                    .map(|f| format!("{}{}", f.key, if f.secret { " (secret)" } else { "" }))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if let Some(account) = accounts.get(p.id()) {
+                let opts = logic::provider_opts(p, account);
+                let value =
+                    |k: &str| s.opt(p.id(), k).or_else(|| providers::default_opt(p.id(), k)).unwrap_or_default();
+                let rows: Vec<Vec<String>> = opts
+                    .iter()
+                    .map(|o| {
+                        let choices = if o.choices.is_empty() {
+                            "on, off".into()
+                        } else {
+                            o.choices.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
+                        };
+                        vec![o.key.clone(), value(&o.key), choices, o.label.clone()]
+                    })
+                    .collect();
+                let limit = p.limit(account);
+                let device = p.device(account);
+                let plan = p.plan(account);
+                text = format!(
+                    "{text}\nSigned in{}{}\nConnection limit: {} {}s{}\n{}",
+                    plan.as_ref().map_or(String::new(), |v| format!(" · {v}")),
+                    device.as_ref().map_or(String::new(), |d| format!("\n{}", d.line)),
+                    s.opt(p.id(), LIMIT_OPT).or(limit.value.map(|v| v.to_string())).unwrap_or_else(|| "unknown".into()),
+                    limit.unit,
+                    if limit.per_tunnel { ", one per tunnel" } else { "" },
+                    table(&["SETTING", "VALUE", "CHOICES", "WHAT"], &rows),
+                );
+                data["settings"] = json!(opts.iter().map(|o| json!({ "key": o.key, "label": o.label, "value": value(&o.key),
+                    "choices": o.choices.iter().map(|(k, l)| json!({ "value": k, "label": l })).collect::<Vec<_>>(), "advanced": o.advanced })).collect::<Vec<_>>());
+                data["limit"] = json!({ "unit": limit.unit, "per_tunnel": limit.per_tunnel, "provider_says": limit.value, "set": s.opt(p.id(), LIMIT_OPT) });
+                data["device"] = json!(device.map(|d| json!({ "line": d.line, "url": d.url, "used": d.used })));
+                data["plan"] = json!(plan);
+            }
+            Reply::ok(text).with(data)
+        }
+        ProviderCmd::SignIn { provider: id, fields, input, .. } => sign_in(ui, id, fields, input),
+        ProviderCmd::SignOut { provider: id } => {
+            let Some(p) = find_provider(id) else { return no_provider(id) };
+            if !accounts.contains_key(p.id()) {
+                return Reply::ok(format!("Not signed in to {}", p.name()));
+            }
+            ui.sign_out(p.id());
+            wait_for(ui, "Signing out", || !ui.store().current_accounts().contains_key(p.id()))
+        }
+        ProviderCmd::Set { provider: id, key, value } => {
+            let (p, account) = match signed_in(ui, id) {
+                Ok(x) => x,
+                Err(e) => return e,
+            };
+            if key == "limit" || key == LIMIT_OPT {
+                let v = logic::clean(&format!("limit:{}", p.id()), value);
+                if v != *value || !logic::valid(&format!("limit:{}", p.id()), &v) {
+                    return Reply::fail(USAGE, "The limit is 1 to 999, or \"\" for what the provider says");
+                }
+                ui.set_opt(p.id(), LIMIT_OPT, &v);
+                return Reply::ok("");
+            }
+            let opts = logic::provider_opts(p, &account);
+            let Some(o) = opts.iter().find(|o| o.key == *key) else {
+                return Reply::fail(
+                    NOT_FOUND,
+                    format!("{} has no setting {key} (unbraid provider show {})", p.name(), p.id()),
+                );
+            };
+            let ok = if o.choices.is_empty() {
+                value == "on" || value == "off"
+            } else {
+                o.choices.iter().any(|(k, _)| k == value)
+            };
+            if !ok {
+                let choices = if o.choices.is_empty() {
+                    "on or off".into()
+                } else {
+                    o.choices.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
+                };
+                return Reply::fail(USAGE, format!("{key} takes {choices}"));
+            }
+            ui.set_opt(p.id(), key, value);
+            Reply::ok("")
+        }
+        ProviderCmd::Refresh { provider: id } => {
+            let (p, _) = match signed_in(ui, id) {
+                Ok(x) => x,
+                Err(e) => return e,
+            };
+            let n = countries(ui, p.id(), true).len();
+            Reply::ok(format!("{n} countries")).with(json!({ "countries": n }))
+        }
+    }
+}
+
+/// Signs in as the window's form does, then answers with how it went: signed in, the provider's question (exit code
+/// 4: answer it with the field it names), or why not.
+fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String)]) -> Reply {
+    let Some(p) = find_provider(id) else { return no_provider(id) };
+    let id = p.id();
+    if ui.store().current_accounts().contains_key(id) {
+        return Reply::ok(format!("Already signed in to {}", p.name()));
+    }
+    let mut typed = IndexMap::new();
+    for (k, v) in input {
+        match k.strip_prefix("qr:") {
+            Some(k) => match crate::ui::qr::decode(Path::new(v)).filter(|t| !t.trim().is_empty()) {
+                Some(t) => typed.insert(k.to_string(), t.trim().chars().take(200).collect()),
+                None => return Reply::fail(FAILED, format!("No QR code found in {v}")),
+            },
+            None => typed.insert(k.clone(), v.clone()),
+        };
+    }
+    let asked = ui.forms.borrow().challenges.get(id).map(|c| c.field.clone());
+    let known: Vec<String> = p.fields().into_iter().chain(asked.clone()).map(|f| f.key).collect();
+    if let Some(k) = typed.keys().find(|k| !known.contains(k)) {
+        return Reply::fail(USAGE, format!("{} asks for {}, not {k}", p.name(), known.join(", ")));
+    }
+    // The question's field is known only here: a secret answer given on the command line is refused as the form's are.
+    if let Some(f) = asked.filter(|f| f.secret && typed_in.iter().any(|t| t.split('=').next() == Some(f.key.as_str())))
+    {
+        return Reply::fail(
+            USAGE,
+            format!("{} is secret: give it with --stdin {} or --field-file {}=FILE", f.key, f.key, f.key),
+        );
+    }
+    ui.sign_in(id, typed);
+    until(Duration::from_secs(1), || {
+        ui.signing.borrow().contains(id) || ui.store().current_accounts().contains_key(id)
+    });
+    if !until(Duration::from_secs(120), || !ui.signing.borrow().contains(id)) {
+        return Reply::fail(FAILED, "The sign-in is taking long; the window shows how it ends");
+    }
+    if ui.store().current_accounts().contains_key(id) {
+        return Reply::ok(format!("Signed in to {}", p.name()));
+    }
+    let f = ui.forms.borrow().clone();
+    if let Some(c) = f.challenges.get(id) {
+        let mut text = format!(
+            "{}\nAnswer with: unbraid provider sign-in {id} {} again",
+            c.message,
+            if c.field.secret { format!("--stdin {}", c.field.key) } else { format!("--field {}=…", c.field.key) }
+        );
+        let mut picture = None;
+        if let Some(img) = &c.image {
+            let file = crate::paths::runtime().map(|d| d.join(format!("captcha-{id}.png")));
+            if let Ok(file) = file
+                && std::fs::write(&file, img).is_ok()
+            {
+                text = format!("{text}\nThe picture: {}", file.display());
+                picture = Some(file);
+            }
+        }
+        return Reply::fail(ASK, text).with(
+            json!({ "question": c.message, "field": c.field.key, "secret": c.field.secret, "picture": picture }),
+        );
+    }
+    let error = f.errors.get(id).cloned().unwrap_or_else(|| "The sign-in didn't finish".into());
+    let link = f.links.get(id).map(|l| format!("\n{l}")).unwrap_or_default();
+    Reply::fail(FAILED, format!("{error}{link}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::serve::tests::{ask, nord};
+    use crate::ui::tests::base;
+
+    /// A secret field is never taken from the command line, where every user's `ps` reads it.
+    #[test]
+    fn secrets_stay_off_the_command_line() {
+        let e = sign_in_input("mullvad", &["account=1234".into()], &[], None, &[]).unwrap_err();
+        assert!(e.contains("--stdin account"), "{e}");
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("acct");
+        std::fs::write(&f, "1234 5678\n").unwrap();
+        let input = sign_in_input("mullvad", &[], &[format!("account={}", f.display())], None, &[]).unwrap();
+        assert_eq!(vec![("account".to_string(), "1234 5678".to_string())], input);
+    }
+
+    /// A question's secret field isn't taken from the command line either.
+    #[test]
+    fn a_secret_answer_stays_off_the_command_line() {
+        let w = nord(base());
+        let field = crate::providers::Field::new("code", "Code");
+        let c = crate::error::Challenge { message: "Type the code".into(), field, image: None, keep: IndexMap::new() };
+        w.ui.forms.send_modify(|f| {
+            f.challenges.insert("mullvad".into(), c);
+        });
+        let sign_in = |fields: Vec<String>| {
+            Cmd::Provider(ProviderCmd::SignIn {
+                provider: "mullvad".into(),
+                input: fields.iter().map(|f| f.split_once('=').map(|(k, v)| (k.into(), v.into())).unwrap()).collect(),
+                fields,
+                files: vec![],
+                stdin: None,
+                qr: vec![],
+            })
+        };
+        let r = ask(&w, sign_in(vec!["code=123456".into()]));
+        assert_eq!(USAGE, r.code, "{}", r.text);
+        assert!(r.text.contains("--stdin code"), "{}", r.text);
+    }
+}

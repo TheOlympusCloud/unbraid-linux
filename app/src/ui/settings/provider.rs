@@ -1,0 +1,311 @@
+//! A provider's page: its account, limit, blocking and settings, the routes on it, and signing out.
+
+use super::*;
+use crate::limits::{self, LIMIT_OPT};
+use crate::providers::{self, MTU, PROTECT};
+use crate::ui::status::published_on;
+
+/// A provider page's settings, in order: its own blocking, its options and, unless it's OpenVPN, the MTU. Blocks on
+/// the provider's server list: call it off the window's thread.
+pub fn provider_opts(p: &dyn Provider, account: &str) -> Vec<Opt> {
+    p.protection()
+        .into_iter()
+        .chain(p.options(account))
+        .chain((p.protocol() != "OpenVPN").then(|| MTU.clone()))
+        .collect()
+}
+
+pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
+    let (Some(pr), Some(acc)) = (providers::get(id), i.accounts.get(id)) else { return (vec![], vec![]) };
+    let s = i.setup;
+    let name = pr.name();
+    let routes: Vec<&Route> = s.routes.iter().filter(|r| !r.imported() && r.loc.provider == id).collect();
+    let running = matches!(i.vpn.phase, Phase::On | Phase::Paused);
+    // Providers that count connections, not devices: each separate tunnel to one of its servers is one.
+    let tunnels = if running {
+        let mine = |route: &str| {
+            i.running.and_then(|run| run.route(Some(route))).is_some_and(|r| !r.imported() && r.loc.provider == id)
+        };
+        i.tags.iter().filter(|(route, _)| mine(route)).map(|(_, tag)| tag).collect::<HashSet<_>>().len() as i32
+    } else {
+        0
+    };
+    // The same line for every provider: its limit (the user's own first), and what unbraid uses of it.
+    let lim = pr.limit(acc);
+    let counted = row(
+        if lim.unit == "device" { "Devices" } else { "Connections" },
+        limits::line(
+            name,
+            limits::effective(&lim, s.opt(id, LIMIT_OPT).as_deref()),
+            &lim.unit,
+            if lim.per_tunnel { tunnels } else { 1 },
+            i.device.and_then(|d| d.used),
+        ),
+    )
+    .act(Act::Dialog, format!("limit:{id}"))
+    .icon(Glyph::Phone)
+    .end(End::Chevron);
+    // A provider whose only server list is gluetun's public one: how old it is.
+    let list = pr.list_source().map(|c| {
+        let date = i.list_dates.get(&c).map(|t| format!(", published {}", published_on(*t))).unwrap_or_default();
+        row("Server list", format!("From gluetun's public list{date}")).icon(Glyph::Dns)
+    });
+    let plan = std::iter::once("Signed in").chain(i.plan).collect::<Vec<_>>().join(" · ");
+    let device = i.device.map(|d| match &d.url {
+        Some(u) => row("This computer", &d.line).act(Act::Url, u).icon(Glyph::Info).end(End::External),
+        None => row("This computer", &d.line).icon(Glyph::Info),
+    });
+    let mut groups = vec![group(
+        "",
+        [Some(row("Account", plan).icon(Glyph::VpnKey)), Some(counted), list, device].into_iter().flatten().collect(),
+    )];
+
+    let opt_row = |o: &Opt| {
+        let v = s.opt(id, &o.key);
+        if o.choices.is_empty() {
+            row(&o.label, &o.sub).act(Act::Opt, &o.key).switch(v.as_deref() == Some("on"))
+        } else {
+            let picked = o.choices.iter().find(|c| Some(&c.0) == v.as_ref()).map_or(o.sub.as_str(), |c| c.1.as_str());
+            row(&o.label, picked).act(Act::Dialog, format!("opt:{id}:{}", o.key)).end(End::Chevron)
+        }
+    };
+    // Every provider's own blocking under one name and in one place; unbraid's filter on VPN routes replaces it (shown
+    // off, the choice kept). Without a switch the row leads to the filter.
+    let custom = custom_dns(s);
+    let protect = pr.protection();
+    let blocking = match &protect {
+        Some(p) => {
+            let on = s.opt(id, PROTECT).as_deref() == Some("on") && !custom;
+            let mut first = p.sub.chars();
+            let sub = first.next().map_or_else(String::new, |c| c.to_lowercase().chain(first).collect());
+            let r = row(
+                format!("{name} blocking"),
+                if custom {
+                    format!("Off while {APP}'s filter is on for VPN routes")
+                } else {
+                    format!("{}: {sub}", p.label)
+                },
+            )
+            .act(Act::Opt, PROTECT)
+            .icon(Glyph::Shield)
+            .switch(on);
+            if custom { r.fixed() } else { r }
+        }
+        None => {
+            let sub = if custom { format!("{APP}'s filter is on for VPN routes") } else { pr.blocking_note() };
+            match pr.blocking_url().filter(|_| !custom) {
+                Some(u) => row(format!("{name} blocking"), sub).act(Act::Url, u).icon(Glyph::Shield).end(End::External),
+                None => {
+                    row(format!("{name} blocking"), sub).act(Act::Open, "dns").icon(Glyph::Shield).end(End::Chevron)
+                }
+            }
+        }
+    };
+    let shown_opts: Vec<&Opt> = i.opts.iter().filter(|o| o.key != PROTECT).collect();
+    groups.push(group(
+        &format!("{name} settings"),
+        std::iter::once(blocking).chain(shown_opts.iter().filter(|o| !o.advanced).map(|o| opt_row(o))).collect(),
+    ));
+    if !routes.is_empty() {
+        groups.push(group(
+            "Used by",
+            routes
+                .iter()
+                .map(|r| {
+                    let apps = s.apps.values().filter(|v| **v == r.id).count();
+                    // A route that turned the provider's blocking on or off for itself says so.
+                    let own = r
+                        .filter
+                        .zip(protect.as_ref())
+                        .map(|(on, p)| format!("{} {} here", p.label, if on { "on" } else { "off" }));
+                    let uses = if r.id == s.default_route {
+                        "Default route".to_string()
+                    } else {
+                        format!("{apps} {}", if apps == 1 { "app" } else { "apps" })
+                    };
+                    let line = [Some(uses), i.vpn.servers.get(&r.id).map(|sv| sv.name.clone()), own]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    Row { hue: r.hue, ..row(r.name(), line).end(End::Mark).value(r.code()) }
+                })
+                .collect(),
+        ));
+    }
+    // How the key was made, read from its config, and where configs are managed: shown, never changed here.
+    let adv: Vec<&Opt> = shown_opts.iter().copied().filter(|o| o.advanced).collect();
+    let facts = pr.facts(acc);
+    let summary = adv
+        .iter()
+        .map(|o| {
+            let v = s.opt(id, &o.key).unwrap_or_default();
+            format!("{}: {}", o.label, o.choices.iter().find(|c| c.0 == v).map_or(v.as_str(), |c| c.1.as_str()))
+        })
+        .chain(facts.as_ref().map(|f| format!("Set in your config: {}", if f.is_empty() { "not known" } else { f })))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let extra = [
+        facts.as_ref().map(|f| {
+            row(
+                "Set in your config",
+                if f.is_empty() { "Not known: sign in with the whole .conf to see them" } else { f },
+            )
+        }),
+        pr.config_help()
+            .map(|(text, url)| row(format!("In your {name} account"), text).act(Act::Url, url).end(End::External)),
+    ];
+    groups.extend(advanced(summary, adv.iter().map(|o| opt_row(o)).chain(extra.into_iter().flatten()).collect()));
+    let only =
+        i.accounts.len() == 1 && s.servers.is_empty() && !s.routes.iter().any(Route::imported) && !s.home.tailscale;
+    let out_sub = match () {
+        _ if only => "It's your only connection: you'll be back at sign-in",
+        _ if routes.is_empty() => "No route uses it",
+        _ => "Apps on its routes are blocked until you sign in again or move them; other routes keep running",
+    };
+    groups.push(group(
+        "",
+        vec![row(format!("Sign out of {name}"), out_sub).act(Act::Dialog, format!("signout:{id}")).danger()],
+    ));
+
+    let mut dialogs: Vec<Dialog> = i
+        .opts
+        .iter()
+        .filter(|o| !o.choices.is_empty())
+        .map(|o| {
+            let v = s.opt(id, &o.key);
+            sheet(
+                format!("opt:{id}:{}", o.key),
+                &o.label,
+                &o.sub,
+                o.choices
+                    .iter()
+                    .map(|(value, label)| {
+                        row(label, "").act(Act::Opt, &o.key).value(value).choice(Some(value) == v.as_ref())
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let unit = &lim.unit;
+    let plural = format!(
+        "{}{}s",
+        unit.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
+        unit.chars().skip(1).collect::<String>()
+    );
+    let leave = lim.value.map_or_else(
+        || format!("{name} doesn't tell {APP}, so leave empty if you don't know."),
+        |v| format!("Leave empty for {name}'s own figure, {v}."),
+    );
+    dialogs.push(Dialog {
+        inputs: vec![input(&plural, &lim.value.map_or_else(|| "e.g. 5".into(), |v| v.to_string()), s.opt(id, LIMIT_OPT).unwrap_or_default())],
+        ..prompt(
+            format!("limit:{id}"),
+            "Your plan's limit",
+            format!("How many {unit}s your {name} plan allows at once. {APP} warns before a change would go over it. {leave}"),
+            row("Save", "").act(Act::Limit, id),
+        )
+    });
+    dialogs.push(prompt(
+        format!("signout:{id}"),
+        format!("Sign out of {name}?"),
+        "Routes and app choices stay on this computer. While connected, apps on its routes are blocked until you sign in again or move them to another route.",
+        row("Sign out", "").act(Act::SignOut, id).danger(),
+    ));
+    (groups, dialogs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::settings::tests::{World, titles};
+
+    /// A provider's page: its account, limit and blocking; the routes on it with their marks; Advanced settings; and
+    /// the sign-out, which says what it leaves.
+    #[test]
+    fn provider_page() {
+        let mut w = World::new().at(&["providers", "provider:nord"]);
+        w.opts = provider_opts(providers::get("nord").unwrap(), "{}");
+        let v = w.view();
+        assert_eq!(
+            ("Providers & servers", "NordVPN", true, "nord"),
+            (v.over.as_str(), v.title.as_str(), v.back, v.provider.as_str())
+        );
+        assert_eq!(["Account", "Connections"], titles(&v.groups[0])[..]);
+        assert_eq!("Signed in", v.groups[0].rows[0].sub);
+        assert!(v.groups[0].rows[1].sub.starts_with("NordVPN allows 10 connections."), "{}", v.groups[0].rows[1].sub);
+        assert_eq!("NordVPN settings", v.groups[1].label);
+        assert_eq!(
+            ("NordVPN blocking", Act::Opt, "protect"),
+            (v.groups[1].rows[0].title.as_str(), v.groups[1].rows[0].act, v.groups[1].rows[0].arg.as_str())
+        );
+        let used = &v.groups[2];
+        assert_eq!(
+            ("Used by", ["Netherlands", "United States", "Italy"].as_slice()),
+            (used.label.as_str(), &titles(used)[..])
+        );
+        assert_eq!(
+            ("Default route", "1 app", "US", 1),
+            (used.rows[0].sub.as_str(), used.rows[1].sub.as_str(), used.rows[1].value.as_str(), used.rows[1].hue)
+        );
+        let adv = v.groups.iter().find(|g| g.advanced).expect("Advanced settings");
+        assert_eq!("Advanced settings", adv.rows[0].title);
+        assert!(adv.rows[0].sub.contains("MTU: Default (1280)"), "{}", adv.rows[0].sub);
+        let out = v.groups.last().unwrap();
+        assert_eq!(
+            (
+                "Sign out of NordVPN",
+                "Apps on its routes are blocked until you sign in again or move them; other routes keep running",
+                true
+            ),
+            (out.rows[0].title.as_str(), out.rows[0].sub.as_str(), out.rows[0].danger)
+        );
+        assert!(v.dialogs.iter().any(|d| d.key == "limit:nord" && d.inputs[0].label == "Connections"));
+        assert!(v.dialogs.iter().any(|d| d.key == "opt:nord:mtu" && d.rows.len() == 6));
+        // Signed out meanwhile: the page under it shows.
+        w.accounts.clear();
+        assert_eq!("providers", w.view().page);
+    }
+
+    /// The device slot a provider reports is this computer's, and opens the provider's device list when it has one.
+    #[test]
+    fn device_row() {
+        let w = World::new().at(&["providers", "provider:nord"]);
+        let (fresh, dates, setting_up, tags) = (HashSet::new(), IndexMap::new(), HashSet::new(), IndexMap::new());
+        let device = Device {
+            line: "Named unbraid-7f3a in your account".into(),
+            url: Some("https://my.example/devices".into()),
+            used: Some(3),
+        };
+        let v = view(&Inputs {
+            setup: &w.setup,
+            vpn: &w.vpn,
+            accounts: &w.accounts,
+            stack: &w.stack,
+            notice: None,
+            fresh: &fresh,
+            list_dates: &dates,
+            setting_up: &setting_up,
+            running: None,
+            tags: &tags,
+            opts: &[],
+            device: Some(&device),
+            plan: Some("Paid until 22 Nov 2026"),
+            ts_stored: false,
+            sending: None,
+            login: w.login,
+            theme: Theme::System,
+            close_to_tray: true,
+            remember_window: true,
+            stats_size: 0,
+            key_file: None,
+            wg_error: None,
+            now: 0,
+        });
+        let rows = &v.groups[0].rows;
+        assert_eq!("Signed in · Paid until 22 Nov 2026", rows[0].sub);
+        assert!(rows[1].sub.contains("3 are in use"), "{}", rows[1].sub);
+        let this = rows.iter().find(|r| r.icon == Glyph::Info).unwrap();
+        assert_eq!(("This computer", Act::Url, End::External), (this.title.as_str(), this.act, this.end));
+    }
+}

@@ -1,0 +1,93 @@
+//! `unbraid connect` and `unbraid status`: starting the connection, and what runs.
+
+use super::serve::{WAIT, until};
+use super::*;
+use crate::model::{Route, Setup};
+use crate::ui::{Ui, tour};
+use crate::vpn::{Phase, VpnState};
+use indexmap::IndexMap;
+use serde_json::json;
+use std::sync::Arc;
+
+/// What a connect still needs, with the command that gives it; none when it can connect.
+pub fn unready(s: &Setup, accounts: &IndexMap<String, String>) -> Option<String> {
+    if !tour::welcomed() {
+        Some("Go through the welcome first: in the window, or unbraid consent welcome".into())
+    } else if !tour::vpn_ok() {
+        Some("Agree to how the VPN works first: in the window, or unbraid consent vpn".into())
+    } else if accounts.is_empty() && !s.routes.iter().any(Route::imported) && s.servers.is_empty() && !s.home.tailscale
+    {
+        Some("Sign in to a provider or add a server of your own first: unbraid provider sign-in, unbraid server".into())
+    } else {
+        None
+    }
+}
+
+pub(super) fn connect(ui: &Arc<Ui>, wait: bool) -> Reply {
+    if let Some(why) = unready(&ui.store().current(), &ui.store().current_accounts()) {
+        return Reply::fail(ASK, why);
+    }
+    ui.connect();
+    if !wait {
+        return Reply::ok("");
+    }
+    let vpn = ui.vpn();
+    let done = || {
+        let v = vpn.borrow();
+        v.phase == Phase::On || v.error.is_some() && v.phase != Phase::Connecting
+    };
+    until(Duration::from_secs(1), || vpn.borrow().phase != Phase::Off);
+    if !until(WAIT, done) {
+        return Reply::fail(FAILED, "Still connecting after a minute");
+    }
+    let v = vpn.borrow().clone();
+    match v.error {
+        Some(e) if v.phase != Phase::On => Reply::fail(FAILED, e),
+        _ => status(ui),
+    }
+}
+
+fn phase_name(p: Phase) -> &'static str {
+    match p {
+        Phase::Off => "off",
+        Phase::Connecting => "connecting",
+        Phase::On => "on",
+        Phase::Paused => "paused",
+    }
+}
+
+/// The plain `status` line: the phase, what runs, and the error on a line of its own.
+pub fn status_line(v: &VpnState, summary: &str) -> String {
+    let summary = if summary.is_empty() { String::new() } else { format!(" · {summary}") };
+    format!("{}{summary}{}", phase_name(v.phase), v.error.as_ref().map(|e| format!("\n{e}")).unwrap_or_default())
+}
+
+/// `status` while unbraid isn't running.
+pub fn off() -> Reply {
+    Reply::ok("off").with(json!({ "phase": "off", "running": false }))
+}
+
+pub(super) fn status(ui: &Arc<Ui>) -> Reply {
+    let v = ui.vpn().borrow().clone();
+    let summary = ui.live().summary.borrow().clone();
+    let s = ui.store().current();
+    let routes: Vec<Value> = s
+        .active_routes()
+        .iter()
+        .map(|r| json!({ "id": r.id, "name": r.name(), "via": r.source(), "server": v.servers.get(&r.id).map(|x| &x.name) }))
+        .collect();
+    Reply::ok(status_line(&v, &summary)).with(json!({
+        "running": true,
+        "phase": phase_name(v.phase),
+        "summary": summary,
+        "error": v.error,
+        "since": v.since,
+        "paused_until": (v.phase == Phase::Paused).then_some(v.paused_until),
+        "profile": s.profile,
+        "routes": routes,
+        "stuck": v.stuck,
+        "dropping": v.dropping,
+        "tailscale": { "state": v.ts_state, "login_url": v.ts_login_url },
+        "unsaved": *ui.store().unsaved.borrow(),
+    }))
+}
