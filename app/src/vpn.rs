@@ -35,6 +35,8 @@ pub struct TsNode {
     pub ip: String,
     pub online: bool,
     pub id: String,
+    /// Its full MagicDNS name ("nas.tail1234.ts.net"), without the final dot; empty when it has none.
+    pub dns: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -1218,6 +1220,7 @@ impl Session {
                     ip: p.tailscale_i_ps[0].clone(),
                     online: p.online,
                     id: p.stable_id.clone(),
+                    dns: p.dns_name.trim_end_matches('.').into(),
                 })
                 .collect();
             nodes.sort_by_key(|n| n.name.to_lowercase());
@@ -2211,9 +2214,13 @@ mod tests {
             ip: ip.into(),
             online,
             id: id.into(),
+            ..TsNode::default()
         };
         assert_eq!(
-            vec![node("NAS", "100.64.0.5", false, "nNas"), node("pi", "100.64.0.6", true, "nPi")],
+            vec![
+                node("NAS", "100.64.0.5", false, "nNas"),
+                TsNode { dns: "pi.tail1234.ts.net".into(), ..node("pi", "100.64.0.6", true, "nPi") }
+            ],
             v.ts_exit_nodes
         );
         assert!(s.ts_login_pending);

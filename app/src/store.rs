@@ -551,13 +551,13 @@ impl Store {
         }
     }
 
-    pub fn set_ts_test_from(&self, v: Option<&str>) {
+    /// Whether it is saved, or gone for none.
+    pub fn set_ts_test_from(&self, v: Option<&str>) -> bool {
         match v {
-            Some(v) => {
-                self.write("tstest", v);
-            }
+            Some(v) => self.write("tstest", v),
             None => {
                 let _ = fs::remove_file(self.dir.join("tstest"));
+                self.ts_test_from().is_none()
             }
         }
     }

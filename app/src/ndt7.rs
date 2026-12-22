@@ -13,7 +13,7 @@ use sha1::{Digest, Sha1};
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::Duration;
 use url::Url;
@@ -32,10 +32,10 @@ pub struct Server {
 /// Why the test server turned the WebSocket away ([`refused`]); another of Locate's candidates may not.
 pub const REFUSED: &str = "The test server refused the test";
 
-/// Locate answered 204 (an HTTP 204 from [`locate`]): M-Lab limits tests per address, and this exit's (often a VPN
+/// Locate answered 204 or 429 (as [`locate`]'s error): M-Lab limits tests per address, and this exit's (often a VPN
 /// server's, shared) is used up.
 pub fn limited(e: &Error) -> bool {
-    matches!(e, Error::Status { code: 204 })
+    matches!(e, Error::Status { code: 204 | 429 })
 }
 
 /// The test server turned the test away: another of Locate's candidates may not.
@@ -43,23 +43,72 @@ pub fn refused(e: &Error) -> bool {
     matches!(e, Error::Io(m) if m == REFUSED)
 }
 
+/// One test's own cancel and its own sockets: a cancel ends the run it was given for, so a newer test's start never lets
+/// a cancelled run dial again. Clones are the same run.
+#[derive(Clone, Default)]
+pub struct Run(Arc<Mutex<(bool, Vec<Raw>)>>);
+
+impl Run {
+    /// Ends what this run is doing on the network now, and nothing of it dials after.
+    pub fn abort(&self) {
+        let mut s = lock(&self.0);
+        s.0 = true;
+        s.1.iter().for_each(Raw::close);
+    }
+
+    /// A socket for this run to dial on, known here before it connects: a cancel either closes it or refuses it.
+    fn socket(&self) -> Result<Raw> {
+        let mut s = lock(&self.0);
+        if s.0 {
+            return Err(Error::State("Cancelled".into()));
+        }
+        let raw = Raw::default();
+        s.1.push(raw.clone());
+        Ok(raw)
+    }
+
+    fn done(&self, raw: &Raw) {
+        raw.close();
+        lock(&self.0).1.retain(|r| r != raw);
+    }
+
+    /// `f` on a socket of its own, closed after it.
+    fn dial<T>(&self, f: impl FnOnce(&Raw) -> Result<T>) -> Result<T> {
+        let raw = self.socket()?;
+        let r = f(&raw);
+        self.done(&raw);
+        r
+    }
+}
+
 const SECONDS: i64 = 10;
 const LOCATE: &str = "locate.measurementlab.net";
 
-/// The M-Lab server nearest the exit's own address, inside `country` when given; none if M-Lab has none there. Fails
-/// [`limited`] when M-Lab is rate-limiting the exit's address.
-pub fn locate(tag: &str, country: Option<&str>) -> Result<Option<Server>> {
-    let q = client() + &country.map(|c| format!("&country={c}&strict=true")).unwrap_or_default();
-    let body = match probe::get(
-        tag,
-        LOCATE,
-        &format!("/v2/nearest/ndt/ndt7?{q}"),
-        256 * 1024,
-        "application/json",
-        &Raw::default(),
-    ) {
-        Err(Error::State(m)) if m.starts_with("HTTP 204") => return Err(Error::Status { code: 204 }),
-        Err(Error::State(m)) if country.is_some() && m.starts_with("HTTP") => return Ok(None),
+/// The status code in an "HTTP 500 ..." failure message.
+fn status(message: &str) -> Option<u16> {
+    message.strip_prefix("HTTP ")?.split(' ').next()?.parse().ok()
+}
+
+/// `c` as the request may carry it: a two-letter country code in upper case, else none (a saved code is never put in an
+/// address unchecked).
+fn code(c: Option<&str>) -> Option<String> {
+    c.map(str::to_uppercase).filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()))
+}
+
+/// The M-Lab server nearest the exit's own address, inside `wanted`'s country when given ([`code`]); none if M-Lab has
+/// none there (it answers HTTP 500 for a country without servers). Not `strict`: the one nearest that country, also
+/// outside it (an exit's address alone can place it far away: a Vienna address got Doha). Fails [`limited`] when M-Lab is
+/// rate-limiting the exit's address.
+pub fn locate(run: &Run, tag: &str, wanted: Option<&str>, strict: bool) -> Result<Option<Server>> {
+    let country = code(wanted);
+    let near = country.as_ref().map(|c| format!("&country={c}{}", if strict { "&strict=true" } else { "" }));
+    let path = format!("/v2/nearest/ndt/ndt7?{}{}", client(), near.unwrap_or_default());
+    let body = match run.dial(|raw| probe::get(tag, LOCATE, &path, 256 * 1024, "application/json", raw)) {
+        Err(Error::State(m)) => match status(&m) {
+            Some(code @ (204 | 429)) => return Err(Error::Status { code }),
+            Some(500) if country.is_some() && strict => return Ok(None),
+            _ => return Err(Error::State(m)),
+        },
         r => r?,
     };
     let bad = || Error::Fail("Unexpected reply from M-Lab. Try again later".into());
@@ -123,38 +172,46 @@ pub struct Ping {
 /// Ookla-style ping: five TCP handshakes with the test server through the exit, after one untimed connection that
 /// resolves its name. Measured by the app: many M-Lab sites sit behind a cloud proxy, so the server's own round-trip
 /// figure only sees the proxy next to it. The median shrugs off one slow handshake, unlike the mean.
-pub fn ping(tag: &str, server: &Server) -> Result<Ping> {
+pub fn ping(run: &Run, tag: &str, server: &Server) -> Result<Ping> {
     let host = Url::parse(&server.download)
         .ok()
         .and_then(|u| u.host_str().map(String::from))
         .ok_or_else(|| Error::Invalid("No test server address".into()))?;
-    probe::handshake_ms(tag, &host, 443)?;
-    let mut ms =
-        (0..5).map(|_| probe::handshake_ms(tag, &host, 443).map(|m| (m as i32).max(1))).collect::<Result<Vec<_>>>()?;
+    let handshake = || run.dial(|raw| probe::handshake_ms(tag, &host, 443, raw));
+    handshake()?;
+    let mut ms = (0..5).map(|_| handshake().map(|m| (m as i32).max(1))).collect::<Result<Vec<_>>>()?;
     ms.sort();
     Ok(Ping { median: ms[2], low: ms[0], high: ms[4] })
 }
 
 /// Receives until the server ends the test; `rate` gets bits/s every quarter second. `sample` gets the time
 /// (elapsed-realtime ms) and running count at most every 20 ms and at the end (`extra` URL parameters tag a combined run).
+/// `first_data` runs once, when the first data arrives from the server; its error ends the test.
+#[allow(clippy::too_many_arguments)]
 pub fn download(
+    run: &Run,
     tag: &str,
     url: &str,
     stop: impl Fn() -> bool,
     extra: &str,
     sample: impl Fn(i64, i64),
+    first_data: impl Fn() -> Result<()>,
     rate: impl Fn(i64),
 ) -> Result<i64> {
-    let mut c = socket(tag, url, extra)?;
+    let mut c = socket(run, tag, url, extra)?;
     let start = elapsed_realtime();
     let (got, noted) = (Cell::new(0i64), Cell::new(start));
     let count = |n: i64| {
+        if got.get() == 0 && n > 0 {
+            first_data()?;
+        }
         got.set(got.get() + n);
         let now = elapsed_realtime();
         if now - noted.get() >= 20 {
             noted.set(now);
             sample(now, got.get());
         }
+        Ok(())
     };
     sample(start, 0);
     let bps = (|| {
@@ -164,11 +221,8 @@ pub fn download(
             let Some((op, len)) = header(&mut c.input)? else { break };
             match op {
                 8 => break,
-                // The server's own reports; the app counts what it receives.
-                1 => {
-                    count(len);
-                    skip(&mut c.input, len)?;
-                }
+                // The server's own reports: the app counts what it receives.
+                1 => text_report(&mut c.input, len, count)?,
                 9 => {
                     let p = payload(&mut c.input, len)?;
                     frame(&mut c.output, 10, &p, p.len())?;
@@ -181,7 +235,7 @@ pub fn download(
                             break;
                         }
                         left -= n as i64;
-                        count(n as i64);
+                        count(n as i64)?;
                     }
                 }
             }
@@ -192,17 +246,27 @@ pub fn download(
             }
         }
         sample(elapsed_realtime(), got.get());
+        if got.get() == 0 && !stop() {
+            return Err(Error::Io("The test server sent nothing".into()));
+        }
         Ok(got.get() * 8000 / (elapsed_realtime() - start).max(1))
     })();
-    c.close();
-    unlive(&c.raw);
+    run.done(&c.raw);
     bps
+}
+
+/// One text report from the test server and its body: the body is the measurement, so it counts once it is here. A
+/// connection that ends between the two has measured nothing, and must not use up one of the day's tests.
+fn text_report(i: &mut impl Read, len: i64, count: impl Fn(i64) -> Result<()>) -> Result<()> {
+    payload(i, len)?;
+    count(len)
 }
 
 /// Sends for ten seconds; the rate is what the server says it received (its TCPInfo), not what left the app's
 /// buffers. The live figure falls back to bytes sent until the server's first report. `sample` gets the server's
 /// received count as each report arrives, timed by the server's own clock from the connection's start.
 pub fn upload(
+    run: &Run,
     tag: &str,
     url: &str,
     stop: impl Fn() -> bool,
@@ -210,7 +274,7 @@ pub fn upload(
     sample: impl Fn(i64, i64) + Sync,
     rate: impl Fn(i64),
 ) -> Result<i64> {
-    let mut c = socket(tag, url, extra)?;
+    let mut c = socket(run, tag, url, extra)?;
     let opened = elapsed_realtime();
     sample(opened, 0);
     let server = AtomicI64::new(-1);
@@ -285,32 +349,23 @@ pub fn upload(
         raw.close();
         sending
     });
-    unlive(&c.raw);
+    run.done(&c.raw);
     bps
 }
 
 static BYTES_RECEIVED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""BytesReceived":([0-9]+)"#).unwrap());
 static ELAPSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""ElapsedTime":([0-9]+)"#).unwrap());
 
-/// The tests' open sockets, so a cancel can close them under a blocked read or write.
-static LIVE: Mutex<Vec<Raw>> = Mutex::new(Vec::new());
-
-/// Ends whatever a test is doing on the network now.
-pub fn abort() {
-    lock(&LIVE).iter().for_each(Raw::close);
-}
-
-fn unlive(raw: &Raw) {
-    lock(&LIVE).retain(|r| r != raw);
-}
+/// The most the connection takes to come up, and then the server's answer to the upgrade.
+const OPENING: Duration = Duration::from_secs(15);
 
 /// Opens the test's WebSocket (RFC 6455) through the exit and checks the server accepted it.
-fn socket(tag: &str, url: &str, extra: &str) -> Result<Conn> {
+fn socket(run: &Run, tag: &str, url: &str, extra: &str) -> Result<Conn> {
     let u = Url::parse(url).map_err(|e| Error::Invalid(e.to_string()))?;
     let host = u.host_str().ok_or_else(|| Error::Invalid("No test server address".into()))?.to_string();
-    let mut c = probe::open(tag, &host, u.port().unwrap_or(443), 15_000, &Raw::default(), None)?;
-    lock(&LIVE).push(c.raw.clone());
+    let raw = run.socket()?;
     let upgraded = (|| {
+        let mut c = probe::open(tag, &host, u.port().unwrap_or(443), OPENING.as_millis() as u64, &raw, None)?;
         let mut nonce = [0u8; 16];
         rand::rng().fill_bytes(&mut nonce);
         let key = BASE64.encode(nonce);
@@ -328,7 +383,7 @@ fn socket(tag: &str, url: &str, extra: &str) -> Result<Conn> {
             )
             .as_bytes(),
         )?;
-        let head = probe::head(&mut c.input)?;
+        let head = c.head(OPENING)?;
         let accept = BASE64.encode(Sha1::digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
         let accepted = |l: &String| {
             l.get(..21).is_some_and(|p| p.eq_ignore_ascii_case("Sec-WebSocket-Accept:"))
@@ -337,16 +392,12 @@ fn socket(tag: &str, url: &str, extra: &str) -> Result<Conn> {
         if head.first().and_then(|s| s.split(' ').nth(1)) != Some("101") || !head.iter().any(accepted) {
             return Err(Error::Io(REFUSED.into()));
         }
-        Ok(())
+        Ok(c)
     })();
-    match upgraded {
-        Ok(()) => Ok(c),
-        Err(e) => {
-            c.close();
-            unlive(&c.raw);
-            Err(e)
-        }
+    if upgraded.is_err() {
+        run.done(&raw);
     }
+    upgraded
 }
 
 const MAX_MESSAGE: i64 = 1 << 20; // measurement messages are a few hundred bytes
@@ -426,6 +477,80 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_status_code_decides_what_an_http_failure_means() {
+        assert_eq!(Some(500), status("HTTP 500 Internal Server Error"));
+        assert_eq!(Some(204), status("HTTP 204 No Content"));
+        assert_eq!(Some(429), status("HTTP 429 Too Many Requests"));
+        assert_eq!(Some(502), status("HTTP 502"));
+        assert_eq!(None, status("HTTP"));
+        assert_eq!(None, status("connect failed"));
+        assert!(
+            [204, 429].iter().all(|c| limited(&Error::Status { code: *c })) && !limited(&Error::Status { code: 500 })
+        );
+    }
+
+    /// A saved country goes into the lookup's address only as two letters.
+    #[test]
+    fn only_a_country_code_is_asked_for() {
+        assert_eq!(Some("NL".to_string()), code(Some("nl")));
+        for bad in ["", "NLD", "N", "N&", "é"] {
+            assert_eq!(None, code(Some(bad)), "{bad}");
+        }
+        assert_eq!(None, code(None));
+    }
+
+    fn server() -> Server {
+        Server {
+            download: "wss://ndt.example/v7/download".into(),
+            upload: "wss://ndt.example/v7/upload".into(),
+            ..Server::default()
+        }
+    }
+
+    fn cancelled<T>(r: Result<T>) -> bool {
+        matches!(r, Err(Error::State(m)) if m == "Cancelled")
+    }
+
+    /// A cancel reaches every step before it dials, belongs to the run it ended, and stays when a newer test begins.
+    #[test]
+    fn a_cancelled_run_stays_cancelled_when_a_newer_one_begins() {
+        let (first, second) = (Run::default(), Run::default());
+        first.abort();
+        assert!(second.socket().is_ok(), "the newer run is not the cancelled one");
+        assert!(cancelled(locate(&first, "probe", None, true)));
+        assert!(cancelled(ping(&first, "probe", &server())));
+        assert!(cancelled(download(&first, "probe", &server().download, || false, "", |_, _| {}, || Ok(()), |_| {})));
+        assert!(cancelled(upload(&first, "probe", &server().upload, || false, "", |_, _| {}, |_| {})));
+    }
+
+    /// A socket is known to the run before it connects: a cancel meanwhile closes it, so it never does.
+    #[test]
+    fn a_cancel_closes_a_socket_registered_before_it_connects() {
+        let run = Run::default();
+        let r = run.dial(|raw| {
+            run.abort();
+            probe::handshake_ms("probe", "ndt.example", 443, raw)
+        });
+        assert!(r.is_err());
+        assert!(cancelled(run.socket()));
+    }
+
+    /// A text report is the server's measurement, so it counts once its body is here: a connection that ends between the
+    /// two has measured nothing and must not use up one of the day's tests.
+    #[test]
+    fn a_text_report_counts_only_once_its_body_has_arrived() {
+        let counted = Cell::new(0);
+        let count = |n| {
+            counted.set(counted.get() + n);
+            Ok(())
+        };
+        assert!(text_report(&mut &[0u8; 10][..], 100, count).is_err());
+        assert_eq!(0, counted.get());
+        text_report(&mut &[0u8; 100][..], 100, count).unwrap();
+        assert_eq!(100, counted.get());
+    }
 
     fn h(b: &[u8]) -> io::Result<Option<(u8, i64)>> {
         header(&mut &b[..])

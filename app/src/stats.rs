@@ -695,6 +695,8 @@ struct Collector {
     /// What the engine ran when this subscription began (the connection resubscribes after each engine start): events
     /// still queued from the engine before are labelled by its setup, not the next one's.
     engine: (Setup, IndexMap<String, String>, IndexMap<String, Server>),
+    /// That engine's number ([`vpn::VpnState::engine`]): a node test's switch counts only for its own events.
+    engine_no: i32,
     interval: i64,
     seen: HashMap<String, Conn>,
     last_flush: i64,
@@ -737,7 +739,9 @@ impl Worker {
         };
         self.stop_client();
         let v = vpn::live();
-        self.c.engine = (v.running().unwrap_or_else(|| store().current()), v.tags(), v.state().servers);
+        let state = v.state();
+        self.c.engine = (v.running().unwrap_or_else(|| store().current()), v.tags(), state.servers);
+        self.c.engine_no = state.engine;
         self.c.started_at = now;
         self.c.interval = if watching() { 1_000_000_000 } else { 15_000_000_000 };
         let (generation, every) = (self.generation, self.c.interval);
@@ -825,12 +829,13 @@ impl Worker {
         let now = now_ms();
         let engine = std::mem::take(&mut self.c.engine);
         let (setup, tags, servers) = &engine;
+        let engine_no = self.c.engine_no;
         let mut ids = HashMap::<String, String>::new(); // the recorded id of each exit, worked out once per batch (a replay lists hundreds)
         let open = |e: &Ev, ids: &mut HashMap<String, String>| {
             let app = if e.own { SELF.to_string() } else { app_of(e, setup) };
             let exit = e
                 .own
-                .then(|| speed_test::exit_on(e.tag.as_deref()))
+                .then(|| speed_test::exit_on(e.tag.as_deref(), engine_no))
                 .flatten()
                 .unwrap_or_else(|| exit_of(e.tag.as_deref(), &app, setup, tags));
             let id = ids.entry(exit.clone()).or_insert_with(|| note(&exit, setup)).clone();

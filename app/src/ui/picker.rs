@@ -908,7 +908,7 @@ mod tests {
     }
 
     fn node(name: &str, ip: &str, online: bool) -> TsNode {
-        TsNode { name: name.into(), ip: ip.into(), online, id: String::new() }
+        TsNode { name: name.into(), ip: ip.into(), online, ..TsNode::default() }
     }
 
     #[test]

@@ -509,8 +509,8 @@ fn my_servers() {
         vec![OwnServer { id: "s1".into(), wg: p.setup.routes[3].wg.clone(), ovpn: None, ss: None, forti: None }];
     p.setup.routes[3].own = Some("s1".into());
     p.nodes = vec![
-        TsNode { name: "nas".into(), ip: "100.101.1.2".into(), online: false, id: String::new() },
-        TsNode { name: "pi".into(), ip: "100.101.1.3".into(), online: true, id: String::new() },
+        TsNode { name: "nas".into(), ip: "100.101.1.2".into(), online: false, ..TsNode::default() },
+        TsNode { name: "pi".into(), ip: "100.101.1.3".into(), online: true, ..TsNode::default() },
     ];
     let (shot, state) = open(p, false, true);
     assert!(state.borrow().view.mine, "a route through a saved server opens on My servers");

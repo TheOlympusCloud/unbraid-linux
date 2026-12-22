@@ -1,4 +1,4 @@
-//! `unbraid speed-test`: an exit's speed with M-Lab's servers.
+//! `unbraid speed-test`: a route's speed with M-Lab's servers.
 
 use super::route::find_route;
 use super::serve::until;
@@ -14,10 +14,10 @@ use std::sync::Arc;
 pub struct SpeedTestArgs {
     /// The route to test (its id or name), or "direct"; the default route when left out
     pub route: Option<String>,
-    /// With M-Lab's nearest server when it has none in the exit's country
+    /// With M-Lab's nearest server when it has none in the route's country
     #[arg(long)]
     pub anywhere: bool,
-    /// Agree to M-Lab's privacy policy, which publishes each test's results and your exit's address
+    /// Agree to M-Lab's privacy policy, which publishes each test's results and the route's public address
     #[arg(long)]
     pub agree_mlab: bool,
 }
@@ -26,11 +26,11 @@ pub(super) fn speed(ui: &Arc<Ui>, a: &SpeedTestArgs) -> Reply {
     if !ui.store().mlab_consent() && !a.agree_mlab {
         return Reply::fail(
             ASK,
-            "The speed test uses M-Lab's servers, which publish each test's results and your exit's address (https://www.measurementlab.net/privacy/). Agree with --agree-mlab",
+            "The speed test uses M-Lab's servers, which publish each test's results and the route's public address (https://www.measurementlab.net/privacy/). Agree with --agree-mlab",
         );
     }
     if ui.vpn().borrow().phase != Phase::On {
-        return Reply::fail(FAILED, "Connect first: an exit is tested through the running connection");
+        return Reply::fail(FAILED, "Connect first: a route is tested through the running connection");
     }
     // Agreed to only for a test that runs.
     if !ui.store().mlab_consent() {
@@ -117,7 +117,7 @@ mod tests {
         .expect("no panic on the request's thread");
         crate::vpn::live().tags.write().unwrap().shift_remove("nl");
         assert_eq!(FAILED, r.code, "{}", r.text);
-        assert!(r.text.contains("couldn't finish"), "{}", r.text);
+        assert!(r.text.contains("No test server can be reached through this route."), "{}", r.text);
     }
 
     /// The M-Lab consent is kept only for a test that runs.

@@ -12,6 +12,9 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+/// The most a whole HTTP head may take, however slowly it trickles in.
+const HEAD: Duration = Duration::from_secs(10);
+
 /// A socket another thread can close at any time: a connect, read or write blocked on it then ends at once, and once
 /// closed it never connects. Clones are the same socket.
 #[derive(Clone, Default)]
@@ -58,6 +61,12 @@ pub struct Conn {
 impl Conn {
     pub fn close(&self) {
         self.raw.close();
+    }
+
+    /// The reply's [`head`].
+    pub fn head(&mut self, within: Duration) -> io::Result<Vec<String>> {
+        let tcp = self.input.get_ref().tcp.try_clone()?;
+        head(&mut self.input, &tcp, within)
     }
 }
 
@@ -146,7 +155,7 @@ pub fn open(tag: &str, host: &str, port: u16, timeout_ms: u64, raw: &Raw, tls: O
             )
             .as_bytes(),
         )?;
-        let status = head(&mut tcp)?.into_iter().next().unwrap_or_default();
+        let status = head(&mut &tcp, &tcp, timeout)?.into_iter().next().unwrap_or_default();
         if status.split(' ').nth(1) != Some("200") {
             return Err(Error::State("The exit didn't connect".into()));
         }
@@ -187,13 +196,17 @@ pub async fn cancellable<T: Send + 'static>(f: impl FnOnce(&Raw) -> Result<T> + 
 
 /// A small HTTPS GET through `tag`; the body as text, at most `max` bytes (the server is trusted no further).
 pub fn get(tag: &str, host: &str, path: &str, max: usize, accept: &str, raw: &Raw) -> Result<String> {
+    // A control character in the path would end the request line and start a header of its own.
+    if path.chars().any(char::is_control) {
+        return Err(Error::Invalid("Bad request path".into()));
+    }
     let mut c = open(tag, host, 443, 10_000, raw, None)?;
     let body = (|| {
         c.output.write_all(
             format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: unbraid\r\nAccept: {accept}\r\n\r\n")
                 .as_bytes(),
         )?;
-        let status = head(&mut c.input)?.into_iter().next().unwrap_or_default();
+        let status = c.head(HEAD)?.into_iter().next().unwrap_or_default();
         if status.split(' ').nth(1) != Some("200") {
             return Err(Error::State(format!(
                 "HTTP {}",
@@ -212,11 +225,15 @@ pub fn get(tag: &str, host: &str, path: &str, max: usize, accept: &str, raw: &Ra
 }
 
 /// One TCP handshake with `host` through `tag`, in ms: the engine's SOCKS5 side answers only once its own connection
-/// to the server is up, so the wait is one round trip through the tunnel (Ookla's "ping"). No data, no TLS.
-pub fn handshake_ms(tag: &str, host: &str, port: u16) -> Result<i64> {
+/// to the server is up, so the wait is one round trip through the tunnel (Ookla's "ping"). No data, no TLS. Closing
+/// `raw` from another thread ends a blocked attempt at once.
+pub fn handshake_ms(tag: &str, host: &str, port: u16, raw: &Raw) -> Result<i64> {
+    // The request carries the name's length in one byte: a longer one would ask for another name.
+    if !(1..=255).contains(&host.len()) {
+        return Err(Error::Invalid("That server's name is too long to ask the proxy for".into()));
+    }
     let (proxy_port, password) = live().probe().ok_or_else(|| Error::State("Connect first".into()))?;
-    let mut s =
-        TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, proxy_port)), Duration::from_secs(5))?;
+    let mut s = raw.connect(SocketAddr::from((Ipv4Addr::LOCALHOST, proxy_port)), Duration::from_secs(5))?;
     s.set_nodelay(true)?;
     s.set_read_timeout(Some(Duration::from_secs(5)))?;
     let refused = || Error::State("Proxy refused".into());
@@ -245,20 +262,32 @@ fn byte(s: &mut impl Read) -> io::Result<u8> {
     Ok(b[0])
 }
 
-/// Reads an HTTP head byte by byte (never past it), as its lines.
-pub fn head(input: &mut impl Read) -> io::Result<Vec<String>> {
+/// Reads an HTTP head byte by byte (never past it), as its lines. `within` caps the whole read: a socket's read timeout
+/// starts again with every byte, so a server sending one at a time would keep it waiting for good. `tcp`, the socket the
+/// bytes come from, gets what is left of the cap as its timeout, and its own back afterwards. A head that ends early
+/// (cut off, too late, too long) has no lines, so a reply cut off after "200" is never read as a success.
+pub fn head(input: &mut impl Read, tcp: &TcpStream, within: Duration) -> io::Result<Vec<String>> {
+    let (end, before) = (Instant::now() + within, tcp.read_timeout()?);
     let mut b = Vec::new();
     while !b.ends_with(b"\r\n\r\n") {
-        let mut one = [0u8];
-        match input.read_exact(&mut one) {
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            r => r?,
-        }
-        if b.len() > 16_384 {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || b.len() > 16_384 {
+            b.clear();
             break;
         }
-        b.push(one[0]);
+        tcp.set_read_timeout(Some(left))?;
+        let mut one = [0u8];
+        match input.read(&mut one) {
+            Ok(1) => b.push(one[0]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Err(e),
+            _ => {
+                b.clear();
+                break;
+            }
+        }
     }
+    tcp.set_read_timeout(before)?;
     let text: String = b.iter().map(|&c| c as char).collect();
     Ok(text.split("\r\n").filter(|l| !l.is_empty()).map(String::from).collect())
 }
@@ -318,7 +347,7 @@ mod tests {
             for mut s in listener.incoming().flatten() {
                 let tls = tls.clone();
                 thread::spawn(move || {
-                    let _ = head(&mut s);
+                    let _ = head(&mut &s, &s, HEAD);
                     let _ = s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
                     serve(&mut StreamOwned::new(ServerConnection::new(tls).unwrap(), s));
                 });
@@ -337,6 +366,81 @@ mod tests {
         let c = open("direct", host, 443, 10_000, &Raw::default(), Some(roots));
         live().set_probe(was);
         c
+    }
+
+    /// What `head` reads of `sent`, written a byte at a time and then left open, within half a second; and the timeout
+    /// the socket has after it.
+    fn head_of(sent: &'static [u8]) -> (Vec<String>, Option<Duration>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+        let writer = thread::spawn(move || {
+            for b in sent {
+                let _ = server.write_all(&[*b]);
+                thread::sleep(Duration::from_millis(5));
+            }
+            server
+        });
+        let lines = head(&mut &client, &client, Duration::from_millis(500)).unwrap();
+        drop(writer.join());
+        (lines, client.read_timeout().unwrap())
+    }
+
+    /// A head is its lines only when all of it came in time: one that stops, or trickles on past the cap, has none, so
+    /// a cut "200" is no success. The socket's own timeout is back afterwards.
+    #[test]
+    fn a_slow_or_cut_head_has_no_lines() {
+        let own = Some(Duration::from_secs(7));
+        assert_eq!(
+            (vec!["HTTP/1.1 200 OK".to_string(), "A: b".into()], own),
+            head_of(b"HTTP/1.1 200 OK\r\nA: b\r\n\r\n")
+        );
+        assert_eq!((vec![], own), head_of(b"HTTP/1.1 200 OK\r\n"));
+        assert_eq!((vec![], own), head_of(&[b'x'; 300]));
+    }
+
+    /// A request can't be made to carry a header of its own, or a name the proxy would read another way.
+    #[test]
+    fn requests_are_checked_before_they_are_sent() {
+        let raw = Raw::default();
+        assert!(matches!(get("direct", "a.test", "/x\r\nEvil: 1", 10, "*/*", &raw), Err(Error::Invalid(_))));
+        for host in [String::new(), "a".repeat(256)] {
+            assert!(matches!(handshake_ms("direct", &host, 443, &raw), Err(Error::Invalid(_))));
+        }
+    }
+
+    /// A cancel ends a ping waiting on its handshake at once, not at its timeout.
+    #[test]
+    fn a_cancel_ends_a_ping_still_waiting_on_its_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stalled, waiting) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // The greeting and the login are answered, the request never.
+            s.read_exact(&mut [0u8; 3]).unwrap();
+            s.write_all(&[5, 2]).unwrap();
+            s.read_exact(&mut [0u8; 3 + 6 + 4]).unwrap(); // version, "direct" and "test" with their lengths
+            s.write_all(&[1, 0]).unwrap();
+            s.read_exact(&mut [0u8; 1]).unwrap();
+            let _ = stalled.send(());
+            let _ = s.read_to_end(&mut Vec::new());
+        });
+        let _turn = lock(&TURN);
+        let was = live().probe();
+        live().set_probe(Some((port, "test".into())));
+        let raw = Raw::default();
+        let ping = thread::spawn({
+            let raw = raw.clone();
+            move || handshake_ms("direct", "ndt.example", 443, &raw)
+        });
+        waiting.recv_timeout(Duration::from_secs(20)).expect("the ping reached its handshake");
+        let from = Instant::now();
+        raw.close();
+        assert!(ping.join().unwrap().is_err());
+        live().set_probe(was);
+        assert!(from.elapsed() < Duration::from_secs(2), "{:?}", from.elapsed());
     }
 
     /// The app's way into an exit: a server's certificate counts for its own name, and only for it.
