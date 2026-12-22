@@ -14,6 +14,11 @@ use crate::engine_api::daemon::{
 use crate::engine_api::desktop::application_service_client::ApplicationServiceClient;
 use crate::engine_api::desktop::desktop_service_client::DesktopServiceClient;
 use crate::engine_api::desktop::{ConfigContent, DaemonOwnership, StartServiceRequest};
+use crate::engine_api::unbraid::engine_service_client::EngineServiceClient;
+use crate::engine_api::unbraid::sign_in_service_client::SignInServiceClient;
+use crate::engine_api::unbraid::{
+    KyberExchange, KyberKeyPair, ProtonProof, ProtonSignIn, TaildropReceive, TailscaleDnsRequest,
+};
 use hyper_util::rt::TokioIo;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -102,19 +107,21 @@ impl Engine {
     fn started(&self) -> StartedServiceClient<Channel> {
         StartedServiceClient::new(self.channel.clone())
     }
+    fn unbraid(&self) -> EngineServiceClient<Channel> {
+        EngineServiceClient::new(self.channel.clone())
+    }
 
     /// Fails if the engine would refuse `config`, without stopping what runs: the system service replaces its running
     /// config only by stopping it first. Its message can quote the config, keys included: callers redact it.
     pub async fn check(&self, config: &str) -> Result<(), Status> {
-        // A worker that won't start is the app's own failure, not a missing service ([`missing`]).
-        let ch = self.worker().map_err(|e| Status::unknown(e.to_string()))?;
-        let mut c = ApplicationServiceClient::new(ch);
+        let mut c = ApplicationServiceClient::new(self.worker()?);
         deadline(30, c.check_config(timed(ConfigContent { content: config.into() }, 30))).await.map(|_| ())
     }
 
-    /// The engine's unprivileged worker (`unbraid-engine worker`), which checks configs as this user. It must be the
-    /// app's own child, says READY once it serves, and quits with the app (when its stdin closes).
-    fn worker(&self) -> std::io::Result<Channel> {
+    /// The engine's unprivileged worker (`unbraid-engine worker`), which checks configs and makes sign-in keys and proofs
+    /// as this user. It must be the app's own child, says READY once it serves, and quits with the app (when its stdin
+    /// closes).
+    fn worker(&self) -> Result<Channel, Status> {
         let mut w = self.worker.lock().unwrap();
         if let Some((child, ch)) = w.as_mut()
             && child.try_wait().ok().flatten().is_none()
@@ -122,7 +129,8 @@ impl Engine {
             return Ok(ch.clone());
         }
         let socket = self.runtime_dir.join("worker.sock");
-        let child = start_worker(&self.engine_binary, &socket, 20)?;
+        // A worker that won't start is the app's own failure, not a missing service ([`missing`]).
+        let child = start_worker(&self.engine_binary, &socket, 20).map_err(|e| Status::unknown(e.to_string()))?;
         let ch = channel(&socket);
         *w = Some((child, ch.clone()));
         Ok(ch)
@@ -231,6 +239,45 @@ impl Engine {
     pub async fn delete_taildrop_file(&self, tag: &str, name: &str) -> Result<(), Status> {
         let r = DeleteTaildropFileRequest { endpoint_tag: tag.into(), name: name.into() };
         deadline(15, self.started().delete_taildrop_file(timed(r, 15))).await.map(|_| ())
+    }
+
+    /// Stand-in addresses the engine can still give to new names; -1 while it runs none.
+    pub async fn fake_ip_remaining(&self) -> Result<i32, Status> {
+        deadline(15, self.unbraid().fake_ip_remaining(timed((), 15))).await.map(|r| r.into_inner().remaining)
+    }
+
+    /// The DNS settings the tailnet's administrator set, as JSON; `{"available":false}` while there are none to read.
+    pub async fn tailscale_dns_config(&self, tag: &str) -> Result<String, Status> {
+        let r = TailscaleDnsRequest { endpoint_tag: tag.into() };
+        deadline(15, self.unbraid().tailscale_dns_config(timed(r, 15))).await.map(|r| r.into_inner().json)
+    }
+
+    /// Lets the tailnet send files here, or not, which also ends the uploads under way. It holds until the engine's own
+    /// process ends, for whoever uses it next too: set it again after each [`Self::start`].
+    pub async fn set_taildrop_receive_allowed(&self, allowed: bool) -> Result<(), Status> {
+        let r = TaildropReceive { allowed };
+        deadline(15, self.unbraid().set_taildrop_receive_allowed(timed(r, 15))).await.map(|_| ())
+    }
+
+    /// Signing in to a provider, by the worker: it needs no connection yet, and keeps passwords in this user's processes.
+    fn sign_in(&self) -> Result<SignInServiceClient<Channel>, Status> {
+        Ok(SignInServiceClient::new(self.worker()?))
+    }
+
+    /// A new Round-3 Kyber-1024 key pair (not ML-KEM, which IVPN's servers don't accept).
+    pub async fn kyber1024_key_pair(&self) -> Result<KyberKeyPair, Status> {
+        deadline(15, self.sign_in()?.kyber1024_key_pair(timed((), 15))).await.map(|r| r.into_inner())
+    }
+
+    /// The WireGuard preshared key in a provider's reply (`ciphertext`) to that pair's public key.
+    pub async fn kyber1024_psk(&self, private_key: &str, ciphertext: &str) -> Result<String, Status> {
+        let r = KyberExchange { private_key: private_key.into(), ciphertext: ciphertext.into() };
+        deadline(15, self.sign_in()?.kyber1024_psk(timed(r, 15))).await.map(|r| r.into_inner().psk)
+    }
+
+    /// The proof that signs in to Proton without sending the password; refused if Proton didn't sign the modulus.
+    pub async fn proton_sign_in_proof(&self, r: ProtonSignIn) -> Result<ProtonProof, Status> {
+        deadline(30, self.sign_in()?.proton_sign_in_proof(timed(r, 30))).await.map(|r| r.into_inner())
     }
 }
 
