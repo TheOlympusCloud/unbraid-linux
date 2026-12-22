@@ -36,7 +36,10 @@
                 "type": "tailscale",
                 "tag": "dns-tailnet",
                 "endpoint": "home-ts",
-                "accept_default_resolvers": false
+                "accept_default_resolvers": false,
+                "outside_resolver_domains": [
+                    "nas.home.example"
+                ]
             }
         ],
         "rules": [
