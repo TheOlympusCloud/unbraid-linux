@@ -240,6 +240,33 @@ failed one goes last for 30 seconds, or until its answer comes. Any other answer
 asked of the next one. While a server goes last, though, the others answer first, so a name only it blocks can get
 through.
 
+### If your saved settings can't be opened
+
+A locked keyring, a damaged file or settings saved by a newer unbraid don't cost you your setup: unbraid says why it
+can't open them, leaves `~/.local/share/unbraid` as it is, and doesn't connect. Try again reads them once more, after
+you unlocked the keyring or put a backup in their place. Start fresh, which asks first, removes your routes, sign-ins
+and settings, and you set up unbraid again; your statistics stay. From a terminal:
+
+```bash
+unbraid recovery show
+unbraid recovery try-again
+unbraid recovery start-fresh --yes
+```
+
+Until then, every other command that needs your settings stops with exit code 4.
+
+### Going back to 2.8.2
+
+The first start after an update from 2.8.2 keeps your settings as that version saved them, sealed as before, in
+`~/.local/share/unbraid/setup.bin.v1`. To go back, put them in place and install 2.8.2 again:
+
+```bash
+unbraid quit
+cp ~/.local/share/unbraid/setup.bin.v1 ~/.local/share/unbraid/setup.bin
+```
+
+What you changed since the update isn't in that copy. Signing out of everything and Start fresh delete it.
+
 ## Build
 
 You need Rust 1.99 or later and Go 1.26 (Go fetches the exact toolchain itself through `GOTOOLCHAIN`). The packages

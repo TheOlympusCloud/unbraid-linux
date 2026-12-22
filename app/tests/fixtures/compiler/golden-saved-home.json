@@ -1,0 +1,743 @@
+{
+    "dns": {
+        "cache_capacity": 4096,
+        "final": "dns-filter",
+        "optimistic": {
+            "enabled": true,
+            "timeout": "1h"
+        },
+        "rules": [
+            {
+                "domain_suffix": [
+                    "ts.net",
+                    "tail1234.ts.net"
+                ],
+                "server": "dns-tailnet"
+            },
+            {
+                "domain_suffix": [
+                    "local",
+                    "lan",
+                    "home.arpa",
+                    "fritz.box"
+                ],
+                "server": "local"
+            },
+            {
+                "mode": "and",
+                "rules": [
+                    {
+                        "preferred_by": [
+                            "local"
+                        ]
+                    },
+                    {
+                        "domain_suffix": [
+                            "nas.home.example"
+                        ],
+                        "invert": true
+                    }
+                ],
+                "server": "local",
+                "type": "logical"
+            },
+            {
+                "query_type": [
+                    "A",
+                    "AAAA"
+                ],
+                "rewrite_ttl": 1,
+                "server": "fake"
+            },
+            {
+                "domain_suffix": [
+                    "nas.home.example"
+                ],
+                "server": "dns-tailnet"
+            },
+            {
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ],
+                "server": "dns-r-nl",
+                "type": "logical"
+            },
+            {
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ],
+                "server": "dns-r-ss",
+                "type": "logical"
+            },
+            {
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/chromium/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "chromium"
+                        ]
+                    }
+                ],
+                "server": "dns-r-ts",
+                "type": "logical"
+            }
+        ],
+        "servers": [
+            {
+                "inet4_range": "198.18.0.0/18",
+                "tag": "fake",
+                "type": "fakeip"
+            },
+            {
+                "tag": "local",
+                "type": "local"
+            },
+            {
+                "detour": "r-nl",
+                "server": "103.86.96.108",
+                "tag": "boot-r-nl",
+                "type": "udp"
+            },
+            {
+                "detour": "r-nl",
+                "domain_resolver": "boot-r-nl",
+                "server": "dns.example.org",
+                "server_port": 853,
+                "tag": "1-dns-r-nl",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "dns.example.org"
+                },
+                "type": "tls"
+            },
+            {
+                "detour": "r-nl",
+                "domain_resolver": "boot-r-nl",
+                "path": "/dns-query",
+                "server": "dns.example.net",
+                "server_port": 443,
+                "tag": "2-dns-r-nl",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "dns.example.net"
+                },
+                "type": "https"
+            },
+            {
+                "detour": "r-nl",
+                "server": "9.9.9.9",
+                "server_port": 53,
+                "tag": "3-dns-r-nl",
+                "type": "udp"
+            },
+            {
+                "servers": [
+                    "1-dns-r-nl",
+                    "2-dns-r-nl",
+                    "3-dns-r-nl"
+                ],
+                "tag": "dns-r-nl",
+                "type": "failover"
+            },
+            {
+                "detour": "r-ss",
+                "server": "9.9.9.9",
+                "tag": "boot-r-ss",
+                "type": "udp"
+            },
+            {
+                "detour": "r-ss",
+                "domain_resolver": "boot-r-ss",
+                "server": "dns.example.org",
+                "server_port": 853,
+                "tag": "1-dns-r-ss",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "dns.example.org"
+                },
+                "type": "tls"
+            },
+            {
+                "detour": "r-ss",
+                "domain_resolver": "boot-r-ss",
+                "path": "/dns-query",
+                "server": "dns.example.net",
+                "server_port": 443,
+                "tag": "2-dns-r-ss",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "dns.example.net"
+                },
+                "type": "https"
+            },
+            {
+                "detour": "r-ss",
+                "server": "9.9.9.9",
+                "server_port": 53,
+                "tag": "3-dns-r-ss",
+                "type": "udp"
+            },
+            {
+                "servers": [
+                    "1-dns-r-ss",
+                    "2-dns-r-ss",
+                    "3-dns-r-ss"
+                ],
+                "tag": "dns-r-ss",
+                "type": "failover"
+            },
+            {
+                "detour": "home-ts",
+                "server": "9.9.9.9",
+                "tag": "boot-home-ts",
+                "type": "udp"
+            },
+            {
+                "detour": "home-ts",
+                "domain_resolver": "boot-home-ts",
+                "server": "dns.example.org",
+                "server_port": 853,
+                "tag": "1-dns-r-ts",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "dns.example.org"
+                },
+                "type": "tls"
+            },
+            {
+                "detour": "home-ts",
+                "domain_resolver": "boot-home-ts",
+                "path": "/dns-query",
+                "server": "dns.example.net",
+                "server_port": 443,
+                "tag": "2-dns-r-ts",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "dns.example.net"
+                },
+                "type": "https"
+            },
+            {
+                "detour": "home-ts",
+                "server": "9.9.9.9",
+                "server_port": 53,
+                "tag": "3-dns-r-ts",
+                "type": "udp"
+            },
+            {
+                "servers": [
+                    "1-dns-r-ts",
+                    "2-dns-r-ts",
+                    "3-dns-r-ts"
+                ],
+                "tag": "dns-r-ts",
+                "type": "failover"
+            },
+            {
+                "domain_resolver": "local",
+                "server": "dns.example.org",
+                "server_port": 853,
+                "tag": "1-dns-filter",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "dns.example.org"
+                },
+                "type": "tls"
+            },
+            {
+                "domain_resolver": "local",
+                "path": "/dns-query",
+                "server": "dns.example.net",
+                "server_port": 443,
+                "tag": "2-dns-filter",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "dns.example.net"
+                },
+                "type": "https"
+            },
+            {
+                "server": "9.9.9.9",
+                "server_port": 53,
+                "tag": "3-dns-filter",
+                "type": "udp"
+            },
+            {
+                "servers": [
+                    "1-dns-filter",
+                    "2-dns-filter",
+                    "3-dns-filter"
+                ],
+                "tag": "dns-filter",
+                "type": "failover"
+            },
+            {
+                "accept_default_resolvers": false,
+                "endpoint": "home-ts",
+                "outside_resolver_domains": [
+                    "nas.home.example"
+                ],
+                "tag": "dns-tailnet",
+                "type": "tailscale"
+            }
+        ],
+        "strategy": "ipv4_only",
+        "timeout": "5s"
+    },
+    "endpoints": [
+        {
+            "address": [
+                "10.5.0.2/32"
+            ],
+            "mtu": 1280,
+            "peers": [
+                {
+                    "address": "185.1.1.1",
+                    "allowed_ips": [
+                        "0.0.0.0/0"
+                    ],
+                    "persistent_keepalive_interval": 25,
+                    "port": 51820,
+                    "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30="
+                }
+            ],
+            "private_key": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI=",
+            "tag": "r-nl",
+            "type": "wireguard"
+        },
+        {
+            "accept_routes": true,
+            "exit_node": "100.101.102.103",
+            "exit_node_allow_lan_access": true,
+            "hostname": "unbraid",
+            "state_directory": "tailscale",
+            "tag": "home-ts",
+            "type": "tailscale"
+        }
+    ],
+    "inbounds": [
+        {
+            "address": [
+                "172.19.0.1/30"
+            ],
+            "auto_route": true,
+            "mtu": 9000,
+            "stack": "gvisor",
+            "strict_route": true,
+            "tag": "tun",
+            "type": "tun",
+            "udp_timeout": "30m"
+        },
+        {
+            "listen": "127.0.0.1",
+            "listen_port": 40000,
+            "tag": "probe",
+            "type": "mixed",
+            "users": [
+                {
+                    "password": "golden-pw",
+                    "username": "r-nl"
+                },
+                {
+                    "password": "golden-pw",
+                    "username": "r-ss"
+                },
+                {
+                    "password": "golden-pw",
+                    "username": "home-ts"
+                }
+            ]
+        }
+    ],
+    "log": {
+        "level": "warn",
+        "timestamp": false
+    },
+    "outbounds": [
+        {
+            "tag": "direct",
+            "type": "direct"
+        },
+        {
+            "method": "chacha20-ietf-poly1305",
+            "password": "sspw",
+            "server": "203.0.113.5",
+            "server_port": 8388,
+            "tag": "r-ss",
+            "type": "shadowsocks"
+        }
+    ],
+    "route": {
+        "auto_detect_interface": true,
+        "default_domain_resolver": "local",
+        "final": "direct",
+        "find_process": true,
+        "rules": [
+            {
+                "action": "reject",
+                "inbound": [
+                    "r-nl",
+                    "home-ts"
+                ]
+            },
+            {
+                "action": "hijack-dns",
+                "inbound": [
+                    "tun"
+                ],
+                "protocol": "dns"
+            },
+            {
+                "action": "hijack-dns",
+                "inbound": [
+                    "tun"
+                ],
+                "network": "udp",
+                "port": 53
+            },
+            {
+                "action": "reject",
+                "ip_cidr": [
+                    "198.18.64.0/18",
+                    "198.18.128.0/18",
+                    "198.18.192.0/18",
+                    "198.19.0.0/18",
+                    "198.19.64.0/18",
+                    "198.19.128.0/18",
+                    "198.19.192.0/18"
+                ],
+                "no_drop": true
+            },
+            {
+                "action": "resolve",
+                "inbound": [
+                    "tun"
+                ],
+                "process_path": [
+                    "/usr/lib/unbraid/bin/unbraid"
+                ],
+                "server": "local"
+            },
+            {
+                "inbound": [
+                    "tun"
+                ],
+                "outbound": "direct",
+                "process_path": [
+                    "/usr/lib/unbraid/bin/unbraid"
+                ]
+            },
+            {
+                "action": "resolve",
+                "auth_user": [
+                    "r-nl"
+                ],
+                "inbound": "probe",
+                "server": "dns-r-nl"
+            },
+            {
+                "auth_user": [
+                    "r-nl"
+                ],
+                "inbound": "probe",
+                "outbound": "r-nl"
+            },
+            {
+                "action": "resolve",
+                "auth_user": [
+                    "r-ss"
+                ],
+                "inbound": "probe",
+                "server": "dns-r-ss"
+            },
+            {
+                "auth_user": [
+                    "r-ss"
+                ],
+                "inbound": "probe",
+                "outbound": "r-ss"
+            },
+            {
+                "action": "resolve",
+                "auth_user": [
+                    "home-ts"
+                ],
+                "inbound": "probe",
+                "server": "dns-r-ts"
+            },
+            {
+                "auth_user": [
+                    "home-ts"
+                ],
+                "inbound": "probe",
+                "outbound": "home-ts"
+            },
+            {
+                "ip_cidr": [
+                    "100.64.0.0/10",
+                    "192.168.178.0/24"
+                ],
+                "outbound": "home-ts"
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "action": "resolve",
+                "domain_suffix": [
+                    "nas.home.example"
+                ],
+                "server": "dns-tailnet"
+            },
+            {
+                "domain_suffix": [
+                    "nas.home.example"
+                ],
+                "outbound": "home-ts"
+            },
+            {
+                "action": "resolve",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ],
+                "server": "dns-r-nl",
+                "type": "logical"
+            },
+            {
+                "ip_cidr": [
+                    "100.64.0.0/10",
+                    "192.168.178.0/24"
+                ],
+                "outbound": "home-ts"
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "mode": "or",
+                "outbound": "r-nl",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "resolve",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ],
+                "server": "dns-r-ss",
+                "type": "logical"
+            },
+            {
+                "ip_cidr": [
+                    "100.64.0.0/10",
+                    "192.168.178.0/24"
+                ],
+                "outbound": "home-ts"
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "mode": "or",
+                "outbound": "r-ss",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "mode": "or",
+                "outbound": "direct",
+                "rules": [
+                    {
+                        "domain_suffix": [
+                            "tailscale.com",
+                            "tailscale.io"
+                        ],
+                        "process_path_regex": [
+                            "^/opt/chromium/"
+                        ]
+                    },
+                    {
+                        "domain_suffix": [
+                            "tailscale.com",
+                            "tailscale.io"
+                        ],
+                        "process_name": [
+                            "chromium"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "resolve",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/chromium/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "chromium"
+                        ]
+                    }
+                ],
+                "server": "dns-r-ts",
+                "type": "logical"
+            },
+            {
+                "ip_cidr": [
+                    "100.64.0.0/10",
+                    "192.168.178.0/24"
+                ],
+                "outbound": "home-ts"
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "mode": "or",
+                "outbound": "home-ts",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/chromium/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "chromium"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "resolve",
+                "server": "dns-filter"
+            },
+            {
+                "ip_cidr": [
+                    "100.64.0.0/10",
+                    "192.168.178.0/24"
+                ],
+                "outbound": "home-ts"
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "action": "reject",
+                "network": "icmp"
+            }
+        ]
+    }
+}

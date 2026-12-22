@@ -12,8 +12,8 @@ pub const DIRECT: &str = "direct";
 pub const MAX_PROFILES: usize = 20;
 /// A profile name's length in characters people see: an emoji or an accented letter counts once.
 pub const PROFILE_NAME: usize = 12;
-/// The current [`Setup::version`].
-pub const VERSION: i32 = 1;
+/// The current [`Setup::version`]: 1 up to 2.8.2, 2 since the port of 3.7.4. The store keeps a copy of an older setup.
+pub const VERSION: i32 = 2;
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
@@ -870,15 +870,17 @@ impl Setup {
             && r.filter.unwrap_or_else(|| self.opt(&r.loc.provider, crate::providers::PROTECT).as_deref() == Some("on"))
     }
 
-    /// Older saves kept Threat Protection Lite in [`Prefs`] (it now lives on NordVPN's page) and a custom DNS server for
-    /// every route (now unbraid's filter set to that server, on VPN routes).
+    /// Brings an older save to [`VERSION`].
     pub fn migrated(&self) -> Setup {
-        if self.version >= VERSION {
-            return self.clone();
-        }
+        let s = if self.version < 1 { self.carry_previews() } else { self.clone() };
+        Setup { version: VERSION, ..s }
+    }
+
+    /// The previews kept Threat Protection Lite in [`Prefs`] (it now lives on NordVPN's page) and a custom DNS server for
+    /// every route (now unbraid's filter set to that server, on VPN routes).
+    fn carry_previews(&self) -> Setup {
         // NordVPN routes had no blocking switch of their own: a flag one kept from another provider meant nothing then.
         let mut s = Setup {
-            version: VERSION,
             routes: self
                 .routes
                 .iter()

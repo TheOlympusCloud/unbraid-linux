@@ -1,7 +1,8 @@
 //! The screens as a person first meets them, in the app's own window, headless and clicked through: the welcome,
 //! sign-in, then Routes, Apps, Stats, Settings and the location picker of a set-up app; the smallest window; the
-//! tray's profile switch. Each step leaves a shot in `target/screenshots/flow-*.png`, to set beside the approved ones
-//! (the earlier app's `UiFlowTest` took them). The data folder is a temporary one, and there is no engine.
+//! tray's profile switch; settings that can't be opened. Each step leaves a shot in `target/screenshots/flow-*.png`, to
+//! set beside the approved ones (the earlier app's `UiFlowTest` took them). The data folder is a temporary one, and
+//! there is no engine.
 
 mod common;
 
@@ -17,7 +18,10 @@ use slint::{ComponentHandle, Global, LogicalPosition, Model, SharedString};
 use unbraid::desktop_settings::{self as ds, Theme};
 use unbraid::limits::LIMIT_OPT;
 use unbraid::model::{City, Country, DIRECT, Location, Profile, Route, Setup, VERSION, WgPeer};
-use unbraid::window::{self, AppWindow, AppsPage, Ink, PickerPage, SettingsPage, SignInPage, StatsPage, Win};
+use unbraid::store::Trouble;
+use unbraid::window::{
+    self, AppWindow, AppsPage, Ink, PickerPage, RecoveryPage, SettingsPage, SignInPage, StatsPage, Win,
+};
 use unbraid::{app, paths, stats, tray, ui};
 
 const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
@@ -134,7 +138,7 @@ fn executable(p: &Path) {
 
 /// The flows share one app, as the approved ones did, in their order: each waits for the ones before it that this run
 /// started (one left out by a filter never starts, and isn't waited for).
-static TURNS: Mutex<([bool; 4], [bool; 4])> = Mutex::new(([false; 4], [false; 4]));
+static TURNS: Mutex<([bool; 5], [bool; 5])> = Mutex::new(([false; 5], [false; 5]));
 static TURNED: Condvar = Condvar::new();
 
 struct Turn(usize);
@@ -649,4 +653,46 @@ fn d_tray_profile_switch() {
     SettingsPage::get(&win.w).invoke_stats_consent();
     win.w.invoke_stats_consent_answered(true);
     assert!(app::store().current().prefs.stats);
+}
+
+/// Settings that can't be opened: their page stands in front of everything until they open, or are reset.
+#[test]
+fn e_settings_that_cant_be_opened() {
+    let _turn = turn(4);
+    let win = open();
+    let page = RecoveryPage::get(&win.w);
+    let store = app::store();
+    let shown = |t: Trouble| {
+        store.unreadable.send_replace(Some(t));
+        win.refresh();
+        assert_eq!(-1, win.w.get_stage());
+    };
+    shown(Trouble::Newer);
+    assert!(page.get_newer() && page.get_why().contains("newer unbraid"));
+    shot(&win, "recovery-newer", 1280, 800);
+    shown(Trouble::Key);
+    SettingsPage::get(&win.w).invoke_set_theme("Light".into());
+    shot(&win, "recovery-key-light", 1280, 800);
+    SettingsPage::get(&win.w).invoke_set_theme("Dark".into());
+    // The files are fine: trying again opens the app on them.
+    page.invoke_try_again();
+    assert!(page.get_busy());
+    wait_until(&win, "the pages", |w| w.w.get_stage() == 2);
+
+    let setup = paths::data().unwrap().join("setup.bin");
+    std::fs::write(&setup, "garbage, and long enough").unwrap();
+    shown(Trouble::File);
+    page.invoke_try_again();
+    wait_until(&win, "what failed", |_| page.get_failed() == ui::recovery::STILL);
+    assert!(!page.get_busy() && win.w.get_stage() == -1);
+    shot(&win, "recovery-damaged", 1280, 800);
+    shot(&win, "recovery-smallest", 880, 600);
+    // Start fresh asks first; Esc is no.
+    page.set_asking(true);
+    shot(&win, "recovery-start-fresh", 1280, 800);
+    press(&win.w, Key::Escape);
+    assert!(!page.get_asking() && setup.exists());
+    page.invoke_start_fresh();
+    wait_until(&win, "sign-in", |w| w.w.get_stage() == 1);
+    assert!(!setup.exists() && store.current_accounts().is_empty());
 }

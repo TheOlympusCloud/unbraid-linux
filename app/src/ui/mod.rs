@@ -11,6 +11,7 @@ pub mod limit_sheet;
 pub mod picker;
 pub mod profiles;
 pub mod qr;
+pub mod recovery;
 pub mod routes;
 pub mod settings;
 pub mod sign_in;
@@ -261,13 +262,6 @@ impl Ui {
         live: &'static Live,
         ui_prefs: Option<&'static SharedPreferences>,
     ) -> Arc<Ui> {
-        let s = store.current();
-        // A running VPN keeps its controls, also after its last provider signed out (its routes' apps wait blocked).
-        let signed_in = !store.accounts().borrow().is_empty()
-            || s.routes.iter().any(Route::imported)
-            || !s.servers.is_empty()
-            || s.home.tailscale
-            || live.state.borrow().phase != Phase::Off;
         let disclosed = ui_prefs.is_some_and(|p| p.get_boolean("disclosure_accepted", false));
         let ui = Arc::new(Ui {
             store,
@@ -275,7 +269,7 @@ impl Ui {
             live,
             ui_prefs,
             ts_stored: watch::Sender::new(false),
-            signed_in: watch::Sender::new(signed_in),
+            signed_in: watch::Sender::new(false),
             countries: watch::Sender::new(IndexMap::new()),
             catalogs_read: watch::Sender::new(false),
             refreshed: watch::Sender::new(0),
@@ -295,8 +289,26 @@ impl Ui {
             viewing: watch::Sender::new(None),
             routes_wanted: watch::Sender::new(false),
         });
-        let u = ui.clone();
-        ui.rt.spawn_blocking(move || {
+        ui.opened();
+        ui.follow_exits();
+        ui
+    }
+
+    /// Takes up the saved settings, once they are open: at start, or after [`Ui::try_again`] and [`Ui::start_fresh`].
+    fn opened(self: &Arc<Self>) {
+        if self.store.unreadable.borrow().is_some() {
+            return;
+        }
+        let s = self.store.current();
+        // A running VPN keeps its controls, also after its last provider signed out (its routes' apps wait blocked).
+        let signed_in = !self.store.accounts().borrow().is_empty()
+            || s.routes.iter().any(Route::imported)
+            || !s.servers.is_empty()
+            || s.home.tailscale
+            || self.live.state.borrow().phase != Phase::Off;
+        self.signed_in.send_replace(signed_in);
+        let u = self.clone();
+        self.rt.spawn_blocking(move || {
             // Catalogs are multi-MB: refreshed once a day, not on every launch (the picker refreshes an empty one itself).
             for id in u.store.current_accounts().keys().filter(|id| !u.store.countries_fresh(id)) {
                 u.refresh_countries(id);
@@ -310,9 +322,7 @@ impl Ui {
             });
             u.catalogs_read.send_replace(true);
         });
-        ui.follow_exits();
-        ui.save_imported_servers();
-        ui
+        self.save_imported_servers();
     }
 
     /// The setup as it stands, and its changes to come.
@@ -1795,7 +1805,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// The connection, as these tests have it: commands do nothing, work that needs the VPN off runs unless
-    /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says.
+    /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says and goes unless [`ctl::KEEPS_NODE`].
     pub(super) mod ctl {
         use std::sync::LazyLock;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1803,6 +1813,7 @@ pub(crate) mod tests {
 
         pub static REFUSES: AtomicBool = AtomicBool::new(false);
         pub static LOGS_OUT: AtomicBool = AtomicBool::new(true);
+        pub static KEEPS_NODE: AtomicBool = AtomicBool::new(false);
 
         pub fn start() {}
         pub fn stop() {}
@@ -1817,7 +1828,7 @@ pub(crate) mod tests {
         }
 
         pub async fn forget_tailscale() -> bool {
-            true
+            !KEEPS_NODE.load(Ordering::SeqCst)
         }
 
         pub fn forget_lookups() -> bool {
@@ -1850,13 +1861,32 @@ pub(crate) mod tests {
         pub(crate) ui: Arc<Ui>,
         pub(crate) live: &'static Live,
         rt: tokio::runtime::Runtime,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl World {
         pub(crate) fn setup(&self) -> Setup {
             self.ui.store.current()
         }
+
+        /// Starts again on a setup that can't be opened; what it was before.
+        pub(crate) fn broken(&mut self) -> Vec<u8> {
+            self.ui.store.flush();
+            let setup = self.dir.path().join("setup.bin");
+            let good = std::fs::read(&setup).unwrap();
+            std::fs::write(&setup, "garbage, and long enough").unwrap();
+            self.ui = start(open_store(self.dir.path()), &self.rt, self.live);
+            good
+        }
+    }
+
+    fn open_store(dir: &Path) -> Arc<Store> {
+        Store::new(dir, Box::new(|_| Ok([5; 32])))
+    }
+
+    fn start(store: Arc<Store>, rt: &tokio::runtime::Runtime, live: &'static Live) -> Arc<Ui> {
+        let prefs = Box::leak(Box::new(SharedPreferences::new(store.dir().join("unbraid_ui.properties"))));
+        Ui::with(store, rt.handle().clone(), live, Some(prefs))
     }
 
     impl Drop for World {
@@ -1869,7 +1899,7 @@ pub(crate) mod tests {
     /// `setup` with `accounts` signed in, each with a catalogue just saved, so nothing is fetched.
     pub(crate) fn world(setup: Setup, accounts: &[(&str, &str)]) -> World {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), Box::new(|| Ok([5; 32])));
+        let store = open_store(dir.path());
         store.update(|_| setup.clone());
         for (id, blob) in accounts {
             store.account(id, Some(blob));
@@ -1877,13 +1907,11 @@ pub(crate) mod tests {
         }
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let live: &'static Live = Box::leak(Box::default());
-        let prefs = Box::leak(Box::new(SharedPreferences::new(dir.path().join("unbraid_ui.properties"))));
-        let ui = Ui::with(store, rt.handle().clone(), live, Some(prefs));
-        World { ui, live, rt, _dir: dir }
+        World { ui: start(store, &rt, live), live, rt, dir }
     }
 
     /// Waits for `f` to hold, as the window would see it happen.
-    fn until(what: &str, f: impl Fn() -> bool) {
+    pub(crate) fn until(what: &str, f: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(5);
         while !f() {
             assert!(Instant::now() < end, "never: {what}");
@@ -1892,7 +1920,7 @@ pub(crate) mod tests {
     }
 
     /// Tests that sign out take turns: they share the connection's answers.
-    fn signing_out() -> MutexGuard<'static, ()> {
+    pub(crate) fn signing_out() -> MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());
         held(&TURN)
     }

@@ -2941,6 +2941,27 @@ PersistentKeepalive = 25
         golden("blocked", Golden { refused: &[("nl", "Sign in to NordVPN"), ("se", "Sign in to Mullvad")], ..g(s) });
     }
 
+    /// A setup 2.8.2 saved, sealed with the key 0, 1, …, 31: every kind of route, domains and networks through two of
+    /// them, a VPN's own DNS, three DNS servers and two profiles. Each profile compiles to that version's own config, plus
+    /// the newer `outside_resolver_domains`.
+    #[test]
+    fn golden_saved_by_2_8_2() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["setup.bin", "accounts.bin"] {
+            let saved = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/store/2.8.2/");
+            std::fs::copy(format!("{saved}{f}"), dir.path().join(f)).unwrap();
+        }
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let store = crate::store::Store::new(dir.path(), Box::new(move |_| Ok(key)));
+        assert_eq!(None, *store.unreadable.borrow());
+        assert_eq!(["nord", "mullvad"], store.current_accounts().keys().collect::<Vec<_>>()[..]);
+        let s = store.current();
+        assert_eq!((8, 4, 2), (s.routes.len(), s.servers.len(), s.profiles.len()));
+        for (name, s) in [("saved-work", s.clone()), ("saved-home", s.view_as(Some("Home")))] {
+            golden(name, Golden { ts_suffix: Some("tail1234.ts.net"), login: true, ..g(s) });
+        }
+    }
+
     #[test]
     fn golden_raw_lan() {
         let home = Home { tailscale: true, subnets: strs(&["192.168.178.0/24"]), ..Home::default() };

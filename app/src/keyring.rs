@@ -16,21 +16,38 @@ const WHERE: &str = "key.where";
 const FILE: &str = "key";
 const ATTRS: [&str; 4] = ["application", "unbraid", "kind", "store-key"];
 
+/// Which key the store asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// The one that sealed what is saved. Without it this fails: a new key couldn't open any of it.
+    Saved,
+    /// Nothing is sealed yet: the kept key, or a new one.
+    Any,
+    /// A new one in place of the kept one: what that sealed is gone.
+    New,
+}
+
 /// The store's key for `dir`, through secret-tool, which may take a minute to answer (an unlock prompt).
-pub fn key(dir: &Path) -> Result<[u8; 32]> {
-    key_using(dir, "secret-tool", 60)
+pub fn key(dir: &Path, ask: Ask) -> Result<[u8; 32]> {
+    key_using(dir, ask, "secret-tool", 60)
 }
 
 /// [`key`] through `tool`, which may take up to `seconds` to answer.
-pub fn key_using(dir: &Path, tool: &str, seconds: u64) -> Result<[u8; 32]> {
+pub fn key_using(dir: &Path, ask: Ask, tool: &str, seconds: u64) -> Result<[u8; 32]> {
     let lookup = [&["lookup"][..], &ATTRS[..]].concat();
     let at = dir.join(WHERE);
+    if ask == Ask::New {
+        for f in [WHERE, FILE] {
+            let _ = fs::remove_file(dir.join(f));
+        }
+    }
     let kept = if at.exists() { Some(fs::read_to_string(&at)?) } else { None };
     match kept.as_deref().map(str::trim) {
         Some("keyring") => decode(&run(tool, &lookup, None, seconds).ok_or_else(|| {
             Error::State("The desktop keyring didn't give unbraid its key. Unlock it and try again.".into())
         })?),
         Some("file") => decode(&fs::read_to_string(dir.join(FILE))?),
+        _ if ask == Ask::Saved => Err(Error::State("The key to the saved settings is missing.".into())),
         _ => {
             let key: [u8; 32] = rand::random();
             let text = STANDARD.encode(key);
@@ -107,13 +124,35 @@ mod tests {
         let dir = folder(tmp.path(), "dir");
         let kept = tmp.path().join("kept");
         let tool = fake_tool(tmp.path(), &kept, false);
-        let k = key_using(&dir, &tool, 60).unwrap();
+        let k = key_using(&dir, Ask::Any, &tool, 60).unwrap();
         assert_eq!("keyring", fs::read_to_string(dir.join("key.where")).unwrap());
         assert!(!in_file(&dir));
         assert!(!dir.join("key").exists() && fs::metadata(&kept).unwrap().len() > 0);
-        assert_eq!(k, key_using(&dir, &tool, 60).unwrap());
+        assert_eq!(k, key_using(&dir, Ask::Any, &tool, 60).unwrap());
         // The keyring said no (locked, gone): fail, don't start a key the sealed files can't be read with.
-        assert!(key_using(&dir, &fake_tool(tmp.path(), &kept, true), 60).is_err());
+        assert!(key_using(&dir, Ask::Any, &fake_tool(tmp.path(), &kept, true), 60).is_err());
+    }
+
+    /// Beside sealed files a key is never made, and the keyring's own stays as it is; a new one only on Start fresh.
+    #[test]
+    fn a_new_key_only_when_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = folder(tmp.path(), "dir");
+        let kept = tmp.path().join("kept");
+        let tool = fake_tool(tmp.path(), &kept, false);
+        let k = key_using(&dir, Ask::Any, &tool, 60).unwrap();
+        let saved = fs::read(&kept).unwrap();
+        fs::remove_file(dir.join("key.where")).unwrap();
+        assert!(key_using(&dir, Ask::Saved, &tool, 60).is_err());
+        assert_eq!(saved, fs::read(&kept).unwrap());
+        assert!(!dir.join("key.where").exists());
+        let new = key_using(&dir, Ask::New, &tool, 60).unwrap();
+        assert_ne!(k, new);
+        assert_eq!(new, key_using(&dir, Ask::Saved, &tool, 60).unwrap());
+        // With the keyring gone meanwhile, the new key goes into a file, and the note says so.
+        let file = key_using(&dir, Ask::New, "no-such-tool", 60).unwrap();
+        assert!(in_file(&dir));
+        assert_eq!(file, key_using(&dir, Ask::Saved, "no-such-tool", 60).unwrap());
     }
 
     /// A keyring that never answers (an unlock prompt left open) fails in time instead of holding the app's start.
@@ -124,7 +163,7 @@ mod tests {
         fs::write(dir.join("key.where"), "keyring").unwrap();
         let hang = tool(&tmp.path().join("hang"), "#!/bin/sh\nsleep 30\n");
         let start = Instant::now();
-        assert!(key_using(&dir, &hang, 1).is_err());
+        assert!(key_using(&dir, Ask::Saved, &hang, 1).is_err());
         assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
     }
 
@@ -133,10 +172,10 @@ mod tests {
     fn key_file_without_keyring() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = folder(tmp.path(), "dir");
-        let k = key_using(&dir, &tmp.path().join("no-such-tool").to_string_lossy(), 60).unwrap();
+        let k = key_using(&dir, Ask::Any, &tmp.path().join("no-such-tool").to_string_lossy(), 60).unwrap();
         assert_eq!("file", fs::read_to_string(dir.join("key.where")).unwrap());
         assert!(in_file(&dir)); // Settings says so
         assert_eq!(0o600, fs::metadata(dir.join("key")).unwrap().permissions().mode() & 0o777);
-        assert_eq!(k, key_using(&dir, "no-such-tool", 60).unwrap());
+        assert_eq!(k, key_using(&dir, Ask::Any, "no-such-tool", 60).unwrap());
     }
 }

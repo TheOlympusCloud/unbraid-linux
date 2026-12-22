@@ -13,6 +13,7 @@ mod locations;
 mod place;
 mod profile;
 mod provider;
+mod recovery;
 mod route;
 pub mod serve;
 mod server;
@@ -31,6 +32,7 @@ pub use locations::LocationsArgs;
 pub use place::Place;
 pub use profile::{ProfileArgs, ProfileCmd};
 pub use provider::ProviderCmd;
+pub use recovery::RecoveryCmd;
 pub use route::{Protection, RouteCmd};
 pub use server::ServerCmd;
 pub use settings::{SettingsCmd, Theme};
@@ -68,7 +70,7 @@ Exit codes:
   2  the command line is wrong
   3  unbraid isn't running and wasn't started (--no-start), or couldn't start
   4  it needs your answer first: a provider's connection limit (--over-limit), a sign-in question, a weak cipher
-     (--accept-weak), a consent (unbraid consent) or a confirmation (--yes)
+     (--accept-weak), a consent (unbraid consent), a confirmation (--yes) or settings it can't open (unbraid recovery)
   5  no such route, app, profile, provider, server, place or device";
 
 #[derive(Parser, Debug)]
@@ -233,6 +235,9 @@ pub enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// When unbraid can't open your saved settings: try again, or start fresh
+    #[command(subcommand)]
+    Recovery(RecoveryCmd),
     /// Print a shell's completion script
     #[serde(skip)]
     Completions { shell: Shell },

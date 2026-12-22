@@ -2,16 +2,19 @@
 
 use super::serve::{WAIT, until};
 use super::*;
-use crate::model::{Route, Setup};
+use crate::model::Route;
+use crate::store::Store;
 use crate::ui::{Ui, tour};
 use crate::vpn::{Phase, VpnState};
-use indexmap::IndexMap;
 use serde_json::json;
 use std::sync::Arc;
 
 /// What a connect still needs, with the command that gives it; none when it can connect.
-pub fn unready(s: &Setup, accounts: &IndexMap<String, String>) -> Option<String> {
-    if !tour::welcomed() {
+pub fn unready(store: &Store) -> Option<String> {
+    let (s, accounts) = (store.current(), store.current_accounts());
+    if let Some(why) = recovery::shut(store) {
+        Some(why)
+    } else if !tour::welcomed() {
         Some("Go through the welcome first: in the window, or unbraid consent welcome".into())
     } else if !tour::vpn_ok() {
         Some("Agree to how the VPN works first: in the window, or unbraid consent vpn".into())
@@ -24,7 +27,7 @@ pub fn unready(s: &Setup, accounts: &IndexMap<String, String>) -> Option<String>
 }
 
 pub(super) fn connect(ui: &Arc<Ui>, wait: bool) -> Reply {
-    if let Some(why) = unready(&ui.store().current(), &ui.store().current_accounts()) {
+    if let Some(why) = unready(ui.store()) {
         return Reply::fail(ASK, why);
     }
     ui.connect();
@@ -76,7 +79,8 @@ pub(super) fn status(ui: &Arc<Ui>) -> Reply {
         .iter()
         .map(|r| json!({ "id": r.id, "name": r.name(), "via": r.source(), "server": v.servers.get(&r.id).map(|x| &x.name) }))
         .collect();
-    Reply::ok(status_line(&v, &summary)).with(json!({
+    let line = status_line(&v, &summary);
+    Reply::ok(recovery::shut(ui.store()).map_or(line.clone(), |why| format!("{line}\n{why}"))).with(json!({
         "running": true,
         "phase": phase_name(v.phase),
         "summary": summary,
@@ -88,6 +92,7 @@ pub(super) fn status(ui: &Arc<Ui>) -> Reply {
         "stuck": v.stuck,
         "dropping": v.dropping,
         "tailscale": { "state": v.ts_state, "login_url": v.ts_login_url },
+        "unreadable": recovery::reason(ui.store()),
         "unsaved": *ui.store().unsaved.borrow(),
     }))
 }

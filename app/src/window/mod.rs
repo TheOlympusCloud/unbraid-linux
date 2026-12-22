@@ -8,6 +8,7 @@ mod apps;
 mod intro;
 mod keys;
 mod picker;
+mod recovery;
 mod routes;
 mod settings;
 mod sign_in;
@@ -186,6 +187,7 @@ pub fn open() -> Rc<Win> {
     picker::wire(&win.w);
     sign_in::wire(&win.w);
     start::wire(&win.w);
+    recovery::wire(&win.w);
     follow_all(&win.ui);
     // What was asked before the window opened (a start's connect, a later start's show): done now, redrawn below.
     DIRTY.store(false, Ordering::SeqCst);
@@ -310,7 +312,7 @@ fn end() {
 
 /// Everything for a command line connect: the welcome done, the VPN disclosure accepted, and a provider or a server.
 fn ready() -> bool {
-    cli::connection::unready(&app::store().current(), &app::store().current_accounts()).is_none()
+    cli::connection::unready(app::store()).is_none()
 }
 
 /// Shows the window, from any thread.
@@ -468,6 +470,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(vpn::profiles::switching().subscribe());
     follow(vpn::profiles::refused().subscribe());
     follow(app::store().unsaved.subscribe());
+    follow(app::store().unreadable.subscribe());
     follow(ui.signed_in.subscribe());
     follow(ui.apps.subscribe());
     follow(ui.disclosed.subscribe());
@@ -898,7 +901,9 @@ impl Win {
             }
         }
         let s = self.s.borrow();
-        let stage = if !welcomed {
+        let stage = if recovery::shown(self) {
+            -1
+        } else if !welcomed {
             0
         } else if !signed_in {
             1
@@ -949,6 +954,7 @@ impl Win {
             return;
         }
         match stage {
+            -1 => recovery::show(self),
             0 => start::show_welcome(self),
             1 | 3 => sign_in::show(self, stage == 3),
             _ => match tab {

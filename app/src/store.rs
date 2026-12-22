@@ -3,6 +3,7 @@
 //! app wrote: an IV of 12 bytes, then AES-256-GCM with a 128-bit tag, over the same JSON.
 
 use crate::error::{Error, Result};
+use crate::keyring::Ask;
 use crate::model::{Country, Link, Setup, VERSION};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -12,12 +13,26 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// Where the key comes from: the keyring, or a test's own.
-pub type KeySource = Box<dyn Fn() -> Result<[u8; 32]> + Send + Sync>;
+pub type KeySource = Box<dyn Fn(Ask) -> Result<[u8; 32]> + Send + Sync>;
 
+const SETUP: &str = "setup.bin";
+const ACCOUNTS: &str = "accounts.bin";
 const TS_USED: &str = "tailscale.used";
+
+/// Why the saved settings can't be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// A newer unbraid saved them.
+    Newer,
+    /// The key that sealed them can't be had: the keyring is locked or gone.
+    Key,
+    /// A file is damaged, or another key sealed it.
+    File,
+}
 
 enum Job {
     Save,
@@ -30,6 +45,11 @@ pub struct Store {
     key: Mutex<Option<[u8; 32]>>,
     /// Set when a change applied but couldn't be written: it would be gone after a restart, so the window says so.
     pub unsaved: watch::Sender<bool>,
+    /// Set while the saved settings can't be opened: nothing in memory or on disk changes until [`Store::reopen`] or
+    /// [`Store::start_fresh`].
+    pub unreadable: watch::Sender<Option<Trouble>>,
+    /// An older version's setup still to be put aside, by the name it is kept under ([`Store::keep_older`]).
+    older: Mutex<Option<(String, Vec<u8>)>>,
     failures: Mutex<(bool, bool)>,
     // Sealed: it can hold imported WireGuard private keys and a Tailscale auth key.
     setup: watch::Sender<Setup>,
@@ -77,6 +97,8 @@ impl Store {
                 key_of,
                 key: Mutex::new(None),
                 unsaved: watch::Sender::new(false),
+                unreadable: watch::Sender::new(None),
+                older: Mutex::new(None),
                 failures: Mutex::new((false, false)),
                 setup: watch::Sender::new(Setup::default()),
                 accounts: watch::Sender::new(IndexMap::new()),
@@ -87,14 +109,7 @@ impl Store {
                 writer: Mutex::new(tx),
             }
         });
-        let setup = store
-            .load("setup.bin", |t| serde_json::from_str::<Setup>(t).ok().map(|s| s.migrated()))
-            .unwrap_or_else(|| Setup { version: VERSION, ..Setup::default() });
-        store.setup.send_replace(setup);
-        let accounts = store
-            .load("accounts.bin", |t| serde_json::from_str::<IndexMap<String, String>>(t).ok())
-            .unwrap_or_else(|| store.migrate_nord());
-        store.accounts.send_replace(accounts);
+        store.read_saved();
         let dates = store
             .read("catalog-dates.json")
             .and_then(|t| serde_json::from_str::<IndexMap<String, i64>>(&t).ok())
@@ -103,12 +118,150 @@ impl Store {
         store
     }
 
+    /// Reads the saved setup and accounts into memory, then says what couldn't be opened ([`Store::unreadable`]): that
+    /// stays on disk as it is, and what does open still loads.
+    fn read_saved(&self) {
+        let new = || Setup { version: VERSION, ..Setup::default() };
+        // Once for both files: asking may wait on an unlock prompt.
+        let trouble = if self.sealed() && self.key().is_err() {
+            self.setup.send_replace(new());
+            self.accounts.send_replace(IndexMap::new());
+            Some(Trouble::Key)
+        } else {
+            let (setup, accounts) = (self.read_setup(), self.read_accounts());
+            let trouble = setup.as_ref().err().into_iter().chain(accounts.as_ref().err()).next().copied();
+            self.setup.send_replace(setup.ok().flatten().unwrap_or_else(new));
+            self.accounts.send_replace(accounts.unwrap_or_default());
+            trouble
+        };
+        if let Some(t) = trouble {
+            crate::log::e("Unbraid", &format!("store: saved settings not opened: {t:?}"));
+        }
+        self.unreadable.send_if_modified(|u| std::mem::replace(u, trouble) != trouble);
+    }
+
+    /// The saved setup, brought to this version's format; none when there is none.
+    fn read_setup(&self) -> std::result::Result<Option<Setup>, Trouble> {
+        // Read on its own: a newer format may not fit this version's setup at all.
+        #[derive(serde::Deserialize)]
+        struct Format {
+            #[serde(default)]
+            version: i64,
+        }
+        let Some(text) = self.unseal(SETUP)? else { return Ok(None) };
+        let format: Format = serde_json::from_str(&text).map_err(|_| Trouble::File)?;
+        if format.version > VERSION.into() {
+            return Err(Trouble::Newer);
+        }
+        let setup: Setup = serde_json::from_str(&text).map_err(|_| Trouble::File)?;
+        if setup.version < VERSION {
+            let sealed = fs::read(self.dir.join(SETUP)).map_err(|_| Trouble::File)?;
+            *self.older.lock().unwrap() = Some((format!("{SETUP}.v{}", setup.version), sealed));
+            self.keep_older();
+        }
+        Ok(Some(setup.migrated()))
+    }
+
+    fn read_accounts(&self) -> std::result::Result<IndexMap<String, String>, Trouble> {
+        match self.unseal(ACCOUNTS)? {
+            Some(text) => serde_json::from_str(&text).map_err(|_| Trouble::File),
+            None => Ok(self.migrate_nord()),
+        }
+    }
+
+    /// Puts the setup an older version saved beside the new one, as `setup.bin.v1`, so that version can be used again.
+    /// Before the first save: false, which fails that save, while the copy can't be written.
+    fn keep_older(&self) -> bool {
+        let mut older = self.older.lock().unwrap();
+        let kept = older.as_ref().is_none_or(|(name, sealed)| self.durable(name, sealed));
+        if kept {
+            *older = None;
+        }
+        kept
+    }
+
+    /// The folder it keeps its files in.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Reads the saved settings again. True when they are open, now or already.
+    pub fn reopen(&self) -> bool {
+        let _g = self.sync.lock().unwrap();
+        if self.locked() {
+            *self.key.lock().unwrap() = None; // asked again: the one it gave may not have been the right one
+            self.read_saved();
+        }
+        !self.locked()
+    }
+
+    /// The reset the user confirmed over settings that can't be opened: routes, sign-ins and settings go, with every
+    /// copy and the key; statistics and what the window remembers stay. False while a file or the old key can't be
+    /// replaced. The Tailscale node is the engine's: whoever calls this has it forgotten first.
+    pub fn start_fresh(&self) -> bool {
+        let _g = self.sync.lock().unwrap();
+        if !self.locked() {
+            return true; // they opened meanwhile: nothing to reset
+        }
+        self.remove(&[SETUP, ACCOUNTS, "token.bin", "nlk.bin", "servers.json", "tssuffix", "expiry", "cache.db"]);
+        self.remove_copies();
+        if self.sealed() {
+            return false;
+        }
+        // Memory as a new install whatever comes next: nothing read before the reset comes back with a later reopen.
+        self.setup.send_replace(Setup { version: VERSION, ..Setup::default() });
+        self.accounts.send_replace(IndexMap::new());
+        *self.older.lock().unwrap() = None;
+        self.failed(Some(false), Some(false));
+        // The key too: with nothing left that it opens, a broken one would only fail every save to come.
+        let key = (self.key_of)(Ask::New).ok();
+        *self.key.lock().unwrap() = key;
+        if key.is_some() {
+            self.unreadable.send_replace(None);
+        }
+        key.is_some()
+    }
+
+    /// True while the saved settings can't be opened.
+    fn locked(&self) -> bool {
+        self.unreadable.borrow().is_some()
+    }
+
+    /// True when there are settings a key has sealed.
+    fn sealed(&self) -> bool {
+        [SETUP, ACCOUNTS].iter().any(|f| self.dir.join(f).exists())
+    }
+
+    fn remove(&self, names: &[&str]) {
+        for f in names {
+            let _ = fs::remove_file(self.dir.join(f));
+        }
+    }
+
+    /// Removes the copies that hold accounts and keys too: the last servers, the setups older versions wrote, and the
+    /// files they couldn't open.
+    fn remove_copies(&self) {
+        self.remove(&["links.bin", "setup.bin.bad", "accounts.bin.bad", "links.bin.bad"]);
+        for v in 0..VERSION {
+            self.remove(&[&format!("{SETUP}.v{v}")]);
+        }
+    }
+
     fn key(&self) -> Result<[u8; 32]> {
         let mut k = self.key.lock().unwrap();
         if let Some(key) = *k {
             return Ok(key);
         }
-        let key = (self.key_of)()?;
+        let ask = if self.sealed() { Ask::Saved } else { Ask::Any };
+        let start = Instant::now();
+        let key = (self.key_of)(ask).or_else(|e| {
+            // Once more for a keyring still starting; not after a prompt the user closed or left open.
+            if start.elapsed() > Duration::from_secs(1) {
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            (self.key_of)(ask)
+        })?;
         *k = Some(key);
         Ok(key)
     }
@@ -142,7 +295,11 @@ impl Store {
     }
 
     /// Applies `f`; false when it couldn't be written (see `unsaved`), so callers keep a pasted secret on the clipboard.
+    /// While the saved settings can't be opened nothing changes: false, as it is for every change here.
     pub fn update(&self, f: impl FnOnce(&Setup) -> Setup) -> bool {
+        if self.locked() {
+            return false;
+        }
         let _g = self.sync.lock().unwrap();
         self.change(f);
         self.save_setup()
@@ -152,6 +309,9 @@ impl Store {
     /// write takes the newest setup, so the last one on disk is always the latest; a failed one shows `unsaved`, as
     /// [`Store::update`].
     pub fn edit(&self, f: impl FnOnce(&Setup) -> Setup) {
+        if self.locked() {
+            return;
+        }
         self.change(f);
         if !self.queued.swap(true, Ordering::SeqCst) {
             let _ = self.writer.lock().unwrap().send(Job::Save);
@@ -175,7 +335,7 @@ impl Store {
     // A keyring hiccup must not crash a tap: the change stays in memory, the banner says so, and a retry writes it.
     fn save_setup(&self) -> bool {
         let text = serde_json::to_string(&*self.setup.borrow()).ok();
-        let ok = text.is_some_and(|t| self.seal("setup.bin", Some(&t)));
+        let ok = text.is_some_and(|t| self.keep_older() && self.seal(SETUP, &t));
         if !ok {
             crate::log::e("Unbraid", "store: setup not saved");
         }
@@ -185,7 +345,7 @@ impl Store {
 
     fn save_accounts(&self) -> bool {
         let text = serde_json::to_string(&*self.accounts.borrow()).ok();
-        let ok = text.is_some_and(|t| self.seal("accounts.bin", Some(&t)));
+        let ok = text.is_some_and(|t| self.seal(ACCOUNTS, &t));
         if !ok {
             crate::log::e("Unbraid", "store: accounts not saved");
         }
@@ -195,6 +355,9 @@ impl Store {
 
     /// Writes what is in memory again, after a failed save (the user's retry). True if all of it is on disk now.
     pub fn save_again(&self) -> bool {
+        if self.locked() {
+            return false;
+        }
         let _g = self.sync.lock().unwrap();
         let setup = self.save_setup();
         let accounts = self.save_accounts();
@@ -234,11 +397,14 @@ impl Store {
 
     /// Last tunnel that worked per "provider|location", used when a provider's API is unreachable. Holds keys, so sealed.
     pub fn last_links(&self) -> IndexMap<String, Link> {
-        self.open("links.bin").and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        self.unseal("links.bin").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
     /// Merges `add`, keeping only providers still signed in (a sign-out may have raced a connect). Only a cache: never fails.
     pub fn remember_links(&self, add: &IndexMap<String, Link>) {
+        if self.locked() {
+            return;
+        }
         let _g = self.sync.lock().unwrap();
         self.remember_links_locked(add);
     }
@@ -248,7 +414,7 @@ impl Store {
         let mut all = self.last_links();
         all.extend(add.iter().map(|(k, v)| (k.clone(), v.clone())));
         all.retain(|k, _| live.iter().any(|p| p == k.split('|').next().unwrap_or(k)));
-        let ok = serde_json::to_string(&all).is_ok_and(|t| self.seal("links.bin", Some(&t)));
+        let ok = serde_json::to_string(&all).is_ok_and(|t| self.seal("links.bin", &t));
         if !ok {
             crate::log::w("Unbraid", "store: last servers not saved");
         }
@@ -257,6 +423,9 @@ impl Store {
     /// False when the change couldn't be written. It applies in memory anyway: a new sign-in holds a device slot the
     /// provider just gave, which only this copy knows; `unsaved` tells the user, and [`Store::save_again`] retries.
     pub fn account(&self, provider: &str, blob: Option<&str>) -> bool {
+        if self.locked() {
+            return false;
+        }
         let _g = self.sync.lock().unwrap();
         self.account_locked(provider, blob)
     }
@@ -279,13 +448,13 @@ impl Store {
 
     /// Preview builds kept the Nord token and key in their own files.
     fn migrate_nord(&self) -> IndexMap<String, String> {
-        let (Some(token), Some(key)) = (self.open("token.bin"), self.open("nlk.bin")) else { return IndexMap::new() };
+        let (Ok(Some(token)), Ok(Some(key))) = (self.unseal("token.bin"), self.unseal("nlk.bin")) else {
+            return IndexMap::new();
+        };
         let account = serde_json::json!({ "token": token, "key": key }).to_string();
         let m: IndexMap<String, String> = [("nord".to_string(), account)].into_iter().collect();
-        if serde_json::to_string(&m).is_ok_and(|t| self.seal("accounts.bin", Some(&t))) {
-            for f in ["token.bin", "nlk.bin", "servers.json"] {
-                let _ = fs::remove_file(self.dir.join(f));
-            }
+        if serde_json::to_string(&m).is_ok_and(|t| self.seal(ACCOUNTS, &t)) {
+            self.remove(&["token.bin", "nlk.bin", "servers.json"]);
         }
         m
     }
@@ -386,13 +555,17 @@ impl Store {
     }
 
     pub fn sign_out_all(&self) {
+        if self.locked() {
+            return;
+        }
+        *self.older.lock().unwrap() = None; // goes too, so it is no longer made
         {
             let _g = self.sync.lock().unwrap();
             let providers: Vec<String> = self.accounts.borrow().keys().cloned().collect();
             for p in providers {
                 self.account_locked(&p, None);
             }
-            // Also over a file that didn't open (then nothing was in memory to remove): it must not come back later.
+            // Written once more: a removal above whose save failed must not bring that account back after a restart.
             self.accounts.send_replace(IndexMap::new());
             self.save_accounts();
         }
@@ -401,12 +574,9 @@ impl Store {
             s.home.ts_auth_key = None;
             s
         });
-        let _ = fs::remove_file(self.dir.join("expiry")); // left by older versions
         self.set_ts_suffix(None);
-        // Copies of files that once failed to open hold accounts and keys too.
-        for f in ["links.bin", "cache.db", "setup.bin.bad", "accounts.bin.bad", "links.bin.bad", TS_USED] {
-            let _ = fs::remove_file(self.dir.join(f));
-        }
+        self.remove(&["expiry", "cache.db", TS_USED]); // expiry: left by older versions
+        self.remove_copies();
     }
 
     fn read(&self, name: &str) -> Option<String> {
@@ -431,19 +601,7 @@ impl Store {
         ok
     }
 
-    /// Reads a sealed file. One that exists but won't open (keyring reset, corruption) is kept as "<name>.bad" rather
-    /// than silently replaced by defaults on the next write.
-    fn load<T>(&self, name: &str, decode: impl FnOnce(&str) -> Option<T>) -> Option<T> {
-        let v = self.open(name).and_then(|t| decode(&t));
-        let path = self.dir.join(name);
-        if v.is_none() && path.exists() {
-            let _ = fs::copy(&path, self.dir.join(format!("{name}.bad")));
-        }
-        v
-    }
-
-    fn seal(&self, name: &str, value: Option<&str>) -> bool {
-        let Some(value) = value else { return fs::remove_file(self.dir.join(name)).is_ok() };
+    fn seal(&self, name: &str, value: &str) -> bool {
         let Ok(key) = self.key() else { return false };
         let cipher = Aes256Gcm::new(&key.into());
         let iv: [u8; 12] = rand::random();
@@ -453,16 +611,17 @@ impl Store {
         self.durable(name, &bytes)
     }
 
-    fn open(&self, name: &str) -> Option<String> {
-        let b = fs::read(self.dir.join(name)).ok()?;
-        if b.len() < 12 {
-            return None;
-        }
-        let key = self.key().ok()?;
-        let cipher = Aes256Gcm::new(&key.into());
-        let iv: [u8; 12] = b[..12].try_into().ok()?;
-        let plain = cipher.decrypt(&Nonce::from(iv), &b[12..]).ok()?;
-        String::from_utf8(plain).ok()
+    /// What the sealed file `name` holds; none when there is no such file.
+    fn unseal(&self, name: &str) -> std::result::Result<Option<String>, Trouble> {
+        let b = match fs::read(self.dir.join(name)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Trouble::File),
+        };
+        let (iv, sealed) = b.split_first_chunk::<12>().ok_or(Trouble::File)?;
+        let cipher = Aes256Gcm::new(&self.key().map_err(|_| Trouble::Key)?.into());
+        let plain = cipher.decrypt(&Nonce::from(*iv), sealed).map_err(|_| Trouble::File)?;
+        String::from_utf8(plain).map(Some).map_err(|_| Trouble::File)
     }
 }
 
@@ -477,7 +636,7 @@ mod tests {
     }
 
     fn store(dir: &Path) -> Arc<Store> {
-        Store::new(dir, Box::new(|| Ok(key())))
+        Store::new(dir, Box::new(|_| Ok(key())))
     }
 
     fn writable(dir: &Path, yes: bool) {
@@ -576,18 +735,319 @@ mod tests {
         writable(dir.path(), true);
     }
 
-    /// Signing out of everything also removes the copies kept of files that once failed to open.
+    /// Signing out of everything takes the copies too, an older version's setup among them: they hold accounts and keys.
     #[test]
-    fn sign_out_all_removes_bad_copies() {
+    fn sign_out_all_removes_copies() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("accounts.bin"), "not sealed").unwrap();
-        let s = store(dir.path());
-        assert!(dir.path().join("accounts.bin.bad").exists());
+        let copies =
+            ["accounts.bin.bad", "setup.bin.bad", "links.bin.bad", "links.bin", "setup.bin.v0", "setup.bin.v1"];
+        for f in copies {
+            fs::write(dir.path().join(f), "sealed").unwrap();
+        }
+        store(dir.path()).sign_out_all();
+        for f in copies {
+            assert!(!dir.path().join(f).exists(), "{f}");
+        }
+    }
+
+    /// Saved with [`key`]: the default route "x", signed in to NordVPN.
+    fn saved(dir: &Path) {
+        let s = store(dir);
+        assert!(s.update(|s| Setup { default_route: "x".into(), ..s.clone() }));
+        assert!(s.account("nord", Some("blob")));
+    }
+
+    fn accounts(s: &Store) -> Vec<(String, String)> {
+        s.current_accounts().into_iter().collect()
+    }
+
+    fn nord() -> Vec<(String, String)> {
+        vec![("nord".into(), "blob".into())]
+    }
+
+    fn bytes(dir: &Path) -> [Vec<u8>; 2] {
+        [SETUP, ACCOUNTS].map(|f| fs::read(dir.join(f)).unwrap())
+    }
+
+    fn sealed(text: &str) -> Vec<u8> {
+        let iv: [u8; 12] = rand::random();
+        let mut b = iv.to_vec();
+        b.extend(Aes256Gcm::new(&key().into()).encrypt(&Nonce::from(iv), text.as_bytes()).unwrap());
+        b
+    }
+
+    fn no_key<T>() -> Result<T> {
+        Err(Error::State("no key".into()))
+    }
+
+    /// A key that can't be had once (a keyring still starting) is asked for again: the settings open, nothing is marked.
+    #[test]
+    fn a_key_that_fails_once_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        saved(dir.path());
+        let first = AtomicBool::new(true);
+        let s = Store::new(
+            dir.path(),
+            Box::new(move |_| if first.swap(false, Ordering::SeqCst) { no_key() } else { Ok(key()) }),
+        );
+        assert_eq!(None, *s.unreadable.borrow());
+        assert_eq!("x", s.current().default_route);
+        assert_eq!(nord(), accounts(&s));
+    }
+
+    /// Settings that can't be opened change nothing, in memory or on disk, until they open again.
+    #[test]
+    fn unreadable_files_change_nothing_until_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        saved(dir.path());
+        let before = bytes(dir.path());
+        let locked = Arc::new(AtomicBool::new(true));
+        let l = locked.clone();
+        let s = Store::new(dir.path(), Box::new(move |_| if l.load(Ordering::SeqCst) { no_key() } else { Ok(key()) }));
+        assert_eq!(Some(Trouble::Key), *s.unreadable.borrow());
+        let shown = s.current();
+        assert!(!s.update(|s| Setup { default_route: "y".into(), ..s.clone() }));
+        s.edit(|s| Setup { default_route: "z".into(), ..s.clone() });
+        s.flush();
+        assert!(!s.account("other", Some("b")) && !s.save_again());
+        s.remember_links(&IndexMap::new());
         s.sign_out_all();
-        assert!(!dir.path().join("accounts.bin.bad").exists());
-        // The undecodable file is replaced too: reopening finds no account and makes no new copy.
-        assert!(store(dir.path()).current_accounts().is_empty());
-        assert!(!dir.path().join("accounts.bin.bad").exists());
+        assert_eq!(shown, s.current());
+        assert!(accounts(&s).is_empty() && !*s.unsaved.borrow());
+        assert!(!s.reopen()); // still no key
+        assert_eq!(before, bytes(dir.path()));
+        assert_eq!(2, fs::read_dir(dir.path()).unwrap().count(), "no other file is made");
+        locked.store(false, Ordering::SeqCst);
+        assert!(s.reopen());
+        assert_eq!(None, *s.unreadable.borrow());
+        assert_eq!("x", s.current().default_route);
+        assert_eq!(nord(), accounts(&s));
+        assert!(s.update(|s| Setup { default_route: "y".into(), ..s.clone() }));
+        assert_eq!("y", store(dir.path()).current().default_route);
+    }
+
+    /// One file opens, the other is cut short or was sealed with another key: the readable one loads, and still nothing
+    /// changes. A file that can't be read at all counts too.
+    #[test]
+    fn one_corrupt_file_marks_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        saved(dir.path());
+        fs::write(dir.path().join(ACCOUNTS), [1, 2, 3]).unwrap();
+        let s = store(dir.path());
+        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert_eq!("x", s.current().default_route);
+        assert!(!s.update(|s| Setup { default_route: "y".into(), ..s.clone() }));
+        assert!(!s.reopen());
+        assert_eq!(vec![1, 2, 3], fs::read(dir.path().join(ACCOUNTS)).unwrap());
+        assert_eq!("x", store(dir.path()).current().default_route);
+
+        let other = tempfile::tempdir().unwrap();
+        saved(other.path());
+        let before = bytes(other.path());
+        let s = Store::new(other.path(), Box::new(|_| Ok([9; 32])));
+        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert_eq!(before, bytes(other.path()));
+
+        let folder = tempfile::tempdir().unwrap();
+        fs::create_dir(folder.path().join(SETUP)).unwrap();
+        assert_eq!(Some(Trouble::File), *store(folder.path()).unreadable.borrow());
+    }
+
+    /// The keyring gave another key at first: trying again asks for it again, not the one it gave before.
+    #[test]
+    fn trying_again_asks_for_the_key_again() {
+        let dir = tempfile::tempdir().unwrap();
+        saved(dir.path());
+        let first = AtomicBool::new(true);
+        let s = Store::new(
+            dir.path(),
+            Box::new(move |_| Ok(if first.swap(false, Ordering::SeqCst) { [9; 32] } else { key() })),
+        );
+        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert!(s.reopen());
+        assert_eq!("x", s.current().default_route);
+    }
+
+    /// Start fresh removes settings, sign-ins and every copy; statistics and onboarding stay, and saving works again.
+    #[test]
+    fn start_fresh_then_saving_works() {
+        let dir = tempfile::tempdir().unwrap();
+        saved(dir.path());
+        fs::write(dir.path().join(SETUP), "garbage").unwrap();
+        let gone = ["token.bin", "links.bin", "setup.bin.bad", "setup.bin.v1", "tssuffix", "cache.db"];
+        for f in gone.into_iter().chain(["stats.db", "unbraid_ui.properties"]) {
+            fs::write(dir.path().join(f), "x").unwrap();
+        }
+        let s = store(dir.path());
+        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert_eq!(nord(), accounts(&s)); // these opened
+        assert!(s.start_fresh());
+        assert_eq!(None, *s.unreadable.borrow());
+        for f in gone.into_iter().chain([SETUP, ACCOUNTS]) {
+            assert!(!dir.path().join(f).exists(), "{f}");
+        }
+        assert!(dir.path().join("stats.db").exists() && dir.path().join("unbraid_ui.properties").exists());
+        assert_eq!(Setup { version: VERSION, ..Setup::default() }, s.current());
+        assert!(accounts(&s).is_empty());
+        assert!(s.update(|s| Setup { default_route: "new".into(), ..s.clone() }));
+        assert!(s.account("nord", Some("b2")));
+        let again = store(dir.path());
+        assert_eq!("new", again.current().default_route);
+        assert_eq!(vec![("nord".to_string(), "b2".to_string())], accounts(&again));
+    }
+
+    /// A key that is broken or gone is replaced by Start fresh. Where no new one can be made the page stays, and nothing
+    /// read before the reset comes back.
+    #[test]
+    fn start_fresh_replaces_a_broken_key() {
+        let dir = tempfile::tempdir().unwrap();
+        saved(dir.path());
+        let s = Store::new(dir.path(), Box::new(|ask| if ask == Ask::New { Ok([3; 32]) } else { no_key() }));
+        assert_eq!(Some(Trouble::Key), *s.unreadable.borrow());
+        assert!(s.start_fresh());
+        assert!(s.update(|s| Setup { default_route: "new".into(), ..s.clone() }));
+        assert_eq!("new", Store::new(dir.path(), Box::new(|_| Ok([3; 32]))).current().default_route);
+
+        let never = tempfile::tempdir().unwrap();
+        saved(never.path());
+        fs::write(never.path().join(SETUP), "garbage").unwrap();
+        let s = Store::new(never.path(), Box::new(|ask| if ask == Ask::New { no_key() } else { Ok(key()) }));
+        assert_eq!(nord(), accounts(&s));
+        assert!(!s.start_fresh());
+        assert!(s.unreadable.borrow().is_some());
+        assert!(s.reopen());
+        assert!(accounts(&s).is_empty());
+        assert_eq!(Setup { version: VERSION, ..Setup::default() }, s.current());
+    }
+
+    /// A reset confirmed after the settings opened again deletes nothing.
+    #[test]
+    fn start_fresh_after_recovery_keeps_the_data() {
+        let dir = tempfile::tempdir().unwrap();
+        saved(dir.path());
+        let good = fs::read(dir.path().join(SETUP)).unwrap();
+        fs::write(dir.path().join(SETUP), "garbage").unwrap();
+        let s = store(dir.path());
+        fs::write(dir.path().join(SETUP), good).unwrap();
+        assert!(s.reopen() && s.start_fresh());
+        assert_eq!("x", s.current().default_route);
+        let again = store(dir.path());
+        assert_eq!("x", again.current().default_route);
+        assert_eq!(nord(), accounts(&again));
+    }
+
+    /// A reset that can't delete the files fails, and the page stays.
+    #[test]
+    fn start_fresh_fails_while_the_files_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        saved(dir.path());
+        fs::write(dir.path().join(SETUP), "garbage").unwrap();
+        let s = store(dir.path());
+        writable(dir.path(), false);
+        assert!(!s.start_fresh());
+        writable(dir.path(), true);
+        assert!(s.unreadable.borrow().is_some());
+        assert_eq!(b"garbage", &bytes(dir.path())[0][..]);
+        assert!(s.start_fresh());
+    }
+
+    /// A key may be made only while nothing sealed is there to be orphaned.
+    #[test]
+    fn no_new_key_beside_sealed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(Mutex::new(vec![]));
+        let open = |dir: &Path| {
+            let a = asked.clone();
+            Store::new(
+                dir,
+                Box::new(move |ask| {
+                    a.lock().unwrap().push(ask);
+                    Ok(key())
+                }),
+            )
+        };
+        assert!(open(dir.path()).update(Setup::clone));
+        assert_eq!(vec![Ask::Any], std::mem::take(&mut *asked.lock().unwrap()));
+        open(dir.path());
+        assert_eq!(vec![Ask::Saved], std::mem::take(&mut *asked.lock().unwrap()));
+    }
+
+    /// The preview builds' Nord files move only into a missing accounts file, never over one that can't be opened.
+    #[test]
+    fn old_nord_files_are_not_migrated_over_an_unreadable_accounts_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |f: &str| dir.path().join(f);
+        fs::write(file("token.bin"), sealed("t")).unwrap();
+        fs::write(file("nlk.bin"), sealed("k")).unwrap();
+        fs::write(file(ACCOUNTS), "garbage").unwrap();
+        let s = store(dir.path());
+        assert_eq!(Some(Trouble::File), *s.unreadable.borrow());
+        assert!(accounts(&s).is_empty());
+        assert_eq!(b"garbage", &fs::read(file(ACCOUNTS)).unwrap()[..]);
+        assert!(file("token.bin").exists() && file("nlk.bin").exists());
+        fs::remove_file(file(ACCOUNTS)).unwrap();
+        assert!(store(dir.path()).current_accounts().contains_key("nord"));
+        assert!(!file("token.bin").exists());
+    }
+
+    /// The setup an older version saved opens as it was, and its sealed file stays beside the new one, for going back.
+    /// While that copy can't be made nothing is written over it.
+    #[test]
+    fn older_format_opens_the_same_and_is_kept() {
+        let old = r#"{"routes":[{"id":"nl","loc":{"countryId":153,"countryCode":"NL","country":"Netherlands"},"filter":true},{"id":"us","loc":{"provider":"mullvad","countryCode":"US","region":"us-nyc"},"hue":1}],"apps":{"mail":"us"},"version":1,"added":["us"]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let (setup, copy) = (dir.path().join(SETUP), dir.path().join("setup.bin.v1"));
+        fs::write(&setup, sealed(old)).unwrap();
+        let was = fs::read(&setup).unwrap();
+        writable(dir.path(), false);
+        let s = store(dir.path());
+        assert_eq!(None, *s.unreadable.borrow());
+        let as_read: Setup = serde_json::from_str(old).unwrap();
+        assert_eq!(Setup { version: VERSION, ..as_read }, s.current());
+        assert!(!s.update(|s| Setup { default_route: "us".into(), ..s.clone() }));
+        assert!(*s.unsaved.borrow() && !copy.exists());
+        assert_eq!(was, fs::read(&setup).unwrap());
+        // The copy alone fails: a folder stands in its place.
+        writable(dir.path(), true);
+        fs::create_dir(&copy).unwrap();
+        assert!(!s.save_again());
+        assert_eq!(was, fs::read(&setup).unwrap());
+        fs::remove_dir(&copy).unwrap();
+        assert!(s.save_again());
+        assert_eq!(was, fs::read(&copy).unwrap());
+        assert_ne!(was, fs::read(&setup).unwrap());
+        assert_eq!("us", store(dir.path()).current().default_route);
+        // The new format's own starts leave the copy alone; an older setup put back replaces it when it is next opened.
+        assert_eq!(was, fs::read(&copy).unwrap());
+        let later = sealed(&old.replace("us-nyc", "us-lax"));
+        fs::write(&setup, &later).unwrap();
+        store(dir.path());
+        assert_eq!(later, fs::read(&copy).unwrap());
+        assert_eq!(later, fs::read(&setup).unwrap()); // a start alone writes nothing over it
+    }
+
+    /// Settings saved by a newer version, even in a shape this one can't read, are not opened: kept as they are.
+    #[test]
+    fn newer_format_is_refused_and_kept() {
+        for next in [
+            format!(r#"{{"routes":[],"defaultRoute":"nl","version":{},"futureField":true}}"#, VERSION + 1),
+            format!(r#"{{"routes":{{"nl":1}},"version":{}}}"#, i64::from(i32::MAX) + 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(SETUP), sealed(&next)).unwrap();
+            fs::write(dir.path().join(ACCOUNTS), sealed(r#"{"nord":"blob"}"#)).unwrap();
+            let before = bytes(dir.path());
+            let s = store(dir.path());
+            assert_eq!(Some(Trouble::Newer), *s.unreadable.borrow());
+            assert!(!s.update(|s| Setup { default_route: "y".into(), ..s.clone() }));
+            s.edit(|s| Setup { default_route: "z".into(), ..s.clone() });
+            s.flush();
+            assert!(!s.reopen());
+            assert_eq!(before, bytes(dir.path()));
+            assert_eq!(2, fs::read_dir(dir.path()).unwrap().count());
+            assert!(s.start_fresh());
+            assert!(!dir.path().join(SETUP).exists());
+        }
     }
 
     /// What the earlier (JVM) app sealed opens here as it was: the setup, the accounts, the link cache, the countries.
@@ -600,7 +1060,7 @@ mod tests {
             fs::copy(e.path(), dir.path().join(e.file_name())).unwrap();
         }
         let key: [u8; 32] = std::array::from_fn(|i| i as u8);
-        let s = Store::new(dir.path(), Box::new(move || Ok(key)));
+        let s = Store::new(dir.path(), Box::new(move |_| Ok(key)));
         let setup = s.current();
         assert_eq!("us", setup.default_route);
         assert_eq!(vec!["nl", "us"], setup.routes.iter().map(|r| r.id.as_str()).collect::<Vec<_>>());

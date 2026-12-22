@@ -33,7 +33,7 @@ pub fn runtime() -> &'static Handle {
 pub fn init(rt: &Handle, dir: &Path) {
     let _ = RUNTIME.set(rt.clone());
     let key_dir = dir.to_path_buf();
-    let store = set_store(Store::new(dir, Box::new(move || keyring::key(&key_dir))));
+    let store = set_store(Store::new(dir, Box::new(move |ask| keyring::key(&key_dir, ask))));
     let s = store.clone();
     catalog::set_published(move |name, published| s.catalog_date(name, published));
     let s = store.clone();
