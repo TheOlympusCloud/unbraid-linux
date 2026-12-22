@@ -53,6 +53,11 @@ pub fn home() -> &'static Path {
     &HOME
 }
 
+/// `p` for the user to read, their home as "~".
+pub fn shown(p: &Path) -> String {
+    p.strip_prefix(home()).map_or_else(|_| p.display().to_string(), |rest| format!("~/{}", rest.display()))
+}
+
 /// The environment variable `name`, unless it is unset or empty.
 pub(crate) fn env(name: &str) -> Option<String> {
     std::env::var_os(name).filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().into_owned())
@@ -87,4 +92,17 @@ fn private(dir: PathBuf) -> Result<PathBuf> {
     let _ = fs::create_dir_all(&dir);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only what is in the user's home is shown under "~", not a folder whose name begins like it.
+    #[test]
+    fn home_is_shown_as_a_tilde() {
+        let home = home().display();
+        assert_eq!("~/.local/share", shown(Path::new(&format!("{home}/.local/share"))));
+        assert_eq!(format!("{home}2/unbraid"), shown(Path::new(&format!("{home}2/unbraid"))));
+    }
 }
