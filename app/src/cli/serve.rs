@@ -683,7 +683,11 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 (Some(t), _) => t.clone(),
                 (None, false) if vpn_dns.is_some() => r.destinations.join(" "),
                 (None, false) => {
-                    return Reply::ok(r.destinations.join("\n"))
+                    let mut shown = r.destinations.join("\n");
+                    if r.vpn_dns && !shown.is_empty() {
+                        shown += "\nLooked up with this VPN's own DNS";
+                    }
+                    return Reply::ok(shown)
                         .with(json!({ "id": r.id, "destinations": r.destinations, "vpn_dns": r.vpn_dns }));
                 }
             };
@@ -1843,6 +1847,7 @@ mod tests {
         assert_eq!(USAGE, ask(&w, set("10.0.0.0/4")).code, "wider than /8");
         assert_eq!(OK, ask(&w, set("*.Example.com, 10.1.2.3/16")).code);
         assert_eq!(vec!["example.com", "10.1.0.0/16"], w.setup().route(Some(&id)).unwrap().destinations);
+        assert_eq!("example.com\n10.1.0.0/16", ask(&w, edit(None, None)).text);
         // Its VPN's own DNS for them: switched without retyping the list, kept when the list changes.
         assert_eq!(OK, ask(&w, edit(None, Some(Switch::On))).code);
         assert_eq!(OK, ask(&w, set("example.com")).code);
@@ -1851,7 +1856,7 @@ mod tests {
             (json!(["example.com"]), json!(true)),
             (shown.data["destinations"].clone(), shown.data["vpn_dns"].clone())
         );
-        assert_eq!("example.com", shown.text);
+        assert_eq!("example.com\nLooked up with this VPN's own DNS", shown.text);
 
         assert_eq!(NOT_FOUND, ask(&w, Cmd::Route(RouteCmd::Remove { route: "nowhere".into() })).code);
         assert_eq!(NOT_FOUND, ask(&w, Cmd::Route(RouteCmd::Add { place: at("Atlantis"), default: false })).code);
