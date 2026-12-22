@@ -759,6 +759,24 @@ component Section inherits Rectangle {
     }
 }
 
+// A sheet's line: its icon, then what it says. A component, because Slint counts a wrapped text as one line when its row
+// is written straight into a `for`, and the sheet's buttons would end up under the window's edge.
+component SheetLine inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> text;
+    spacing: 16px;
+    Icon {
+        icon: root.icon;
+        tint: Ink.dim;
+    }
+    Sub {
+        horizontal-stretch: 1;
+        text: root.text;
+        color: Ink.text;
+        wrap: word-wrap;
+    }
+}
+
 // A sheet's two buttons: the outlined way out, and the accent action (greyed while not [enabled]).
 component SheetButtons inherits HorizontalLayout {
     in property <string> no;
@@ -2810,18 +2828,9 @@ component MlabConsent inherits BottomSheet {
             { icon: Icons.speed, text: "Measurement Lab (M-Lab) is an open platform run by researchers. A test asks for one of its servers in the exit's country; for your own servers and Tailscale nodes M-Lab picks a nearby one. Ten seconds each way." },
             { icon: Icons.history, text: "M-Lab publishes every test's results openly and keeps them, with the public IP address of the exit you test: a VPN server's, or your home's for a home or Tailscale exit." },
             { icon: Icons.block, text: StatsPage.speed.terms },
-        ]: HorizontalLayout {
-            spacing: 16px;
-            Icon {
-                icon: line.icon;
-                tint: Ink.dim;
-            }
-            Sub {
-                horizontal-stretch: 1;
-                text: line.text;
-                color: Ink.text;
-                wrap: word-wrap;
-            }
+        ]: SheetLine {
+            icon: line.icon;
+            text: line.text;
         }
         HorizontalLayout {
             alignment: start;
@@ -2849,6 +2858,83 @@ component MlabConsent inherits BottomSheet {
     }
 }
 
+// What one exit needs decided. A component for the reason SheetLine is one.
+component DecisionPart inherits VerticalLayout {
+    in property <Decision> d;
+    spacing: 14px;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Chip {
+            code: root.d.code;
+            hue: root.d.hue;
+        }
+        Title {
+            horizontal-stretch: 1;
+            text: root.d.title;
+            font-size: 22px;
+            font-weight: 500;
+            wrap: word-wrap;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Sub {
+            text: root.d.text;
+            color: Ink.text;
+            wrap: word-wrap;
+        }
+    }
+    if root.d.choice: VerticalLayout {
+        spacing: 2px;
+        for option[k] in [{ via: true, title: root.d.via, sub: "Runs with the others, at the same time" }, { via: false, title: root.d.out, sub: "The others run together" }]: Segmented {
+            property <bool> on: root.d.via-on == option.via;
+            i: k;
+            n: 2;
+            background: Ink.surface-high;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 12px;
+                cross-axis-alignment: center;
+                Radio {
+                    on: root.d.via-on == option.via;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Body {
+                        text: option.title;
+                        accessible-role: none;
+                    }
+                    Caption {
+                        text: option.sub;
+                        font-size: 12px;
+                        accessible-role: none;
+                    }
+                }
+            }
+            Tappable {
+                border-radius: 6px;
+                accessible-role: radio-button;
+                accessible-label: option.title;
+                accessible-checkable: true;
+                accessible-checked: root.d.via-on == option.via;
+                accessible-action-default => {
+                    StatsPage.decide(root.d.exit, option.via);
+                }
+                clicked => {
+                    StatsPage.decide(root.d.exit, option.via);
+                }
+            }
+        }
+    }
+}
+
 // Before a combined run, only when something needs a decision: an exit without an M-Lab server in its country (via the
 // nearest one, together with the others, or left out), one M-Lab limits or can't reach (left out), and the data it may
 // use on a metered network. Nothing has been sent yet.
@@ -2863,79 +2949,8 @@ component BeforeTogether inherits BottomSheet {
         padding-right: 16px;
         padding-bottom: 24px;
         spacing: 14px;
-        for d in root.all.decisions: VerticalLayout {
-            spacing: 14px;
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 10px;
-                cross-axis-alignment: center;
-                Chip {
-                    code: d.code;
-                    hue: d.hue;
-                }
-                Title {
-                    horizontal-stretch: 1;
-                    text: d.title;
-                    font-size: 22px;
-                    font-weight: 500;
-                    wrap: word-wrap;
-                }
-            }
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                Sub {
-                    text: d.text;
-                    color: Ink.text;
-                    wrap: word-wrap;
-                }
-            }
-            if d.choice: VerticalLayout {
-                spacing: 2px;
-                for option[k] in [{ via: true, title: d.via, sub: "Runs with the others, at the same time" }, { via: false, title: d.out, sub: "The others run together" }]: Segmented {
-                    property <bool> on: d.via-on == option.via;
-                    i: k;
-                    n: 2;
-                    background: Ink.surface-high;
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        spacing: 12px;
-                        cross-axis-alignment: center;
-                        Radio {
-                            on: d.via-on == option.via;
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            Body {
-                                text: option.title;
-                                accessible-role: none;
-                            }
-                            Caption {
-                                text: option.sub;
-                                font-size: 12px;
-                                accessible-role: none;
-                            }
-                        }
-                    }
-                    Tappable {
-                        border-radius: 6px;
-                        accessible-role: radio-button;
-                        accessible-label: option.title;
-                        accessible-checkable: true;
-                        accessible-checked: d.via-on == option.via;
-                        accessible-action-default => {
-                            StatsPage.decide(d.exit, option.via);
-                        }
-                        clicked => {
-                            StatsPage.decide(d.exit, option.via);
-                        }
-                    }
-                }
-            }
+        for d in root.all.decisions: DecisionPart {
+            d: d;
         }
         HorizontalLayout {
             padding-left: 8px;
@@ -3313,19 +3328,9 @@ export component StatsConsent inherits BottomSheet {
             { icon: Icons.clock, text: "Kept as hourly sums for a week and daily sums for about a year, with your last 100 speed tests." },
             { icon: Icons.block, text: "Only apps, exits, bytes, times, speeds and speed-test exit IPs. No browsing destinations, ever." },
             { icon: Icons.delete-forever, text: "Turn off or delete everything in Settings at any time." },
-        ]: HorizontalLayout {
-            spacing: 16px;
-            Icon {
-                icon: line.icon;
-                size: 24px;
-                tint: Ink.dim;
-            }
-            Sub {
-                horizontal-stretch: 1;
-                text: line.text;
-                color: Ink.text;
-                wrap: word-wrap;
-            }
+        ]: SheetLine {
+            icon: line.icon;
+            text: line.text;
         }
         HorizontalLayout {
             padding-top: 8px;

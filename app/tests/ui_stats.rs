@@ -682,6 +682,7 @@ const GROUND: [u8; 3] = [0x0f, 0x12, 0x14];
 const SURFACE: [u8; 3] = [0x17, 0x1b, 0x1e];
 const SURFACE_TOP: [u8; 3] = [0x23, 0x2a, 0x2e];
 const ACCENT_CONTAINER: [u8; 3] = [0x3a, 0x2a, 0x1f];
+const ACCENT: [u8; 3] = [0xff, 0xa6, 0x6b];
 
 /// The hub, as approved: dark and light at the default size, and at the smallest window with the sidebar a rail.
 #[test]
@@ -790,11 +791,17 @@ fn off_and_consent() {
     // Turn back on asks first, in a sheet over the whole window; Esc closes it.
     click(&shot, 357.0, 444.0);
     let px = render(&shot, 1280, 800, &dir.join("stats-consent.png"));
-    assert!(near(at(&px, 1280, 640, 780), SURFACE), "the sheet: {:?}", at(&px, 1280, 640, 780));
+    whole_sheet(&px);
     shot.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
     shot.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Escape.into() });
     let px = common::shoot(&shot, 1280, 800, std::time::Duration::from_secs(1));
     assert_eq!(GROUND, at(&px, 1280, 640, 780), "Esc closed the sheet");
+}
+
+/// A sheet's last row, its buttons, and the 24 px under them are in the window, however many lines its texts wrap to.
+fn whole_sheet(px: &[Rgb8Pixel]) {
+    let (yes, under) = (at(px, 1280, 910, 750), at(px, 1280, 640, 788));
+    assert!(near(yes, ACCENT) && near(under, SURFACE), "the button {yes:?}, under it {under:?}");
 }
 
 fn click(shot: &Shot, x: f32, y: f32) {
@@ -935,6 +942,10 @@ fn speed() {
                     v.speed.together.note.ends_with("restarts for a moment before and after."),
                     "the Home lab route has no apps"
                 );
+                // The first GO asks about M-Lab before anything is sent.
+                StatsPage::get(&shot).set_mlab_consent(false);
+                click(&shot, 706.0, 660.0);
+                whole_sheet(&render(&shot, 1280, 800, &dir.join("stats-mlab.png")));
             }
             "stats-speed-all-done.png" => assert_eq!("3 exits, same 9 s", v.speed.together.window),
             "stats-speed-deciding.png" => {
@@ -944,7 +955,7 @@ fn speed() {
                     "an exit without a server at home goes via the nearest one"
                 );
                 assert_eq!("Start 3 together", v.speed.together.yes);
-                assert!(near(at(&px, 1280, 900, 460), SURFACE), "the sheet over the page");
+                whole_sheet(&px);
             }
             _ => {}
         }
