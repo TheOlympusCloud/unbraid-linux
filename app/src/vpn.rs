@@ -615,6 +615,9 @@ impl Session {
     }
 
     async fn connecting(&mut self) -> Result<()> {
+        if self.store.unreadable.borrow().is_some() {
+            return Err(Error::State(crate::ui::recovery::TITLE.into()));
+        }
         self.net.start();
         let setup = self.store.current();
         let accounts = self.store.current_accounts();
@@ -1847,7 +1850,7 @@ mod tests {
     }
 
     fn test_store(dir: &Path) -> Arc<Store> {
-        Store::new(dir, Box::new(|| Ok([7; 32])))
+        Store::new(dir, Box::new(|_| Ok([7; 32])))
     }
 
     /// A connection with its own store and published state, and an engine that isn't there: nothing listens on its
@@ -1872,6 +1875,17 @@ mod tests {
     }
 
     const REJECTED: &str = "The connection engine rejected this setup.";
+
+    /// Settings that can't be opened start nothing: the setup in memory isn't the user's.
+    #[tokio::test]
+    async fn no_start_without_the_saved_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("setup.bin"), "garbage").unwrap();
+        let mut s = session(dir.path());
+        s.handle(Cmd::Start(1)).await;
+        let v = s.live.state();
+        assert_eq!((Phase::Off, Some(crate::ui::recovery::TITLE)), (v.phase, v.error.as_deref()));
+    }
 
     /// Each command's effect on the phase: with nothing running a pause does nothing and a stop just says off; a start
     /// the engine refuses ends off with why; a repeated start only refreshes the summary; a stop ends without an error.

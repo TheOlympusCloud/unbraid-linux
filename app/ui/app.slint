@@ -1,5 +1,6 @@
-// Unbraid by TheOlympus: the window. Before anything else the welcome; then sign-in, or the sidebar beside the four
-// pages; over them the location picker, the tour, the connection-limit sheet, the disclosures and the shortcuts.
+// Unbraid by TheOlympus: the window. Before anything else the welcome, or why the saved settings can't be opened; then
+// sign-in, or the sidebar beside the four pages; over them the location picker, the tour, the connection-limit sheet,
+// the disclosures and the shortcuts.
 
 import { Ink, Caption, Sub } from "theme.slint";
 import { Prompt } from "inputs.slint";
@@ -14,13 +15,14 @@ import { VpnDisclosure, AppsDisclosure } from "disclosures.slint";
 import { StatsScreen, StatsPage, StatsConsent } from "stats.slint";
 import { SettingsScreen, SettingsPage, SettingsDialogs } from "settings.slint";
 import { ImportDialogs, ImporterPage } from "importer.slint";
+import { RecoveryScreen, RecoveryPage } from "recovery.slint";
 import { WelcomeScreen, WelcomePage } from "welcome.slint";
 import { TourOverlay, TourPage } from "tour.slint";
 import { PickerDialog, PickerPage } from "picker.slint";
 import { SignInScreen, SignInPage } from "sign_in.slint";
 
 export { Ink, Motion, Desk, RoutesPage, ProfilesPage, LimitSheetPage, AppsPage, StatsPage, SettingsPage, ImporterPage }
-export { WelcomePage, TourPage, PickerPage, SignInPage }
+export { RecoveryPage, WelcomePage, TourPage, PickerPage, SignInPage }
 export { ProfileChip, Phase, NavPage, Shortcut } from "shell.slint";
 export { Act, RouteAction, Sheet, ExitLine, AppMark, RouteCard, ExitRow, HomeRow } from "routes.slint";
 export { ProfileRow, ProfileSheetView, UseBarView } from "profiles.slint";
@@ -54,7 +56,8 @@ component Card inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    // What shows: 0 the welcome, 1 sign-in, 2 the pages beside the sidebar, 3 Add provider beside the sidebar.
+    // What shows: -1 why the saved settings can't be opened, 0 the welcome, 1 sign-in, 2 the pages beside the sidebar,
+    // 3 Add provider beside the sidebar.
     in property <int> stage;
     // The page shown, as an index into Desk.pages.
     in property <int> tab;
@@ -143,6 +146,12 @@ export component AppWindow inherits Window {
             return root.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt) ? accept : reject;
         }
 
+        if root.stage == -1: Card {
+            RecoveryScreen {
+                width: 100%;
+                height: 100%;
+            }
+        }
         if root.stage == 0: Card {
             WelcomeScreen {
                 width: 100%;
@@ -333,6 +342,24 @@ export component AppWindow inherits Window {
             }
         }
         if root.stage >= 1: ImportDialogs { }
+        if root.stage == -1 && RecoveryPage.asking: Prompt {
+            title: "Start fresh?";
+            confirm: "Start fresh";
+            danger: true;
+            confirmed => {
+                RecoveryPage.asking = false;
+                root.refocus();
+                RecoveryPage.start-fresh();
+            }
+            dismissed => {
+                RecoveryPage.asking = false;
+                root.refocus();
+            }
+            Sub {
+                text: RecoveryPage.removed;
+                wrap: word-wrap;
+            }
+        }
         if root.ts-host != "": Prompt {
             title: "Open this sign-in link?";
             confirm: "Open";

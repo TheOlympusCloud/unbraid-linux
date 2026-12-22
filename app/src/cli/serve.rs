@@ -38,6 +38,10 @@ pub fn answer(ui: &Arc<Ui>, req: Request) -> Reply {
         _ => {}
     }
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    // Nothing can change while the saved settings can't be opened, and what is in memory isn't what they say.
+    if let Some(why) = recovery::shut(ui.store()).filter(|_| !matches!(req.cmd, Cmd::Recovery(_))) {
+        return Reply::fail(ASK, why);
+    }
     let asked = ui.limit_ask.borrow().clone();
     let mut r = run(ui, &req);
     if let Err(e) = settle(ui, req.over_limit, &asked) {
@@ -136,6 +140,7 @@ fn run(ui: &Arc<Ui>, req: &Request) -> Reply {
         Cmd::SpeedTest(a) => speed_test::speed(ui, a),
         Cmd::Consent(c) => consent::consent(ui, c),
         Cmd::SignOutAll { yes } => sign_out_all::sign_out_all(ui, *yes),
+        Cmd::Recovery(c) => recovery::recovery(ui, c),
     }
 }
 
