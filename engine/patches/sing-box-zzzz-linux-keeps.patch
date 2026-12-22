@@ -1,0 +1,370 @@
+What Linux keeps where the patches in upstream/ would change it:
+- Receiving files (Taildrop) is on unless taildrop_receive is false, and the process-wide switch starts on: this app
+  has no call that turns it on first.
+- Files are taken from every device the tailnet's rules let send them, not only from the owner's untagged ones.
+- outside_resolver_domains, on a Tailscale DNS server: names under these domains may be asked of a resolver outside the
+  tailnet's routes, for the domains the user sends through Tailscale. Every other name is still refused there.
+
+diff --git a/experimental/boxdd/server.go b/experimental/boxdd/server.go
+index a6f2585..6d8b442 100644
+--- a/experimental/boxdd/server.go
++++ b/experimental/boxdd/server.go
+@@ -60,6 +60,9 @@ func newDaemon() (*Daemon, error) {
+ 		service.MustRegister[adapter.PlatformInterface](ctx, platformInterface)
+ 	}
+ 	registerSecurityPolicy(ctx, d)
++	// Unbraid: the process-wide Taildrop switch starts on here: this computer receives files unless its config or a
++	// later call says otherwise.
++	adapter.SetTaildropReceiveAllowed(true)
+ 	d.startedService = daemon.NewStartedService(daemon.ServiceOptions{
+ 		Context:     ctx,
+ 		LogMaxLines: 3000,
+diff --git a/experimental/boxdd/unbraid_taildrop_test.go b/experimental/boxdd/unbraid_taildrop_test.go
+new file mode 100644
+index 0000000..7874c36
+--- /dev/null
++++ b/experimental/boxdd/unbraid_taildrop_test.go
+@@ -0,0 +1,19 @@
++//go:build linux
++
++package main
++
++import (
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++)
++
++// Unbraid: the engine receives files from the start, without a call from the app first.
++func TestUnbraidDaemonReceivesFiles(t *testing.T) {
++	adapter.SetTaildropReceiveAllowed(false)
++	t.Cleanup(func() { adapter.SetTaildropReceiveAllowed(false) })
++	unbraidDaemon(t, nil)
++	if !adapter.TaildropReceiveAllowed() {
++		t.Fatal("receiving files is off after the daemon started")
++	}
++}
+diff --git a/option/tailscale.go b/option/tailscale.go
+index b649daf..c9cb2db 100644
+--- a/option/tailscale.go
++++ b/option/tailscale.go
+@@ -34,7 +34,7 @@ type TailscaleEndpointOptions struct {
+ 	UDPTimeout                 UDPTimeoutCompat           `json:"udp_timeout,omitempty"`
+ 	SSHServer                  *TailscaleSSHServerOptions `json:"ssh_server,omitempty"`
+ 	TaildropDirectory          string                     `json:"taildrop_directory,omitempty"`
+-	TaildropReceive            bool                       `json:"taildrop_receive,omitempty"`
++	TaildropReceive            *bool                      `json:"taildrop_receive,omitempty"` // Unbraid: on unless false
+ 	TaildropMinFreeBytes       int64                      `json:"taildrop_min_free_bytes,omitempty"`
+ }
+ 
+@@ -75,6 +75,8 @@ type TailscaleDNSServerOptions struct {
+ 	Endpoint               string `json:"endpoint,omitempty"`
+ 	AcceptDefaultResolvers bool   `json:"accept_default_resolvers,omitempty"`
+ 	AcceptSearchDomain     bool   `json:"accept_search_domain,omitempty"`
++	// Unbraid: names under these domains may be asked of a resolver outside the tailnet's routes, straight.
++	OutsideResolverDomains badoption.Listable[string] `json:"outside_resolver_domains,omitempty"`
+ }
+ 
+ type TailscaleCertificateProviderOptions struct {
+diff --git a/protocol/tailscale/dns_transport.go b/protocol/tailscale/dns_transport.go
+index 7539eac..8e40ff5 100644
+--- a/protocol/tailscale/dns_transport.go
++++ b/protocol/tailscale/dns_transport.go
+@@ -61,6 +61,8 @@ type DNSTransport struct {
+ 	domains                tailnetDomains
+ 	defaultResolvers       []adapter.DNSTransport
+ 	resolverScope          *adapter.Scope
++	outsideDomains         []string                          // Unbraid: may ask resolvers outside the tailnet's routes
++	outsideRoutes          map[string][]adapter.DNSTransport // Unbraid: routes, for those domains
+ }
+ 
+ func NewDNSTransport(ctx context.Context, logger log.ContextLogger, tag string, options option.TailscaleDNSServerOptions) (adapter.DNSTransport, error) {
+@@ -74,6 +76,7 @@ func NewDNSTransport(ctx context.Context, logger log.ContextLogger, tag string,
+ 		endpointTag:            options.Endpoint,
+ 		acceptDefaultResolvers: options.AcceptDefaultResolvers,
+ 		acceptSearchDomain:     options.AcceptSearchDomain,
++		outsideDomains:         common.Map(options.OutsideResolverDomains, mDNS.CanonicalName),
+ 		dnsRouter:              service.FromContext[adapter.DNSRouter](ctx),
+ 		endpointManager:        service.FromContext[adapter.EndpointManager](ctx),
+ 	}, nil
+@@ -104,6 +107,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
+ 		t.magicHosts = nil
+ 		t.domains = tailnetDomains{}
+ 		t.defaultResolvers = nil
++		t.outsideRoutes = nil
+ 		t.resolverScope = nil
+ 		t.access.Unlock()
+ 		if resolverScope != nil {
+@@ -169,6 +173,21 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
+ 		}
+ 		defaultResolvers = append(defaultResolvers, myResolver)
+ 	}
++	// Unbraid: resolvers of their own for the domains that may leave the tailnet, so no other name shares a connection
++	// that did.
++	outsideRoutes := make(map[string][]adapter.DNSTransport)
++	if len(t.outsideDomains) > 0 {
++		for domain, resolvers := range dnsConfig.Routes {
++			suffix := mDNS.CanonicalName(domain.WithTrailingDot())
++			for _, resolver := range resolvers {
++				myResolver, err := t.createResolver(resolverScope, directDialerOnce, resolver)
++				if err != nil {
++					return E.Errors(err, resolverScope.Close())
++				}
++				outsideRoutes[suffix] = append(outsideRoutes[suffix], myResolver)
++			}
++		}
++	}
+ 
+ 	t.access.Lock()
+ 	oldResolverScope := t.resolverScope
+@@ -177,6 +196,7 @@ func (t *DNSTransport) updateDNSServers(routeConfig *router.Config, dnsConfig *n
+ 	t.magicHosts = t.endpoint.server.ExportLocalBackend().ExportMagicDNSHosts()
+ 	t.domains = domains
+ 	t.defaultResolvers = defaultResolvers
++	t.outsideRoutes = outsideRoutes
+ 	t.resolverScope = resolverScope
+ 	t.access.Unlock()
+ 
+@@ -462,6 +482,7 @@ func (t *DNSTransport) exchangeOnce(ctx context.Context, message *mDNS.Msg, allo
+ 	magicHosts := t.magicHosts
+ 	routes := t.routes
+ 	defaultResolvers := t.defaultResolvers
++	outsideRoutes := t.outsideRoutes
+ 	t.access.RUnlock()
+ 
+ 	canonicalName := mDNS.CanonicalName(question.Name)
+@@ -477,6 +498,9 @@ func (t *DNSTransport) exchangeOnce(ctx context.Context, message *mDNS.Msg, allo
+ 	}
+ 	routeSuffix, forwarded := domains.matchRoute(canonicalName)
+ 	if forwarded {
++		if common.Any(t.outsideDomains, func(it string) bool { return matchDomainSuffix(canonicalName, it) }) {
++			routes = outsideRoutes
++		}
+ 		transport.ExchangeSequential(ctx, resolverExchangers(routes[routeSuffix], message), nil, callback)
+ 		return
+ 	}
+@@ -564,6 +588,9 @@ func (t *DNSTransport) collectResolversLocked() []adapter.DNSTransport {
+ 		transports = append(transports, resolvers...)
+ 	}
+ 	transports = append(transports, t.defaultResolvers...)
++	for _, resolvers := range t.outsideRoutes {
++		transports = append(transports, resolvers...)
++	}
+ 	return transports
+ }
+ 
+diff --git a/protocol/tailscale/endpoint.go b/protocol/tailscale/endpoint.go
+index f6b2037..15cc1d2 100644
+--- a/protocol/tailscale/endpoint.go
++++ b/protocol/tailscale/endpoint.go
+@@ -244,7 +244,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
+ 		relayServerPort:            options.RelayServerPort,
+ 		relayServerStaticEndpoints: options.RelayServerStaticEndpoints,
+ 		sshServerOptions:           options.SSHServer,
+-		taildrop:                   newTaildropManager(ctx, logger, tag, taildropDirectory, options.TaildropReceive, options.TaildropMinFreeBytes, platformInterface),
++		taildrop:                   newTaildropManager(ctx, logger, tag, taildropDirectory, options.TaildropReceive == nil || *options.TaildropReceive, options.TaildropMinFreeBytes, platformInterface),
+ 		udpTimeout:                 udpTimeout,
+ 		icmpTimeout:                C.ICMPTimeout,
+ 		systemInterface:            options.SystemInterface,
+diff --git a/protocol/tailscale/taildrop.go b/protocol/tailscale/taildrop.go
+index 159a565..213fe42 100644
+--- a/protocol/tailscale/taildrop.go
++++ b/protocol/tailscale/taildrop.go
+@@ -1066,8 +1066,9 @@ type taildropBlockChecksum struct {
+ }
+ 
+ func (m *taildropManager) handlePeerRequest(handler ipnlocal.PeerAPIHandler, w http.ResponseWriter, r *http.Request) {
+-	// Unbraid: only the owner's own untagged devices may send; admin file-send grants are not honoured.
+-	if handler.Peer().UnsignedPeerAPIOnly() || !handler.IsSelfUntagged() {
++	// Unbraid: the owner's own untagged devices, and those the tailnet's rules let send files, as Tailscale itself.
++	if handler.Peer().UnsignedPeerAPIOnly() ||
++		!(handler.IsSelfUntagged() || handler.PeerCaps().HasCapability(tailcfg.PeerCapabilityFileSharingSend)) {
+ 		http.Error(w, "taildrop not available", http.StatusForbidden)
+ 		return
+ 	}
+diff --git a/protocol/tailscale/taildrop_receive_test.go b/protocol/tailscale/taildrop_receive_test.go
+index fd71166..fd66794 100644
+--- a/protocol/tailscale/taildrop_receive_test.go
++++ b/protocol/tailscale/taildrop_receive_test.go
+@@ -301,10 +301,9 @@ func TestTaildropResumeContinuesAtItsOffset(t *testing.T) {
+ 	}
+ }
+ 
+-func TestTaildropNotOwnDeviceRefusedDespiteSendCap(t *testing.T) {
++func TestTaildropNotOwnDeviceRefusedWithoutSendCap(t *testing.T) {
+ 	f := newReceiveFixture(t, true)
+ 	f.handler.otherUser = true
+-	f.handler.caps = tailcfg.PeerCapMap{tailcfg.PeerCapabilityFileSharingSend: nil}
+ 	if w := f.put(failReader{t}, 10, ""); w.Code != http.StatusForbidden {
+ 		t.Fatalf("got %d, want 403", w.Code)
+ 	}
+@@ -438,7 +437,7 @@ func TestTaildropCancelAfterTheRequestEndedDoesNotInterrupt(t *testing.T) {
+ 	}
+ }
+ 
+-// Every branch of the own-device rule refuses without reading or writing, admin file-send grant or not.
++// Every branch of the own-device rule refuses without reading or writing (with a file-send grant: unbraid_linux_test.go).
+ func TestTaildropOnlyOwnUntaggedDevicesWithSharingOn(t *testing.T) {
+ 	for _, setup := range []struct {
+ 		name   string
+@@ -450,7 +449,6 @@ func TestTaildropOnlyOwnUntaggedDevicesWithSharingOn(t *testing.T) {
+ 		{"file sharing off in the tailnet", func(h *fakePeerAPI) { h.noSharing = true }},
+ 	} {
+ 		f := newReceiveFixture(t, true)
+-		f.handler.caps = tailcfg.PeerCapMap{tailcfg.PeerCapabilityFileSharingSend: nil}
+ 		setup.change(f.handler)
+ 		if w := f.put(failReader{t}, 10, ""); w.Code != http.StatusForbidden {
+ 			t.Fatalf("%s: got %d, want 403", setup.name, w.Code)
+diff --git a/protocol/tailscale/unbraid_linux_test.go b/protocol/tailscale/unbraid_linux_test.go
+new file mode 100644
+index 0000000..f73c0e8
+--- /dev/null
++++ b/protocol/tailscale/unbraid_linux_test.go
+@@ -0,0 +1,147 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"context"
++	"net/http"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/control"
++	"github.com/sagernet/sing/common/json"
++	"github.com/sagernet/sing/service"
++	"github.com/sagernet/tailscale/net/dns"
++	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/tsnet"
++	"github.com/sagernet/tailscale/types/dnstype"
++	"github.com/sagernet/tailscale/util/dnsname"
++	"github.com/sagernet/tailscale/wgengine/router"
++
++	mDNS "github.com/miekg/dns"
++)
++
++// Unbraid: a device the tailnet's rules let send files is accepted, a tagged server or another user's among them;
++// without that permission, or where the tailnet has sharing off, it is refused.
++func TestUnbraidTaildropFromDevicesTheTailnetAllows(t *testing.T) {
++	for _, setup := range []struct {
++		name   string
++		want   int
++		change func(*fakePeerAPI)
++	}{
++		{"tagged server", http.StatusOK, func(h *fakePeerAPI) { h.peerTags = []string{"tag:server"} }},
++		{"another user's device", http.StatusOK, func(h *fakePeerAPI) { h.otherUser = true }},
++		{"tagged receiver", http.StatusOK, func(h *fakePeerAPI) { h.selfTags = []string{"tag:desktop"} }},
++		{"tagged server without the permission", http.StatusForbidden, func(h *fakePeerAPI) { h.peerTags, h.caps = []string{"tag:server"}, nil }},
++		{"unsigned PeerAPI only", http.StatusForbidden, func(h *fakePeerAPI) { h.unsignedOnly = true }},
++		{"file sharing off in the tailnet", http.StatusForbidden, func(h *fakePeerAPI) { h.noSharing = true }},
++	} {
++		t.Run(setup.name, func(t *testing.T) {
++			f := newReceiveFixture(t, true)
++			f.handler.caps = tailcfg.PeerCapMap{tailcfg.PeerCapabilityFileSharingSend: nil}
++			setup.change(f.handler)
++			if w := f.put(strings.NewReader("hello"), 5, ""); w.Code != setup.want {
++				t.Fatalf("got %d, want %d", w.Code, setup.want)
++			}
++			if setup.want != http.StatusOK {
++				f.assertNothingLeft(t)
++				return
++			}
++			saved, err := os.ReadFile(filepath.Join(f.manager.directory, testFileName))
++			if err != nil || string(saved) != "hello" {
++				t.Fatalf("saved %q, %v", saved, err)
++			}
++		})
++	}
++}
++
++// The least of a network and a DNS an endpoint asks for when it is made.
++type (
++	bareNetwork struct{ adapter.NetworkManager }
++	bareDNS     struct{ adapter.DNSTransportManager }
++)
++
++func (bareNetwork) DefaultOptions() adapter.NetworkOptions { return adapter.NetworkOptions{} }
++func (bareNetwork) InterfaceFinder() control.InterfaceFinder {
++	return control.NewDefaultInterfaceFinder()
++}
++func (bareNetwork) ProtectFunc() control.Func                { return nil }
++func (bareNetwork) AutoDetectInterface() bool                { return false }
++func (bareNetwork) AutoRedirectOutputMarkFunc() control.Func { return nil }
++func (bareDNS) Transports() []adapter.DNSTransport           { return nil }
++func (bareDNS) Default() adapter.DNSTransport                { return nil }
++
++// Unbraid: receiving is on for a config that doesn't mention it, as before the option existed, and off when it says so.
++func TestUnbraidTaildropReceiveOption(t *testing.T) {
++	ctx := service.ContextWith[adapter.NetworkManager](context.Background(), bareNetwork{})
++	ctx = service.ContextWith[adapter.DNSTransportManager](ctx, bareDNS{})
++	for content, want := range map[string]bool{`{}`: true, `{"taildrop_receive":true}`: true, `{"taildrop_receive":false}`: false} {
++		var options option.TailscaleEndpointOptions
++		err := json.Unmarshal([]byte(content), &options)
++		if err != nil {
++			t.Fatal(err)
++		}
++		options.StateDirectory = t.TempDir()
++		endpoint, err := NewEndpoint(ctx, nil, log.NewNOPFactory().Logger(), "ts", options)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if endpoint.(*Endpoint).taildrop.receive != want {
++			t.Errorf("%s: receive is %v", content, !want)
++		}
++	}
++}
++
++// Unbraid: only the listed domains reach a resolver outside the tailnet's routes. Another name of the same route is
++// refused, also once a listed one has opened a connection to that resolver.
++func TestUnbraidOutsideResolverDomains(t *testing.T) {
++	outside, hits := udpResolver(t, "127.0.0.1:0")
++	systemDialer, err := dialer.NewDefault(context.Background(), option.DialerOptions{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	created, err := NewDNSTransport(context.Background(), log.NewNOPFactory().Logger(), "dns", option.TailscaleDNSServerOptions{
++		Endpoint: "ts", OutsideResolverDomains: []string{"NAS.home.example"},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	tr := created.(*DNSTransport)
++	tr.endpoint = &Endpoint{server: &tsnet.Server{}, logger: log.NewNOPFactory().Logger(), systemDialer: systemDialer}
++	err = tr.updateDNSServers(&router.Config{Routes: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")}},
++		&dns.Config{Routes: map[dnsname.FQDN][]*dnstype.Resolver{"home.example.": {{Addr: outside}}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	tr.magicHosts = nil // no backend in this test
++	for _, lookup := range []struct {
++		name     string
++		answered bool
++	}{
++		{"www.home.example.", false},
++		{"nas.home.example.", true},
++		{"files.nas.home.example.", true},
++		{"www.home.example.", false},
++		{"xnas.home.example.", false},
++	} {
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		message := new(mDNS.Msg)
++		message.SetQuestion(lookup.name, mDNS.TypeA)
++		_, err = tr.Exchange(ctx, message)
++		cancel()
++		if (err == nil) != lookup.answered || hit(hits) != lookup.answered {
++			t.Errorf("%s: %v, want answered %v", lookup.name, err, lookup.answered)
++		}
++	}
++	if got := len(tr.collectResolversLocked()); got != 2 {
++		t.Errorf("%d resolvers are reset with the network, want both sets", got)
++	}
++}

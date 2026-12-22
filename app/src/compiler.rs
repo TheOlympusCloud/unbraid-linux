@@ -342,9 +342,14 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     }
     if home_ts {
-        servers.push(
-            json!({"type": "tailscale", "tag": "dns-tailnet", "endpoint": TS_TAG, "accept_default_resolvers": false}),
-        );
+        let mut tailnet =
+            json!({"type": "tailscale", "tag": "dns-tailnet", "endpoint": TS_TAG, "accept_default_resolvers": false});
+        // The user's own domains keep working where the tailnet's console gives them a resolver outside the tailnet; the
+        // engine refuses such a resolver for every other name.
+        if !s.home.domains.is_empty() {
+            tailnet["outside_resolver_domains"] = json!(s.home.domains);
+        }
+        servers.push(tailnet);
     }
 
     let mut dns_rules = vec![];
@@ -2785,6 +2790,9 @@ PersistentKeepalive = 25
             route.iter().position(|r| r["domain_suffix"] == json!(domains) && r["action"] == "resolve").unwrap();
         assert_eq!("dns-tailnet", route[resolve]["server"]);
         assert_eq!(json!({"domain_suffix": domains, "outbound": "home-ts"}), route[resolve + 1]);
+        assert_eq!(json!(domains), dns_server(&c, "dns-tailnet")["outside_resolver_domains"]);
+        let c = compiled(&Setup { home: Home { domains: vec![], ..with(true).home }, ..example() });
+        assert!(dns_server(&c, "dns-tailnet").get("outside_resolver_domains").is_none());
         assert!(resolve < route.iter().position(|r| r.get("package_name").is_some()).unwrap());
         let c = compiled(&with(false));
         assert!(rules(&c).iter().chain(dns_rules(&c)).all(|r| r.get("domain_suffix") != Some(&json!(domains))));
