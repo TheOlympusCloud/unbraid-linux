@@ -13,7 +13,7 @@ pub(super) fn stats_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     if i.stats_size > 0 {
         rows.push(row(
             "Saved history",
-            format!("{:.1} MB · hourly for a week, daily for about a year", i.stats_size as f64 / 1e6),
+            format!("{:.1} MB · hourly for 9 days, daily for 400 days", i.stats_size as f64 / 1e6),
         ));
         rows.push(
             row("Delete saved history", "Erase everything recorded so far")
@@ -49,7 +49,7 @@ mod tests {
         assert_eq!(1, w.view().groups[0].rows.len());
         w.size = 2_345_678;
         let v = w.view();
-        assert_eq!("2.3 MB · hourly for a week, daily for about a year", v.groups[0].rows[1].sub);
+        assert_eq!("2.3 MB · hourly for 9 days, daily for 400 days", v.groups[0].rows[1].sub);
         assert_eq!(
             (Act::Dialog, "statsDelete", End::Delete),
             (v.groups[0].rows[2].act, v.groups[0].rows[2].arg.as_str(), v.groups[0].rows[2].end)

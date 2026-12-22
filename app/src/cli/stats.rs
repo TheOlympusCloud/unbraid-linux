@@ -11,7 +11,7 @@ use std::sync::Arc;
 #[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum StatsCmd {
-    /// Data per app and exit, from DAYS ago to today
+    /// Data per app and route, from DAYS ago to today
     Show {
         #[arg(long, default_value_t = 0)]
         days: u32,
@@ -42,7 +42,8 @@ pub(super) fn statistics(ui: &Arc<Ui>, c: &StatsCmd) -> Reply {
             let today = stats::day_of(chrono::Utc::now().timestamp_millis());
             let from = today - i64::from(*days);
             let s = ui.store().current();
-            let Some((apps, exits)) = stats::read(move |w| (w.apps(from, today), w.exits())) else {
+            let Some((apps, exits, saved)) = stats::read(move |w| (w.apps(from, today), w.exits(), w.app_names()))
+            else {
                 let why =
                     if s.prefs.stats { "Couldn't read the statistics" } else { "No statistics: unbraid stats on" };
                 return Reply::fail(FAILED, why);
@@ -54,7 +55,7 @@ pub(super) fn statistics(ui: &Arc<Ui>, c: &StatsCmd) -> Reply {
                 .iter()
                 .map(|(app, exit, bytes)| {
                     vec![
-                        names.get(app).cloned().unwrap_or_else(|| app.clone()),
+                        crate::ui::stats::app_label(app, &names, &saved),
                         exit_name(exit),
                         crate::ui::stats::bytes_text(*bytes),
                     ]
@@ -62,7 +63,7 @@ pub(super) fn statistics(ui: &Arc<Ui>, c: &StatsCmd) -> Reply {
                 .collect();
             let note = if s.prefs.stats { "" } else { "\nStatistics are off: unbraid stats on" };
             let data: Vec<Value> = apps.iter().map(|(app, exit, bytes)| json!({ "app": app, "exit": exit, "exit_name": exit_name(exit), "bytes": bytes })).collect();
-            Reply::ok(format!("{}{note}", table(&["APP", "EXIT", "DATA"], &rows)))
+            Reply::ok(format!("{}{note}", table(&["APP", "ROUTE", "DATA"], &rows)))
                 .with(json!({ "from_day": from, "to_day": today, "recording": s.prefs.stats, "apps": data }))
         }
     }

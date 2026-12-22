@@ -21,7 +21,8 @@ slint::slint! {
     import { StatsScreen, StatsPage } from "../ui/stats.slint";
     import { Ink } from "../ui/theme.slint";
     import { Motion } from "../ui/motion.slint";
-    export { StatsPage, Ink, Motion }
+    import { Charts } from "../ui/charts.slint";
+    export { StatsPage, Ink, Motion, Charts }
     export { NumPart, Part, Legend, Share, SpeedBar, AppBar, ExitBar, HubView, UsageView, LiveRow, LiveView, Named, Segment, Lane, Pill, FlowRow, FlowsView, Fact, JournalView, TunnelRow, TunnelsView, ServerRow, TunnelView, Member, HistoryRow, HistoryView, OffView, ChartPart, ChartSeries, DaySpan, MonthMark } from "../ui/stats.slint";
     export { Choice, SpeedCard, Gauge, GoButton, ServerCard, LegBar, LegResult, LegPick, Decision, Together, SpeedView } from "../ui/stats.slint";
 
@@ -107,6 +108,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
     SpeedView {
         overline: s(&v.overline),
         empty: v.empty,
+        why: s(&v.why),
         all_chip: v.all_chip,
         all_on: v.all_on,
         all_hues: list(v.all_hues.clone()),
@@ -221,6 +223,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
     page.set_loaded(v.loaded);
     page.set_period(v.period);
     page.set_section(s(&v.section));
+    page.set_from(s(&v.from));
     page.set_back(s(&v.back));
     page.set_range(s(&v.range));
     page.set_labels(strings(&v.labels));
@@ -240,6 +243,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         spark: list(h.spark.clone()),
         week: nums(&h.week),
         week_hours: list(h.week_hours.clone()),
+        week_summary: s(&h.week_summary),
         today: h.today,
         tested: h.tested,
         best: s(&h.best),
@@ -350,6 +354,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         week: nums(&j.week),
         sub: s(&j.sub),
         heat: list(j.heat.clone()),
+        heat_summary: s(&j.heat_summary),
         months: list(j.months.iter().map(|m| MonthMark { week: m.week, name: s(&m.name) }).collect()),
         index: j.index,
         day: j.day,
@@ -752,7 +757,7 @@ fn sections() {
             assert_eq!(GROUND, at(&px, 1280, 1200, 400), "{file}: the ground beside the reading width");
         }
         if section == "live" {
-            assert_eq!("Now · 3 exits", v.live.overline);
+            assert_eq!("Now · 3 routes", v.live.overline);
             assert_eq!(SURFACE_TOP, at(&px, 1280, 700, 230), "{file}: the hero card");
         }
         if section == "journal" {
@@ -773,6 +778,17 @@ fn sections() {
             assert_eq!(3, v.history.rows[0].members.len(), "the combined run lists its exits");
         }
     }
+}
+
+/// Every calendar level is told apart, and a day with no time connected is outlined instead.
+#[test]
+fn calendar_levels_differ() {
+    headless();
+    let shot = Shot::new().expect("create the window");
+    let alpha = |h: f32| Charts::get(&shot).invoke_heat_alpha(h);
+    assert_eq!(0.0, alpha(0.0));
+    let levels = [0.5, 2.0, 4.0, 8.0].map(alpha);
+    assert!(levels[0] > 0.0 && levels.windows(2).all(|l| l[1] - l[0] >= 0.15), "{levels:?}");
 }
 
 /// Recording off with statistics kept: the page that offers them, and its consent sheet over the whole window.
@@ -947,7 +963,7 @@ fn speed() {
                 click(&shot, 706.0, 660.0);
                 whole_sheet(&render(&shot, 1280, 800, &dir.join("stats-mlab.png")));
             }
-            "stats-speed-all-done.png" => assert_eq!("3 exits, same 9 s", v.speed.together.window),
+            "stats-speed-all-done.png" => assert_eq!("3 routes, same 9 s", v.speed.together.window),
             "stats-speed-deciding.png" => {
                 assert_eq!(
                     vec!["lab"],

@@ -22,7 +22,7 @@ pub struct Glue {
     flows_exit: Option<String>,
     flows_all: bool,
     journal_day: Option<i64>,
-    /// The speed test's exit, routes unticked for a combined run, and exits it leaves out.
+    /// The speed test's exit, routes the person unticked for a combined run, and exits it leaves out.
     chosen: Option<String>,
     unticked: Vec<String>,
     leave_out: Vec<String>,
@@ -101,6 +101,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
     SpeedView {
         overline: text(&v.overline),
         empty: v.empty,
+        why: text(&v.why),
         all_chip: v.all_chip,
         all_on: v.all_on,
         all_hues: list(v.all_hues.clone()),
@@ -221,6 +222,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
     page.set_loaded(v.loaded);
     page.set_period(v.period);
     page.set_section(text(&v.section));
+    page.set_from(text(&v.from));
     page.set_back(text(&v.back));
     page.set_range(text(&v.range));
     if changed(&|o| o.labels == v.labels) {
@@ -245,6 +247,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             spark: list(h.spark.clone()),
             week: nums(&h.week),
             week_hours: list(h.week_hours.clone()),
+            week_summary: text(&h.week_summary),
             today: h.today,
             tested: h.tested,
             best: text(&h.best),
@@ -381,6 +384,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             week: nums(&j.week),
             sub: text(&j.sub),
             heat: list(j.heat.clone()),
+            heat_summary: text(&j.heat_summary),
             months: list(j.months.iter().map(|m| MonthMark { week: m.week, name: text(&m.name) }).collect()),
             index: j.index,
             day: j.day,
@@ -491,12 +495,17 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_icon(|pkg| with(|win| win.icon(&pkg)).unwrap_or_default());
     p.on_go(|section| {
         page(|g| {
+            let (was, (to, from)) = (logic::opened(&g.section).0, logic::opened(&section));
             // Leaving the speed test ends a test under way.
-            if g.section == "speed" && section != "speed" {
+            if was == "speed" && to != "speed" {
                 rt(|| {
                     speed_test::cancel();
                     speed_test::clear();
                 });
+            }
+            // Opened from a route's page, it starts at that route.
+            if to == "speed" && was != "history" && !from.is_empty() {
+                g.chosen = None;
             }
             g.section = section.into();
         })
@@ -530,12 +539,11 @@ pub(super) fn wire(w: &AppWindow) {
             rt(|| speed_test::start_all(&start, vpn::live().metered()));
         });
     });
-    p.on_tick(|id, on| {
+    p.on_tick(|id| {
         page(|g| {
-            g.unticked.retain(|u| *u != id.as_str());
-            if !on {
-                g.unticked.push(id.into());
-            }
+            let picks = g.last.as_ref().map(|v| &v.speed.together.picks[..]).unwrap_or_default();
+            let now: Vec<String> = picks.iter().map(|p| p.id.clone()).collect();
+            g.unticked = logic::toggled(&g.unticked, &now, &id);
         })
     });
     p.on_decide(|exit, via| {
@@ -571,7 +579,7 @@ pub(super) fn reselected(win: &Win) {
 pub(super) fn left(win: &Win) {
     stats::set_watching(false);
     let mut g = win.stats.borrow_mut();
-    if g.section == "speed" {
+    if logic::opened(&g.section).0 == "speed" {
         rt(|| {
             speed_test::cancel();
             speed_test::clear();

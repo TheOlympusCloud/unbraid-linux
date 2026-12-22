@@ -1,4 +1,4 @@
-// The Stats page: a hub of tiles, each opening its section (Usage, Live, App flows, Journal, Tunnels and one tunnel),
+// The Stats page: a hub of tiles, each opening its section (Usage, Live, App flows, Journal, Routes and one route),
 // and the speed tests' History. Route colours mark exits and nothing else; every chart says what it shows.
 
 import { Ink, Type, Headline, Overline, Code, Small, Title, Body, Sub, Caption } from "theme.slint";
@@ -73,6 +73,7 @@ export struct HubView {
     spark: [float],
     week: [NumPart],
     week-hours: [float],
+    week-summary: string,
     today: int,
     tested: bool,
     best: string,
@@ -189,6 +190,7 @@ export struct JournalView {
     week: [NumPart],
     sub: string,
     heat: [float],
+    heat-summary: string,
     months: [MonthMark],
     // The day shown: its index in [heat], its epoch day, its date in words.
     index: int,
@@ -201,7 +203,7 @@ export struct JournalView {
     facts: [Fact],
 }
 
-// An exit in Tunnels and its fastest test ("↓1080 ↑940").
+// An exit in Routes and its fastest test ("↓1080 ↑940").
 export struct TunnelRow {
     id: string,
     code: string,
@@ -397,6 +399,8 @@ export struct Together {
 export struct SpeedView {
     overline: string,
     empty: bool,
+    // Why there is no test to start; "" when there is one.
+    why: string,
     all-chip: bool,
     all-on: bool,
     all-hues: [int],
@@ -434,6 +438,8 @@ export global StatsPage {
     // The section open: "" for the hub, or "usage", "live", "flows", "journal", "tunnels", "tunnel:<id>", "speed",
     // "history".
     in property <string> section;
+    // The exit whose page the speed test or History was opened from; "" for none.
+    in property <string> from;
     // Where Back and Esc go from it.
     in property <string> back;
     // The period's days, as the sections' overline says them.
@@ -474,10 +480,10 @@ export global StatsPage {
     callback choose(id: string);
     callback start-test(exit: string, anywhere: bool);
     callback agree-mlab();
-    // All exits together: GO for the ticked ones (SpeedView.together.start), a route ticked or not, an exit without a
+    // All exits together: GO for the ticked ones (SpeedView.together.start), a tap on a route's tick, an exit without a
     // server at home via the nearest one or left out, then Start (with together.nearest).
     callback start-all();
-    callback tick(id: string, on: bool);
+    callback tick(id: string);
     callback decide(exit: string, via: bool);
     callback go-together();
     callback cancel-test();
@@ -1083,6 +1089,7 @@ component Hub inherits Rectangle {
                             hours: StatsPage.hub.week-hours;
                             labels: StatsPage.weekdays;
                             today: StatsPage.hub.today;
+                            summary: StatsPage.hub.week-summary;
                         }
                     }
                 }
@@ -1091,7 +1098,7 @@ component Hub inherits Rectangle {
                     index: 3;
                     play: StatsPage.reveal;
                     Tile {
-                        title: "Tunnels";
+                        title: "Routes";
                         icon: Icons.tunnel;
                         clicked => {
                             StatsPage.go("tunnels");
@@ -1131,7 +1138,7 @@ component Hub inherits Rectangle {
             }
             // When, and through which exit: the period's data per hour or day, each bar in its exits' colours.
             Card {
-                title: "Data · by exit";
+                title: "Data · by route";
                 more => {
                     StatsPage.go("flows");
                 }
@@ -1211,7 +1218,7 @@ component Hub inherits Rectangle {
                 }
                 Card {
                     horizontal-stretch: 1;
-                    title: "Exits";
+                    title: "Routes";
                     more => {
                         StatsPage.go("tunnels");
                     }
@@ -1298,7 +1305,7 @@ component UsageSection inherits Section {
         }
     }
     CaptionRow {
-        text: "Data that passes through unbraid. Apps you set to Direct skip it and aren't counted, unless connections without VPN are blocked or they pass through for the Protection filter. Apps that follow a Direct default route are counted. By exit and app: App flows.";
+        text: "Data that passes through unbraid. Apps you set to Direct skip it and aren't counted, unless connections without VPN are blocked or they pass through for the Protection filter. Apps that follow a Direct default route are counted. By route and app: App flows.";
     }
     Links {
         LinkButton {
@@ -1310,7 +1317,7 @@ component UsageSection inherits Section {
         }
         LinkButton {
             icon: Icons.tunnel;
-            text: "Tunnels";
+            text: "Routes";
             clicked => {
                 StatsPage.go("tunnels");
             }
@@ -1356,7 +1363,7 @@ component LiveSection inherits Section {
         }
     }
     if StatsPage.live.empty == "": SectionLabel {
-        text: "Per exit · now";
+        text: "Per route · now";
     }
     for row[i] in StatsPage.live.rows: GroupRow {
         i: i;
@@ -1390,7 +1397,7 @@ component LiveSection inherits Section {
                     tint: Ink.accent;
                 }
                 Body {
-                    text: "  Test an exit's speed";
+                    text: "  Test a route's speed";
                     vertical-alignment: center;
                     accessible-role: none;
                 }
@@ -1398,7 +1405,7 @@ component LiveSection inherits Section {
             Tappable {
                 border-radius: 24px;
                 accessible-role: button;
-                accessible-label: "Test an exit's speed";
+                accessible-label: "Test a route's speed";
                 accessible-action-default => {
                     StatsPage.go("speed");
                 }
@@ -1602,7 +1609,7 @@ component FlowsSection inherits Section {
         text: "No data in this period yet.";
     }
     if !StatsPage.flows.empty: SectionLabel {
-        text: "Exits · data and their apps";
+        text: "Routes · data and their apps";
     }
     // The exits' shares of all data, as one thin bar.
     if !StatsPage.flows.empty: HorizontalLayout {
@@ -1701,7 +1708,7 @@ component JournalSection inherits Section {
             selected: StatsPage.journal.index;
             weekdays: StatsPage.weekdays;
             months: StatsPage.journal.months;
-            summary: "Hours connected per day, last 13 weeks";
+            summary: StatsPage.journal.heat-summary;
         }
     }
     HorizontalLayout {
@@ -1814,7 +1821,7 @@ component JournalSection inherits Section {
 
 component TunnelsSection inherits Section {
     overline: StatsPage.range;
-    title: "Tunnels";
+    title: "Routes";
     picker: true;
     if StatsPage.tunnels.tested: Hero {
         over: "Fastest speed test";
@@ -1822,10 +1829,10 @@ component TunnelsSection inherits Section {
         sub: StatsPage.tunnels.sub;
     }
     if !StatsPage.tunnels.tested: Empty {
-        text: "No speed tests yet. Run one to see what each exit can do.";
+        text: "No speed tests yet. Run one to see what each route can do.";
     }
     SectionLabel {
-        text: "Per exit · Mbps";
+        text: "Per route · Mbps";
     }
     for row[i] in StatsPage.tunnels.rows: GroupRow {
         i: i;
@@ -1872,7 +1879,7 @@ component TunnelsSection inherits Section {
         }
     }
     CaptionRow {
-        text: "Each exit's fastest speed test in this period. Download (↓) and upload (↑) are measured apart.";
+        text: "Each route's fastest speed test in this period. Download (↓) and upload (↑) are measured apart.";
     }
     Links {
         LinkButton {
@@ -1895,10 +1902,10 @@ component TunnelSection inherits Section {
         sub: StatsPage.tunnel.sub;
     }
     if !StatsPage.tunnel.tested: Empty {
-        text: "No speed test of this exit in this period yet.";
+        text: "No speed test of this route in this period yet.";
     }
     SectionLabel {
-        text: "Servers · share of this exit's data";
+        text: "Servers · share of this route's data";
     }
     for server[i] in StatsPage.tunnel.servers: GroupRow {
         i: i;
@@ -1924,7 +1931,7 @@ component TunnelSection inherits Section {
         padding-top: 16px;
         LinkButton {
             icon: Icons.flows;
-            text: "Apps on this exit";
+            text: "Apps on this route";
             clicked => {
                 StatsPage.go("flows");
             }
@@ -1933,7 +1940,7 @@ component TunnelSection inherits Section {
             icon: Icons.speed;
             text: "Speed test";
             clicked => {
-                StatsPage.go("speed");
+                StatsPage.go("speed:" + StatsPage.tunnel.id);
             }
         }
     }
@@ -2247,7 +2254,7 @@ component Gauging {
                 tint: root.together > 0 ? Ink.text : root.ink;
             }
             Caption {
-                text: root.together > 0 ? " \{root.m >= 1000 ? "Gbps" : "Mbps"} · \{root.together} exits together" : " Mbps · \{root.gauge.upload ? "upload" : "download"}";
+                text: root.together > 0 ? " \{root.m >= 1000 ? "Gbps" : "Mbps"} · \{root.together} routes together" : " Mbps · \{root.gauge.upload ? "upload" : "download"}";
                 font-size: 12px;
                 accessible-role: none;
             }
@@ -2583,7 +2590,7 @@ component TogetherPart inherits VerticalLayout {
         HorizontalLayout {
             Caption {
                 horizontal-stretch: 1;
-                text: "Each exit's share of the download";
+                text: "Each route's share of the download";
                 font-size: 12px;
             }
             Caption {
@@ -2737,10 +2744,10 @@ component TogetherPart inherits VerticalLayout {
                 accessible-checkable: true;
                 accessible-checked: pick.on;
                 accessible-action-default => {
-                    StatsPage.tick(pick.id, !pick.on);
+                    StatsPage.tick(pick.id);
                 }
                 clicked => {
-                    StatsPage.tick(pick.id, !pick.on);
+                    StatsPage.tick(pick.id);
                 }
             }
         }
@@ -2804,7 +2811,7 @@ component TogetherPart inherits VerticalLayout {
             icon: Icons.history;
             text: "History";
             clicked => {
-                StatsPage.go("history");
+                StatsPage.go(StatsPage.from == "" ? "history" : "history:" + StatsPage.from);
             }
         }
     }
@@ -2825,8 +2832,8 @@ component MlabConsent inherits BottomSheet {
             font-weight: 500;
         }
         for line in [
-            { icon: Icons.speed, text: "Measurement Lab (M-Lab) is an open platform run by researchers. A test asks for one of its servers in the exit's country; for your own servers and Tailscale nodes M-Lab picks a nearby one. Ten seconds each way." },
-            { icon: Icons.history, text: "M-Lab publishes every test's results openly and keeps them, with the public IP address of the exit you test: a VPN server's, or your home's for a home or Tailscale exit." },
+            { icon: Icons.speed, text: "Measurement Lab (M-Lab) is an open platform run by researchers. A test asks for one of its servers in the route's country; for your own servers and Tailscale nodes M-Lab picks a nearby one. Ten seconds each way." },
+            { icon: Icons.history, text: "M-Lab publishes every test's results openly and keeps them, with the public IP address of the route you test: a VPN server's, or your home's for a home or Tailscale route." },
             { icon: Icons.block, text: StatsPage.speed.terms },
         ]: SheetLine {
             icon: line.icon;
@@ -2983,6 +2990,8 @@ component SpeedSection inherits Rectangle {
     private property <SpeedView> view: StatsPage.speed;
     private property <color> ink: StatsPage.ink(self.view.hue);
     private property <bool> idle: !self.view.measuring && self.view.preparing == "";
+    // One exit's test is on the page: not all of them together, nor why there is none.
+    private property <bool> one: self.view.why == "" && !self.view.all-on;
 
     function test-now() {
         StatsPage.start-test(root.view.exit, false);
@@ -2999,9 +3008,6 @@ component SpeedSection inherits Rectangle {
     Section {
         overline: root.view.overline;
         title: "Speed test";
-        if root.view.empty: Empty {
-            text: "Connect to test an exit's speed.";
-        }
         if !root.view.empty: chips := Flickable {
             height: 40px;
             content-width: chip-row.preferred-width;
@@ -3044,8 +3050,11 @@ component SpeedSection inherits Rectangle {
                 }
             }
         }
+        if root.view.why != "": Empty {
+            text: root.view.why;
+        }
         // Ping, then the two speeds, as Ookla orders them; the card being measured is outlined in the exit's colour.
-        if !root.view.empty && !root.view.all-on: HorizontalLayout {
+        if root.one: HorizontalLayout {
             padding-left: Metrics.gutter;
             padding-right: Metrics.gutter;
             padding-top: 12px;
@@ -3057,7 +3066,7 @@ component SpeedSection inherits Rectangle {
                 ink: root.ink;
             }
         }
-        if !root.view.empty && !root.view.all-on && root.view.measuring: VerticalLayout {
+        if root.one && root.view.measuring: VerticalLayout {
             padding-top: 8px;
             Gauging {
                 gauge: root.view.gauge;
@@ -3068,7 +3077,7 @@ component SpeedSection inherits Rectangle {
                 ink: root.ink;
             }
         }
-        if !root.view.empty && !root.view.all-on && !root.view.measuring && root.view.error != "": HorizontalLayout {
+        if root.one && !root.view.measuring && root.view.error != "": HorizontalLayout {
             padding-left: 24px;
             padding-right: 24px;
             padding-top: 8px;
@@ -3079,7 +3088,7 @@ component SpeedSection inherits Rectangle {
                 wrap: word-wrap;
             }
         }
-        if !root.view.empty && !root.view.all-on && !root.view.measuring && root.view.missing != "": VerticalLayout {
+        if root.one && !root.view.measuring && root.view.missing != "": VerticalLayout {
             padding-left: 24px;
             padding-right: 24px;
             padding-top: 8px;
@@ -3103,7 +3112,7 @@ component SpeedSection inherits Rectangle {
             }
         }
         // GO stays while a server is found (round, with a loader); the dial takes over while measuring.
-        if !root.view.empty && !root.view.all-on && !root.view.measuring: HorizontalLayout {
+        if root.one && !root.view.measuring: HorizontalLayout {
             alignment: center;
             padding-top: 8px;
             GoCookie {
@@ -3117,7 +3126,7 @@ component SpeedSection inherits Rectangle {
                 }
             }
         }
-        if !root.view.empty && !root.view.all-on && root.view.preparing != "": HorizontalLayout {
+        if root.one && root.view.preparing != "": HorizontalLayout {
             padding-left: 24px;
             padding-right: 24px;
             padding-top: 16px;
@@ -3135,19 +3144,19 @@ component SpeedSection inherits Rectangle {
                 }
             }
         }
-        if !root.view.empty && !root.view.all-on && root.view.server-shown: ServerBox {
+        if root.one && root.view.server-shown: ServerBox {
             server: root.view.server;
         }
-        if !root.view.empty && !root.view.all-on && root.idle: Note {
+        if root.one && root.idle: Note {
             text: root.view.note;
         }
-        if !root.view.empty && !root.view.all-on && root.idle: HorizontalLayout {
+        if root.one && root.idle: HorizontalLayout {
             alignment: center;
             LinkButton {
                 icon: Icons.history;
                 text: "History";
                 clicked => {
-                    StatsPage.go("history");
+                    StatsPage.go(StatsPage.from == "" ? "history" : "history:" + StatsPage.from);
                 }
             }
         }
@@ -3325,8 +3334,8 @@ export component StatsConsent inherits BottomSheet {
         }
         for line in [
             { icon: Icons.phone, text: "Statistics stay on this computer. They are never uploaded." },
-            { icon: Icons.clock, text: "Kept as hourly sums for a week and daily sums for about a year, with your last 100 speed tests." },
-            { icon: Icons.block, text: "Only apps, exits, bytes, times, speeds and speed-test exit IPs. No browsing destinations, ever." },
+            { icon: Icons.clock, text: "Kept as hourly sums for today and the 8 days before, and as daily sums and time connected for 400 days (about 13 months). Your last 100 speed tests are kept, none older than 400 days. Apps are kept by their app ID or program path, with the name they show." },
+            { icon: Icons.block, text: "Only apps, routes, bytes, times, speeds and the public address each speed test went out from. No browsing destinations, ever." },
             { icon: Icons.delete-forever, text: "Turn off or delete everything in Settings at any time." },
         ]: SheetLine {
             icon: line.icon;

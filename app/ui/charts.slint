@@ -55,6 +55,12 @@ export global Charts {
             + (j > 10 ? max(series[10].values[i], 0) : 0) + (j > 11 ? max(series[11].values[i], 0) : 0);
     }
 
+    // How strongly a day with [hours] connected is drawn, in steps so neighbouring levels are told apart; 0 for a day
+    // with (almost) none, which is an outlined empty cell instead.
+    public pure function heat-alpha(hours: float) -> float {
+        return hours < 0.05 ? 0 : hours < 1 ? 0.35 : hours < 3 ? 0.55 : hours < 6 ? 0.75 : 1;
+    }
+
     // Ookla-style non-linear position (0…1) of [mbps] on a dial of nine ticks: ticks evenly spaced, values interpolated
     // between them.
     public pure function dial-fraction(m: float, t: [float]) -> float {
@@ -502,9 +508,9 @@ export component Heatmap {
         width: root.cell;
         height: root.cell;
         border-radius: root.cell * 0.28;
-        background: h < 0.05 ? Ink.line : Ink.good.with-alpha(0.22 + 0.78 * clamp(h / 12, 0, 1));
-        border-width: i == root.selected ? 2px : 0;
-        border-color: Ink.text;
+        background: Ink.good.with-alpha(Charts.heat-alpha(h));
+        border-width: i == root.selected ? 2px : Charts.heat-alpha(h) == 0 ? 1.5px : 0;
+        border-color: i == root.selected ? Ink.text : Ink.line;
     }
 }
 
@@ -615,6 +621,7 @@ export component WeekMarks inherits HorizontalLayout {
     in property <[float]> hours;
     in property <[string]> labels;
     in property <int> today;
+    in property <string> summary;
     private property <float> drawn;
     // Drawn in once; all at once with the desktop's animations off, even if they go off mid-draw.
     private property <float> reveal: Motion.reduced ? 1 : self.drawn;
@@ -626,6 +633,8 @@ export component WeekMarks inherits HorizontalLayout {
         easing: spring(0.2);
     }
     spacing: 1px;
+    accessible-role: image;
+    accessible-label: root.summary;
     for h[i] in root.hours: VerticalLayout {
         horizontal-stretch: 1;
         spacing: 4px;
