@@ -29,7 +29,7 @@ pub const CLASH: &str = "Another of your WireGuard connections uses this key on 
 const FILTERED: &str = "direct+filter";
 const LAN: [&str; 6] =
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"];
-const TAILNET: &str = "100.64.0.0/10";
+pub const TAILNET: &str = "100.64.0.0/10";
 /// Private ranges only: a home tunnel must never capture public traffic meant for an exit.
 const PRIVATE: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"];
 const OPENVPN_ROUTING: [&str; 7] = [

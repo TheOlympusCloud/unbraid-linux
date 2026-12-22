@@ -7,7 +7,7 @@
 
 use crate::app::store;
 use crate::clock::elapsed_realtime;
-use crate::compiler::{PROBE, TS_TAG};
+use crate::compiler::{PROBE, TAILNET, TS_TAG};
 use crate::engine_api::daemon::ConnectionEvents;
 use crate::error::{Error, Result};
 use crate::model::{DIRECT, Route, Server, Setup};
@@ -34,11 +34,17 @@ const FILE: &str = "stats.db";
 pub const HOME: &str = "home";
 const HOUR: i64 = 3_600_000;
 const TESTS_KEPT: i32 = 100;
+/// The column `shared` (an app whose user id others use) stays 0: a program here is known by its own path. The table may
+/// exist when upgrading: 2.8.2 opens this version's file too, and calls it version 3 again.
+const APP_TABLE: &str = "CREATE TABLE IF NOT EXISTS appname(pkg TEXT PRIMARY KEY, name TEXT NOT NULL, shared INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID";
 /// A test's combined run: its start (0 = tested alone) and how many exits shared the line.
 const RUN_COLUMNS: &str = "grp INTEGER NOT NULL DEFAULT 0, n INTEGER NOT NULL DEFAULT 1";
 
 /// The app's own traffic (speed tests, health checks), by the package name the earlier app recorded it under.
 pub const SELF: &str = "app.unbraid";
+
+/// The app of traffic whose user is known but not its program: the kernel's own sockets, a program already gone.
+pub const OTHER: &str = "uid:";
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// The async runtime the engine's streams are read on ([`init`]).
@@ -115,6 +121,7 @@ impl Schema for Tables {
             "CREATE TABLE peak(d INTEGER, exit TEXT, bps INTEGER, at INTEGER, up INTEGER NOT NULL DEFAULT 0, up_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(d, exit)) WITHOUT ROWID",
             "CREATE TABLE span(start INTEGER PRIMARY KEY, end INTEGER, paused INTEGER)",
             "CREATE TABLE exit(id TEXT PRIMARY KEY, code TEXT, name TEXT, hue INTEGER, via TEXT)",
+            APP_TABLE,
             &format!(
                 "CREATE TABLE test(at INTEGER PRIMARY KEY, exit TEXT, via TEXT, server TEXT, ip TEXT, down INTEGER, up INTEGER, idle INTEGER, busy_down INTEGER, busy_up INTEGER, {RUN_COLUMNS})"
             ),
@@ -125,6 +132,7 @@ impl Schema for Tables {
     }
 
     // 2: peaks keep upload apart from download (bps/at stay the download's). 3: tests remember a combined run.
+    // 4: apps keep the name they had when first seen.
     fn on_upgrade(&mut self, d: &SqliteDatabase, old: i32, _new: i32) -> Result<()> {
         if old < 2 {
             d.exec_sql("ALTER TABLE peak ADD COLUMN up INTEGER NOT NULL DEFAULT 0", [])?;
@@ -134,6 +142,9 @@ impl Schema for Tables {
             for column in RUN_COLUMNS.split(", ") {
                 d.exec_sql(&format!("ALTER TABLE test ADD COLUMN {column}"), [])?;
             }
+        }
+        if old < 4 {
+            d.exec_sql(APP_TABLE, [])?;
         }
         Ok(())
     }
@@ -155,6 +166,10 @@ pub struct Worker {
     servers: HashMap<(i64, String, String), i64>,
     pruned_day: i64,
     open: Option<(i64, bool)>,
+    /// Keeps a pause's span current: while paused the engine sends no status to do it.
+    pause_tick: Option<JoinHandle<()>>,
+    /// Installed apps' names noted this run, by key, written with their data.
+    app_labels: HashMap<String, String>,
     /// Bumped by every new or stopped subscription: callbacks carrying an older value are dropped.
     generation: i32,
     c: Collector,
@@ -163,7 +178,7 @@ pub struct Worker {
 /// The database in the worker's folder, opened (made or upgraded) on first use.
 fn db(helper: &mut Option<SqliteOpenHelper<Tables>>, file: Option<PathBuf>) -> Result<&SqliteDatabase> {
     let file = file.ok_or_else(|| Error::State("Statistics have no folder".into()))?;
-    helper.get_or_insert_with(|| SqliteOpenHelper::new(file, 3, Tables)).writable_database()
+    helper.get_or_insert_with(|| SqliteOpenHelper::new(file, 4, Tables)).writable_database()
 }
 
 /// Exits keep the label they had when used, so history survives renames and removed routes.
@@ -185,6 +200,8 @@ impl Worker {
             servers: HashMap::new(),
             pruned_day: -1,
             open: None,
+            pause_tick: None,
+            app_labels: HashMap::new(),
             generation: 0,
             c: Collector { count_from: i64::MAX, ..Collector::default() },
         }
@@ -222,7 +239,7 @@ impl Worker {
         }
         let file = self.file();
         let d = db(&mut self.helper, file)?;
-        let (hourly, daily, servers) = (&self.hourly, &self.daily, &self.servers);
+        let (hourly, daily, servers, labels) = (&self.hourly, &self.daily, &self.servers, &self.app_labels);
         d.transaction(|d| {
             for ((h, exit), s) in hourly {
                 d.exec_sql("INSERT INTO hourly VALUES(?,?,?,?) ON CONFLICT(h, exit) DO UPDATE SET up=up+excluded.up, down=down+excluded.down", params![h, exit, s.up, s.down])?;
@@ -232,6 +249,10 @@ impl Worker {
             }
             for ((day, exit, name), b) in servers {
                 d.exec_sql("INSERT INTO server VALUES(?,?,?,?) ON CONFLICT(d, exit, name) DO UPDATE SET bytes=bytes+excluded.bytes", params![day, exit, name, b])?;
+            }
+            for (app, name) in daily.keys().map(|k| &k.1).collect::<HashSet<_>>().into_iter().filter_map(|a| labels.get_key_value(a)) {
+                // The first name stays: the app may be gone when it is shown.
+                d.exec_sql("INSERT INTO appname(pkg, name) VALUES(?,?) ON CONFLICT(pkg) DO NOTHING", params![app, name])?;
             }
             label_exits(d, daily.keys().map(|k| k.2.clone()).chain(hourly.keys().map(|k| k.1.clone())))
         })?;
@@ -276,7 +297,8 @@ impl Worker {
             ),
             params![now - 400 * 24 * HOUR],
         )?;
-        // An exit's name and colour go with the last row that needs them.
+        // An app's name, and an exit's name and colour, go with the last row that needs them.
+        d.exec_sql("DELETE FROM appname WHERE pkg NOT IN (SELECT app FROM daily)", [])?;
         d.exec_sql("DELETE FROM exit WHERE id NOT IN (SELECT exit FROM hourly UNION SELECT exit FROM daily UNION SELECT exit FROM server UNION SELECT exit FROM test)", [])
     }
 
@@ -347,6 +369,13 @@ impl Worker {
         })
     }
 
+    /// The names apps had when first seen, by key, for those still in the data.
+    pub fn app_names(&mut self) -> IndexMap<String, String> {
+        self.rows("SELECT pkg, name FROM appname", &[], |c| Ok((c.get_string(0)?, c.get_string(1)?)))
+            .into_iter()
+            .collect()
+    }
+
     pub fn servers(&mut self, exit: &str, from: i64, to: i64) -> Vec<(String, i64)> {
         self.rows(
             "SELECT name, SUM(bytes) b FROM server WHERE exit = ? AND d BETWEEN ? AND ? GROUP BY name ORDER BY b DESC",
@@ -412,7 +441,7 @@ pub fn note(route_id: &str, setup: &Setup) -> String {
     let r = setup.route(Some(route_id));
     let id = r.map_or_else(|| route_id.to_string(), id_of);
     let label = if let Some(r) = r {
-        Some(Exit { id: id.clone(), code: r.code(), name: r.name(), hue: r.hue, via: r.source() })
+        Some(Exit { id: id.clone(), code: r.code(), name: r.name(), hue: r.hue, via: via(r) })
     } else if id == HOME {
         let via = [setup.tailscale().then_some("Tailscale"), setup.home.wg.is_some().then_some("WireGuard")]
             .into_iter()
@@ -441,6 +470,15 @@ pub fn note(route_id: &str, setup: &Setup) -> String {
         lock(&LABELS).insert(id.clone(), l);
     }
     id
+}
+
+/// What carries route `r`, for its history's label: the source, and OpenVPN beside a provider, whose history is apart.
+pub fn via(r: &Route) -> String {
+    match r.loc.protocol.as_deref().filter(|_| !r.imported()) {
+        Some("openvpn_udp") => format!("{} · OpenVPN", r.source()),
+        Some("openvpn_tcp") => format!("{} · OpenVPN TCP", r.source()),
+        _ => r.source(),
+    }
 }
 
 /// The id route `route_id` of `setup` is recorded under.
@@ -488,20 +526,37 @@ pub fn legacy(id: &str) -> bool {
 
 // ---- sessions: protected and paused spans, from the service state ------------------------------------------------
 
+const PAUSE_TICK: Duration = Duration::from_secs(25);
+
 /// On every phase change (Off when stats are turned off): closes the running span, opens the next while recording.
 pub fn phase(p: Phase) {
-    post(move |w| {
+    post(move |w| w.phase_now(p, recording()));
+}
+
+impl Worker {
+    fn phase_now(&mut self, p: Phase, recording: bool) -> Result<()> {
         let now = now_ms();
-        if let Some((start, paused)) = w.open {
-            w.write_span(start, now, paused)?;
-        }
-        w.open = match p {
-            Phase::On if recording() => Some((now, false)),
-            Phase::Paused if recording() => Some((now, true)),
+        let was = self.open.take();
+        self.open = match p {
+            Phase::On if recording => Some((now, false)),
+            Phase::Paused if recording => Some((now, true)),
             _ => None,
         };
-        Ok(())
-    });
+        if let Some(t) = self.pause_tick.take() {
+            t.abort();
+        }
+        if let (Some((_, true)), Some(rt)) = (self.open, RT.get()) {
+            self.pause_tick = Some(rt.spawn(async {
+                loop {
+                    tokio::time::sleep(PAUSE_TICK).await;
+                    post(Worker::checkpoint_now);
+                }
+            }));
+        }
+        let closed = was.map_or(Ok(()), |(start, paused)| self.write_span(start, now, paused));
+        // The new span is written at once, so a killed process keeps when it began.
+        closed.and(self.open.map_or(Ok(()), |(start, paused)| self.write_span(start, now, paused)))
+    }
 }
 
 // ---- lifecycle -------------------------------------------------------------------------------------------------------
@@ -575,19 +630,17 @@ pub fn size() -> u64 {
     DIR.get().and_then(|d| fs::metadata(d.join(FILE)).ok()).map_or(0, |m| m.len())
 }
 
-/// Runs a read on the worker after writing pending sums, so it sees the latest and never races a delete. It blocks: call
-/// it off the window's thread, and never from the worker itself.
+/// Runs a read on the worker after writing pending sums, so it sees the latest and never races a delete. What was saved
+/// before still shows when that write fails (a full disk). It blocks: call it off the window's thread, and never from the
+/// worker itself.
 pub fn read<T: Send + 'static>(f: impl FnOnce(&mut Worker) -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = mpsc::channel();
     let _ = WORKER.send(Box::new(move |w: &mut Worker| {
-        let r = (|| -> Result<T> {
-            w.flush_now(false)?;
-            w.maybe_prune()?;
-            Ok(f(w))
-        })();
-        let _ = tx.send(r.ok());
+        let _ = w.flush_now(false);
+        let _ = w.maybe_prune();
+        let _ = tx.send(f(w));
     }));
-    rx.recv().ok().flatten()
+    rx.recv().ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -682,6 +735,10 @@ struct Ev {
     created: i64,
     own: bool,
     path: Option<String>,
+    /// The user the engine found for it; -1 for none.
+    uid: i32,
+    /// The rule that carried it, in the engine's words ("ip_cidr=[100.64.0.0/10 192.168.1.0/24]").
+    rule: String,
 }
 
 const NEW: i32 = 0;
@@ -699,6 +756,7 @@ struct Collector {
     engine_no: i32,
     interval: i64,
     seen: HashMap<String, Conn>,
+    /// Elapsed-realtime ms, so a clock set back can't stall saving.
     last_flush: i64,
     last_tick: i64,
     window: IndexMap<String, i64>,
@@ -829,15 +887,20 @@ impl Worker {
         let now = now_ms();
         let engine = std::mem::take(&mut self.c.engine);
         let (setup, tags, servers) = &engine;
-        let engine_no = self.c.engine_no;
+        let (engine_no, mut app_labels) = (self.c.engine_no, std::mem::take(&mut self.app_labels));
         let mut ids = HashMap::<String, String>::new(); // the recorded id of each exit, worked out once per batch (a replay lists hundreds)
-        let open = |e: &Ev, ids: &mut HashMap<String, String>| {
+        let mut open = |e: &Ev, ids: &mut HashMap<String, String>| {
             let app = if e.own { SELF.to_string() } else { app_of(e, setup) };
-            let exit = e
-                .own
-                .then(|| speed_test::exit_on(e.tag.as_deref(), engine_no))
-                .flatten()
-                .unwrap_or_else(|| exit_of(e.tag.as_deref(), &app, setup, tags));
+            if !app_labels.contains_key(&app)
+                && let Some(name) = apps::label(&app)
+            {
+                app_labels.insert(app.clone(), name);
+            }
+            let tag = e.tag.as_deref();
+            let tested =
+                if e.own { speed_test::exit_on(tag, engine_no) } else { speed_test::node_exit_on(tag, engine_no) };
+            // The running setup's assignment, not one still being edited.
+            let exit = exit_of(tag, &setup.route_of(&app), tags, home_rule(&e.rule, setup), tested);
             let id = ids.entry(exit.clone()).or_insert_with(|| note(&exit, setup)).clone();
             Conn { app, exit: id, server: servers.get(&exit).map(|s| s.name.clone()), up: 0, down: 0 }
         };
@@ -919,6 +982,7 @@ impl Worker {
             self.c.count_from = i64::MAX;
         }
         self.c.engine = engine;
+        self.app_labels = app_labels;
         if self.fast() && batch {
             self.sample(1);
         }
@@ -968,6 +1032,8 @@ fn write_connection_events(generation: i32, events: ConnectionEvents) {
                 created: c.map_or(0, |x| x.created_at),
                 own: c.is_some_and(|x| x.inbound == PROBE),
                 path: c.and_then(|x| x.process_info.as_ref()).map(|p| p.process_path.clone()),
+                uid: c.and_then(|x| x.process_info.as_ref()).map_or(-1, |p| p.user_id),
+                rule: c.map(|x| x.rule.clone()).unwrap_or_default(),
             }
         })
         .collect();
@@ -987,8 +1053,7 @@ fn write_status(generation: i32) {
         if generation != w.generation {
             return Ok(());
         }
-        let now = now_ms();
-        w.c.heard = now;
+        w.c.heard = now_ms();
         // Quiet seconds bring no traffic batch: the status tick moves the live chart on by the seconds missed.
         if w.c.last_tick == 0 {
             w.c.last_tick = elapsed_realtime();
@@ -997,8 +1062,9 @@ fn write_status(generation: i32) {
         if w.fast() && quiet > 1_600 {
             w.sample((quiet + 500) / 1000);
         }
-        if now - w.c.last_flush > 25_000 {
-            w.c.last_flush = now;
+        let up = elapsed_realtime();
+        if up - w.c.last_flush > 25_000 {
+            w.c.last_flush = up;
             w.flush_now(false)?;
             w.checkpoint_now()?;
         }
@@ -1009,26 +1075,46 @@ fn write_status(generation: i32) {
 /// The app the engine found the connection's process to be: the routed app it belongs to, else its program.
 fn app_of(e: &Ev, setup: &Setup) -> String {
     let routed: Vec<&str> = setup.apps.keys().map(String::as_str).collect();
-    e.path.as_deref().map_or_else(|| "?".into(), |p| apps::key_of(p, &routed))
+    match e.path.as_deref().filter(|p| !p.is_empty()) {
+        Some(p) => apps::key_of(p, &routed),
+        None => if e.uid < 0 { "?" } else { OTHER }.into(),
+    }
 }
 
-/// The tunnel tag says which tunnel; when routes share it, the app's own route among them says which route.
-fn exit_of(tag: Option<&str>, app: &str, setup: &Setup, tags: &IndexMap<String, String>) -> String {
+/// Whether `rule` (in the engine's words) is the home network's own over Tailscale, and not the networks and domains of
+/// a route on a Tailscale exit, which share its tunnel: the tailnet's range leads the home networks' rule, and a rule
+/// for domains holds only the home's or only one route's. A long list ends in "...".
+fn home_rule(rule: &str, setup: &Setup) -> bool {
+    let bare = |list: &str| list.trim_start_matches('[').trim_end_matches(']').trim_end_matches("...").to_string();
+    if let Some(networks) = rule.strip_prefix("ip_cidr=") {
+        return bare(networks).split(' ').next() == Some(TAILNET);
+    }
+    rule.strip_prefix("domain_suffix=")
+        .is_some_and(|d| bare(d).split(' ').all(|d| setup.home.domains.iter().any(|h| h == d)))
+}
+
+/// The tunnel tag says which tunnel; when routes share it, the app's `own` route among them says which route. The home
+/// network over Tailscale shares its tunnel with a Tailscale exit: `home` ([`home_rule`]) tells them apart. `tested`: the
+/// exit a speed test puts the tunnel on, but for the home network, which no exit node carries.
+fn exit_of(
+    tag: Option<&str>,
+    own: &str,
+    tags: &IndexMap<String, String>,
+    home: bool,
+    tested: Option<String>,
+) -> String {
     let Some(tag) = tag.filter(|t| *t != "direct") else { return DIRECT.into() };
-    if tag == "home-wg" {
+    if tag == "home-wg" || home && tag == TS_TAG {
         return HOME.into();
     }
-    let candidates: Vec<&String> = tags.iter().filter(|(_, t)| *t == tag).map(|(id, _)| id).collect();
-    if candidates.is_empty() {
-        return if tag == TS_TAG { HOME.into() } else { tag.strip_prefix("r-").unwrap_or(tag).into() };
+    if let Some(t) = tested {
+        return t;
     }
-    let own = setup.route_of(app); // the running setup's assignment, not one still being edited
-    if candidates.contains(&&own) {
-        own
-    } else if tag == TS_TAG {
-        HOME.into()
-    } else {
-        candidates[0].clone()
+    let mut candidates = tags.iter().filter(|(_, t)| *t == tag).map(|(id, _)| id.as_str());
+    match candidates.clone().find(|id| *id == own).or_else(|| candidates.next()) {
+        Some(id) => id.into(),
+        None if tag == TS_TAG => HOME.into(),
+        None => tag.strip_prefix("r-").unwrap_or(tag).into(),
     }
 }
 
@@ -1177,6 +1263,8 @@ mod tests {
             created,
             own: false,
             path: None,
+            uid: -1,
+            rule: String::new(),
         };
         // Its own route id: labels are the whole process's.
         let r7 = Route { id: "r7".into(), ..nl() };
@@ -1287,7 +1375,7 @@ mod tests {
         );
         drop(earlier);
 
-        // Read by this app: upgraded in place to version 3, everything where it was.
+        // Read by this app: upgraded in place to version 4, everything where it was.
         let mut w = Worker::new(Some(tmp.path().to_path_buf()));
         let exit = Exit { id: nl.into(), code: "NL".into(), name: "Netherlands".into(), hue: 2, via: "NordVPN".into() };
         assert_eq!(Some(&exit), w.exits().get(nl));
@@ -1319,15 +1407,156 @@ mod tests {
             n: 1,
         };
         assert_eq!(vec![test], w.tests());
-        assert_eq!(3, w.db().unwrap().version().unwrap());
+        assert_eq!(4, w.db().unwrap().version().unwrap());
+        assert!(w.app_names().is_empty(), "no names were kept then");
 
-        // Added to as the earlier app did: the same rows grow.
-        w.add(now, "firefox", nl, Some("nl812.nordvpn.com"), 5, 50);
-        w.flush_now(true).unwrap();
-        assert_eq!(Some(&Bytes { up: 25, down: 250 }), w.per_day(d, d)[&d].get(nl));
-        assert_eq!(vec![("nl812.nordvpn.com".to_string(), 275)], w.servers(nl, d, d));
+        // Added to as the earlier app did: the same rows grow. Its app's name is kept, as first seen.
+        for name in ["Firefox", "Renamed"] {
+            w.app_labels.insert("firefox".into(), name.into());
+            w.add(now, "firefox", nl, Some("nl812.nordvpn.com"), 5, 50);
+            w.flush_now(true).unwrap();
+        }
+        assert_eq!(Some(&Bytes { up: 30, down: 300 }), w.per_day(d, d)[&d].get(nl));
+        assert_eq!(vec![("nl812.nordvpn.com".to_string(), 330)], w.servers(nl, d, d));
+        let names: IndexMap<String, String> = [("firefox".to_string(), "Firefox".to_string())].into_iter().collect();
+        assert_eq!(names, w.app_names());
         w.prune_now().unwrap();
         assert_eq!(1, w.tests().len());
         assert_eq!(Some(&exit), w.exits().get(nl));
+        assert_eq!(names, w.app_names());
+
+        // Back from 2.8.2, which marked the file as its own version and left the names in it.
+        w.db().unwrap().exec_sql("PRAGMA user_version = 3", []).unwrap();
+        drop(w);
+        let mut w = Worker::new(Some(tmp.path().to_path_buf()));
+        assert_eq!((names.clone(), 1), (w.app_names(), w.tests().len()));
+
+        // The version before this one (3, without the names) opens the same way.
+        let (apps, spans) = (w.apps(d, d), w.spans(now - 3_600_000, now));
+        w.db().unwrap().exec_sql("DROP TABLE appname", []).unwrap();
+        w.db().unwrap().exec_sql("PRAGMA user_version = 3", []).unwrap();
+        drop(w);
+        let mut w = Worker::new(Some(tmp.path().to_path_buf()));
+        assert_eq!((apps, spans, 1), (w.apps(d, d), w.spans(now - 3_600_000, now), w.tests().len()));
+        assert_eq!(4, w.db().unwrap().version().unwrap());
+        // A name goes with the last row that needs it.
+        w.app_labels.insert("firefox".into(), "Firefox".into());
+        w.add(now, "firefox", nl, None, 1, 1);
+        w.flush_now(true).unwrap();
+        assert_eq!(names, w.app_names());
+        w.db().unwrap().exec_sql("DELETE FROM daily", []).unwrap();
+        w.prune_now().unwrap();
+        assert!(w.app_names().is_empty());
+    }
+
+    /// A pause is in the file from its start, so a process killed before it ends leaves it; what can't be saved still
+    /// opens the span, and nothing is kept while recording is off.
+    #[test]
+    fn a_pause_is_saved_as_it_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let saved = || {
+            let mut w = Worker::new(Some(tmp.path().to_path_buf()));
+            w.rows("SELECT start, paused FROM span ORDER BY start", &[], |c| Ok((c.get_long(0)?, c.get_int(1)? == 1)))
+        };
+        let before = now_ms();
+        let mut w = Worker::new(Some(tmp.path().to_path_buf()));
+        w.phase_now(Phase::On, true).unwrap();
+        w.open = Some((before - 60_000, false)); // connected a minute ago
+        w.phase_now(Phase::Paused, true).unwrap();
+        let (start, paused) = w.open.expect("the pause is open");
+        assert!(paused && start >= before);
+        assert!(saved().contains(&(start, true)), "{:?}", saved());
+        assert!(saved().contains(&(before - 60_000, false)), "the connected span is closed: {:?}", saved());
+
+        w.phase_now(Phase::Paused, false).unwrap();
+        assert_eq!(None, w.open);
+
+        let mut nowhere = Worker::new(None);
+        assert!(nowhere.phase_now(Phase::Paused, true).is_err());
+        assert!(nowhere.open.is_some_and(|o| o.1));
+    }
+
+    /// Home traffic over Tailscale is the home network's, also when a route leaves by a Tailscale exit through the same
+    /// tunnel: the rule that carried it tells them apart, in the engine's own words.
+    #[test]
+    fn home_traffic_over_tailscale_counts_as_home() {
+        let mut setup = Setup {
+            routes: vec![nl(), Route { ts_exit: Some("100.64.0.5".into()), ..Route::new("ts", Location::default()) }],
+            default_route: "r1".into(),
+            ..Setup::default()
+        };
+        setup.home.tailscale = true;
+        setup.home.domains = vec!["home.example".into(), "nas.example".into()];
+        for home in [
+            "ip_cidr=100.64.0.0/10",
+            "ip_cidr=[100.64.0.0/10 192.168.1.0/24]",
+            "ip_cidr=[100.64.0.0/10 192.168.1.0/24 192.168.2.0/24...]",
+            "domain_suffix=home.example",
+            "domain_suffix=[home.example nas.example]",
+        ] {
+            assert!(home_rule(home, &setup), "{home}");
+        }
+        for route in [
+            "",
+            "ip_cidr=10.0.0.0/8",
+            "ip_cidr=[10.0.0.0/8 100.64.0.0/10]",
+            "domain_suffix=work.example",
+            "domain_suffix=[home.example work.example]",
+            "process_path=/usr/bin/ssh",
+            "domain_suffix=",
+        ] {
+            assert!(!home_rule(route, &setup), "{route}");
+        }
+
+        let tags = [("r1".to_string(), "r-r1".to_string()), ("ts".into(), TS_TAG.into())].into_iter().collect();
+        let exit = |tag, own, home, tested: Option<&str>| exit_of(tag, own, &tags, home, tested.map(String::from));
+        assert_eq!(HOME, exit(Some(TS_TAG), "r1", true, None));
+        assert_eq!(HOME, exit(Some(TS_TAG), "ts", true, None), "also from an app on that route");
+        assert_eq!("ts", exit(Some(TS_TAG), "ts", false, None));
+        assert_eq!("ts", exit(Some(TS_TAG), "r1", false, None), "the route's own networks and domains");
+        assert_eq!(HOME, exit(Some("home-wg"), "r1", false, None));
+        // The engine's tag says which tunnel: the rule only tells the home network from a Tailscale exit on one tag.
+        assert_eq!("r1", exit(Some("r-r1"), "r1", true, None));
+        assert_eq!(DIRECT, exit(None, "r1", true, None));
+        assert_eq!(DIRECT, exit(Some("direct"), "r1", true, None));
+        // A node under test carries everything on the tunnel but the home network.
+        assert_eq!("ts:100.64.0.6", exit(Some(TS_TAG), "ts", false, Some("ts:100.64.0.6")));
+        assert_eq!(HOME, exit(Some(TS_TAG), "ts", true, Some("ts:100.64.0.6")));
+        // With no route on a Tailscale exit the tunnel is the home network's alone.
+        assert_eq!(HOME, exit_of(Some(TS_TAG), "r1", &IndexMap::new(), false, None));
+        assert_eq!("gone", exit_of(Some("r-gone"), "r1", &tags, false, None));
+    }
+
+    /// Traffic of a known user but no known program is one row, apart from traffic nothing is known of.
+    #[test]
+    fn traffic_without_a_program_is_other_system_traffic() {
+        let ev = |uid, path: Option<&str>| Ev {
+            kind: NEW,
+            id: "a".into(),
+            total: None,
+            delta: (0, 0),
+            tag: None,
+            closed: false,
+            created: 0,
+            own: false,
+            path: path.map(String::from),
+            uid,
+            rule: String::new(),
+        };
+        let setup = Setup::default();
+        assert_eq!(OTHER, app_of(&ev(0, Some("")), &setup));
+        assert_eq!(OTHER, app_of(&ev(1000, None), &setup));
+        assert_eq!("?", app_of(&ev(-1, None), &setup));
+        assert_eq!("/opt/none/such", app_of(&ev(1000, Some("/opt/none/such")), &setup));
+    }
+
+    /// One route's histories by protocol read apart: the protocol joins the provider in the label.
+    #[test]
+    fn protocol_in_the_label() {
+        let with = |p: &str| with_loc(&nl(), Location { protocol: Some(p.into()), ..nl().loc });
+        assert_eq!("Nord", via(&nl()));
+        assert_eq!("Nord · OpenVPN TCP", via(&with("openvpn_tcp")));
+        assert_eq!("Nord · OpenVPN", via(&with("openvpn_udp")));
+        assert_ne!(id_of(&nl()), id_of(&with("openvpn_tcp")));
     }
 }

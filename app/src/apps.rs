@@ -224,6 +224,11 @@ pub fn icon_file(key: &str) -> Option<PathBuf> {
     cached(key)?.icon
 }
 
+/// `key`'s name, from the last scan.
+pub fn label(key: &str) -> Option<String> {
+    Some(cached(key)?.label)
+}
+
 /// The app `process_path` belongs to, for statistics: one of `routed` first, then any entry (its group's first), else the path.
 pub fn key_of(process_path: &str, routed: &[&str]) -> String {
     if process_path.is_empty() {
