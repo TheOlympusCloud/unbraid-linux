@@ -149,6 +149,18 @@ index d9f4d7c..a157a14 100644
  	serviceUnitName                = serviceName + ".service"
  )
  
+diff --git a/experimental/boxdd/cmd_worker.go b/experimental/boxdd/cmd_worker.go
+index ce43d9f..548bc0f 100644
+--- a/experimental/boxdd/cmd_worker.go
++++ b/experimental/boxdd/cmd_worker.go
+@@ -69,6 +69,7 @@ func runWorker() error {
+ 	RegisterApplicationServiceServer(server, &applicationService{
+ 		startedService: daemon.NewStartedService(daemon.ServiceOptions{Context: include.Context(context.Background())}),
+ 	})
++	registerSignInService(server)
+ 	relayErrorChannel := make(chan error, 1)
+ 	relay, err := startWorkerDaemonRelay(workerDaemonRelaySocketPath, parent, func(relayError error) {
+ 		select {
 diff --git a/experimental/boxdd/desktop_service.go b/experimental/boxdd/desktop_service.go
 index 1942f9f..ee4d7dd 100644
 --- a/experimental/boxdd/desktop_service.go
@@ -285,10 +297,18 @@ index 40df83a..8878ed5 100644
  	},
  }
 diff --git a/experimental/boxdd/server.go b/experimental/boxdd/server.go
-index ad9df8a..a6f2585 100644
+index ad9df8a..40e3ba6 100644
 --- a/experimental/boxdd/server.go
 +++ b/experimental/boxdd/server.go
-@@ -214,7 +214,8 @@ func (d *Daemon) startServiceLocked(ctx context.Context, ownerUserID string, con
+@@ -88,6 +88,7 @@ func newDaemon() (*Daemon, error) {
+ 	daemon.RegisterStartedServiceServer(d.server, d.startedService)
+ 	daemon.RegisterManagedServiceServer(d.server, managedService)
+ 	RegisterDesktopServiceServer(d.server, &desktopService{daemon: d})
++	registerEngineService(d.server, d)
+ 	healthServer := health.NewServer()
+ 	healthServer.SetServingStatus(daemon.StartedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+ 	healthServer.SetServingStatus(daemon.ManagedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+@@ -214,7 +215,8 @@ func (d *Daemon) startServiceLocked(ctx context.Context, ownerUserID string, con
  	if err != nil {
  		return err
  	}
@@ -298,6 +318,1155 @@ index ad9df8a..a6f2585 100644
  	libbox.ReloadSetupOptions(&libbox.SetupOptions{
  		OomKillerEnabled:   options.OOMKillerEnabled,
  		OomKillerDisabled:  options.OOMKillerDisabled,
+@@ -406,7 +408,8 @@ func (a *daemonAuthorizer) InvokeUnary(ctx context.Context, method string, handl
+ func ownerProtectedMethod(method string) bool {
+ 	startedPrefix := "/" + daemon.StartedService_ServiceDesc.ServiceName + "/"
+ 	managedPrefix := "/" + daemon.ManagedService_ServiceDesc.ServiceName + "/"
+-	return strings.HasPrefix(method, startedPrefix) || strings.HasPrefix(method, managedPrefix)
++	return strings.HasPrefix(method, startedPrefix) || strings.HasPrefix(method, managedPrefix) ||
++		strings.HasPrefix(method, "/"+engineServiceName+"/") // Unbraid
+ }
+ 
+ func (d *Daemon) authorizeOwnerLocked(userID string) error {
+diff --git a/experimental/boxdd/snapshot.go b/experimental/boxdd/snapshot.go
+index 408ba86..1036edc 100644
+--- a/experimental/boxdd/snapshot.go
++++ b/experimental/boxdd/snapshot.go
+@@ -57,7 +57,13 @@ func loadOwnerState() (ownerState, error) {
+ }
+ 
+ func saveOwner(userID string, sessionID uint32) error {
+-	content, err := json.Marshal(ownerState{UserID: userID, SessionID: sessionID})
++	state := ownerState{UserID: userID, SessionID: sessionID}
++	// Unbraid: every call of the owner's comes here, one of them every few seconds; only a change is written to the disk.
++	saved, err := loadOwnerState()
++	if err == nil && saved == state {
++		return nil
++	}
++	content, err := json.Marshal(state)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/experimental/boxdd/unbraid_service.go b/experimental/boxdd/unbraid_service.go
+new file mode 100644
+index 0000000..9aedfe8
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service.go
+@@ -0,0 +1,94 @@
++package main
++
++import (
++	"context"
++	"strings"
++
++	"github.com/sagernet/sing-box/experimental/libbox"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/types/known/emptypb"
++)
++
++// Unbraid: the services of unbraid_service.proto. The work is libbox's, the same code the Android app calls.
++
++const engineServiceName = "unbraid.EngineService"
++
++// For the user who owns the engine: ownerProtectedMethod names this service.
++func registerEngineService(server *grpc.Server, d *Daemon) {
++	server.RegisterService(&grpc.ServiceDesc{
++		ServiceName: engineServiceName,
++		HandlerType: (*any)(nil),
++		Methods: []grpc.MethodDesc{
++			unaryMethod(engineServiceName, "FakeIPRemaining", func(ctx context.Context, _ *emptypb.Empty) (*FakeIPCount, error) {
++				return &FakeIPCount{Remaining: libbox.FakeIPRemaining()}, nil
++			}),
++			unaryMethod(engineServiceName, "TailscaleDNSConfig", func(ctx context.Context, request *TailscaleDNSRequest) (*TailscaleDNS, error) {
++				config, err := d.startedService.TailscaleDNSConfig(request.EndpointTag)
++				return &TailscaleDNS{Json: config}, err
++			}),
++			unaryMethod(engineServiceName, "SetTaildropReceiveAllowed", func(ctx context.Context, request *TaildropReceive) (*emptypb.Empty, error) {
++				libbox.SetTaildropReceiveAllowed(request.Allowed)
++				return &emptypb.Empty{}, nil
++			}),
++		},
++	}, d)
++}
++
++const signInServiceName = "unbraid.SignInService"
++
++// For the app's own worker only: its socket is what keeps other users out.
++func registerSignInService(server *grpc.Server) {
++	server.RegisterService(&grpc.ServiceDesc{
++		ServiceName: signInServiceName,
++		HandlerType: (*any)(nil),
++		Methods: []grpc.MethodDesc{
++			unaryMethod(signInServiceName, "Kyber1024KeyPair", func(ctx context.Context, _ *emptypb.Empty) (*KyberKeyPair, error) {
++				pair, err := libbox.Kyber1024KeyPair()
++				if err != nil {
++					return nil, err
++				}
++				public, private, _ := strings.Cut(pair, "|")
++				return &KyberKeyPair{PublicKey: public, PrivateKey: private}, nil
++			}),
++			unaryMethod(signInServiceName, "Kyber1024PSK", func(ctx context.Context, request *KyberExchange) (*KyberPSK, error) {
++				key, err := libbox.Kyber1024PSK(request.PrivateKey, request.Ciphertext)
++				if err != nil {
++					return nil, status.Error(codes.InvalidArgument, err.Error())
++				}
++				return &KyberPSK{Psk: key}, nil
++			}),
++			unaryMethod(signInServiceName, "ProtonSignInProof", func(ctx context.Context, request *ProtonSignIn) (*ProtonProof, error) {
++				proof, err := libbox.ProtonSignInProof(request.Version, request.Username, request.Password, request.Salt, request.Modulus, request.ServerEphemeral)
++				if err != nil {
++					return nil, status.Error(codes.InvalidArgument, err.Error())
++				}
++				lines := strings.Split(proof, "\n")
++				return &ProtonProof{ClientEphemeral: lines[0], ClientProof: lines[1], ExpectedServerProof: lines[2]}, nil
++			}),
++		},
++	}, struct{}{})
++}
++
++// One call of a service, as protoc-gen-go-grpc writes it out: through the server's interceptor, which checks the caller.
++func unaryMethod[Request, Response any](service string, name string, call func(context.Context, *Request) (*Response, error)) grpc.MethodDesc {
++	return grpc.MethodDesc{
++		MethodName: name,
++		Handler: func(server any, ctx context.Context, decode func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
++			request := new(Request)
++			err := decode(request)
++			if err != nil {
++				return nil, err
++			}
++			if interceptor == nil {
++				return call(ctx, request)
++			}
++			info := &grpc.UnaryServerInfo{Server: server, FullMethod: "/" + service + "/" + name}
++			return interceptor(ctx, request, info, func(ctx context.Context, request any) (any, error) {
++				return call(ctx, request.(*Request))
++			})
++		},
++	}
++}
+diff --git a/experimental/boxdd/unbraid_service.pb.go b/experimental/boxdd/unbraid_service.pb.go
+new file mode 100644
+index 0000000..6632cd0
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service.pb.go
+@@ -0,0 +1,602 @@
++package main
++
++import (
++	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
++	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
++	emptypb "google.golang.org/protobuf/types/known/emptypb"
++	reflect "reflect"
++	sync "sync"
++	unsafe "unsafe"
++)
++
++const (
++	// Verify that this generated code is sufficiently up-to-date.
++	_ = protoimpl.EnforceVersion(20 - protoimpl.MinVersion)
++	// Verify that runtime/protoimpl is sufficiently up-to-date.
++	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
++)
++
++type FakeIPCount struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Remaining     int32                  `protobuf:"varint,1,opt,name=remaining,proto3" json:"remaining,omitempty"` // -1 while the engine runs no stand-in addresses
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *FakeIPCount) Reset() {
++	*x = FakeIPCount{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[0]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *FakeIPCount) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*FakeIPCount) ProtoMessage() {}
++
++func (x *FakeIPCount) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[0]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use FakeIPCount.ProtoReflect.Descriptor instead.
++func (*FakeIPCount) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{0}
++}
++
++func (x *FakeIPCount) GetRemaining() int32 {
++	if x != nil {
++		return x.Remaining
++	}
++	return 0
++}
++
++type TailscaleDNSRequest struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	EndpointTag   string                 `protobuf:"bytes,1,opt,name=endpoint_tag,json=endpointTag,proto3" json:"endpoint_tag,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *TailscaleDNSRequest) Reset() {
++	*x = TailscaleDNSRequest{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[1]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TailscaleDNSRequest) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TailscaleDNSRequest) ProtoMessage() {}
++
++func (x *TailscaleDNSRequest) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[1]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TailscaleDNSRequest.ProtoReflect.Descriptor instead.
++func (*TailscaleDNSRequest) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{1}
++}
++
++func (x *TailscaleDNSRequest) GetEndpointTag() string {
++	if x != nil {
++		return x.EndpointTag
++	}
++	return ""
++}
++
++type TailscaleDNS struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Json          string                 `protobuf:"bytes,1,opt,name=json,proto3" json:"json,omitempty"` // {"available":false} while there is nothing to read
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *TailscaleDNS) Reset() {
++	*x = TailscaleDNS{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[2]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TailscaleDNS) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TailscaleDNS) ProtoMessage() {}
++
++func (x *TailscaleDNS) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[2]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TailscaleDNS.ProtoReflect.Descriptor instead.
++func (*TailscaleDNS) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{2}
++}
++
++func (x *TailscaleDNS) GetJson() string {
++	if x != nil {
++		return x.Json
++	}
++	return ""
++}
++
++type TaildropReceive struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Allowed       bool                   `protobuf:"varint,1,opt,name=allowed,proto3" json:"allowed,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *TaildropReceive) Reset() {
++	*x = TaildropReceive{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[3]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TaildropReceive) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TaildropReceive) ProtoMessage() {}
++
++func (x *TaildropReceive) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[3]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TaildropReceive.ProtoReflect.Descriptor instead.
++func (*TaildropReceive) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{3}
++}
++
++func (x *TaildropReceive) GetAllowed() bool {
++	if x != nil {
++		return x.Allowed
++	}
++	return false
++}
++
++// Round-3 Kyber-1024 (not ML-KEM), base64.
++type KyberKeyPair struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	PublicKey     string                 `protobuf:"bytes,1,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
++	PrivateKey    string                 `protobuf:"bytes,2,opt,name=private_key,json=privateKey,proto3" json:"private_key,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *KyberKeyPair) Reset() {
++	*x = KyberKeyPair{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[4]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *KyberKeyPair) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*KyberKeyPair) ProtoMessage() {}
++
++func (x *KyberKeyPair) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[4]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use KyberKeyPair.ProtoReflect.Descriptor instead.
++func (*KyberKeyPair) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{4}
++}
++
++func (x *KyberKeyPair) GetPublicKey() string {
++	if x != nil {
++		return x.PublicKey
++	}
++	return ""
++}
++
++func (x *KyberKeyPair) GetPrivateKey() string {
++	if x != nil {
++		return x.PrivateKey
++	}
++	return ""
++}
++
++type KyberExchange struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	PrivateKey    string                 `protobuf:"bytes,1,opt,name=private_key,json=privateKey,proto3" json:"private_key,omitempty"`
++	Ciphertext    string                 `protobuf:"bytes,2,opt,name=ciphertext,proto3" json:"ciphertext,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *KyberExchange) Reset() {
++	*x = KyberExchange{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[5]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *KyberExchange) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*KyberExchange) ProtoMessage() {}
++
++func (x *KyberExchange) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[5]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use KyberExchange.ProtoReflect.Descriptor instead.
++func (*KyberExchange) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{5}
++}
++
++func (x *KyberExchange) GetPrivateKey() string {
++	if x != nil {
++		return x.PrivateKey
++	}
++	return ""
++}
++
++func (x *KyberExchange) GetCiphertext() string {
++	if x != nil {
++		return x.Ciphertext
++	}
++	return ""
++}
++
++type KyberPSK struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Psk           string                 `protobuf:"bytes,1,opt,name=psk,proto3" json:"psk,omitempty"` // the WireGuard preshared key, base64
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *KyberPSK) Reset() {
++	*x = KyberPSK{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[6]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *KyberPSK) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*KyberPSK) ProtoMessage() {}
++
++func (x *KyberPSK) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[6]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use KyberPSK.ProtoReflect.Descriptor instead.
++func (*KyberPSK) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{6}
++}
++
++func (x *KyberPSK) GetPsk() string {
++	if x != nil {
++		return x.Psk
++	}
++	return ""
++}
++
++type ProtonSignIn struct {
++	state           protoimpl.MessageState `protogen:"open.v1"`
++	Version         int32                  `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
++	Username        string                 `protobuf:"bytes,2,opt,name=username,proto3" json:"username,omitempty"`
++	Password        []byte                 `protobuf:"bytes,3,opt,name=password,proto3" json:"password,omitempty"`
++	Salt            string                 `protobuf:"bytes,4,opt,name=salt,proto3" json:"salt,omitempty"`
++	Modulus         string                 `protobuf:"bytes,5,opt,name=modulus,proto3" json:"modulus,omitempty"` // signed by Proton, as its API gives it
++	ServerEphemeral string                 `protobuf:"bytes,6,opt,name=server_ephemeral,json=serverEphemeral,proto3" json:"server_ephemeral,omitempty"`
++	unknownFields   protoimpl.UnknownFields
++	sizeCache       protoimpl.SizeCache
++}
++
++func (x *ProtonSignIn) Reset() {
++	*x = ProtonSignIn{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[7]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *ProtonSignIn) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*ProtonSignIn) ProtoMessage() {}
++
++func (x *ProtonSignIn) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[7]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use ProtonSignIn.ProtoReflect.Descriptor instead.
++func (*ProtonSignIn) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{7}
++}
++
++func (x *ProtonSignIn) GetVersion() int32 {
++	if x != nil {
++		return x.Version
++	}
++	return 0
++}
++
++func (x *ProtonSignIn) GetUsername() string {
++	if x != nil {
++		return x.Username
++	}
++	return ""
++}
++
++func (x *ProtonSignIn) GetPassword() []byte {
++	if x != nil {
++		return x.Password
++	}
++	return nil
++}
++
++func (x *ProtonSignIn) GetSalt() string {
++	if x != nil {
++		return x.Salt
++	}
++	return ""
++}
++
++func (x *ProtonSignIn) GetModulus() string {
++	if x != nil {
++		return x.Modulus
++	}
++	return ""
++}
++
++func (x *ProtonSignIn) GetServerEphemeral() string {
++	if x != nil {
++		return x.ServerEphemeral
++	}
++	return ""
++}
++
++// Base64, as Proton's API takes and gives them.
++type ProtonProof struct {
++	state               protoimpl.MessageState `protogen:"open.v1"`
++	ClientEphemeral     string                 `protobuf:"bytes,1,opt,name=client_ephemeral,json=clientEphemeral,proto3" json:"client_ephemeral,omitempty"`
++	ClientProof         string                 `protobuf:"bytes,2,opt,name=client_proof,json=clientProof,proto3" json:"client_proof,omitempty"`
++	ExpectedServerProof string                 `protobuf:"bytes,3,opt,name=expected_server_proof,json=expectedServerProof,proto3" json:"expected_server_proof,omitempty"`
++	unknownFields       protoimpl.UnknownFields
++	sizeCache           protoimpl.SizeCache
++}
++
++func (x *ProtonProof) Reset() {
++	*x = ProtonProof{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[8]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *ProtonProof) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*ProtonProof) ProtoMessage() {}
++
++func (x *ProtonProof) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[8]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use ProtonProof.ProtoReflect.Descriptor instead.
++func (*ProtonProof) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{8}
++}
++
++func (x *ProtonProof) GetClientEphemeral() string {
++	if x != nil {
++		return x.ClientEphemeral
++	}
++	return ""
++}
++
++func (x *ProtonProof) GetClientProof() string {
++	if x != nil {
++		return x.ClientProof
++	}
++	return ""
++}
++
++func (x *ProtonProof) GetExpectedServerProof() string {
++	if x != nil {
++		return x.ExpectedServerProof
++	}
++	return ""
++}
++
++var File_experimental_boxdd_unbraid_service_proto protoreflect.FileDescriptor
++
++const file_experimental_boxdd_unbraid_service_proto_rawDesc = "" +
++	"\n" +
++	"(experimental/boxdd/unbraid_service.proto\x12\aunbraid\x1a\x1bgoogle/protobuf/empty.proto\"+\n" +
++	"\vFakeIPCount\x12\x1c\n" +
++	"\tremaining\x18\x01 \x01(\x05R\tremaining\"8\n" +
++	"\x13TailscaleDNSRequest\x12!\n" +
++	"\fendpoint_tag\x18\x01 \x01(\tR\vendpointTag\"\"\n" +
++	"\fTailscaleDNS\x12\x12\n" +
++	"\x04json\x18\x01 \x01(\tR\x04json\"+\n" +
++	"\x0fTaildropReceive\x12\x18\n" +
++	"\aallowed\x18\x01 \x01(\bR\aallowed\"N\n" +
++	"\fKyberKeyPair\x12\x1d\n" +
++	"\n" +
++	"public_key\x18\x01 \x01(\tR\tpublicKey\x12\x1f\n" +
++	"\vprivate_key\x18\x02 \x01(\tR\n" +
++	"privateKey\"P\n" +
++	"\rKyberExchange\x12\x1f\n" +
++	"\vprivate_key\x18\x01 \x01(\tR\n" +
++	"privateKey\x12\x1e\n" +
++	"\n" +
++	"ciphertext\x18\x02 \x01(\tR\n" +
++	"ciphertext\"\x1c\n" +
++	"\bKyberPSK\x12\x10\n" +
++	"\x03psk\x18\x01 \x01(\tR\x03psk\"\xb9\x01\n" +
++	"\fProtonSignIn\x12\x18\n" +
++	"\aversion\x18\x01 \x01(\x05R\aversion\x12\x1a\n" +
++	"\busername\x18\x02 \x01(\tR\busername\x12\x1a\n" +
++	"\bpassword\x18\x03 \x01(\fR\bpassword\x12\x12\n" +
++	"\x04salt\x18\x04 \x01(\tR\x04salt\x12\x18\n" +
++	"\amodulus\x18\x05 \x01(\tR\amodulus\x12)\n" +
++	"\x10server_ephemeral\x18\x06 \x01(\tR\x0fserverEphemeral\"\x8f\x01\n" +
++	"\vProtonProof\x12)\n" +
++	"\x10client_ephemeral\x18\x01 \x01(\tR\x0fclientEphemeral\x12!\n" +
++	"\fclient_proof\x18\x02 \x01(\tR\vclientProof\x122\n" +
++	"\x15expected_server_proof\x18\x03 \x01(\tR\x13expectedServerProof2\xf0\x01\n" +
++	"\rEngineService\x12A\n" +
++	"\x0fFakeIPRemaining\x12\x16.google.protobuf.Empty\x1a\x14.unbraid.FakeIPCount\"\x00\x12K\n" +
++	"\x12TailscaleDNSConfig\x12\x1c.unbraid.TailscaleDNSRequest\x1a\x15.unbraid.TailscaleDNS\"\x00\x12O\n" +
++	"\x19SetTaildropReceiveAllowed\x12\x18.unbraid.TaildropReceive\x1a\x16.google.protobuf.Empty\"\x002\xd5\x01\n" +
++	"\rSignInService\x12C\n" +
++	"\x10Kyber1024KeyPair\x12\x16.google.protobuf.Empty\x1a\x15.unbraid.KyberKeyPair\"\x00\x12;\n" +
++	"\fKyber1024PSK\x12\x16.unbraid.KyberExchange\x1a\x11.unbraid.KyberPSK\"\x00\x12B\n" +
++	"\x11ProtonSignInProof\x12\x15.unbraid.ProtonSignIn\x1a\x14.unbraid.ProtonProof\"\x00B6Z4github.com/sagernet/sing-box/experimental/boxdd;mainb\x06proto3"
++
++var (
++	file_experimental_boxdd_unbraid_service_proto_rawDescOnce sync.Once
++	file_experimental_boxdd_unbraid_service_proto_rawDescData []byte
++)
++
++func file_experimental_boxdd_unbraid_service_proto_rawDescGZIP() []byte {
++	file_experimental_boxdd_unbraid_service_proto_rawDescOnce.Do(func() {
++		file_experimental_boxdd_unbraid_service_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_experimental_boxdd_unbraid_service_proto_rawDesc), len(file_experimental_boxdd_unbraid_service_proto_rawDesc)))
++	})
++	return file_experimental_boxdd_unbraid_service_proto_rawDescData
++}
++
++var file_experimental_boxdd_unbraid_service_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
++var file_experimental_boxdd_unbraid_service_proto_goTypes = []any{
++	(*FakeIPCount)(nil),         // 0: unbraid.FakeIPCount
++	(*TailscaleDNSRequest)(nil), // 1: unbraid.TailscaleDNSRequest
++	(*TailscaleDNS)(nil),        // 2: unbraid.TailscaleDNS
++	(*TaildropReceive)(nil),     // 3: unbraid.TaildropReceive
++	(*KyberKeyPair)(nil),        // 4: unbraid.KyberKeyPair
++	(*KyberExchange)(nil),       // 5: unbraid.KyberExchange
++	(*KyberPSK)(nil),            // 6: unbraid.KyberPSK
++	(*ProtonSignIn)(nil),        // 7: unbraid.ProtonSignIn
++	(*ProtonProof)(nil),         // 8: unbraid.ProtonProof
++	(*emptypb.Empty)(nil),       // 9: google.protobuf.Empty
++}
++var file_experimental_boxdd_unbraid_service_proto_depIdxs = []int32{
++	9, // 0: unbraid.EngineService.FakeIPRemaining:input_type -> google.protobuf.Empty
++	1, // 1: unbraid.EngineService.TailscaleDNSConfig:input_type -> unbraid.TailscaleDNSRequest
++	3, // 2: unbraid.EngineService.SetTaildropReceiveAllowed:input_type -> unbraid.TaildropReceive
++	9, // 3: unbraid.SignInService.Kyber1024KeyPair:input_type -> google.protobuf.Empty
++	5, // 4: unbraid.SignInService.Kyber1024PSK:input_type -> unbraid.KyberExchange
++	7, // 5: unbraid.SignInService.ProtonSignInProof:input_type -> unbraid.ProtonSignIn
++	0, // 6: unbraid.EngineService.FakeIPRemaining:output_type -> unbraid.FakeIPCount
++	2, // 7: unbraid.EngineService.TailscaleDNSConfig:output_type -> unbraid.TailscaleDNS
++	9, // 8: unbraid.EngineService.SetTaildropReceiveAllowed:output_type -> google.protobuf.Empty
++	4, // 9: unbraid.SignInService.Kyber1024KeyPair:output_type -> unbraid.KyberKeyPair
++	6, // 10: unbraid.SignInService.Kyber1024PSK:output_type -> unbraid.KyberPSK
++	8, // 11: unbraid.SignInService.ProtonSignInProof:output_type -> unbraid.ProtonProof
++	6, // [6:12] is the sub-list for method output_type
++	0, // [0:6] is the sub-list for method input_type
++	0, // [0:0] is the sub-list for extension type_name
++	0, // [0:0] is the sub-list for extension extendee
++	0, // [0:0] is the sub-list for field type_name
++}
++
++func init() { file_experimental_boxdd_unbraid_service_proto_init() }
++func file_experimental_boxdd_unbraid_service_proto_init() {
++	if File_experimental_boxdd_unbraid_service_proto != nil {
++		return
++	}
++	type x struct{}
++	out := protoimpl.TypeBuilder{
++		File: protoimpl.DescBuilder{
++			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
++			RawDescriptor: unsafe.Slice(unsafe.StringData(file_experimental_boxdd_unbraid_service_proto_rawDesc), len(file_experimental_boxdd_unbraid_service_proto_rawDesc)),
++			NumEnums:      0,
++			NumMessages:   9,
++			NumExtensions: 0,
++			NumServices:   2,
++		},
++		GoTypes:           file_experimental_boxdd_unbraid_service_proto_goTypes,
++		DependencyIndexes: file_experimental_boxdd_unbraid_service_proto_depIdxs,
++		MessageInfos:      file_experimental_boxdd_unbraid_service_proto_msgTypes,
++	}.Build()
++	File_experimental_boxdd_unbraid_service_proto = out.File
++	file_experimental_boxdd_unbraid_service_proto_goTypes = nil
++	file_experimental_boxdd_unbraid_service_proto_depIdxs = nil
++}
+diff --git a/experimental/boxdd/unbraid_service.proto b/experimental/boxdd/unbraid_service.proto
+new file mode 100644
+index 0000000..defa45e
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service.proto
+@@ -0,0 +1,74 @@
++syntax = "proto3";
++
++// Unbraid: what its Android app calls in libbox and sing-box's own services don't offer, by libbox's names. The app's
++// client is made from a copy of this file, app/proto/boxdd/unbraid_service.proto. unbraid_service.pb.go holds the messages,
++// made as cmd/internal/protogen does; unbraid_service.go registers the services itself.
++package unbraid;
++option go_package = "github.com/sagernet/sing-box/experimental/boxdd;main";
++
++import "google/protobuf/empty.proto";
++
++// The running engine, served by the daemon to the user who owns it.
++service EngineService {
++  // Stand-in addresses left before lookups of new names fail.
++  rpc FakeIPRemaining(google.protobuf.Empty) returns (FakeIPCount) {}
++  // The DNS settings the tailnet's administrator set.
++  rpc TailscaleDNSConfig(TailscaleDNSRequest) returns (TailscaleDNS) {}
++  // Receiving files, on or off until the daemon ends, whatever starts or stops meanwhile. Off also ends running uploads.
++  rpc SetTaildropReceiveAllowed(TaildropReceive) returns (google.protobuf.Empty) {}
++}
++
++// Signing in to a provider, served by the app's own worker: it comes before anybody owns the daemon, and an account's
++// password has no business in a system service.
++service SignInService {
++  rpc Kyber1024KeyPair(google.protobuf.Empty) returns (KyberKeyPair) {}
++  rpc Kyber1024PSK(KyberExchange) returns (KyberPSK) {}
++  rpc ProtonSignInProof(ProtonSignIn) returns (ProtonProof) {}
++}
++
++message FakeIPCount {
++  int32 remaining = 1; // -1 while the engine runs no stand-in addresses
++}
++
++message TailscaleDNSRequest {
++  string endpoint_tag = 1;
++}
++
++message TailscaleDNS {
++  string json = 1; // {"available":false} while there is nothing to read
++}
++
++message TaildropReceive {
++  bool allowed = 1;
++}
++
++// Round-3 Kyber-1024 (not ML-KEM), base64.
++message KyberKeyPair {
++  string public_key = 1;
++  string private_key = 2;
++}
++
++message KyberExchange {
++  string private_key = 1;
++  string ciphertext = 2;
++}
++
++message KyberPSK {
++  string psk = 1; // the WireGuard preshared key, base64
++}
++
++message ProtonSignIn {
++  int32 version = 1;
++  string username = 2;
++  bytes password = 3;
++  string salt = 4;
++  string modulus = 5; // signed by Proton, as its API gives it
++  string server_ephemeral = 6;
++}
++
++// Base64, as Proton's API takes and gives them.
++message ProtonProof {
++  string client_ephemeral = 1;
++  string client_proof = 2;
++  string expected_server_proof = 3;
++}
+diff --git a/experimental/boxdd/unbraid_service_test.go b/experimental/boxdd/unbraid_service_test.go
+new file mode 100644
+index 0000000..8a02dac
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service_test.go
+@@ -0,0 +1,326 @@
++//go:build linux
++
++package main
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"net"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++
++	srp "github.com/ProtonMail/go-srp"
++	"github.com/cloudflare/circl/kem/kyber/kyber1024"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/emptypb"
++)
++
++// A path for a socket: t.TempDir's, with the test's name in it, can be longer than a socket's path may be.
++func unbraidSocket(t *testing.T) string {
++	t.Helper()
++	directory, err := os.MkdirTemp("", "unbraid")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(directory) })
++	return filepath.Join(directory, "s")
++}
++
++// server on a socket of its own, as the app reaches it: call makes one call on it.
++func unbraidServe(t *testing.T, server *grpc.Server) (call func(method string, request, response proto.Message) error) {
++	t.Helper()
++	socket := unbraidSocket(t)
++	listener, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	go server.Serve(listener)
++	t.Cleanup(server.Stop)
++	client, err := grpc.NewClient("unix:"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { client.Close() })
++	return func(method string, request, response proto.Message) error {
++		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++		defer cancel()
++		return client.Invoke(ctx, method, request, response)
++	}
++}
++
++func own(t *testing.T, uid int) {
++	t.Helper()
++	err := saveOwner(strconv.Itoa(uid), 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++// Over the real socket, where the daemon reads the caller's user from the kernel: every call of the running engine is
++// refused to anyone but its owner, and does nothing then.
++func TestUnbraidEngineCallsAreTheOwners(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	t.Cleanup(func() { adapter.SetTaildropReceiveAllowed(false) })
++	call := unbraidServe(t, s.daemon.server)
++	calls := func() map[string]error {
++		return map[string]error{
++			"left":    call("/unbraid.EngineService/FakeIPRemaining", &emptypb.Empty{}, &FakeIPCount{}),
++			"dns":     call("/unbraid.EngineService/TailscaleDNSConfig", &TailscaleDNSRequest{EndpointTag: "ts"}, &TailscaleDNS{}),
++			"receive": call("/unbraid.EngineService/SetTaildropReceiveAllowed", &TaildropReceive{}, &emptypb.Empty{}),
++		}
++	}
++	refused := func(why string) {
++		t.Helper()
++		adapter.SetTaildropReceiveAllowed(true)
++		for name, err := range calls() {
++			if status.Code(err) != codes.PermissionDenied {
++				t.Errorf("%s, %s: %v", name, why, err)
++			}
++		}
++		if !adapter.TaildropReceiveAllowed() {
++			t.Errorf("%s: a refused call turned receiving off", why)
++		}
++	}
++	refused("nobody owns the engine")
++	own(t, os.Geteuid()+1)
++	refused("another user owns the engine")
++	own(t, os.Geteuid())
++	for name, err := range calls() {
++		if err != nil {
++			t.Errorf("%s, asked by the owner: %v", name, err)
++		}
++	}
++	if adapter.TaildropReceiveAllowed() {
++		t.Error("the owner's call left receiving on")
++	}
++	err := call("/unbraid.EngineService/SetTaildropReceiveAllowed", &TaildropReceive{Allowed: true}, &emptypb.Empty{})
++	if err != nil || !adapter.TaildropReceiveAllowed() {
++		t.Errorf("on again: %v", err)
++	}
++}
++
++func TestUnbraidFakeIPRemaining(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	call := unbraidServe(t, s.daemon.server)
++	own(t, os.Geteuid())
++	left := func() int32 {
++		t.Helper()
++		response := &FakeIPCount{}
++		err := call("/unbraid.EngineService/FakeIPRemaining", &emptypb.Empty{}, response)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return response.Remaining
++	}
++	if got := left(); got != -1 {
++		t.Fatalf("%d left with no engine running, want -1", got)
++	}
++	_, err := s.StartService(asUser(strconv.Itoa(os.Geteuid())), &StartServiceRequest{ConfigContent: `{"log":{"level":"error"},
++		"dns":{"servers":[{"type":"local","tag":"local"},{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/28"}]}}`})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s.daemon.startedService.CloseService()
++	// 16, less the network's address, the starting point and the broadcast address.
++	if got := left(); got != 13 {
++		t.Fatalf("%d left, want 13", got)
++	}
++}
++
++func TestUnbraidTailscaleDNSConfigWithoutATailnet(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	call := unbraidServe(t, s.daemon.server)
++	own(t, os.Geteuid())
++	response := &TailscaleDNS{}
++	err := call("/unbraid.EngineService/TailscaleDNSConfig", &TailscaleDNSRequest{EndpointTag: "ts"}, response)
++	if err != nil || response.Json != `{"available":false}` {
++		t.Fatalf("%q, %v", response.Json, err)
++	}
++}
++
++// Every call of the owner's saves the owner again: one made every few seconds must not write to the disk each time.
++func TestUnbraidSameOwnerIsNotSavedAgain(t *testing.T) {
++	unbraidDaemon(t, nil)
++	saved := func(uid int) os.FileInfo {
++		t.Helper()
++		own(t, uid)
++		info, err := os.Stat(filepath.Join(workingDirectory, ownerFileName))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return info
++	}
++	first := saved(1001)
++	if !os.SameFile(first, saved(1001)) {
++		t.Error("the same owner was written again")
++	}
++	if os.SameFile(first, saved(1002)) {
++		t.Error("a new owner was not written")
++	}
++	if owner, err := loadOwner(); err != nil || owner != "1002" {
++		t.Errorf("owner %q, %v", owner, err)
++	}
++}
++
++func unbraidSignIn(t *testing.T) func(method string, request, response proto.Message) error {
++	t.Helper()
++	server := grpc.NewServer()
++	registerSignInService(server)
++	return unbraidServe(t, server)
++}
++
++// The provider's side of the exchange: it encapsulates a secret for the public key, and both ends get the same key.
++func TestUnbraidKyberRoundTrip(t *testing.T) {
++	call := unbraidSignIn(t)
++	pair := &KyberKeyPair{}
++	err := call("/unbraid.SignInService/Kyber1024KeyPair", &emptypb.Empty{}, pair)
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw, err := base64.StdEncoding.DecodeString(pair.PublicKey)
++	if err != nil || len(raw) != kyber1024.PublicKeySize {
++		t.Fatalf("a public key of %d bytes, %v", len(raw), err)
++	}
++	var public kyber1024.PublicKey
++	public.Unpack(raw)
++	ciphertext, secret := make([]byte, kyber1024.CiphertextSize), make([]byte, kyber1024.SharedKeySize)
++	public.EncapsulateTo(ciphertext, secret, nil)
++	want := sha256.Sum256(secret)
++	response := &KyberPSK{}
++	exchange := &KyberExchange{PrivateKey: pair.PrivateKey, Ciphertext: base64.StdEncoding.EncodeToString(ciphertext)}
++	err = call("/unbraid.SignInService/Kyber1024PSK", exchange, response)
++	if err != nil || response.Psk != base64.StdEncoding.EncodeToString(want[:]) {
++		t.Fatalf("got %q, want %x: %v", response.Psk, want, err)
++	}
++	for name, bad := range map[string]*KyberExchange{
++		"no private key":     {Ciphertext: exchange.Ciphertext},
++		"a cut-off reply":    {PrivateKey: exchange.PrivateKey, Ciphertext: exchange.Ciphertext[:100]},
++		"the keys swapped":   {PrivateKey: pair.PublicKey, Ciphertext: exchange.Ciphertext},
++		"a reply not base64": {PrivateKey: exchange.PrivateKey, Ciphertext: "no ciphertext"},
++	} {
++		err = call("/unbraid.SignInService/Kyber1024PSK", bad, response)
++		if status.Code(err) != codes.InvalidArgument {
++			t.Errorf("%s: %v", name, err)
++		}
++	}
++}
++
++// A modulus Proton signed, from go-srp's own tests.
++const testSignedModulus = `-----BEGIN PGP SIGNED MESSAGE-----
++Hash: SHA256
++
++W2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==
++-----BEGIN PGP SIGNATURE-----
++Version: ProtonMail
++Comment: https://protonmail.com
++
++wl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa
++GO86yMV4zDZEZcDSJo0fgr8A/AlupGN9EdHlsrZLmTA1vhIx+rOgxdEff28N
++kvNM7qIK
++=q6vu
++-----END PGP SIGNATURE-----`
++
++// Proton's side of a sign-in, played by go-srp's server: it accepts the proof, and its own is the one to expect.
++func TestUnbraidProtonSignInProof(t *testing.T) {
++	call := unbraidSignIn(t)
++	salt := []byte("0123456789")
++	account, err := srp.NewAuthForVerifier([]byte("a password"), testSignedModulus, salt)
++	if err != nil {
++		t.Fatal(err)
++	}
++	verifier, err := account.GenerateVerifier(2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server, err := srp.NewServerFromSigned(testSignedModulus, verifier, 2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	challenge, err := server.GenerateChallenge()
++	if err != nil {
++		t.Fatal(err)
++	}
++	signIn := func(change func(*ProtonSignIn)) (*ProtonProof, error) {
++		request := &ProtonSignIn{
++			Version: 4, Username: "someone", Password: []byte("a password"), Salt: base64.StdEncoding.EncodeToString(salt),
++			Modulus: testSignedModulus, ServerEphemeral: base64.StdEncoding.EncodeToString(challenge),
++		}
++		change(request)
++		response := &ProtonProof{}
++		return response, call("/unbraid.SignInService/ProtonSignInProof", request, response)
++	}
++	verify := func(proof *ProtonProof) (string, error) {
++		ephemeral, err := base64.StdEncoding.DecodeString(proof.ClientEphemeral)
++		if err != nil {
++			return "", err
++		}
++		clientProof, err := base64.StdEncoding.DecodeString(proof.ClientProof)
++		if err != nil {
++			return "", err
++		}
++		serverProof, err := server.VerifyProofs(ephemeral, clientProof)
++		return base64.StdEncoding.EncodeToString(serverProof), err
++	}
++	proof, err := signIn(func(*ProtonSignIn) {})
++	if err != nil {
++		t.Fatal(err)
++	}
++	serverProof, err := verify(proof)
++	if err != nil || serverProof != proof.ExpectedServerProof {
++		t.Fatalf("the server's proof isn't the expected one: %v", err)
++	}
++	proof, err = signIn(func(r *ProtonSignIn) { r.Password = []byte("another password") })
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = verify(proof)
++	if err == nil {
++		t.Fatal("the server accepted another password's proof")
++	}
++	for name, change := range map[string]func(*ProtonSignIn){
++		"an unsigned modulus": func(r *ProtonSignIn) { r.Modulus = "unsigned modulus" },
++		"a changed modulus":   func(r *ProtonSignIn) { r.Modulus = strings.Replace(r.Modulus, "W2z5", "W2z6", 1) },
++		"an old version":      func(r *ProtonSignIn) { r.Version = 2 },
++	} {
++		_, err = signIn(change)
++		if status.Code(err) != codes.InvalidArgument {
++			t.Errorf("%s: %v", name, err)
++		}
++	}
++}
++
++// What keeps other users off the worker, which has no owner to ask for: its socket.
++func TestUnbraidWorkerSocketIsPrivate(t *testing.T) {
++	socket := unbraidSocket(t)
++	listener, err := listenWorkerEndpoint(socket, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	info, err := os.Stat(socket)
++	if err != nil || info.Mode().Perm() != 0o600 {
++		t.Fatalf("%v, %v", info.Mode(), err)
++	}
++}
++
++// The daemon runs as root and never sees an account's password.
++func TestUnbraidDaemonHasNoSignInCalls(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	call := unbraidServe(t, s.daemon.server)
++	own(t, os.Geteuid())
++	err := call("/unbraid.SignInService/ProtonSignInProof", &ProtonSignIn{}, &ProtonProof{})
++	if status.Code(err) != codes.Unimplemented {
++		t.Fatal(err)
++	}
++}
 diff --git a/experimental/boxdd/unbraid_test.go b/experimental/boxdd/unbraid_test.go
 new file mode 100644
 index 0000000..431ad08
