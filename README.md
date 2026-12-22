@@ -299,7 +299,8 @@ and an X display (an `Xvfb :99` is fine), and no root.
   their jobs.
 - Android's Always-on and "Block connections without VPN" have no Linux counterpart. unbraid can start at login.
 - QR codes are read from a picture or screenshot (there is no camera app to take one).
-- Files can be sent to and received from your tailnet's devices (Taildrop); the Android app refuses files sent to it.
+- Files sent to this computer over your tailnet (Taildrop) are also accepted from devices your tailnet's access rules
+  allow, a tagged server for example; the Android app takes them from your own devices only.
 - Some apps' DNS lookups other than addresses (HTTPS, SVCB, TXT records) go through systemd-resolved, so they follow the
   default route rather than the app's.
 - The optional Google Play tip jar is not part of this version.
