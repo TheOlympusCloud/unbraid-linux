@@ -406,7 +406,8 @@ fn route_menu_and_sheet() {
     assert_eq!(GROUND, at(&px, 1280, 600, 700), "Esc closed the sheet");
 }
 
-/// The route menu's Domains and networks opens its prompt filled with what the route carries, checked as typed.
+/// The route menu's Domains and networks opens its prompt filled with what the route carries, checked as typed
+/// and saved with its DNS switch.
 #[test]
 fn route_destinations_prompt() {
     headless();
@@ -419,13 +420,23 @@ fn route_destinations_prompt() {
         *a.borrow_mut() = id.to_string();
         "corp.example.com, 10.20.0.0/16".into()
     });
+    page.on_vpn_dns_of(|_| false);
     page.on_valid_destinations(|t| unbraid::compiler::destinations(&t).is_some());
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let s = saved.clone();
+    page.on_set_destinations(move |id, t, vpn_dns| {
+        *s.borrow_mut() = Some((id.to_string(), t.to_string(), vpn_dns));
+    });
     shoot(&shot, 1280, 800, Duration::from_secs(20));
     click(&shot, 568.0, 398.0, PointerEventButton::Right);
     click(&shot, 680.0, 505.0, PointerEventButton::Left);
     assert_eq!("nl", asked.borrow().as_str(), "the default route's own list");
     let px = render(&shot, 1280, 800, &dir.join("routes-destinations.png"));
     assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the prompt");
+    click(&shot, 870.0, 448.0, PointerEventButton::Left);
+    click(&shot, 860.0, 527.0, PointerEventButton::Left);
+    let want = ("nl".to_string(), "corp.example.com, 10.20.0.0/16".to_string(), true);
+    assert_eq!(Some(want), *saved.borrow(), "saved with the VPN's own DNS switched on");
 }
 
 /// A profile shown but not in use, empty: the use bar and Not set; the Profiles page; a new profile's sheet.

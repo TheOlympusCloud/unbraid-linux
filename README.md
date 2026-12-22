@@ -183,7 +183,7 @@ unbraid route add --provider mullvad --country se --city Gothenburg
 unbraid server import ~/work.conf --name Work            # WireGuard, OpenVPN or openfortivpn config
 unbraid server fortigate --gateway vpn.example.com:443 --username me --password-file ~/.forti
 unbraid route add --own Work
-unbraid route destinations Work --set "corp.example.com 10.20.0.0/16"
+unbraid route destinations Work --set "corp.example.com 10.20.0.0/16" --vpn-dns on
 unbraid app set firefox Sweden                            # a route by id or name, default or direct
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid tailscale send my-phone ~/photo.jpg
@@ -222,6 +222,10 @@ route's DNS (a FortiGate's own, which knows the work names), and their connectio
 network and home tunnels. It applies while the profile in use lists the route, which then stays connected even with no
 app on it; while the route can't connect, they are refused rather than sent another way. A network your computer
 reaches directly, such as the Wi-Fi's own, goes there around the engine whatever its route.
+
+A DNS filter, or DNS servers of your own, set for VPN routes answers for these domains too, and may not know a work
+network's names. Use this VPN's DNS for these domains, in the same dialog, keeps them on the DNS that route would ask
+without it; everything else still goes to your servers.
 
 For Tailscale, Settings, Local & home access, Advanced, Home subnets and domains through Tailscale takes domains beside
 the subnets: their lookups go to your tailnet's DNS (MagicDNS, and the nameserver the Tailscale admin console sets for

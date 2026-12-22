@@ -558,7 +558,7 @@ fn route_json(s: &Setup, r: &Route, apps: usize) -> Value {
         "provider": (!r.imported()).then_some(&l.provider), "country": l.country, "country_code": l.country_code,
         "city": l.city, "server": l.pinned.as_ref().map(|p| &p.name), "group": l.group, "protocol": l.protocol,
         "own_server": r.own, "tailscale_exit": r.ts_exit, "destinations": r.destinations,
-        "protection": r.filter, "protected": s.protects(r), "apps": apps,
+        "vpn_dns": r.vpn_dns, "protection": r.filter, "protected": s.protects(r), "apps": apps,
     })
 }
 
@@ -673,7 +673,7 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 Reply::ok("")
             }
         },
-        RouteCmd::Destinations { route: key, set, clear } => {
+        RouteCmd::Destinations { route: key, set, clear, vpn_dns } => {
             let r = match find_route(&s, key) {
                 Ok(r) => r,
                 Err(e) => return e,
@@ -681,11 +681,13 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             let text = match (set, clear) {
                 (_, true) => String::new(),
                 (Some(t), _) => t.clone(),
+                (None, false) if vpn_dns.is_some() => r.destinations.join(" "),
                 (None, false) => {
                     return Reply::ok(r.destinations.join("\n"))
-                        .with(json!({ "id": r.id, "destinations": r.destinations }));
+                        .with(json!({ "id": r.id, "destinations": r.destinations, "vpn_dns": r.vpn_dns }));
                 }
             };
+            let vpn_dns = vpn_dns.map_or(r.vpn_dns, |s| s.on());
             let Some(d) = crate::compiler::destinations(&text) else {
                 return Reply::fail(
                     USAGE,
@@ -693,8 +695,8 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 );
             };
             change(ui, req, || {
-                ui.set_destinations(&r.id, &text);
-                Reply::ok("").with(json!({ "destinations": d }))
+                ui.set_destinations(&r.id, &text, vpn_dns);
+                Reply::ok("").with(json!({ "destinations": d, "vpn_dns": vpn_dns }))
             })
         }
         RouteCmd::Protection { route: key, setting } => match find_route(&s, key) {
@@ -1829,10 +1831,27 @@ mod tests {
         assert_eq!(json!(id), list.data["default"]);
         assert!(list.text.contains("Germany"), "{}", list.text);
 
-        let set = |t: &str| Cmd::Route(RouteCmd::Destinations { route: id.clone(), set: Some(t.into()), clear: false });
+        let edit = |set: Option<&str>, vpn_dns: Option<Switch>| {
+            Cmd::Route(RouteCmd::Destinations {
+                route: id.clone(),
+                set: set.map(str::to_string),
+                clear: false,
+                vpn_dns,
+            })
+        };
+        let set = |t: &str| edit(Some(t), None);
         assert_eq!(USAGE, ask(&w, set("10.0.0.0/4")).code, "wider than /8");
         assert_eq!(OK, ask(&w, set("*.Example.com, 10.1.2.3/16")).code);
         assert_eq!(vec!["example.com", "10.1.0.0/16"], w.setup().route(Some(&id)).unwrap().destinations);
+        // Its VPN's own DNS for them: switched without retyping the list, kept when the list changes.
+        assert_eq!(OK, ask(&w, edit(None, Some(Switch::On))).code);
+        assert_eq!(OK, ask(&w, set("example.com")).code);
+        let shown = ask(&w, edit(None, None));
+        assert_eq!(
+            (json!(["example.com"]), json!(true)),
+            (shown.data["destinations"].clone(), shown.data["vpn_dns"].clone())
+        );
+        assert_eq!("example.com", shown.text);
 
         assert_eq!(NOT_FOUND, ask(&w, Cmd::Route(RouteCmd::Remove { route: "nowhere".into() })).code);
         assert_eq!(NOT_FOUND, ask(&w, Cmd::Route(RouteCmd::Add { place: at("Atlantis"), default: false })).code);

@@ -267,6 +267,10 @@ pub struct Route {
     /// route, while the profile in use lists it ([`crate::compiler::destinations`] writes them).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub destinations: Vec<String>,
+    /// The domains in `destinations` are looked up on this VPN's own DNS even while unbraid's filter answers for VPN
+    /// routes.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub vpn_dns: bool,
 }
 
 impl Route {
@@ -284,6 +288,7 @@ impl Route {
             filter: None,
             own: None,
             destinations: vec![],
+            vpn_dns: false,
         }
     }
 

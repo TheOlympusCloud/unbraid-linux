@@ -42,8 +42,9 @@ connects to, and why.
   - An app on a VPN route has its names looked up inside that route's tunnel, by the resolver its server or provider
     gives, or else by Quad9 (`9.9.9.9`).
   - Apps set to Direct, and the VPN servers' own names, are looked up with your computer's own resolver.
-  - A DNS filter you set in unbraid, or your own DNS servers, replaces these where you apply it. Of several servers of
-    your own, the next one sees a name only when the ones before it fail or are slow to answer it.
+  - A DNS filter you set in unbraid, or your own DNS servers, replaces these where you apply it, except for the domains
+    of a route you keep on its VPN's DNS. Of several servers of your own, the next one sees a name only when the ones
+    before it fail or are slow to answer it.
   - A name under a domain one of your networks gives (your router's own, a work VPN's) is looked up by that network's
     resolver, through that network, for every app and whatever the filter: no other resolver knows it. Those domains
     are systemd-resolved's for each network, or else the `search` line of `/etc/resolv.conf`, which without one is the

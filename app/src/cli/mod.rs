@@ -319,6 +319,9 @@ pub enum RouteCmd {
         /// Carry none
         #[arg(long)]
         clear: bool,
+        /// Look the domains up with this VPN's own DNS, even while unbraid's filter is on VPN routes
+        #[arg(long)]
+        vpn_dns: Option<Switch>,
     },
     /// unbraid's DNS filter on this route: on, off, or as its provider's page says
     Protection { route: String, setting: Protection },

@@ -1458,18 +1458,21 @@ impl Ui {
     }
 
     /// Saves the domains and networks typed for route `id` (nothing while they can't be, see
-    /// [`crate::compiler::destinations`]); the profile shown keeps listing the route, so they keep applying. A profile
-    /// not in use first gets its own copy of a route it shares ([`Ui::own_route`]): the live setup and the other
-    /// profiles keep theirs. The same list again changes nothing.
-    pub fn set_destinations(&self, id: &str, text: &str) {
+    /// [`crate::compiler::destinations`]), and whether its VPN's own DNS answers for the domains. The profile shown keeps
+    /// listing the route, so they keep applying. A profile not in use first gets its own copy of a route it shares
+    /// ([`Ui::own_route`]): the live setup and the other profiles keep theirs. The same again changes nothing.
+    pub fn set_destinations(&self, id: &str, text: &str, vpn_dns: bool) {
         let Some(d) = crate::compiler::destinations(text) else { return };
-        if self.store.current().route(Some(id)).is_none_or(|r| r.destinations == d) {
+        if self.store.current().route(Some(id)).is_none_or(|r| r.destinations == d && r.vpn_dns == vpn_dns) {
             return;
         }
         let id = self.own_route(id);
         self.store.edit(|s| {
             let mut s = s.clone();
-            s.routes.iter_mut().filter(|r| r.id == id).for_each(|r| r.destinations = d.clone());
+            for r in s.routes.iter_mut().filter(|r| r.id == id) {
+                r.destinations = d.clone();
+                r.vpn_dns = vpn_dns;
+            }
             s
         });
         if !d.is_empty() {
@@ -2179,18 +2182,20 @@ pub(crate) mod tests {
     #[test]
     fn a_route_carries_domains_and_networks() {
         let w = world(base(), &[("nord", "{}")]);
-        w.ui.set_destinations("us", "Corp.example.com, 10.20.3.4/16");
+        w.ui.set_destinations("us", "Corp.example.com, 10.20.3.4/16", false);
         let s = w.setup();
         assert_eq!(
             vec!["corp.example.com".to_string(), "10.20.0.0/16".into()],
             s.route(Some("us")).unwrap().destinations
         );
         assert!(s.added.contains(&"us".to_string()) && s.active_routes().iter().any(|r| r.id == "us"));
-        w.ui.set_destinations("us", "corp.example.com 0.0.0.0/0");
+        w.ui.set_destinations("us", "corp.example.com 10.20.0.0/16", true);
+        assert!(w.setup().route(Some("us")).unwrap().vpn_dns, "the same list, now on the VPN's own DNS");
+        w.ui.set_destinations("us", "corp.example.com 0.0.0.0/0", false);
         assert_eq!(2, w.setup().route(Some("us")).unwrap().destinations.len(), "refused whole");
-        w.ui.set_destinations("gone", "corp.example.com");
+        w.ui.set_destinations("gone", "corp.example.com", false);
         assert!(w.setup().route(Some("gone")).is_none());
-        w.ui.set_destinations("us", "");
+        w.ui.set_destinations("us", "", false);
         assert!(w.setup().route(Some("us")).unwrap().destinations.is_empty());
     }
 
@@ -2203,9 +2208,9 @@ pub(crate) mod tests {
         let w = world(s.save_as("Home").add("Travel", false), &[("nord", "{}")]);
         w.ui.view(Some("Travel"));
         let before = w.setup();
-        w.ui.set_destinations("us", "");
+        w.ui.set_destinations("us", "", false);
         assert_eq!(before, w.setup(), "saved unchanged: no copy");
-        w.ui.set_destinations("us", "corp.example.com");
+        w.ui.set_destinations("us", "corp.example.com", false);
         let s = w.setup();
         assert!(s.route(Some("us")).unwrap().destinations.is_empty(), "the live route keeps none");
         assert!(s.active_routes().iter().all(|r| r.destinations.is_empty()), "nothing live moves");
@@ -2216,7 +2221,7 @@ pub(crate) mod tests {
         assert_eq!(vec!["corp.example.com".to_string()], s.route(Some(copy)).unwrap().destinations);
         assert!(travel.added.contains(copy), "the copy stays listed in Travel");
         // Clearing them in the draft leaves the live route alone too.
-        w.ui.set_destinations(copy, "");
+        w.ui.set_destinations(copy, "", false);
         assert!(w.setup().route(Some(copy)).unwrap().destinations.is_empty());
     }
 

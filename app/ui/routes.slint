@@ -4,7 +4,7 @@
 import { Ink, Type, Headline, Overline, Code, Small, Title, Body, Sub, Caption } from "theme.slint";
 import { Icons, Icon, Shapes } from "icons.slint";
 import { Motion, Rise, Squish } from "motion.slint";
-import { Metrics, Tappable, IconTap, RouteMark, SectionLabel, AppIcon, Secondary } from "components.slint";
+import { Metrics, Tappable, IconTap, RouteMark, SectionLabel, AppIcon, Secondary, RowText, Toggle } from "components.slint";
 import { Phase, PageHeader, PillButton, PillKind, ClickMenu, MenuItem } from "shell.slint";
 import { Prompt, DialogField } from "inputs.slint";
 import { BottomSheet, SheetAction, SheetNote, CardTap } from "limit_sheet.slint";
@@ -135,10 +135,12 @@ export global RoutesPage {
     callback make-default(id: string);
     callback assign-in-apps();
     callback rename-route(id: string, name: string);
-    // The domains and networks route [id] carries for every app: as saved, whether typed ones can be, and saving them.
+    // The domains and networks route [id] carries for every app, and whether its VPN's own DNS answers for the domains:
+    // as saved, whether typed ones can be, and saving them.
     pure callback destinations-of(id: string) -> string;
+    pure callback vpn-dns-of(id: string) -> bool;
     pure callback valid-destinations(text: string) -> bool;
-    callback set-destinations(id: string, text: string);
+    callback set-destinations(id: string, text: string, vpn-dns: bool);
     callback remove-route(id: string);
     // Takes route [id] out of the profile shown (not in use) only.
     callback drop-route(id: string);
@@ -1073,6 +1075,7 @@ export component RoutesScreen inherits Rectangle {
     // The route whose domains and networks are being edited ("" for none), and what's typed.
     private property <string> carrying;
     private property <string> carried;
+    private property <bool> carried-dns;
     // Bumped to scroll the list back to its top (Routes clicked again while shown).
     private property <int> tops;
     // Where the tour's stops point: the power button and the default route's card, in the window.
@@ -1090,6 +1093,7 @@ export component RoutesScreen inherits Rectangle {
             root.renaming = id;
         } else if a.act == Act.destinations {
             root.carried = RoutesPage.destinations-of(id);
+            root.carried-dns = RoutesPage.vpn-dns-of(id);
             root.carrying = id;
         } else if a.act == Act.make-default {
             RoutesPage.make-default(id);
@@ -1365,7 +1369,7 @@ export component RoutesScreen inherits Rectangle {
         confirm: "Save";
         enabled: RoutesPage.valid-destinations(root.carried);
         confirmed => {
-            RoutesPage.set-destinations(root.carrying, root.carried);
+            RoutesPage.set-destinations(root.carrying, root.carried, root.carried-dns);
             root.carrying = "";
         }
         dismissed => {
@@ -1388,6 +1392,20 @@ export component RoutesScreen inherits Rectangle {
             text: "Domains like corp.example.com, or IPv4 networks like 10.20.0.0/16 (/8 or narrower)";
             color: Ink.bad;
             wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 14px;
+            RowText {
+                title: "Use this VPN's DNS for these domains";
+                sub: "Instead of the filter or servers set in Settings, Protection. With none on VPN routes, it's used anyway.";
+            }
+            Toggle {
+                label: "Use this VPN's DNS for these domains";
+                on: root.carried-dns;
+                toggled(on) => {
+                    root.carried-dns = on;
+                }
+            }
         }
     }
 }
