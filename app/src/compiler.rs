@@ -212,19 +212,23 @@ pub fn compile(i: &Input) -> Result<String> {
             format!("dns-r-{id}")
         }
     };
+    // A server that pushes no DNS at all is answered by Quad9 through the same tunnel (an engine patch).
+    let ovpn_server = |tag: &str, t: &str| json!({"type": "openvpn", "tag": tag, "endpoint": t, "accept_default_resolvers": true, "fallback_server": "9.9.9.9"});
+    let forti_server = |tag: &str, t: &str| json!({"type": "openconnect", "tag": tag, "endpoint": t, "accept_default_resolvers": true});
+    let tunnel_server = |r: &Route, tag: &str, t: &str| json!({"type": "udp", "tag": tag, "server": dns_server(s, r, i.links.get(&r.id)), "detour": t});
     // The filter gives way for a route's domains when the user keeps them on that VPN's own DNS, the one the route would
     // ask without a filter.
     let keeps_dns = |r: &Route| filter_routes && r.vpn_dns && r.destinations.iter().any(|d| ipv4(d).is_none());
-    let vpn_dns = |r: &Route| -> String {
+    let vpn_dns = |r: &Route| -> Value {
         let t = tag(&r.id);
         if is_forti(&r.id) {
-            format!("dns-oc-{t}")
+            forti_server(&format!("dns-oc-{t}"), &t)
         } else if !pushed_dns(r) {
-            format!("dns-vpn-{}", r.id)
+            tunnel_server(r, &format!("dns-vpn-{}", r.id), &t)
         } else if active.iter().find(|a| tag(&a.id) == t).is_some_and(|a| ovpn_boot(&a.id)) {
-            format!("boot-{t}") // that tunnel's one DNS server already looks the filter's name up
+            ovpn_server(&format!("boot-{t}"), &t) // that tunnel's one DNS server already looks the filter's name up
         } else {
-            format!("dns-ovpn-{t}")
+            ovpn_server(&format!("dns-ovpn-{t}"), &t)
         }
     };
     let direct_filtered = !filter.is_empty() && s.prefs.filter.direct && s.default_route == DIRECT;
@@ -275,7 +279,7 @@ pub fn compile(i: &Input) -> Result<String> {
     for r in s.active_routes().into_iter().filter(|r| !r.destinations.is_empty()) {
         let (cidrs, domains) = r.destinations.iter().cloned().partition(|d| ipv4(d).is_some());
         let out = (!i.blocked.contains(&r.id)).then(|| tag(&r.id));
-        let dns = if keeps_dns(r) { vpn_dns(r) } else { dns_for(&r.id) };
+        let dns = if keeps_dns(r) { vpn_dns(r)["tag"].clone() } else { dns_for(&r.id).into() };
         carried.push(Carried { domains, cidrs, dns, out });
     }
     // Destination rules that beat any app rule. Repeated after every resolve, because fake-IP connections only get a
@@ -306,10 +310,6 @@ pub fn compile(i: &Input) -> Result<String> {
 
     let mut servers =
         vec![json!({"type": "fakeip", "tag": "fake", "inet4_range": block}), json!({"type": "local", "tag": "local"})];
-    // A server that pushes no DNS at all is answered by Quad9 through the same tunnel (an engine patch).
-    let ovpn_server = |tag: &str, t: &str| json!({"type": "openvpn", "tag": tag, "endpoint": t, "accept_default_resolvers": true, "fallback_server": "9.9.9.9"});
-    let forti_server = |tag: &str, t: &str| json!({"type": "openconnect", "tag": tag, "endpoint": t, "accept_default_resolvers": true});
-    let tunnel_server = |r: &Route, tag: &str, t: &str| json!({"type": "udp", "tag": tag, "server": dns_server(s, r, i.links.get(&r.id)), "detour": t});
     let mut boots = HashSet::new(); // one lookup server per tunnel: the engine allows one OpenVPN DNS server per endpoint
     for r in active.iter().filter(|r| !ovpn_dns(&r.id) && !forti_dns(&r.id)) {
         let (t, own_tag) = (tag(&r.id), format!("dns-r-{}", r.id));
@@ -335,16 +335,10 @@ pub fn compile(i: &Input) -> Result<String> {
         servers.push(forti_server(&format!("dns-oc-{t}"), &t));
     }
     for r in active.iter().filter(|r| keeps_dns(r)) {
-        let (dns, t) = (vpn_dns(r), tag(&r.id));
+        let dns = vpn_dns(r);
         // Routes on one tunnel share the DNS it pushes.
-        if servers.iter().all(|x| x["tag"] != dns.as_str()) {
-            servers.push(if is_forti(&r.id) {
-                forti_server(&dns, &t)
-            } else if pushed_dns(r) {
-                ovpn_server(&dns, &t)
-            } else {
-                tunnel_server(r, &dns, &t)
-            });
+        if servers.iter().all(|x| x["tag"] != dns["tag"]) {
+            servers.push(dns);
         }
     }
     if home_ts {
@@ -606,7 +600,7 @@ pub fn canonical(cidr: &str) -> Option<String> {
 struct Carried {
     domains: Vec<String>,
     cidrs: Vec<String>,
-    dns: String,
+    dns: Value, // its tag
     out: Option<String>,
 }
 
