@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # The source tarball's path, as given from where the script started.
 [ "${1:-}" != source ] || OUT=$(realpath -m "${2:?usage: engine/build.sh source FILE.tar.xz}")
-WORK=${WORK:-$HOME/.cache/unbraid-engine}
+WORK=$(realpath -m "${WORK:-$HOME/.cache/unbraid-engine}")
 ARCH=${GOARCH:-amd64}
 mkdir -p "$WORK" && cd "$WORK"
 [ -d sing-box ] || git clone -q --depth 1 --branch v1.14.7 https://github.com/SagerNet/sing-box.git
@@ -31,11 +31,10 @@ patch_tree() {
   for name in sing-tun gvisor; do
     dir=.unbraid-src/$name
     go mod download "github.com/sagernet/$name"
-    cp -R "$(go list -m -f '{{.Dir}}' "github.com/sagernet/$name")" "$dir" && chmod -R u+w "$dir"
+    cp -R "$(go list -m -f '{{.Dir}}' "github.com/sagernet/$name")" "$dir"
+    chmod -R u+w "$dir"
     for patch in "$ROOT/engine/patches/upstream/$name"-*.patch; do
       git apply --directory="$dir" "$patch"
-      # git skips paths it takes for outside the tree without an error, so the result is checked.
-      git apply --reverse --check --directory="$dir" "$patch"
     done
     go mod edit -replace "github.com/sagernet/$name=./$dir"
   done
@@ -50,7 +49,15 @@ if [ "${1:-}" = source ]; then
   # Left out: cronet-go, Chromium's network stack as prebuilt libraries for 29 platforms (1.6 GB), which only the naive
   # outbound uses. The engine is built without it, and the check below fails if that changes.
   # .unbraid-src goes too: vendor/ holds the patched code.
-  (cd "$S" && patch_tree && go mod vendor && rm -r vendor/github.com/sagernet/cronet-go .unbraid-src)
+  # One command per line: in an && chain bash would go on after a patch that fails. The ceiling keeps git from taking
+  # this folder for part of a repository WORK may be in, where it would skip every patch without an error.
+  (
+    export GIT_CEILING_DIRECTORIES="$WORK/source"
+    cd "$S"
+    patch_tree
+    go mod vendor
+    rm -r vendor/github.com/sagernet/cronet-go .unbraid-src
+  )
   cp -r "$ROOT"/engine/patches/. "$S/unbraid-patches/"
   cat > "$S/UNBRAID.md" <<END
 # unbraid's engine, its complete source
