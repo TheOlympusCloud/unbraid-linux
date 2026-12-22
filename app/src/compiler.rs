@@ -2576,7 +2576,7 @@ PersistentKeepalive = 25
         };
         let mut config = raw(&i);
         if g.linux {
-            config = crate::linux_pass::config(&config, g_apps, Some("/usr/lib/unbraid/bin/unbraid"));
+            config = crate::linux_pass::config(&config, g_apps, Some("/usr/lib/unbraid/bin/unbraid"), 1000);
             keep("compiled-linux", &config);
         }
         let want: Value = serde_json::from_str(&fixture(&format!("golden-{name}.json"))).unwrap();
