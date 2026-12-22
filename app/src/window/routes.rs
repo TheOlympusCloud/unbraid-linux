@@ -139,9 +139,10 @@ pub(super) fn wire(w: &AppWindow) {
         let s = crate::app::store().current();
         text(&s.route(Some(&id)).map(|r| r.destinations.join(", ")).unwrap_or_default())
     });
+    page.on_vpn_dns_of(|id| crate::app::store().current().route(Some(&id)).is_some_and(|r| r.vpn_dns));
     page.on_valid_destinations(|t| crate::compiler::destinations(&t).is_some());
-    page.on_set_destinations(|id, t| {
-        with(|win| win.ui.set_destinations(&id, &t));
+    page.on_set_destinations(|id, t, vpn_dns| {
+        with(|win| win.ui.set_destinations(&id, &t, vpn_dns));
     });
     page.on_remove_route(|id| {
         with(|win| win.ui.remove_route(&id));

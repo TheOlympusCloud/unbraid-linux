@@ -183,11 +183,12 @@ unbraid route add --provider mullvad --country se --city Gothenburg
 unbraid server import ~/work.conf --name Work            # WireGuard, OpenVPN or openfortivpn config
 unbraid server fortigate --gateway vpn.example.com:443 --username me --password-file ~/.forti
 unbraid route add --own Work
-unbraid route destinations Work --set "corp.example.com 10.20.0.0/16"
+unbraid route destinations Work --set "corp.example.com 10.20.0.0/16" --vpn-dns on
 unbraid app set firefox Sweden                            # a route by id or name, default or direct
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid tailscale send my-phone ~/photo.jpg
 unbraid dns set adguard && unbraid dns routes on
+unbraid dns set own --value "https://dns.example.com/dns-query, 9.9.9.9"  # up to three, asked in this order
 unbraid route list --json                                 # every command: --json, --help
 ```
 
@@ -222,9 +223,22 @@ network and home tunnels. It applies while the profile in use lists the route, w
 app on it; while the route can't connect, they are refused rather than sent another way. A network your computer
 reaches directly, such as the Wi-Fi's own, goes there around the engine whatever its route.
 
+A DNS filter, or DNS servers of your own, set for VPN routes answers for these domains too, and may not know a work
+network's names. Use this VPN's DNS for these domains, in the same dialog, keeps them on the DNS that route would ask
+without it; everything else still goes to your servers.
+
 For Tailscale, Settings, Local & home access, Advanced, Home subnets and domains through Tailscale takes domains beside
 the subnets: their lookups go to your tailnet's DNS (MagicDNS, and the nameserver the Tailscale admin console sets for
 that domain) and their connections through Tailscale, while Reach your tailnet is on.
+
+### Your own DNS servers
+
+Settings, Protection, Your own servers takes up to three, separated by commas: DNS over HTTPS (`https://…`), DNS over
+TLS (`tls://…`) or a plain IPv4 address. They are asked in that order. When one can't resolve a name (SERVFAIL), the next
+is asked for it. When one can't be reached, or says nothing for a second and a half, the next is asked too, and the
+failed one goes last for 30 seconds, or until its answer comes. Any other answer is final: a name a server blocks isn't
+asked of the next one. While a server goes last, though, the others answer first, so a name only it blocks can get
+through.
 
 ## Build
 

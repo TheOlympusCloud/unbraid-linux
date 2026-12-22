@@ -175,12 +175,9 @@ pub fn compile(i: &Input) -> Result<String> {
         .collect::<IndexSet<_>>()
         .into_iter()
         .collect();
-    // OpenVPN routes use the DNS their server pushes, except NordVPN's own routes: those keep Nord's (Threat Protection)
-    // resolvers through the tunnel.
     // unbraid's filter, when set: on VPN routes (through each route's tunnel) it replaces their own DNS and blocking.
-    let filter = s.prefs.filter.server();
-    let filter_routes = filter.is_some() && s.prefs.filter.routes;
-    let pushed_dns = |r: &Route| !filter_routes && (r.imported() || r.loc.provider != "nord");
+    let filter = s.prefs.filter.servers();
+    let filter_routes = !filter.is_empty() && s.prefs.filter.routes;
     let mut direct: Vec<&String> = s.apps.iter().filter(|(_, v)| *v == DIRECT).map(|(k, _)| k).collect();
     direct.sort();
     // Direct apps that pass through unbraid for the filter: still straight out, but not left out of the VPN.
@@ -190,16 +187,17 @@ pub fn compile(i: &Input) -> Result<String> {
     // An exit keeps the endpoint running, but only the home toggle grants every app tailnet access.
     let home_ts = s.home.tailscale;
     let is_ovpn = |id: &str| matches!(i.links.get(id), Some(Link::Ovpn { .. }));
+    let is_forti = |id: &str| matches!(i.links.get(id), Some(Link::Forti { .. }));
+    // OpenVPN routes use the DNS their server pushes, except NordVPN's own routes: those keep Nord's (Threat Protection)
+    // resolvers through the tunnel.
+    let pushed_dns = |r: &Route| is_ovpn(&r.id) && (r.imported() || r.loc.provider != "nord");
     // A route on its OpenVPN server's pushed DNS asks that tunnel's one DNS server (the engine allows one per tunnel).
-    let ovpn_dns = |id: &str| is_ovpn(id) && s.route(Some(id)).is_some_and(pushed_dns);
+    let ovpn_dns = |id: &str| !filter_routes && s.route(Some(id)).is_some_and(pushed_dns);
     // A FortiGate route asks the DNS its gateway pushes, which knows the work network's names, unless the filter takes over.
-    let forti_dns = |id: &str| !filter_routes && matches!(i.links.get(id), Some(Link::Forti { .. }));
+    let forti_dns = |id: &str| !filter_routes && is_forti(id);
     // A filter reached by name, on an imported OpenVPN route, is looked up with that tunnel's pushed DNS (it may only be known there).
     let ovpn_boot = |id: &str| {
-        filter_routes
-            && filter.as_ref().is_some_and(by_name)
-            && is_ovpn(id)
-            && s.route(Some(id)).is_some_and(Route::imported)
+        filter_routes && filter.iter().any(by_name) && is_ovpn(id) && s.route(Some(id)).is_some_and(Route::imported)
     };
     let dns_for = |id: &str| -> String {
         if id == FILTERED {
@@ -214,7 +212,26 @@ pub fn compile(i: &Input) -> Result<String> {
             format!("dns-r-{id}")
         }
     };
-    let direct_filtered = filter.is_some() && s.prefs.filter.direct && s.default_route == DIRECT;
+    // A server that pushes no DNS at all is answered by Quad9 through the same tunnel (an engine patch).
+    let ovpn_server = |tag: &str, t: &str| json!({"type": "openvpn", "tag": tag, "endpoint": t, "accept_default_resolvers": true, "fallback_server": "9.9.9.9"});
+    let forti_server = |tag: &str, t: &str| json!({"type": "openconnect", "tag": tag, "endpoint": t, "accept_default_resolvers": true});
+    let tunnel_server = |r: &Route, tag: &str, t: &str| json!({"type": "udp", "tag": tag, "server": dns_server(s, r, i.links.get(&r.id)), "detour": t});
+    // The filter gives way for a route's domains when the user keeps them on that VPN's own DNS, the one the route would
+    // ask without a filter.
+    let keeps_dns = |r: &Route| filter_routes && r.vpn_dns && r.destinations.iter().any(|d| ipv4(d).is_none());
+    let vpn_dns = |r: &Route| -> Value {
+        let t = tag(&r.id);
+        if is_forti(&r.id) {
+            forti_server(&format!("dns-oc-{t}"), &t)
+        } else if !pushed_dns(r) {
+            tunnel_server(r, &format!("dns-vpn-{}", r.id), &t)
+        } else if active.iter().find(|a| tag(&a.id) == t).is_some_and(|a| ovpn_boot(&a.id)) {
+            ovpn_server(&format!("boot-{t}"), &t) // that tunnel's one DNS server already looks the filter's name up
+        } else {
+            ovpn_server(&format!("dns-ovpn-{t}"), &t)
+        }
+    };
+    let direct_filtered = !filter.is_empty() && s.prefs.filter.direct && s.default_route == DIRECT;
     let default_dns = if direct_filtered && !default_blocked {
         "dns-filter".to_string()
     } else if s.default_route == DIRECT || default_blocked || active.is_empty() {
@@ -262,7 +279,8 @@ pub fn compile(i: &Input) -> Result<String> {
     for r in s.active_routes().into_iter().filter(|r| !r.destinations.is_empty()) {
         let (cidrs, domains) = r.destinations.iter().cloned().partition(|d| ipv4(d).is_some());
         let out = (!i.blocked.contains(&r.id)).then(|| tag(&r.id));
-        carried.push(Carried { domains, cidrs, dns: dns_for(&r.id), out });
+        let dns = if keeps_dns(r) { vpn_dns(r)["tag"].clone() } else { dns_for(&r.id).into() };
+        carried.push(Carried { domains, cidrs, dns, out });
     }
     // Destination rules that beat any app rule. Repeated after every resolve, because fake-IP connections only get a
     // real address there.
@@ -295,37 +313,33 @@ pub fn compile(i: &Input) -> Result<String> {
     let mut boots = HashSet::new(); // one lookup server per tunnel: the engine allows one OpenVPN DNS server per endpoint
     for r in active.iter().filter(|r| !ovpn_dns(&r.id) && !forti_dns(&r.id)) {
         let (t, own_tag) = (tag(&r.id), format!("dns-r-{}", r.id));
-        let own = json!({"type": "udp", "tag": own_tag, "server": dns_server(s, r, i.links.get(&r.id)), "detour": t});
-        match &filter {
-            Some(f) if filter_routes => {
-                // A filter reached by name is looked up first through the same tunnel, with the route's own resolver.
-                let boot = format!("boot-{t}");
-                if by_name(f) && boots.insert(boot.clone()) {
-                    servers.push(if ovpn_boot(&r.id) {
-                        json!({"type": "openvpn", "tag": boot, "endpoint": t, "accept_default_resolvers": true, "fallback_server": "9.9.9.9"})
-                    } else {
-                        let mut o = own;
-                        o["tag"] = json!(boot);
-                        o
-                    });
-                }
-                servers.push(filter_dns(f, &own_tag, &t, &boot));
-            }
-            _ => servers.push(own),
+        if !filter_routes {
+            servers.push(tunnel_server(r, &own_tag, &t));
+            continue;
         }
+        // A filter reached by name is looked up first through the same tunnel, with the route's own resolver.
+        let boot = format!("boot-{t}");
+        if filter.iter().any(by_name) && boots.insert(boot.clone()) {
+            servers.push(if ovpn_boot(&r.id) { ovpn_server(&boot, &t) } else { tunnel_server(r, &boot, &t) });
+        }
+        servers.extend(filter_dns(&filter, &own_tag, &t, &boot));
     }
     // Direct traffic the filter applies to goes to it straight, not through a tunnel.
-    if let Some(f) = &filter
-        && (direct_filtered || !through.is_empty())
-    {
-        servers.push(filter_dns(f, "dns-filter", "direct", "local"));
+    if direct_filtered || !through.is_empty() {
+        servers.extend(filter_dns(&filter, "dns-filter", "direct", "local"));
     }
     for t in active.iter().filter(|r| ovpn_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
-        // A server that pushes no DNS at all is answered by Quad9 through the same tunnel (an engine patch).
-        servers.push(json!({"type": "openvpn", "tag": format!("dns-ovpn-{t}"), "endpoint": t, "accept_default_resolvers": true, "fallback_server": "9.9.9.9"}));
+        servers.push(ovpn_server(&format!("dns-ovpn-{t}"), &t));
     }
     for t in active.iter().filter(|r| forti_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
-        servers.push(json!({"type": "openconnect", "tag": format!("dns-oc-{t}"), "endpoint": t, "accept_default_resolvers": true}));
+        servers.push(forti_server(&format!("dns-oc-{t}"), &t));
+    }
+    for r in active.iter().filter(|r| keeps_dns(r)) {
+        let dns = vpn_dns(r);
+        // Routes on one tunnel share the DNS it pushes.
+        if servers.iter().all(|x| x["tag"] != dns["tag"]) {
+            servers.push(dns);
+        }
     }
     if home_ts {
         servers.push(
@@ -408,7 +422,9 @@ pub fn compile(i: &Input) -> Result<String> {
             Link::Ovpn { profile, .. } => {
                 let e = manual::ovpn_endpoint(&t, profile)?;
                 // Keeps the pushed DNS if any route on this tunnel uses it, not only the route that owns it.
-                let pushed = active.iter().any(|a| tag(&a.id) == t && (ovpn_dns(&a.id) || ovpn_boot(&a.id)));
+                let pushed = active.iter().any(|a| {
+                    tag(&a.id) == t && (ovpn_dns(&a.id) || ovpn_boot(&a.id) || (keeps_dns(a) && pushed_dns(a)))
+                });
                 endpoints.push(Value::Object(if pushed { open_vpn(e) } else { e }));
             }
             Link::Forti { profile, .. } => endpoints.push(Value::Object(fortinet::endpoint(&t, profile)?)),
@@ -584,7 +600,7 @@ pub fn canonical(cidr: &str) -> Option<String> {
 struct Carried {
     domains: Vec<String>,
     cidrs: Vec<String>,
-    dns: String,
+    dns: Value, // its tag
     out: Option<String>,
 }
 
@@ -674,8 +690,19 @@ pub fn home_cidrs(p: &WgPeer) -> Vec<String> {
     if allowed.is_empty() { private(&p.address) } else { allowed }
 }
 
-/// A DNS server in the engine for filter `d`: over HTTPS or TLS by its address and TLS name, or plain; `boot` looks up a name.
-fn filter_dns(d: &Dns, tag: &str, detour: &str, boot: &str) -> Value {
+/// The engine's DNS server `tag` for the filter: its one resolver, or several asked in their order (an engine patch).
+fn filter_dns(filter: &[Dns], tag: &str, detour: &str, boot: &str) -> Vec<Value> {
+    if let [d] = filter {
+        return vec![filter_server(d, tag, detour, boot)];
+    }
+    let tags: Vec<String> = (1..=filter.len()).map(|n| format!("{n}-{tag}")).collect();
+    let mut out: Vec<Value> = filter.iter().zip(&tags).map(|(d, t)| filter_server(d, t, detour, boot)).collect();
+    out.push(json!({"type": "failover", "tag": tag, "servers": tags}));
+    out
+}
+
+/// A DNS server in the engine for resolver `d`: over HTTPS or TLS by its address and TLS name, or plain; `boot` looks up a name.
+fn filter_server(d: &Dns, tag: &str, detour: &str, boot: &str) -> Value {
     let kind = if d.path.is_some() {
         "https"
     } else if d.tls.is_some() {
@@ -1264,12 +1291,10 @@ PersistentKeepalive = 25
             compiled(&Setup { prefs: Prefs { filter: quad9, ..Prefs::default() }, ..d })["dns"]["final"]
         );
         // NextDNS needs a profile; an own server by name is looked up first, through the same tunnel.
-        assert_eq!(None, Filter { id: Some("nextdns".into()), ..Filter::default() }.server());
+        assert!(Filter { id: Some("nextdns".into()), ..Filter::default() }.servers().is_empty());
         assert_eq!(
             Some("/abc123".to_string()),
-            Filter { id: Some("nextdns".into()), value: "abc123".into(), ..Filter::default() }
-                .server()
-                .and_then(|d| d.path)
+            Filter { id: Some("nextdns".into()), value: "abc123".into(), ..Filter::default() }.servers()[0].path
         );
         let own = compiled(&with(Filter {
             id: Some(OWN.into()),
@@ -1299,7 +1324,7 @@ PersistentKeepalive = 25
         ] {
             assert_eq!(None, own_dns(bad), "{bad}");
         }
-        assert_eq!(Some("/a%2Fb".to_string()), own_dns("https://x.org/a%2Fb").and_then(|d| d.path));
+        assert_eq!(Some("/a%2Fb".to_string()), own_dns("https://x.org/a%2Fb").unwrap()[0].path);
         // An older custom DNS server becomes this filter on VPN routes, the same resolver as before.
         assert_eq!(
             Filter { id: Some(OWN.into()), value: "1.1.1.1".into(), routes: true, ..Filter::default() },
@@ -2215,6 +2240,111 @@ PersistentKeepalive = 25
         assert_eq!(1, servers(&c2).iter().filter(|x| x["type"] == "openvpn").count());
         assert_eq!("tls", dns_server(&c, "dns-r-x")["type"]);
         assert!(c["endpoints"][0].get("route_no_pull").is_none());
+    }
+
+    /// Several own servers: each route asks them in their order through its own tunnel, the ones given by name looked up
+    /// once per tunnel; Direct traffic asks them straight. One server is asked as before, with nothing in between.
+    #[test]
+    fn own_servers_are_asked_in_order() {
+        let ips = |t: &str| own_dns(t).map(|l| l.into_iter().map(|d| d.ip).collect::<Vec<_>>());
+        assert_eq!(
+            Some(strs(&["10.0.0.53", "dns.example.org", "9.9.9.9"])),
+            ips(" 10.0.0.53, tls://dns.example.org 10.0.0.53,\n9.9.9.9 ")
+        );
+        for bad in ["", " , ", "10.0.0.53, dns.example.org", "1.1.1.1 1.1.1.2 1.1.1.3 1.1.1.4"] {
+            assert_eq!(None, ips(bad), "{bad}");
+        }
+        let with = |value: &str| {
+            let filter = Filter { id: Some(OWN.into()), value: value.into(), routes: true, ..Filter::default() };
+            Setup { prefs: Prefs { filter: Filter { direct_apps: true, ..filter }, ..Prefs::default() }, ..example() }
+        };
+        let c = compiled(&with("10.0.0.53, tls://dns.example.org"));
+        let us = dns_server(&c, "dns-r-us");
+        assert_eq!(
+            &json!({"type": "failover", "tag": "dns-r-us", "servers": ["1-dns-r-us", "2-dns-r-us"]}),
+            us,
+            "in the user's order"
+        );
+        let (first, second) = (dns_server(&c, "1-dns-r-us"), dns_server(&c, "2-dns-r-us"));
+        assert_eq!(("udp", "10.0.0.53"), (first["type"].as_str().unwrap(), first["server"].as_str().unwrap()));
+        assert_eq!(("tls", "r-us"), (second["type"].as_str().unwrap(), second["detour"].as_str().unwrap()));
+        assert_eq!("r-us", first["detour"]);
+        assert_eq!("boot-r-us", second["domain_resolver"]);
+        assert_eq!(1, servers(&c).iter().filter(|s| s["tag"] == "boot-r-us").count());
+        assert_eq!(json!(["1-dns-filter", "2-dns-filter"]), dns_server(&c, "dns-filter")["servers"]);
+        assert!(dns_server(&c, "1-dns-filter").get("detour").is_none());
+        let one = compiled(&with("10.0.0.53"));
+        assert_eq!("udp", dns_server(&one, "dns-r-us")["type"]);
+        assert!(servers(&one).iter().all(|s| s["type"] != "failover"));
+    }
+
+    /// A route keeps its domains on its VPN's own DNS while the filter answers for VPN routes: the DNS that route would
+    /// ask without a filter, whatever its kind of tunnel. Everything else on the route still asks the filter, and
+    /// without a filter there the switch changes nothing.
+    #[test]
+    fn a_routes_domains_can_keep_its_vpns_dns() {
+        let names = json!(["corp.example.com"]);
+        let looked_up = |c: &Value| {
+            let at = |l: &Vec<Value>| {
+                l.iter().find(|r| r["domain_suffix"] == names && r.get("server").is_some()).unwrap()["server"].clone()
+            };
+            assert_eq!(at(rules(c)), at(dns_rules(c)), "addresses and other lookups alike");
+            at(rules(c)).as_str().unwrap().to_string()
+        };
+        let work =
+            |r: Route, vpn_dns: bool| Route { destinations: strs(&["corp.example.com", "10.20.0.0/16"]), vpn_dns, ..r };
+        let own = |value: &str| Prefs {
+            filter: Filter { id: Some(OWN.into()), value: value.into(), routes: true, ..Filter::default() },
+            ..Prefs::default()
+        };
+        let compiled_with = |r: &Route, link: Option<Link>, prefs: Prefs| {
+            let s = Setup { prefs, ..plus(example(), vec![r.clone()], &[("com.work", r.id.as_str())]) };
+            let mut links = links(&s);
+            links.extend(link.map(|l| (r.id.clone(), l)));
+            json(&Input { links, ..input(&s) })
+        };
+
+        // A WireGuard route: its provider's resolver, through its tunnel. Its app still asks the filter.
+        let wg = |on| work(route("wk", Location::country("nord", 81, "DE", "Germany"), 3), on);
+        let c = compiled_with(&wg(true), None, own("10.0.0.53"));
+        assert_eq!("dns-vpn-wk", looked_up(&c));
+        let dns = dns_server(&c, "dns-vpn-wk");
+        assert_eq!((json!(NORD_TP), json!("r-wk")), (dns["server"].clone(), dns["detour"].clone()));
+        let app = rules(&c).iter().find(|r| r["package_name"] == json!(["com.work"])).unwrap();
+        assert_eq!("dns-r-wk", app["server"]);
+        assert_eq!("10.0.0.53", dns_server(&c, "dns-r-wk")["server"]);
+        // Off: the filter answers for them too, and the VPN's own DNS isn't there.
+        let c = compiled_with(&wg(false), None, own("10.0.0.53"));
+        assert_eq!("dns-r-wk", looked_up(&c));
+        assert!(servers(&c).iter().all(|s| s["tag"] != "dns-vpn-wk"));
+        // Nothing to look up, or no filter on VPN routes: as with the switch off.
+        let nets = |on| Route { destinations: strs(&["10.20.0.0/16"]), ..wg(on) };
+        assert_eq!(
+            compiled_with(&nets(false), None, own("10.0.0.53")),
+            compiled_with(&nets(true), None, own("10.0.0.53"))
+        );
+        let none = Prefs::default;
+        assert_eq!(compiled_with(&wg(false), None, none()), compiled_with(&wg(true), None, none()));
+
+        // A FortiGate's: the DNS its gateway pushes.
+        let fg = work(Route { forti: Some(forti()), ..Route::new("fg", Location::default()) }, true);
+        let link = Link::Forti { server: sv("fg"), profile: forti() };
+        let c = compiled_with(&fg, Some(link), own("10.0.0.53"));
+        assert_eq!("dns-oc-r-fg", looked_up(&c));
+        assert_eq!("openconnect", dns_server(&c, "dns-oc-r-fg")["type"]);
+
+        // An OpenVPN server's pushed DNS, kept on the tunnel for it; the engine allows one such server per tunnel, so a
+        // filter looked up by name shares it.
+        let ov = work(ovpn_route("ov", "u"), true);
+        for (filter, tag) in [("10.0.0.53", "dns-ovpn-r-ov"), ("tls://dns.example.org", "boot-r-ov")] {
+            let link = Link::Ovpn { server: sv("ov"), profile: ov.ovpn.clone().unwrap() };
+            let c = compiled_with(&ov, Some(link), own(filter));
+            assert_eq!(tag, looked_up(&c));
+            assert_eq!("openvpn", dns_server(&c, tag)["type"]);
+            assert_eq!(1, servers(&c).iter().filter(|s| s["type"] == "openvpn").count(), "{filter}");
+            let tunnel = single(c["endpoints"].as_array().unwrap(), |e| e["tag"] == "r-ov");
+            assert!(tunnel.get("route_no_pull").is_none(), "{filter}");
+        }
     }
 
     #[test]

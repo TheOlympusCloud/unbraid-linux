@@ -396,7 +396,7 @@ pub fn view(i: &Inputs) -> PickerView {
     nodes.sort_by_key(|n| !n.online);
     let exit_node =
         s.routes.iter().find(|r| r.ts_exit.is_some()).and_then(|r| r.ts_name.clone().or_else(|| r.ts_exit.clone()));
-    let custom = s.prefs.filter.routes && s.prefs.filter.server().is_some();
+    let custom = s.prefs.filter.routes && !s.prefs.filter.servers().is_empty();
     let mut rows = Vec::new();
     let mut places = IndexMap::new();
     let mut place = |rows: &mut Vec<PickRow>, row: PickRow, l: Location| {

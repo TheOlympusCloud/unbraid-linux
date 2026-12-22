@@ -558,7 +558,7 @@ fn route_json(s: &Setup, r: &Route, apps: usize) -> Value {
         "provider": (!r.imported()).then_some(&l.provider), "country": l.country, "country_code": l.country_code,
         "city": l.city, "server": l.pinned.as_ref().map(|p| &p.name), "group": l.group, "protocol": l.protocol,
         "own_server": r.own, "tailscale_exit": r.ts_exit, "destinations": r.destinations,
-        "protection": r.filter, "protected": s.protects(r), "apps": apps,
+        "vpn_dns": r.vpn_dns, "protection": r.filter, "protected": s.protects(r), "apps": apps,
     })
 }
 
@@ -673,7 +673,7 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 Reply::ok("")
             }
         },
-        RouteCmd::Destinations { route: key, set, clear } => {
+        RouteCmd::Destinations { route: key, set, clear, vpn_dns } => {
             let r = match find_route(&s, key) {
                 Ok(r) => r,
                 Err(e) => return e,
@@ -681,11 +681,17 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             let text = match (set, clear) {
                 (_, true) => String::new(),
                 (Some(t), _) => t.clone(),
+                (None, false) if vpn_dns.is_some() => r.destinations.join(" "),
                 (None, false) => {
-                    return Reply::ok(r.destinations.join("\n"))
-                        .with(json!({ "id": r.id, "destinations": r.destinations }));
+                    let mut shown = r.destinations.join("\n");
+                    if r.vpn_dns && !shown.is_empty() {
+                        shown += "\nLooked up with this VPN's own DNS";
+                    }
+                    return Reply::ok(shown)
+                        .with(json!({ "id": r.id, "destinations": r.destinations, "vpn_dns": r.vpn_dns }));
                 }
             };
+            let vpn_dns = vpn_dns.map_or(r.vpn_dns, |s| s.on());
             let Some(d) = crate::compiler::destinations(&text) else {
                 return Reply::fail(
                     USAGE,
@@ -693,8 +699,8 @@ fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 );
             };
             change(ui, req, || {
-                ui.set_destinations(&r.id, &text);
-                Reply::ok("").with(json!({ "destinations": d }))
+                ui.set_destinations(&r.id, &text, vpn_dns);
+                Reply::ok("").with(json!({ "destinations": d, "vpn_dns": vpn_dns }))
             })
         }
         RouteCmd::Protection { route: key, setting } => match find_route(&s, key) {
@@ -979,7 +985,7 @@ fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            if s.prefs.filter.server().is_none() {
+            if s.prefs.filter.servers().is_empty() {
                 return Reply::fail(FAILED, "Choose a DNS filter first: unbraid dns set");
             }
             if s.prefs.filter.through(&a.pkg) != switch.on() {
@@ -1506,7 +1512,7 @@ fn dns(ui: &Arc<Ui>, c: &DnsCmd) -> Reply {
             rows.push(vec![
                 if f.id.as_deref() == Some(OWN) { "*".into() } else { String::new() },
                 OWN.into(),
-                "Your own server".into(),
+                "Your own servers".into(),
                 "As it's set up".into(),
             ]);
             let text = format!(
@@ -1530,7 +1536,7 @@ fn dns(ui: &Arc<Ui>, c: &DnsCmd) -> Reply {
                         return Reply::fail(
                             USAGE,
                             if i == OWN {
-                                "Your server: https://host/path, tls://host or an IPv4 address"
+                                "Your servers, up to three with commas between them: https://host/path, tls://host or an IPv4 address each"
                             } else {
                                 "Your NextDNS profile ID, as its setup page shows it"
                             },
@@ -1541,7 +1547,7 @@ fn dns(ui: &Arc<Ui>, c: &DnsCmd) -> Reply {
                 (OWN | "nextdns", None) => {
                     return Reply::fail(
                         USAGE,
-                        "It needs --value: your NextDNS profile ID, or your own server's address",
+                        "It needs --value: your NextDNS profile ID, or your own servers' addresses",
                     );
                 }
                 (i, _) if filters().iter().any(|d| d.id == i) => ui.store().edit(|x| logic::set_filter(x, Some(i))),
@@ -1829,10 +1835,28 @@ mod tests {
         assert_eq!(json!(id), list.data["default"]);
         assert!(list.text.contains("Germany"), "{}", list.text);
 
-        let set = |t: &str| Cmd::Route(RouteCmd::Destinations { route: id.clone(), set: Some(t.into()), clear: false });
+        let edit = |set: Option<&str>, vpn_dns: Option<Switch>| {
+            Cmd::Route(RouteCmd::Destinations {
+                route: id.clone(),
+                set: set.map(str::to_string),
+                clear: false,
+                vpn_dns,
+            })
+        };
+        let set = |t: &str| edit(Some(t), None);
         assert_eq!(USAGE, ask(&w, set("10.0.0.0/4")).code, "wider than /8");
         assert_eq!(OK, ask(&w, set("*.Example.com, 10.1.2.3/16")).code);
         assert_eq!(vec!["example.com", "10.1.0.0/16"], w.setup().route(Some(&id)).unwrap().destinations);
+        assert_eq!("example.com\n10.1.0.0/16", ask(&w, edit(None, None)).text);
+        // Its VPN's own DNS for them: switched without retyping the list, kept when the list changes.
+        assert_eq!(OK, ask(&w, edit(None, Some(Switch::On))).code);
+        assert_eq!(OK, ask(&w, set("example.com")).code);
+        let shown = ask(&w, edit(None, None));
+        assert_eq!(
+            (json!(["example.com"]), json!(true)),
+            (shown.data["destinations"].clone(), shown.data["vpn_dns"].clone())
+        );
+        assert_eq!("example.com\nLooked up with this VPN's own DNS", shown.text);
 
         assert_eq!(NOT_FOUND, ask(&w, Cmd::Route(RouteCmd::Remove { route: "nowhere".into() })).code);
         assert_eq!(NOT_FOUND, ask(&w, Cmd::Route(RouteCmd::Add { place: at("Atlantis"), default: false })).code);
@@ -2098,6 +2122,8 @@ mod tests {
         };
         assert_eq!(USAGE, set("nextdns", None).code);
         assert_eq!(USAGE, set("own", Some("ftp://x")).code);
+        assert_eq!(OK, set("own", Some("10.0.0.53, tls://dns.example.org")).code);
+        assert_eq!(2, w.setup().prefs.filter.servers().len());
         assert_eq!(NOT_FOUND, set("nope", None).code);
         assert_eq!(OK, set("adguard", None).code);
         assert_eq!(Some("adguard"), w.setup().prefs.filter.id.as_deref());
