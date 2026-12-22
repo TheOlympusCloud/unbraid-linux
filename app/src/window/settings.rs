@@ -381,10 +381,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let tags = crate::vpn::live().tags();
     let notice = ui.notice.borrow().clone();
     let sending = taildrop::sending().borrow().clone();
-    let data = paths::data().ok();
-    let key_file = data
-        .filter(|d| keyring::in_file(d))
-        .map(|d| d.to_string_lossy().replacen(&*paths::home().to_string_lossy(), "~", 1));
+    let key_file = paths::data().ok().filter(|d| keyring::in_file(d)).map(paths::shown);
     let v = logic::view(&logic::Inputs {
         setup,
         vpn,

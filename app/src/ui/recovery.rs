@@ -2,8 +2,8 @@
 //! Nothing changes on disk until one of them works.
 
 use super::*;
-use crate::keyring;
 use crate::store::Trouble;
+use crate::{keyring, paths};
 
 pub const TITLE: &str = "unbraid couldn't open your saved settings.";
 /// Under "Start fresh?".
@@ -13,7 +13,7 @@ pub const STILL: &str = "Still couldn't open them.";
 /// Why `store`'s saved settings can't be opened, for the user; none while they are open.
 pub fn why(store: &Store) -> Option<String> {
     let trouble = (*store.unreadable.borrow())?;
-    let folder = store.dir().to_string_lossy().replacen(&*crate::paths::home().to_string_lossy(), "~", 1);
+    let folder = paths::shown(store.dir());
     let kept = "Until then nothing is changed or removed.";
     Some(match trouble {
         Trouble::Newer => "These settings were saved by a newer unbraid. Update unbraid, or start fresh.".into(),
