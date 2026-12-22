@@ -1,9 +1,9 @@
 diff --git a/dns/transport/unbraid_failover.go b/dns/transport/unbraid_failover.go
 new file mode 100644
-index 0000000..d2e524a
+index 0000000..b913d7a
 --- /dev/null
 +++ b/dns/transport/unbraid_failover.go
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,164 @@
 +package transport
 +
 +import (
@@ -109,7 +109,8 @@ index 0000000..d2e524a
 +		// It may answer after the lookup is over: a name that takes long, unlike a server that is down, sets it back only
 +		// until then.
 +		askCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), C.DNSTimeout)
-+		server.transport.ExchangeAsync(askCtx, message.Copy(), func(response *mDNS.Msg, err error) {
++		// In a goroutine: a DNS over TLS server's call itself waits while it connects anew.
++		go server.transport.ExchangeAsync(askCtx, message.Copy(), func(response *mDNS.Msg, err error) {
 +			cancel()
 +			if err == nil {
 +				server.restUntil.Store(0)
@@ -122,6 +123,9 @@ index 0000000..d2e524a
 +		select {
 +		case result := <-results:
 +			answered++
++			if result.server == servers[asked-1] {
++				silent.Stop() // it runs for the last server asked, which has now answered
++			}
 +			if result.err == nil && result.response.Rcode != mDNS.RcodeServerFailure {
 +				return result.response, nil
 +			}
@@ -166,16 +170,17 @@ index 0000000..d2e524a
 +}
 diff --git a/dns/transport/unbraid_failover_test.go b/dns/transport/unbraid_failover_test.go
 new file mode 100644
-index 0000000..6953878
+index 0000000..adc53e0
 --- /dev/null
 +++ b/dns/transport/unbraid_failover_test.go
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,191 @@
 +package transport
 +
 +import (
 +	"context"
 +	"errors"
 +	"slices"
++	"sync"
 +	"testing"
 +	"testing/synctest"
 +	"time"
@@ -189,15 +194,16 @@ index 0000000..6953878
 +
 +// Unbraid: what a failoverFake does instead of answering with an rcode.
 +const (
-+	fails  = -1 - iota
-+	silent // until its caller gives up
-+	slow   // SERVFAIL after 3 s, as a resolver answers for a name whose own servers are down
++	fails   = -1 - iota
++	silent  // until its caller gives up
++	blocked // the same, but the call itself waits, as a DNS over TLS server's does for a new connection
++	slow    // SERVFAIL after 4 s, as a resolver answers for a name whose own servers are down
 +)
 +
 +type failoverFake struct {
 +	dns.TransportAdapter
 +	rcode int
-+	asked *[]string
++	asked func(tag string)
 +}
 +
 +func (f *failoverFake) Start(adapter.StartStage, *adapter.Scope) error { return nil }
@@ -209,7 +215,7 @@ index 0000000..6953878
 +}
 +
 +func (f *failoverFake) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
-+	*f.asked = append(*f.asked, f.Tag())
++	f.asked(f.Tag())
 +	switch f.rcode {
 +	case fails:
 +		callback(nil, errors.New("connection refused"))
@@ -218,10 +224,13 @@ index 0000000..6953878
 +			<-ctx.Done()
 +			callback(nil, ctx.Err())
 +		}()
++	case blocked:
++		<-ctx.Done()
++		callback(nil, ctx.Err())
 +	case slow:
 +		go func() {
 +			select {
-+			case <-time.After(3 * time.Second):
++			case <-time.After(4 * time.Second):
 +				callback(new(mDNS.Msg).SetRcode(message, mDNS.RcodeServerFailure), nil)
 +			case <-ctx.Done():
 +				callback(nil, ctx.Err())
@@ -234,20 +243,30 @@ index 0000000..6953878
 +
 +// Unbraid: servers a, b… that do what rcodes say. lookup gives its answer and the servers it asked.
 +func fakeFailover(rcodes ...int) (failover *FailoverTransport, lookup func(context.Context) (*mDNS.Msg, []string, error)) {
++	var access sync.Mutex
 +	var asked []string
++	ask := func(tag string) {
++		access.Lock()
++		defer access.Unlock()
++		asked = append(asked, tag)
++	}
 +	failover = &FailoverTransport{}
 +	for i, rcode := range rcodes {
 +		tag := string(rune('a' + i))
 +		failover.servers = append(failover.servers, &failoverServer{
 +			tag:       tag,
-+			transport: &failoverFake{dns.NewTransportAdapter("fake", tag, nil), rcode, &asked},
++			transport: &failoverFake{dns.NewTransportAdapter("fake", tag, nil), rcode, ask},
 +		})
 +	}
 +	return failover, func(ctx context.Context) (*mDNS.Msg, []string, error) {
++		access.Lock()
 +		asked = nil
++		access.Unlock()
 +		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 +		defer cancel()
 +		response, err := failover.Exchange(ctx, new(mDNS.Msg).SetQuestion("example.com.", mDNS.TypeA))
++		access.Lock()
++		defer access.Unlock()
 +		return response, asked, err
 +	}
 +}
@@ -268,6 +287,7 @@ index 0000000..6953878
 +		{"the first can't resolve a name", []int{mDNS.RcodeServerFailure, mDNS.RcodeSuccess}, mDNS.RcodeSuccess, []string{"a", "b"}, 0, []string{"a", "b"}},
 +		{"none can resolve a name", []int{mDNS.RcodeServerFailure, mDNS.RcodeServerFailure}, mDNS.RcodeServerFailure, []string{"a", "b"}, 0, []string{"a", "b"}},
 +		{"two are silent", []int{silent, silent, mDNS.RcodeSuccess}, mDNS.RcodeSuccess, []string{"a", "b", "c"}, 2 * failoverWait, []string{"c"}},
++		{"the first blocks", []int{blocked, mDNS.RcodeSuccess}, mDNS.RcodeSuccess, []string{"a", "b"}, failoverWait, []string{"b"}},
 +		{"all fail", []int{fails, fails}, fails, []string{"a", "b"}, 0, []string{"a", "b"}},
 +		{"all are silent", []int{silent, silent}, fails, []string{"a", "b"}, 5 * time.Second, []string{"a", "b"}},
 +	} {
@@ -313,6 +333,21 @@ index 0000000..6953878
 +		time.Sleep(3 * time.Second)
 +		if _, asked, _ = lookup(t.Context()); asked[0] != "a" {
 +			t.Fatalf("after its answer, want the first asked first, got %v", asked)
++		}
++		time.Sleep(C.DNSTimeout)
++	})
++}
++
++// Unbraid: a server that has answered isn't set back while an earlier one is still silent.
++func TestFailoverAnsweredLast(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		failover, lookup := fakeFailover(mDNS.RcodeServerFailure, slow)
++		failover.servers[0].rest()
++		if _, asked, _ := lookup(t.Context()); !slices.Equal(asked, []string{"b", "a"}) {
++			t.Fatalf("want the resting one asked last, got %v", asked)
++		}
++		if _, asked, _ := lookup(t.Context()); asked[0] != "a" {
++			t.Fatalf("want the one that answered asked first, got %v", asked)
 +		}
 +		time.Sleep(C.DNSTimeout)
 +	})
