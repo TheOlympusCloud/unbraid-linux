@@ -79,7 +79,8 @@ your networks gives, such as a work VPN's own domain, is the exception: no exit 
 network, through it, unless you gave that name a route (Domains and networks through a route, and Websites and Block,
 below). Linux can't leave single apps out of a tunnel, so Direct apps pass through the engine and leave directly.
 Traffic to a network the computer has a route of its own for, such as your local network or a work VPN's networks, goes
-there as the system routes it, around the engine. Only the default route and the routes your apps use are connected.
+there as the system routes it, around the engine. Only the default route and the routes your apps, websites, domains and
+networks use are connected.
 
 While connected, unbraid checks about once a minute that each route still carries traffic. A provider's route that
 stopped is moved to another server of its location, and with the port on Automatic to another port; when that doesn't
