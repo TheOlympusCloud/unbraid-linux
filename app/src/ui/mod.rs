@@ -22,6 +22,7 @@ pub mod tour;
 pub mod websites;
 pub mod welcome;
 
+use crate::APP;
 use crate::error::{Challenge, Error};
 use crate::exit_check::{self, ExitReport};
 use crate::manual::clean_name;
@@ -36,7 +37,7 @@ use crate::ts_login::{self, SignIn};
 use crate::ui::apps::AppInfo;
 use crate::ui::importer::Draft;
 use crate::ui::sign_in::form_key;
-use crate::vpn::{Live, Phase, VpnState};
+use crate::vpn::{Live, Phase, VpnState, vpn_on};
 use crate::{app, desktop, http, limits, wg_conf};
 use image::RgbaImage;
 use indexmap::{IndexMap, IndexSet};
@@ -91,6 +92,41 @@ pub fn server_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
 /// Who signing out of Tailscale affects, none when no route uses an exit node: asked before, said once a command did.
 pub fn tailscale_text(s: &Setup) -> Option<String> {
     routes::gone_text(s, &ts_routes(s))
+}
+
+/// What another control server takes, said before the change, none when nothing: this computer's place in the old one's
+/// tailnet (`node`), which only a running connection can end, a saved key and the routes through its exit nodes.
+pub fn server_change_text(s: &Setup, node: Option<SignIn>, vpn: &VpnState) -> Option<String> {
+    let old = settings::ts_server_name(s.home.ts_control_url.as_deref());
+    let gone = ts_routes(s);
+    let joined = ts_login::joined(node);
+    let connected = vpn.phase == Phase::On && s.tailscale();
+    let goes = [
+        (joined && connected).then(|| format!("this computer is signed out of {old} first")),
+        s.home.ts_auth_key.as_ref().map(|_| "the key you saved is forgotten".into()),
+        match gone.len() {
+            0 => None,
+            1 => Some("the route through the old server's exit node is removed".into()),
+            _ => Some("the routes through the old server's exit nodes are removed".into()),
+        },
+    ];
+    let goes = match &goes.into_iter().flatten().collect::<Vec<String>>()[..] {
+        [] => None,
+        [one] => Some(one.clone()),
+        [first @ .., last] => Some(format!("{} and {last}", first.join(", "))),
+    };
+    let text = [
+        goes.map(|g| format!("If you change the server, {g}.")),
+        (!gone.is_empty()).then(|| routes::affected(s, &gone)),
+        (joined && !connected).then(|| {
+            let connect = if s.tailscale() { "Connect" } else { "Turn Tailscale on and connect" };
+            format!(
+                "{connect} before you change the server: {APP} can only sign this computer out of {old} while \
+                 connected. Otherwise it stays listed there."
+            )
+        }),
+    ];
+    Some(text.into_iter().flatten().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty())
 }
 
 /// Who removing saved server `id` affects, none when no route uses it: asked before, said once a command did.
@@ -793,36 +829,70 @@ impl Ui {
         }
     }
 
-    /// A new control server or auth key means a new node: the engine must be fully down before its Tailscale state is
-    /// deleted, then it reconnects fresh.
-    pub fn set_tailscale_server(self: &Arc<Self>, url: Option<String>, auth_key: Option<String>) {
+    /// Another control server (`url`; none is Tailscale's own) or a new auth key means a new node: this computer is
+    /// logged out of the old one, which the engine deletes only once fully down, then signs in afresh if the VPN was on.
+    /// Another server also takes the old one's exit routes, as signing out does: refused, changing nothing, while one of
+    /// them is a default. The same server without a key changes nothing. The work ends with what is left to do by hand
+    /// ("" nothing), or why nothing changed; the notice says either too.
+    pub fn set_tailscale_server(
+        self: &Arc<Self>,
+        url: Option<String>,
+        auth_key: Option<String>,
+    ) -> Result<JoinHandle<Result<&'static str, String>>, CarriesDefault> {
+        let s = self.store.current();
+        let moves = !ts_login::same_server(url.as_deref(), s.home.ts_control_url.as_deref());
+        let url = if moves { url } else { s.home.ts_control_url.clone() };
+        if !moves && auth_key.is_none() {
+            return Ok(self.rt.spawn(async { Ok("") }));
+        }
+        let hold = moves.then(|| self.store.reserve(ts_routes, "Tailscale")).transpose()?;
+        let on = vpn_on(self.live.state.borrow().phase, *self.live.asked.borrow());
+        let node = *self.store.ts_node.borrow();
         let ui = self.clone();
-        self.rt.spawn(async move {
-            ui.stop_vpn(false).await;
-            ui.live.ts_try.send_replace(auth_key.is_some().then_some(SignIn::Key));
+        Ok(self.rt.spawn(async move {
+            let _hold = hold;
             let (store, key) = (ui.store.clone(), auth_key.clone());
-            // The new server is saved before the lock opens: a connect waiting for it starts with the new node, never the old one.
-            let saved = ui.while_stopped("switch servers", async move {
-                let _ = ctl::forget_tailscale(&store).await;
-                blocking(move || {
-                    store.set_ts_suffix(None);
-                    store.update(|s| {
-                        let mut s = s.clone();
-                        let h = &mut s.home;
-                        h.ts_auth_key =
-                            key.clone().or_else(|| h.ts_auth_key.clone().filter(|_| url == h.ts_control_url));
-                        h.ts_control_url = url;
-                        h.ts_suffix_allowed = None;
-                        s
-                    })
+            let save = move || {
+                store.set_ts_suffix(None);
+                store.update(|s| {
+                    let mut s = if moves { without(s, &ts_routes(s)) } else { s.clone() };
+                    let h = &mut s.home;
+                    h.ts_auth_key = key.clone().or_else(|| h.ts_auth_key.clone().filter(|_| !moves));
+                    h.ts_control_url = url;
+                    h.ts_suffix_allowed = None;
+                    s
                 })
-                .await
-            });
-            let Some(saved) = saved.await else { return };
+            };
+            // Tailscale isn't in use: nothing runs on the old server.
+            let used = s.tailscale() || node.is_some();
+            let mut left = "";
+            let saved = if used {
+                let logged_out = ui.stop_vpn(s.tailscale()).await;
+                let store = ui.store.clone();
+                // The new server is saved before the lock opens: a connect waiting for it starts with the new node, never the old one.
+                let switched = ui.while_stopped("switch servers", async move {
+                    if ctl::forget_tailscale(&store).await.is_err() && node.is_some() {
+                        store.set_ts_node(Some(SignIn::Asks)); // the old server's: no sign-in to the new one
+                    }
+                    blocking(save).await
+                });
+                let Some(saved) = switched.await else { return Err(not_stopped("switch servers")) };
+                left = ui.tailscale_left(node, logged_out);
+                saved
+            } else {
+                blocking(save).await
+            };
+            // Only now: a last status of the old node would end it.
+            ui.live.ts_try.send_replace(auth_key.is_some().then_some(SignIn::Key));
             if let Some(k) = auth_key.filter(|_| saved) {
                 blocking(move || clear_clip_if(&k)).await;
             }
-        });
+            // Saved or not, as on a full disk: what can't start says so, a VPN left off wouldn't.
+            if used && on {
+                ctl::start();
+            }
+            Ok(left)
+        }))
     }
 
     /// Turns Tailscale off, drops its exit routes (their apps follow the default) and logs this device out of its tailnet.
@@ -1951,7 +2021,7 @@ pub(crate) mod tests {
     /// [`ctl::NO_ENGINE`].
     pub(crate) mod ctl {
         use std::sync::LazyLock;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use tokio::sync::watch;
 
         pub static REFUSES: AtomicBool = AtomicBool::new(false);
@@ -1959,7 +2029,14 @@ pub(crate) mod tests {
         pub static KEEPS_NODE: AtomicBool = AtomicBool::new(false);
         pub static NO_ENGINE: AtomicBool = AtomicBool::new(false);
 
-        pub fn start() {}
+        /// How often a start was asked for by a test that signs out.
+        pub static STARTS: AtomicUsize = AtomicUsize::new(0);
+        /// How often Tailscale was asked to log out.
+        pub static LOGOUTS: AtomicUsize = AtomicUsize::new(0);
+
+        pub fn start() {
+            STARTS.fetch_add(1, Ordering::SeqCst);
+        }
         pub fn stop() {}
         pub fn pause(_: i32) {}
 
@@ -1968,6 +2045,7 @@ pub(crate) mod tests {
         }
 
         pub async fn tailscale_logout() -> bool {
+            LOGOUTS.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(50)).await; // the real one asks the control server
             LOGS_OUT.load(Ordering::SeqCst)
         }
@@ -2303,15 +2381,177 @@ pub(crate) mod tests {
         assert_eq!((vec!["nl", "us"], IndexMap::new()), (ids(&w.setup()), w.setup().apps));
     }
 
+    /// Signed in to Tailscale by key, with an exit route Firefox takes, connected; and a server of its own to go to.
+    fn on_tailscale() -> (World, Option<String>) {
+        let mut s = base();
+        s.home.tailscale = true;
+        s.home.ts_auth_key = Some("tskey-old".into());
+        s.home.ts_suffix_allowed = Some("old.example".into());
+        s.routes.push(Route { ts_exit: Some("100.64.0.1".into()), ..Route::new("ts", Location::default()) });
+        s.apps = apps(&[("firefox", "ts")]);
+        let w = world(s, &[("nord", "{}")]);
+        w.ui.store.set_ts_node(Some(SignIn::Key));
+        w.ui.store.set_ts_suffix(Some("old.ts.net"));
+        w.live.state.send_modify(|v| v.phase = Phase::On);
+        (w, Some("https://hs.example.com".into()))
+    }
+
+    /// The server or the key changes, on a connection that stops when asked; what it ends with, and the starts it asks for.
+    fn switch(w: &World, url: Option<&str>, key: Option<&str>) -> (Result<&'static str, String>, usize) {
+        let before = ctl::STARTS.load(Ordering::SeqCst);
+        let work = w.ui.set_tailscale_server(url.map(str::to_string), key.map(str::to_string)).unwrap();
+        w.live.state.send_modify(|v| v.phase = Phase::Off);
+        (w.rt.block_on(work).unwrap(), ctl::STARTS.load(Ordering::SeqCst) - before)
+    }
+
+    /// Another control server signs out of the old one first and takes its exit routes, its key, its node and its names;
+    /// then the connection comes back, to sign in there.
+    #[test]
+    fn changing_the_server_signs_out_of_the_old_one() {
+        let _turn = signing_out();
+        let (w, hs) = on_tailscale();
+        assert_eq!((Ok(""), 1), switch(&w, hs.as_deref(), None));
+        let s = w.setup();
+        assert_eq!((vec!["nl", "us"], IndexMap::new()), (ids(&s), s.apps.clone()));
+        let h = s.home;
+        assert_eq!((hs, None, None, true), (h.ts_control_url, h.ts_auth_key, h.ts_suffix_allowed, h.tailscale));
+        assert_eq!((None, None), (*w.ui.store.ts_node.borrow(), w.ui.store.ts_suffix()));
+        assert_eq!((None, None), (*w.live.ts_try.borrow(), w.ui.notice.borrow().clone()));
+
+        // The old server doesn't answer: it still lists this computer.
+        let (w, hs) = on_tailscale();
+        ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+        let ended = switch(&w, hs.as_deref(), Some("hskey-1"));
+        assert_eq!((Ok(TAILSCALE_LEFT), 1), ended);
+        assert_eq!(Some(TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
+        assert_eq!((hs, Some("hskey-1".into())), (w.setup().home.ts_control_url, w.setup().home.ts_auth_key));
+        assert_eq!(Some(SignIn::Key), *w.live.ts_try.borrow());
+
+        // One that was never signed in leaves nothing behind there; a VPN that was off stays off.
+        let (w, hs) = on_tailscale();
+        w.ui.store.set_ts_node(Some(SignIn::Asks));
+        w.live.state.send_modify(|v| v.phase = Phase::Off);
+        assert_eq!((Ok(""), 0), switch(&w, hs.as_deref(), None));
+        ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+
+        // A node the engine couldn't delete is the old server's: no sign-in to the new one.
+        let (w, hs) = on_tailscale();
+        ctl::KEEPS_NODE.store(true, Ordering::SeqCst);
+        let ended = switch(&w, hs.as_deref(), None);
+        ctl::KEEPS_NODE.store(false, Ordering::SeqCst);
+        assert_eq!((Ok(""), Some(SignIn::Asks)), (ended.0, *w.ui.store.ts_node.borrow()));
+    }
+
+    /// Waiting for approval, or with its sign-in expired, this computer is on its tailnet's list too: it is logged out
+    /// there before a server change, and named if that fails, as it does while unbraid is off.
+    #[test]
+    fn a_computer_that_is_only_listed_is_logged_out_too() {
+        let _turn = signing_out();
+        for (state, was) in [("NeedsMachineAuth", SignIn::Asks), ("NeedsLogin", SignIn::Browser)] {
+            let listed = || {
+                let (w, hs) = on_tailscale();
+                w.ui.store.set_ts_node(Some(ts_login::sign_in(state, was, None, false)));
+                (w, hs)
+            };
+            for (works, left) in [(true, ""), (false, TAILSCALE_LEFT)] {
+                let (w, hs) = listed();
+                let asked = ctl::LOGOUTS.load(Ordering::SeqCst);
+                ctl::LOGS_OUT.store(works, Ordering::SeqCst);
+                let ended = switch(&w, hs.as_deref(), None);
+                ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+                let asked = ctl::LOGOUTS.load(Ordering::SeqCst) - asked;
+                assert_eq!(((Ok(left), 1), 1), (ended, asked), "{state}, log-out works: {works}");
+            }
+            for everything in [true, false] {
+                let (w, _) = listed();
+                ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+                w.live.state.send_modify(|v| v.phase = Phase::Off);
+                if everything {
+                    w.rt.block_on(w.ui.sign_out_all()).unwrap();
+                } else {
+                    assert_eq!(None, w.ui.sign_out_tailscale());
+                    until("the node gone", || w.ui.store.ts_node.borrow().is_none());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+                let said = w.ui.notice.borrow().clone();
+                assert_eq!(Some(TAILSCALE_LEFT), said.as_deref(), "{state}, everything: {everything}");
+            }
+        }
+    }
+
+    /// On a full disk the change is lost when the app quits, which it says; the VPN comes back all the same.
+    #[test]
+    fn a_server_change_that_isnt_saved_still_starts_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = signing_out();
+        let (w, hs) = on_tailscale();
+        let mode = |m| std::fs::set_permissions(w.dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let ended = switch(&w, hs.as_deref(), Some("hskey-1"));
+        mode(0o700);
+        assert_eq!((Ok(""), 1), ended);
+        assert_eq!((hs, Some("hskey-1".into())), (w.setup().home.ts_control_url, w.setup().home.ts_auth_key));
+    }
+
+    /// The same server again changes nothing; a new key on it signs in afresh and keeps the exit routes.
+    #[test]
+    fn only_a_real_server_change_drops_routes() {
+        let _turn = signing_out();
+        let (w, hs) = on_tailscale();
+        w.ui.store.update(|s| Setup { home: Home { ts_control_url: hs.clone(), ..s.home.clone() }, ..s.clone() });
+        let before = w.setup();
+        for same in ["https://hs.example.com", "HTTPS://HS.example.com:443/"] {
+            assert_eq!((Ok(""), 0), switch(&w, Some(same), None));
+            assert_eq!((before.clone(), Some(SignIn::Key)), (w.setup(), *w.ui.store.ts_node.borrow()));
+        }
+        assert_eq!(Some("old.ts.net".into()), w.ui.store.ts_suffix());
+
+        w.live.state.send_modify(|v| v.phase = Phase::On);
+        assert_eq!((Ok(""), 1), switch(&w, Some("https://hs.example.com/"), Some("hskey-1")));
+        let s = w.setup();
+        assert_eq!((before.routes, before.apps, hs), (s.routes, s.apps, s.home.ts_control_url));
+        assert_eq!((Some("hskey-1".into()), None), (s.home.ts_auth_key, *w.ui.store.ts_node.borrow()));
+    }
+
+    /// Nothing changes while an exit route is a default, or while the VPN won't stop.
+    #[test]
+    fn a_server_change_that_cant_be_done_changes_nothing() {
+        let _turn = signing_out();
+        let (w, hs) = on_tailscale();
+        let before = w.setup();
+        ctl::REFUSES.store(true, Ordering::SeqCst);
+        let ended = switch(&w, hs.as_deref(), None);
+        ctl::REFUSES.store(false, Ordering::SeqCst);
+        assert_eq!((Err("Couldn't stop the VPN to switch servers. Try again.".into()), 0), ended);
+        assert_eq!(ended.0.err(), *w.ui.notice.borrow());
+        assert_eq!((before, Some(SignIn::Key)), (w.setup(), *w.ui.store.ts_node.borrow()));
+        w.ui.set_default("ts");
+        let refused = w.ui.set_tailscale_server(hs, None).expect_err("it is the default");
+        assert!(refused.text().starts_with("Tailscale carries your default route"), "{}", refused.text());
+        assert!(w.setup().home.ts_control_url.is_none() && w.setup().routes.len() == 3);
+    }
+
+    /// With Tailscale off and no node, nothing runs on the old server: the connection stays up.
+    #[test]
+    fn an_unused_tailscale_changes_servers_without_a_stop() {
+        let _turn = signing_out();
+        let w = world(base(), &[("nord", "{}")]);
+        w.live.state.send_modify(|v| v.phase = Phase::On);
+        ctl::REFUSES.store(true, Ordering::SeqCst);
+        let ended = switch(&w, Some("https://hs.example.com"), None);
+        ctl::REFUSES.store(false, Ordering::SeqCst);
+        assert_eq!((Ok(""), 0), ended);
+        assert_eq!(Some("https://hs.example.com".into()), w.setup().home.ts_control_url);
+    }
+
     /// Signing out of everything deletes the Tailscale node too, or the next connection would still be signed in; one left
     /// behind with Tailscale off can't be logged out, so the tailnet it stays in is named.
     #[test]
     fn signing_out_of_everything_forgets_the_node() {
         let _turn = signing_out();
-        let mut s = base();
-        s.home.tailscale = true;
-        let w = world(s, &[]);
-        w.ui.store.set_ts_node(Some(SignIn::Key));
+        let (w, _) = on_tailscale();
+        w.live.state.send_modify(|v| v.phase = Phase::Off);
         w.rt.block_on(w.ui.sign_out_all()).unwrap();
         assert_eq!((None, None), (*w.ui.store.ts_node.borrow(), w.ui.notice.borrow().clone()));
 

@@ -125,6 +125,18 @@ pub fn control(url: &str) -> Option<HttpsEndpoint> {
     https(url, true)
 }
 
+/// Whether two control servers (none is Tailscale's own) are the same one, however written: host, port and path. An
+/// address that can't be read is only the same as itself.
+pub fn same_server(a: Option<&str>, b: Option<&str>) -> bool {
+    let read = |url: Option<&str>| {
+        let c = control(url.unwrap_or("https://controlplane.tailscale.com"))?;
+        let path = c.url["https://".len()..].split_once('/').map_or("", |(_, path)| path).trim_end_matches('/');
+        let host = if TAILSCALE_CONTROL.contains(&c.host.as_str()) { TAILSCALE_CONTROL[0] } else { &c.host };
+        Some((host.to_string(), c.port, path.to_string()))
+    };
+    a == b || read(a).is_some_and(|a| Some(a) == read(b))
+}
+
 pub fn tailscale_host(host: &str) -> bool {
     host == "tailscale.com" || host.ends_with(".tailscale.com")
 }
@@ -223,6 +235,21 @@ mod tests {
     #[test]
     fn a_blank_saved_server_is_not_the_default() {
         assert_eq!(Ask, v("https://login.tailscale.com/a/x", Some("  ")));
+        assert!(!same_server(Some("  "), None) && same_server(Some("  "), Some("  ")));
+    }
+
+    #[test]
+    fn a_server_is_the_same_however_it_is_written() {
+        let hs = Some("https://hs.example.net/Team");
+        for same in ["HTTPS://HS.example.net.:443/Team/", " https://hs.example.net/Team "] {
+            assert!(same_server(hs, Some(same)), "{same}");
+        }
+        for other in ["https://hs.example.net", "https://hs.example.net/team", "https://hs.example.net:8443/Team"] {
+            assert!(!same_server(hs, Some(other)), "{other}");
+        }
+        assert!(same_server(None, None) && !same_server(None, hs));
+        assert!(same_server(Some("https://login.tailscale.com/"), None));
+        assert!(!same_server(Some("https://hs.tailscale.com"), None));
     }
 
     /// The way just tried wins; with none (an older sign-in, or the app closed meanwhile) a saved key means the key.

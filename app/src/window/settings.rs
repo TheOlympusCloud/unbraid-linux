@@ -270,7 +270,9 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_set_tailscale_server(|url, key| {
         with(|win| {
             let some = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
-            win.ui.set_tailscale_server(some(&url), some(&key));
+            if let Err(r) = win.ui.set_tailscale_server(some(&url), some(&key)) {
+                win.ui.notice.send_replace(Some(r.text()));
+            }
         });
     });
     // The files are picked first, for the device clicked; its name is the one the page shows.
