@@ -14,10 +14,10 @@
 //! that take connections (`ok`, or `warning` with a named problem; not `error`); `ip_v4_in1` is the WireGuard entry and
 //! `ip_v4_in3` the alternative one, hostname `<cc>.vpn.airdns.org`.
 //! Fallback: gluetun's catalogue, for addresses only: the key is always the account's own, never the catalogue's.
-//! WireGuard answers at entries 1 and 3 on ports 1637 and 47107; entry 3 also takes 51820, left out so every port works
-//! at either entry (entries 2 and 4 have no WireGuard). DNS 10.128.0.1 (the in-tunnel DNS in AirVPN's configs; a pasted
-//! .conf overrides it and the port). Every plan allows 5 connections at once, each to a different server: two tunnels to
-//! the *same* server need two devices' keys.
+//! WireGuard answers at entries 1 and 3 on ports 1637 and 47107; entry 3 also takes 51820, which always goes there
+//! ([`KeyProvider::port_entry`]); entries 2 and 4 have no WireGuard. DNS 10.128.0.1 (the in-tunnel DNS in AirVPN's
+//! configs; a pasted .conf overrides it and the port). Every plan allows 5 connections at once, each to a different
+//! server: two tunnels to the *same* server need two devices' keys.
 
 use super::key_provider::{self, Account, KeyProvider};
 use super::surfshark::Source;
@@ -30,6 +30,7 @@ use crate::{APP, addr, http};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 #[derive(Deserialize, Default)]
@@ -101,7 +102,9 @@ const KEYS: &str = "https://airvpn.org/apisettings/";
 const KEY_REFUSED: &str = "AirVPN didn't accept that API key. Check it in the Client Area under API";
 const DNS_LISTS: &str = "https://airvpn.org/dns/";
 const DEVICE: &str = "device";
-const PORTS: [i32; 2] = [1637, 47107];
+const PORTS: [i32; 3] = [1637, 47107, 51820];
+/// Taken at entry 3 only: the page's Alternative entry, its second.
+const ALTERNATIVE_ONLY: i32 = 51820;
 static API_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[0-9a-fA-F]{64}$").unwrap());
 /// AmneziaWG obfuscation keys: the engine would drop them silently, so such a config is refused.
 static AMNEZIA: LazyLock<Regex> =
@@ -184,13 +187,16 @@ impl Provider for AirVpn {
 
     fn options(&self, _account: &str) -> Vec<Opt> {
         let ports = std::iter::once((AUTO.to_string(), "Automatic".to_string()))
-            .chain(PORTS.map(|p| (p.to_string(), format!("UDP {p}"))))
+            .chain(PORTS.map(|p| {
+                let only = if p == ALTERNATIVE_ONLY { " (Alternative entry)" } else { "" };
+                (p.to_string(), format!("UDP {p}{only}"))
+            }))
             .collect();
         vec![
             Opt {
                 choices: ports,
                 advanced: true,
-                ..Opt::new(PORT_OPT, "Port", "Automatic tries one, then the other when a network blocks it")
+                ..Opt::new(PORT_OPT, "Port", "Automatic tries each in turn when a network blocks one")
             },
             Opt {
                 choices: vec![("1".into(), "Standard".into()), ("2".into(), "Alternative".into())],
@@ -337,6 +343,10 @@ impl KeyProvider for AirVpn {
 
     fn ports(&self) -> Vec<i32> {
         PORTS.to_vec()
+    }
+
+    fn port_entry(&self) -> BTreeMap<i32, i32> {
+        BTreeMap::from([(ALTERNATIVE_ONLY, 2)])
     }
 
     /// Entry 1, then entry 3 ([`parse`] keeps both only when the status API lists both).

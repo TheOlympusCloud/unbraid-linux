@@ -7,6 +7,7 @@ use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, WgPeer};
 use crate::providers::{ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu};
 use crate::sites::applied;
 use indexmap::{IndexMap, IndexSet};
+use std::collections::BTreeMap;
 
 /// What an offline pick's route that needs its provider for a tunnel fails with; see [`waiting`].
 pub const WAITING: &str = "waiting for a server";
@@ -133,6 +134,7 @@ pub fn pick<'p>(
                 peer: w.clone(),
                 ports: vec![],
                 entries: vec![],
+                port_entry: Default::default(),
             })
         } else if let Some(o) = &r.ovpn {
             Ok(Link::Ovpn {
@@ -238,16 +240,19 @@ pub fn pick<'p>(
 
 /// `links` with each provider WireGuard tunnel on the entry address, port and MTU its provider page asks for: a fixed
 /// port, or with Automatic the `step`-th of the server's ports: a step per server ([`step_of`]), so routes on one server
-/// move on together when they stop answering, and the provider's other servers keep their ports. Imported configs keep
+/// move on together when they stop answering, and the provider's other servers keep their ports. A port the server takes
+/// on one entry only goes to that entry; a tunnel that doesn't know the entry skips the port. Imported configs keep
 /// their own MTU, at most [`MTU_MIN`].
 pub fn ported(setup: &Setup, links: &IndexMap<String, Link>, step: &Steps) -> IndexMap<String, Link> {
     let provider = |id: &str| setup.route(Some(id)).filter(|r| !r.imported()).map(|r| r.loc.provider.clone());
     // One list per provider, every tunnel's ports in route order, so a tunnel saved without one (offline) still takes the
     // same port as its provider's others, and no route's order hides a port another tunnel knows.
-    let mut lists: IndexMap<Option<String>, IndexSet<i32>> = IndexMap::new();
+    let mut lists: IndexMap<Option<String>, Ports> = IndexMap::new();
     for (id, l) in links {
-        if let Link::Wg { ports, .. } = l {
-            lists.entry(provider(id)).or_default().extend(ports);
+        if let Link::Wg { ports, port_entry, .. } = l {
+            let list = lists.entry(provider(id)).or_default();
+            list.all.extend(ports);
+            list.entry.extend(port_entry);
         }
     }
     links
@@ -259,39 +264,47 @@ pub fn ported(setup: &Setup, links: &IndexMap<String, Link>, step: &Steps) -> In
         .collect()
 }
 
-fn ported_one(
-    setup: &Setup,
-    p: Option<&str>,
-    l: &Link,
-    lists: &IndexMap<Option<String>, IndexSet<i32>>,
-    step: usize,
-) -> Link {
-    let Link::Wg { server, peer, ports, entries } = l else { return l.clone() };
-    let Some(p) = p else {
-        return Link::Wg {
-            server: server.clone(),
-            peer: WgPeer { mtu: peer.mtu.min(MTU_MIN), ..peer.clone() },
-            ports: ports.clone(),
-            entries: entries.clone(),
-        };
+/// A provider's ports: all its servers take, and those they take on one entry only ([`Link::Wg`]).
+#[derive(Default)]
+struct Ports {
+    all: IndexSet<i32>,
+    entry: BTreeMap<i32, i32>,
+}
+
+fn ported_one(setup: &Setup, p: Option<&str>, l: &Link, lists: &IndexMap<Option<String>, Ports>, step: usize) -> Link {
+    let Link::Wg { server, peer, ports, entries, port_entry } = l else { return l.clone() };
+    let with = |peer: WgPeer| Link::Wg {
+        server: server.clone(),
+        peer,
+        ports: ports.clone(),
+        entries: entries.clone(),
+        port_entry: port_entry.clone(),
     };
+    let Some(p) = p else { return with(WgPeer { mtu: peer.mtu.min(MTU_MIN), ..peer.clone() }) };
     let (own_host, own_port) =
         peer.endpoint.rsplit_once(':').unwrap_or((peer.endpoint.as_str(), peer.endpoint.as_str()));
-    let entry =
-        setup.opt(p, ENTRY_OPT).and_then(|n| n.parse::<usize>().ok()).and_then(|n| entries.get(n.checked_sub(1)?));
-    let port = setup
+    let at = |n: i32| entries.get(usize::try_from(n).ok()?.checked_sub(1)?);
+    let list = lists.get(&Some(p.to_string()));
+    let picked = setup
         .opt(p, PORT_OPT)
         .and_then(|v| v.parse::<i32>().ok())
         .filter(|n| (1..=65535).contains(n))
-        .or_else(|| lists.get(&Some(p.to_string())).filter(|l| !l.is_empty()).map(|l| l[step % l.len()]))
-        .map_or_else(|| own_port.to_string(), |n| n.to_string());
-    let endpoint = format!("{}:{port}", entry.map_or(own_host, String::as_str));
-    Link::Wg {
-        server: server.clone(),
-        peer: WgPeer { endpoint, mtu: mtu(setup.opt(p, MTU_OPT).as_deref()), ..peer.clone() },
-        ports: ports.clone(),
-        entries: entries.clone(),
-    }
+        .or_else(|| list.filter(|l| !l.all.is_empty()).map(|l| l.all[step % l.all.len()]));
+    // The one entry `n` works at, if any; else none for a port that works at every entry.
+    let only = |n: i32| list.and_then(|l| l.entry.get(&n)).map(|e| at(*e));
+    let (port, host) = match picked.map(|n| (n, only(n))) {
+        Some((n, Some(Some(entry)))) => (Some(n), Some(entry)),
+        // It would go nowhere on a tunnel that doesn't know its entry: the first port that works at every entry.
+        Some((_, Some(None))) => (list.and_then(|l| l.all.iter().copied().find(|n| !l.entry.contains_key(n))), None),
+        other => (other.map(|(n, _)| n), None),
+    };
+    let host = host.or_else(|| at(setup.opt(p, ENTRY_OPT)?.parse().ok()?));
+    let endpoint = format!(
+        "{}:{}",
+        host.map_or(own_host, String::as_str),
+        port.map_or_else(|| own_port.to_string(), |n| n.to_string())
+    );
+    with(WgPeer { endpoint, mtu: mtu(setup.opt(p, MTU_OPT).as_deref()), ..peer.clone() })
 }
 
 /// True if an app that went Direct under `old` goes to one of `routes` under `new` (explicitly or by default), if a
@@ -433,7 +446,7 @@ mod tests {
             &format!("{}:51820", sv.ip),
             strs(&["0.0.0.0/0"]),
         );
-        Link::Wg { server: sv.clone(), peer, ports: vec![], entries: vec![] }
+        Link::Wg { server: sv.clone(), peer, ports: vec![], entries: vec![], port_entry: Default::default() }
     }
 
     fn server(n: &str, ip: Option<&str>) -> Server {
@@ -976,9 +989,13 @@ mod tests {
                     peer: peer.clone(),
                     ports: vec![1637, 47107],
                     entries: strs(&["198.51.100.1", "198.51.100.3"]),
+                    port_entry: Default::default(),
                 },
             ),
-            ("2".to_string(), Link::Wg { server: a(), peer, ports: vec![], entries: vec![] }),
+            (
+                "2".to_string(),
+                Link::Wg { server: a(), peer, ports: vec![], entries: vec![], port_entry: Default::default() },
+            ),
         ]);
         let at = |s: &Setup, step: &[(&str, usize)]| -> IndexMap<String, String> {
             ported(s, &links, &steps(step)).iter().map(|(id, l)| (id.clone(), endpoint(l))).collect()
@@ -990,18 +1007,102 @@ mod tests {
         assert_eq!("198.51.100.1:1637", at(&Setup { opts: opts("fake", "entry", "9"), ..s }, &[])["1"]);
     }
 
+    /// WireGuard links to server [`a`]: each one's endpoint, ports and entries, and 51820 on the second entry only.
+    fn one_entry(tunnels: &[(&str, &str, &[i32], &[&str])]) -> IndexMap<String, Link> {
+        let wg = |(id, endpoint, ports, entries): &(&str, &str, &[i32], &[&str])| {
+            let peer = WgPeer::new("x", "k", strs(&["10.0.0.2/32"]), "p", endpoint, strs(&["0.0.0.0/0"]));
+            let port_entry = ports.iter().filter(|p| **p == 51820).map(|p| (*p, 2)).collect();
+            (id.to_string(), Link::Wg { server: a(), peer, ports: ports.to_vec(), entries: strs(entries), port_entry })
+        };
+        tunnels.iter().map(wg).collect()
+    }
+
+    /// A port the server takes on one entry only goes to that entry, fixed or Automatic; a tunnel without it keeps its
+    /// own port.
+    #[test]
+    fn one_entry_port_takes_its_entry() {
+        let s = setup(vec![Route::new("1", loc("NL")), Route::new("2", loc("DE"))]);
+        let links = one_entry(&[
+            ("1", "198.51.100.1:1637", &[1637, 47107, 51820], &["198.51.100.1", "198.51.100.3"]),
+            ("2", "198.51.100.1:1637", &[], &[]),
+        ]);
+        let at = |s: &Setup, step: &[(&str, usize)]| -> IndexMap<String, String> {
+            ported(s, &links, &steps(step)).iter().map(|(id, l)| (id.clone(), endpoint(l))).collect()
+        };
+        let moved = pairs(&[("1", "198.51.100.3:51820"), ("2", "198.51.100.1:1637")]);
+        assert_eq!(moved, at(&s, &[(KA, 2)]));
+        assert_eq!("198.51.100.1:47107", at(&s, &[(KA, 1)])["1"]);
+        assert_eq!(moved, at(&Setup { opts: opts("fake", "port", "51820"), ..s.clone() }, &[]));
+        // The page's entry setting doesn't move it off the only entry that takes it, nor the other ports onto it.
+        let alt = Setup { opts: opts("fake", "entry", "2"), ..s };
+        assert_eq!("198.51.100.3:51820", at(&alt, &[(KA, 2)])["1"]);
+        assert_eq!("198.51.100.3:1637", at(&alt, &[])["1"]);
+    }
+
+    /// Without the entry it needs, a one-entry port gives way to the first port any entry takes: fixed, stepped or the
+    /// tunnel's own.
+    #[test]
+    fn one_entry_port_without_its_entry() {
+        let s = setup(vec![Route::new("1", loc("NL"))]);
+        let links = one_entry(&[("1", "198.51.100.1:51820", &[51820, 1637, 47107], &[])]);
+        let at = |s: &Setup, step: &[(&str, usize)]| endpoint(&ported(s, &links, &steps(step))["1"]);
+        assert_eq!("198.51.100.1:1637", at(&s, &[]));
+        assert_eq!("198.51.100.1:1637", at(&Setup { opts: opts("fake", "port", "51820"), ..s.clone() }, &[]));
+        assert_eq!("198.51.100.1:47107", at(&s, &[(KA, 2)]));
+    }
+
+    /// A provider's Automatic ports are every tunnel's, in route order: a first route without a port never hides it from
+    /// the next.
+    #[test]
+    fn provider_ports_are_every_tunnels() {
+        let s = setup(vec![Route::new("1", loc("NL")), Route::new("2", loc("DE"))]);
+        let links = one_entry(&[
+            ("1", "198.51.100.1:1637", &[1637, 47107], &[]),
+            ("2", "198.51.100.9:1637", &[1637, 47107, 51820], &["198.51.100.9", "198.51.100.10"]),
+        ]);
+        let at: Vec<String> = ported(&s, &links, &steps(&[(KA, 2)])).values().map(endpoint).collect();
+        assert_eq!(vec!["198.51.100.1:1637", "198.51.100.10:51820"], at);
+    }
+
+    /// A tunnel saved with its one-entry ports reads back the same, and one saved before there were any has none.
+    #[test]
+    fn one_entry_ports_are_saved() {
+        let l = &one_entry(&[("1", "198.51.100.1:1637", &[1637, 51820], &["198.51.100.1", "198.51.100.3"])])["1"];
+        let json = serde_json::to_string(l).unwrap();
+        assert!(json.contains(r#""portEntry":{"51820":2}"#), "{json}");
+        assert_eq!(*l, serde_json::from_str(&json).unwrap());
+        let plain = serde_json::to_string(&link(&a())).unwrap();
+        assert!(!plain.contains("portEntry"));
+        assert_eq!(link(&a()), serde_json::from_str(&plain).unwrap());
+    }
+
     /// A fixed port wins; Automatic walks the server's ports one step at a time, per tunnel; imports keep theirs.
     #[test]
     fn ports_follow_the_provider_page() {
         let peer = WgPeer::new("x", "k", strs(&["10.0.0.2/32"]), "p", "198.51.100.1:2049", strs(&["0.0.0.0/0"]));
-        let l = Link::Wg { server: a(), peer: peer.clone(), ports: vec![2049, 443, 53], entries: vec![] };
+        let l = Link::Wg {
+            server: a(),
+            peer: peer.clone(),
+            ports: vec![2049, 443, 53],
+            entries: vec![],
+            port_entry: Default::default(),
+        };
         let s = setup(vec![
             Route::new("1", loc("NL")),
             Route { wg: Some(peer.clone()), ..Route::new("2", Location::default()) },
         ]);
         let links = IndexMap::from([
             ("1".to_string(), l.clone()),
-            ("2".to_string(), Link::Wg { server: a(), peer: peer.clone(), ports: vec![1, 2], entries: vec![] }),
+            (
+                "2".to_string(),
+                Link::Wg {
+                    server: a(),
+                    peer: peer.clone(),
+                    ports: vec![1, 2],
+                    entries: vec![],
+                    port_entry: Default::default(),
+                },
+            ),
         ]);
         let port = |s: &Setup, step: &[(&str, usize)], id: &str| endpoint(&ported(s, &links, &steps(step))[id]);
         assert_eq!("198.51.100.1:2049", port(&s, &[], "1"));
@@ -1014,25 +1115,16 @@ mod tests {
         // A tunnel saved without a list (offline) still takes its provider's step, so two on one server never differ.
         let offline = IndexMap::from([
             ("1".to_string(), l),
-            ("3".to_string(), Link::Wg { server: a(), peer, ports: vec![], entries: vec![] }),
+            (
+                "3".to_string(),
+                Link::Wg { server: a(), peer, ports: vec![], entries: vec![], port_entry: Default::default() },
+            ),
         ]);
         let s3 = setup(vec![Route::new("1", loc("NL")), Route::new("3", loc("DE"))]);
         assert_eq!(
             IndexSet::from(["198.51.100.1:443".to_string()]),
             ported(&s3, &offline, &steps(&[(KA, 1)])).values().map(endpoint).collect::<IndexSet<_>>()
         );
-    }
-
-    /// A provider's Automatic port list is every one of its tunnels' ports, whichever route comes first.
-    #[test]
-    fn provider_ports_are_every_tunnels() {
-        let s = setup(vec![Route::new("1", loc("NL")), Route::new("2", loc("DE"))]);
-        let links = IndexMap::from([
-            ("1".to_string(), listed("198.51.100.1", vec![1637, 47107])),
-            ("2".to_string(), listed("198.51.100.9", vec![1637, 47107, 51820])),
-        ]);
-        let at = ported(&s, &links, &steps(&[("fake|198.51.100.1", 2)]));
-        assert_eq!(("198.51.100.1:51820", "198.51.100.9:1637"), (&*endpoint(&at["1"]), &*endpoint(&at["2"])));
     }
 
     /// A tunnel to the server at `ip`, on the first of `ports`.
@@ -1045,7 +1137,7 @@ mod tests {
             &format!("{ip}:{}", ports.first().unwrap_or(&51820)),
             strs(&["0.0.0.0/0"]),
         );
-        Link::Wg { server: server("s", Some(ip)), peer, ports, entries: vec![] }
+        Link::Wg { server: server("s", Some(ip)), peer, ports, entries: vec![], port_entry: Default::default() }
     }
 
     /// Automatic steps per tunnel: routes on one server move on together, the provider's other servers keep their port.
@@ -1085,7 +1177,8 @@ mod tests {
             endpoint: format!("{}:443", a().ip),
             ..peer.clone()
         };
-        let answer = Link::Wg { server: sv, peer, ports: vec![51820, 443], entries: vec![] };
+        let answer =
+            Link::Wg { server: sv, peer, ports: vec![51820, 443], entries: vec![], port_entry: Default::default() };
         let p = Fake { connect: Some(Box::new(move |_| Ok(answer.clone()))), ..Fake::new(vec![a()]) };
         let s = setup(vec![
             Route::new("1", loc("NL")),
@@ -1120,7 +1213,7 @@ mod tests {
         let connect = |l: &Location| {
             let server = l.pinned.clone().unwrap();
             let ports = if server == a() { vec![51820] } else { vec![443] };
-            Ok(Link::Wg { peer: peer(&server), server, ports, entries: vec![] })
+            Ok(Link::Wg { peer: peer(&server), server, ports, entries: vec![], port_entry: Default::default() })
         };
         let p = Fake { connect: Some(Box::new(connect)), ..Fake::new(vec![a(), b()]) };
         // Of the ports [51820, 443], "a" is on the second; without b's it is back on 51820, where "own a" already is.
@@ -1157,7 +1250,13 @@ mod tests {
             Route { wg: Some(peer.clone()), ..Route::new("2", Location::default()) },
             Route { wg: Some(small.clone()), ..Route::new("3", Location::default()) },
         ]);
-        let wg = |p: &WgPeer| Link::Wg { server: a(), peer: p.clone(), ports: vec![], entries: vec![] };
+        let wg = |p: &WgPeer| Link::Wg {
+            server: a(),
+            peer: p.clone(),
+            ports: vec![],
+            entries: vec![],
+            port_entry: Default::default(),
+        };
         let links =
             IndexMap::from([("1".to_string(), wg(&peer)), ("2".to_string(), wg(&peer)), ("3".to_string(), wg(&small))]);
         let mtu = |s: &Setup| -> IndexMap<String, i32> {

@@ -126,7 +126,13 @@ impl Provider for Nord {
         };
         addr::usable(&sv)?;
         if tech == "wireguard_udp" {
-            return Ok(Link::Wg { peer: peer(&sv, &a.key), server: sv, ports: vec![], entries: vec![] });
+            return Ok(Link::Wg {
+                peer: peer(&sv, &a.key),
+                server: sv,
+                ports: vec![],
+                entries: vec![],
+                port_entry: Default::default(),
+            });
         }
         // OpenVPN: Nord publishes one profile per server; the login is the account's service credentials.
         let (user, pass) = if !a.user.is_empty() {
