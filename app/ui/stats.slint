@@ -230,7 +230,8 @@ export struct ServerRow {
 }
 
 // How a tunnel's main server did, as its provider measured it: the offer to ask ([ask], the button; [offer], what it
-// does), a [note] instead, or the answer: its [label], the samples and both in words. Each is empty while it isn't shown.
+// does), a [note] (beside the button when no answer came), or the answer: its [label], the samples and both in words.
+// Each is empty while it isn't shown.
 export struct QualityView {
     ask: string,
     offer: string,
@@ -1951,8 +1952,11 @@ component TunnelSection inherits Section {
             }
         }
     }
-    if StatsPage.tunnel.quality.ask != "": CaptionRow {
+    if StatsPage.tunnel.quality.offer != "": CaptionRow {
         text: StatsPage.tunnel.quality.offer;
+    }
+    if StatsPage.tunnel.quality.note != "": CaptionRow {
+        text: StatsPage.tunnel.quality.note;
     }
     if StatsPage.tunnel.quality.ask != "": Links {
         LinkButton {
@@ -1962,9 +1966,6 @@ component TunnelSection inherits Section {
                 StatsPage.ask-quality();
             }
         }
-    }
-    if StatsPage.tunnel.quality.note != "": CaptionRow {
-        text: StatsPage.tunnel.quality.note;
     }
     if StatsPage.tunnel.quality.label != "": SectionLabel {
         text: StatsPage.tunnel.quality.label;

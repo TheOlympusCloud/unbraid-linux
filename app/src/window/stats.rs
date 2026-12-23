@@ -37,6 +37,16 @@ pub struct Glue {
     seen: bool,
 }
 
+impl Glue {
+    /// Opens `section`. What a route's provider was asked goes with its page: opened again, it can be asked again.
+    fn open(&mut self, section: &str) {
+        if self.section != section {
+            self.asked = None;
+        }
+        self.section = section.into();
+    }
+}
+
 fn strings(v: &[String]) -> ModelRc<SharedString> {
     list(v.iter().map(|x| text(x)).collect())
 }
@@ -518,7 +528,7 @@ pub(super) fn wire(w: &AppWindow) {
             if to == "speed" && was != "history" && !from.is_empty() {
                 g.chosen = None;
             }
-            g.section = section.into();
+            g.open(&section);
         })
     });
     p.on_pick_period(|i| page(|g| g.period = Period::ALL[i.clamp(0, 2) as usize]));
@@ -605,7 +615,7 @@ fn ask_quality(win: &Win) {
 
 /// Stats again: back to the hub.
 pub(super) fn reselected(win: &Win) {
-    win.stats.borrow_mut().section.clear();
+    win.stats.borrow_mut().open("");
 }
 
 /// Stats left the screen: no more one-second samples, and a test under way ends.
@@ -706,4 +716,20 @@ fn read(win: &Win, today: chrono::NaiveDate) {
 /// Shows everything again on the next redraw.
 pub(super) fn forget(win: &Win) {
     win.stats.borrow_mut().last = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A question is forgotten when another page opens, answered or not, so the button is back the next time.
+    #[test]
+    fn a_question_goes_with_its_page() {
+        let asked = logic::Asked { id: "nl".into(), server: "Chara".into(), answer: Some(None) };
+        let mut g = Glue { section: "tunnel:nl".into(), asked: Some(asked), ..Glue::default() };
+        g.open("tunnel:nl");
+        assert!(g.asked.is_some());
+        g.open("");
+        assert!(g.asked.is_none() && g.section.is_empty());
+    }
 }

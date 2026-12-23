@@ -847,7 +847,7 @@ pub struct QualityView {
     /// Whom the button asks (a provider's id), about which server.
     pub provider: String,
     pub server: String,
-    /// The button and what asking does; empty once asked.
+    /// The button and what asking does; empty once asked, but for the button when no answer came.
     pub ask: String,
     pub offer: String,
     /// While the answer is awaited, or when there is none.
@@ -1440,16 +1440,19 @@ fn quality(i: &Inputs, id: &str, servers: &[(String, i64)]) -> QualityView {
     let (Some(p), Some((server, _))) = (provider, servers.first()) else { return QualityView::default() };
     let v = QualityView { provider: p.id().into(), server: server.clone(), ..QualityView::default() };
     let name = p.name();
+    let ask = format!("Ask {name} about {server}");
     match i.asked.filter(|a| a.id == id && a.server == *server).map(|a| &a.answer) {
         None => QualityView {
-            ask: format!("Ask {name} about {server}"),
+            ask,
             offer: format!(
                 "{name} publishes how each of its servers did. Asking sends the name {server} to {name}, from this computer's own connection."
             ),
             ..v
         },
         Some(None) => QualityView { note: format!("Asking {name} about {server}…"), ..v },
-        Some(Some(None)) => QualityView { note: format!("{name} didn't say how {server} did. Try again later."), ..v },
+        Some(Some(None)) => {
+            QualityView { ask, note: format!("{name} didn't say how {server} did. Try again later."), ..v }
+        }
         Some(Some(Some(q))) => {
             let known = |v: &[f32]| v.iter().copied().filter(|x| !x.is_nan()).collect();
             QualityView {
@@ -2456,7 +2459,10 @@ mod tests {
         assert_eq!(("", "", "Asking AirVPN about Chara…"), (&*v.ask, &*v.offer, &*v.note));
         asked.answer = Some(None);
         let v = quality(&f, &nl, Some(&asked));
-        assert_eq!(("", "AirVPN didn't say how Chara did. Try again later."), (&*v.ask, &*v.note));
+        assert_eq!(
+            ("Ask AirVPN about Chara", "", "AirVPN didn't say how Chara did. Try again later."),
+            (&*v.ask, &*v.offer, &*v.note)
+        );
         let q = Quality { delay: vec![2.0, f32::NAN, 4.0], loss: vec![0.0], days: 7 };
         asked.answer = Some(Some(q));
         let v = quality(&f, &nl, Some(&asked));

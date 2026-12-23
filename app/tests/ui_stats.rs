@@ -807,6 +807,7 @@ fn a_servers_measurements() {
         render(&shot, 1280, 800, &shots_dir().join(file))
     };
     shown(None, false, "stats-server-ask.png");
+    shown(Some(None), true, "stats-server-no-answer.png");
     let wave = |base: f32, k: f32| (0..168).map(|i| base + (i as f32 / k).sin().abs() * base).collect::<Vec<f32>>();
     let q = Quality { delay: wave(2.0, 9.0), loss: wave(0.2, 23.0), days: 7 };
     let px = shown(Some(Some(q)), true, "stats-server-measured.png");
