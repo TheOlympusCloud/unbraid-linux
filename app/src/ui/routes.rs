@@ -429,9 +429,11 @@ pub fn apps_label(pkgs: &[&str], labels: &IndexMap<&str, &str>) -> String {
     }
 }
 
-/// The connection was lost, with why, and is tried again ([`VpnState::offline`]: with apps held back meanwhile).
-fn lost(vpn: &VpnState) -> bool {
-    vpn.phase == Phase::Connecting && vpn.error.is_some()
+/// What apps have while a lost connection is tried again: none ([`VpnState::offline`]), or the normal one. None while it
+/// isn't lost.
+pub fn lost(vpn: &VpnState) -> Option<&'static str> {
+    let lost = vpn.phase == Phase::Connecting && vpn.error.is_some();
+    lost.then_some(if vpn.offline { "Offline" } else { "Unprotected" })
 }
 
 /// The band's first line: the connection's state, while on its clock ("Connected · 01:02:03") or how many routes wait for
@@ -446,7 +448,7 @@ pub fn status_line(vpn: &VpnState, switching: bool, waiting: usize, now: i64) ->
             let s = ((now - vpn.since) / 1000).max(0);
             format!("Connected · {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
         }
-        Phase::Connecting if lost(vpn) => "Connection lost · trying again".into(),
+        Phase::Connecting if lost(vpn).is_some() => "Connection lost · trying again".into(),
         Phase::Connecting => "Connecting".into(),
         Phase::Off => "Not connected".into(),
         Phase::Paused if vpn.paused_until > 0 => {
@@ -830,15 +832,13 @@ pub fn view(i: &Inputs) -> RoutesView {
             Phase::On if s.direct_only() => "Connected",
             Phase::On => "Protected",
             Phase::Paused => "Paused",
-            Phase::Connecting if vpn.offline => "Offline",
-            Phase::Connecting if lost(vpn) => "Unprotected",
-            Phase::Connecting => "Connecting",
+            Phase::Connecting => lost(vpn).unwrap_or("Connecting"),
             Phase::Off => "Unprotected",
         }
         .into(),
         sub,
         sub_bad: error.is_some(),
-        lost: lost(vpn),
+        lost: lost(vpn).is_some(),
         label: match vpn.phase {
             Phase::On | Phase::Connecting => "Pause or disconnect",
             Phase::Paused => "Resume",

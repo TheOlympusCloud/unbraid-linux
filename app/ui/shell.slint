@@ -234,6 +234,8 @@ component PowerButton inherits Rectangle {
 // button connects; on or connecting, it opens Pause and Disconnect.
 export component Connection {
     in property <Phase> phase;
+    // What apps have while a lost connection is tried again: "Offline" or "Unprotected". "" while it isn't lost.
+    in property <string> lost;
     // The default route's exit ("Direct" when it has none), and the VPN's summary line.
     in property <string> exit: "Direct";
     in property <string> summary;
@@ -245,10 +247,11 @@ export component Connection {
     private property <bool> on: self.phase == Phase.on || self.phase == Phase.connecting;
     private property <string> label: self.phase == Phase.on ? "Protected"
         : self.phase == Phase.paused ? "Paused"
+        : self.lost != "" ? self.lost
         : self.phase == Phase.connecting ? "Connecting" : "Not connected";
     private property <color> state-color: self.phase == Phase.on ? Ink.good
         : self.phase == Phase.paused ? Ink.accent
-        : self.phase == Phase.off ? Ink.bad : Ink.dim;
+        : self.phase == Phase.off || self.lost != "" ? Ink.bad : Ink.dim;
     Rectangle {
         background: root.wide ? Ink.surface : transparent;
         border-radius: 22px;
@@ -259,7 +262,7 @@ export component Connection {
             cross-axis-alignment: center;
             power := PowerButton {
                 size: root.wide ? 46px : 40px;
-                ink: root.phase == Phase.connecting ? Ink.surface-top : root.state-color;
+                ink: root.phase == Phase.connecting && root.lost == "" ? Ink.surface-top : root.state-color;
                 label: root.on ? "Pause or disconnect" : "Connect";
                 tip: root.wide ? "" : root.label;
                 force-hover: root.force-hover;
@@ -276,11 +279,11 @@ export component Connection {
                 alignment: center;
                 Overline {
                     text: root.label.to-uppercase();
-                    color: root.phase == Phase.connecting ? Ink.dim : root.state-color;
+                    color: root.state-color;
                     overflow: elide;
                 }
                 Body {
-                    text: root.phase == Phase.off ? "Unprotected" : root.exit;
+                    text: root.phase == Phase.off ? "Unprotected" : root.lost != "" ? "Connection lost" : root.exit;
                     font-size: 14px;
                     overflow: elide;
                 }
@@ -438,6 +441,7 @@ export component Sidebar {
     // The page shown, as an index into [pages].
     in property <int> current;
     in property <Phase> phase;
+    in property <string> lost;
     in property <string> exit: "Direct";
     in property <string> summary;
     in property <[ProfileChip]> profiles;
@@ -482,6 +486,7 @@ export component Sidebar {
                 Connection {
                     wide: root.wide;
                     phase: root.phase;
+                    lost: root.lost;
                     exit: root.exit;
                     summary: root.summary;
                     connect => {

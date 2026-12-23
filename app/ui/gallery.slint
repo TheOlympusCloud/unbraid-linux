@@ -142,7 +142,7 @@ export component Gallery inherits Window {
                 VerticalLayout {
                     spacing: 28px;
                     Sample {
-                        name: "Connection · off, on, hover";
+                        name: "Connection · off, on, hover, lost";
                         VerticalLayout {
                             spacing: 8px;
                             width: 220px;
@@ -159,6 +159,12 @@ export component Gallery inherits Window {
                                 exit: "Netherlands";
                                 summary: "Resumes at 14:30";
                                 force-hover: true;
+                            }
+                            Connection {
+                                phase: Phase.connecting;
+                                lost: "Offline";
+                                exit: "Netherlands";
+                                summary: "Apps are offline";
                             }
                         }
                     }

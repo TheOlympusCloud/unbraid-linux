@@ -63,6 +63,7 @@ export component AppWindow inherits Window {
     in property <int> tab;
     // The sidebar.
     in property <Phase> phase;
+    in property <string> lost;
     in property <string> exit: "Direct";
     in property <string> summary;
     in property <[ProfileChip]> chips;
@@ -170,6 +171,7 @@ export component AppWindow inherits Window {
                 wide: root.width >= Metrics.wide;
                 current: root.tab;
                 phase: root.phase;
+                lost: root.lost;
                 exit: root.exit;
                 summary: root.summary;
                 profiles: root.chips;

@@ -993,6 +993,7 @@ impl Win {
     fn sidebar(&self, setup: &Setup, vpn: &VpnState) {
         let w = &self.w;
         w.set_phase(phase(vpn.phase));
+        w.set_lost(crate::ui::routes::lost(vpn).unwrap_or_default().into());
         w.set_exit(setup.default_name().into());
         w.set_summary(vpn::live().summary.borrow().as_str().into());
         let viewing = self.ui.viewing.borrow().clone();

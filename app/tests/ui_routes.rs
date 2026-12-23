@@ -31,12 +31,18 @@ slint::slint! {
     export component Shot inherits Window {
         in property <bool> wide: true;
         in property <[ProfileChip]> chips;
+        in property <string> lost;
+        in property <string> exit: "Direct";
+        in property <string> summary;
         background: Ink.ground;
         HorizontalLayout {
             Sidebar {
                 wide: root.wide;
                 current: 0;
                 phase: RoutesPage.phase;
+                lost: root.lost;
+                exit: root.exit;
+                summary: root.summary;
                 version: "2.8.2";
                 profiles: root.chips;
             }
@@ -436,7 +442,7 @@ fn route_menu_and_sheet() {
 }
 
 /// An own server's sheet has its internet check, whose switch calls the page. A lost connection shows in red while it is
-/// tried again.
+/// tried again, in the sidebar too.
 #[test]
 fn own_server_check_and_a_lost_connection() {
     headless();
@@ -462,8 +468,19 @@ fn own_server_check_and_a_lost_connection() {
     };
     let shot = routes_shot(&s, None, &listed(), false, true);
     show_routes(&shot, &routes_view(&s, None, &listed(), &lost));
-    let px = render(&shot, 1280, 800, &dir.join("routes-lost.png"));
-    assert!(px.iter().filter(|p| near([p.r, p.g, p.b], BAD)).count() > 500, "the title, its line and why, in red");
+    shot.set_exit("Netherlands".into());
+    shot.set_summary("Apps are offline".into());
+    let red = |name: &str, width: u32, x: std::ops::Range<usize>| {
+        let px = render(&shot, width, 800, &dir.join(name));
+        let row = |r: &[_]| r[x.clone()].iter().filter(|p: &&Rgb8Pixel| near([p.r, p.g, p.b], BAD)).count();
+        px.chunks(width as usize).map(row).sum::<usize>()
+    };
+    assert_eq!(0, red("routes-lost.png", 1280, 0..248));
+    shot.set_lost(logic::lost(&lost).unwrap().into());
+    assert!(red("routes-lost.png", 1280, 248..1280) > 500, "the title, its line and why, in red");
+    assert!(red("routes-lost.png", 1280, 0..248) > 500, "the sidebar's button and label, in red");
+    shot.set_wide(false);
+    assert!(red("routes-lost-rail.png", 900, 0..72) > 500, "the rail's button, in red");
 }
 
 /// A route that became a default while its removal was being asked about: the page says why it stays, and leads to
