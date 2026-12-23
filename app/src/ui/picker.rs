@@ -1218,7 +1218,7 @@ mod tests {
         let as_said = |p: &str, protocol: &str, same: bool| (p.to_string(), protocol.to_string(), same);
         let v = w.view("nl", &p);
         assert_eq!(as_said("AirVPN", "OpenVPN TCP", true), said(&v));
-        assert_eq!(vec![false, false, true], v.protocols.iter().map(|c| c.on).collect::<Vec<_>>());
+        assert_eq!(vec![false, false, true, false], v.protocols.iter().map(|c| c.on).collect::<Vec<_>>());
         assert_eq!(Some("openvpn_tcp"), v.places["fastest"].protocol.as_deref());
         p.protocol("airvpn", "");
         assert_eq!(as_said("AirVPN", "WireGuard", false), said(&w.view("nl", &p)));

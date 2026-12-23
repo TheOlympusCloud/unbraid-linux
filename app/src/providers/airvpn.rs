@@ -28,8 +28,8 @@ use super::key_provider::{self, Account, KeyProvider};
 use super::mullvad::wg_keys;
 use super::surfshark::Source;
 use super::{
-    AUTO, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Protocol, Provider, ROTATE_CHOICES, ROTATE_OPT, encode,
-    is_io, plans,
+    AUTO, AUTO_PROTOCOL, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Protocol, Provider, ROTATE_CHOICES,
+    ROTATE_OPT, encode, is_io, plans,
 };
 use crate::catalog::{self, Entry};
 use crate::error::{Challenge, Error, Result};
@@ -218,7 +218,17 @@ impl Provider for AirVpn {
                 "OpenVPN TCP",
                 "For networks that block VPNs. Much slower than the others. Needs the API key sign-in",
             ),
+            (
+                Some(AUTO_PROTOCOL),
+                "Automatic",
+                "WireGuard, then the slower OpenVPN TCP when a network blocks it. TCP needs the API key sign-in",
+            ),
         ]
+    }
+
+    /// The profile is made for a device, which only the API can ask for.
+    fn falls_back(&self, blob: &str) -> bool {
+        key_provider::account(blob).is_ok_and(|a| api_device(&a).is_some())
     }
 
     /// `currentload` of the status API is the server's load in percent.
@@ -457,9 +467,12 @@ impl Provider for AirVpn {
         key_provider::countries(self, account)
     }
 
-    /// A WireGuard route as any key provider's; an OpenVPN one takes the same server.
+    /// A WireGuard route as any key provider's; an OpenVPN one takes the same server. Automatic is one of the two by the
+    /// time a route connects: anything else that asks gets WireGuard.
     fn connect(&self, loc: &Location, account: &str) -> Result<Link> {
-        let Some(protocol) = &loc.protocol else { return key_provider::connect(self, loc, account) };
+        let Some(protocol) = loc.protocol.as_deref().filter(|p| *p != AUTO_PROTOCOL) else {
+            return key_provider::connect(self, loc, account);
+        };
         let Some(o) = OPEN_VPN.iter().find(|o| o.protocol == protocol) else {
             return Err(Error::Unsupported("AirVPN doesn't offer that protocol. Choose another in the route".into()));
         };
@@ -533,12 +546,15 @@ impl KeyProvider for AirVpn {
     }
 }
 
+/// The API key of an account that has one and a device: what OpenVPN needs.
+fn api_device(a: &Account) -> Option<&String> {
+    a.api_key.as_ref().filter(|_| a.device.is_some())
+}
+
 /// `loc`'s server over `o`, with a profile made for this device and checked to reach only that server.
 fn open_vpn(o: &OpenVpn, loc: &Location, blob: &str) -> Result<Link> {
     let a = key_provider::account(blob)?;
-    let Some(key) = a.api_key.as_ref().filter(|_| a.device.is_some()) else {
-        return Err(Error::Unsupported(NO_KEY.into()));
-    };
+    let Some(key) = api_device(&a) else { return Err(Error::Unsupported(NO_KEY.into())) };
     // Its name as listed now: the generator falls back to the Default device for one it doesn't know.
     let device = devices(key)?.into_iter().find(|d| same_device(&a, d)).ok_or_else(|| {
         if a.renewing > 0 {

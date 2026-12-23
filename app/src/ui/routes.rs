@@ -372,9 +372,9 @@ pub fn server_id(r: &Route, s: &Server) -> String {
     if load { format!("{name} · {}% load", s.load) } else { name }
 }
 
-/// Where a route goes out, in words: its kind of own server, or "Nord · P2P · Amsterdam · OpenVPN TCP". `live` are the
-/// servers in use, whose city tells where "Fastest" landed.
-pub fn place(r: &Route, live: &IndexMap<String, Server>) -> String {
+/// Where a route goes out, in words: its kind of own server, or "Nord · P2P · Amsterdam · OpenVPN TCP". `live`, the
+/// connection that runs it, tells in which city "Fastest" landed, and what Automatic uses once that isn't WireGuard.
+pub fn place(r: &Route, live: Option<&VpnState>) -> String {
     if r.wg.is_some() {
         return "WireGuard".into();
     }
@@ -396,17 +396,15 @@ pub fn place(r: &Route, live: &IndexMap<String, Server>) -> String {
         .iter()
         .find(|(id, _)| nord && id.is_some() && r.loc.group.as_deref() == *id)
         .map(|(_, label)| label.to_string());
-    let city = r
-        .loc
-        .pinned
-        .as_ref()
-        .map(|p| p.name.clone())
-        .or_else(|| r.loc.city.clone())
-        .or_else(|| live.get(&r.id).map(|s| s.city.clone()).filter(|c| !c.trim().is_empty()));
+    let city =
+        r.loc.pinned.as_ref().map(|p| p.name.clone()).or_else(|| r.loc.city.clone()).or_else(|| {
+            live.and_then(|v| v.servers.get(&r.id)).map(|s| s.city.clone()).filter(|c| !c.trim().is_empty())
+        });
     let protocol = if nord { Some(providers::nord::tech(&r.loc)) } else { r.loc.protocol.clone() };
     let tech = match protocol.as_deref() {
         Some("openvpn_udp") => Some("OpenVPN".to_string()),
         Some("openvpn_tcp") => Some("OpenVPN TCP".to_string()),
+        _ if live.is_some_and(|v| v.on_tcp.contains(&r.id)) => Some("Using OpenVPN TCP".to_string()),
         _ => None,
     };
     [Some(r.source()), group, Some(city.unwrap_or_else(|| "Fastest".into())), tech]
@@ -641,8 +639,7 @@ pub fn view(i: &Inputs) -> RoutesView {
     let draft = i.viewing.filter(|n| Some(*n) != s.profile.as_deref() && s.profiles.iter().any(|p| p.name == *n));
     let shown = s.view_as(i.viewing);
     let lit = on && draft.is_none();
-    let empty = IndexMap::new();
-    let live = if lit { &vpn.servers } else { &empty };
+    let live = lit.then_some(vpn);
     let mut by_route: IndexMap<&str, Vec<&str>> = IndexMap::new();
     for (pkg, route) in &shown.apps {
         by_route.entry(route.as_str()).or_default().push(pkg.as_str());
@@ -1484,17 +1481,22 @@ mod tests {
                 ..Location::country("nord", 74, "FR", "France")
             },
         );
-        assert_eq!("Nord · Double VPN · Paris · OpenVPN", place(&r, &IndexMap::new()));
+        assert_eq!("Nord · Double VPN · Paris · OpenVPN", place(&r, None));
         r.loc = Location { protocol: Some("openvpn_tcp".into()), ..Location::country("nord", 74, "FR", "France") };
-        assert_eq!("Nord · Fastest · OpenVPN TCP", place(&r, &IndexMap::new()));
-        let live: IndexMap<String, Server> =
-            [("x".to_string(), Server { city: "Lyon".into(), ..Default::default() })].into_iter().collect();
+        assert_eq!("Nord · Fastest · OpenVPN TCP", place(&r, None));
+        let lyon = Server { city: "Lyon".into(), ..Default::default() };
+        let mut live = VpnState { servers: IndexMap::from([("x".to_string(), lyon)]), ..Default::default() };
         r.loc = Location::country("mullvad", 1, "FR", "France");
-        assert_eq!("Mullvad · Lyon", place(&r, &live));
+        assert_eq!("Mullvad · Lyon", place(&r, Some(&live)));
         r.loc = Location { protocol: Some("openvpn_udp".into()), ..Location::country("airvpn", 1, "FR", "France") };
-        assert_eq!("AirVPN · Lyon · OpenVPN", place(&r, &live));
+        assert_eq!("AirVPN · Lyon · OpenVPN", place(&r, Some(&live)));
+        r.loc.protocol = Some("auto".into());
+        assert_eq!("AirVPN · Lyon", place(&r, Some(&live)));
+        live.on_tcp.insert("x".into());
+        assert_eq!("AirVPN · Lyon · Using OpenVPN TCP", place(&r, Some(&live)));
+        assert_eq!("AirVPN · Fastest", place(&r, None), "not connected");
         r.ts_exit = Some("100.64.0.1".into());
-        assert_eq!("Tailscale exit", place(&r, &live));
+        assert_eq!("Tailscale exit", place(&r, Some(&live)));
     }
 
     /// Up to three apps by name, more as a count; the first five as icons, then +N.

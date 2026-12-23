@@ -11,6 +11,7 @@ use crate::compiler::{PROBE, TAILNET, TS_TAG};
 use crate::engine_api::daemon::ConnectionEvents;
 use crate::error::{Error, Result};
 use crate::model::{DIRECT, Route, Server, Setup};
+use crate::providers::AUTO_PROTOCOL;
 use crate::sqlite::{Cursor, Schema, SqliteDatabase, SqliteOpenHelper};
 use crate::vpn::{self, Phase};
 use crate::{apps, log, manual, probe, speed_test};
@@ -496,11 +497,13 @@ pub fn note(route_id: &str, setup: &Setup) -> String {
     id
 }
 
-/// What carries route `r`, for its history's label: the source, and OpenVPN beside a provider, whose history is apart.
+/// What carries route `r`, for its history's label: the source, and a provider's OpenVPN or Automatic protocol, whose
+/// history is apart.
 pub fn via(r: &Route) -> String {
     match r.loc.protocol.as_deref().filter(|_| !r.imported()) {
         Some("openvpn_udp") => format!("{} · OpenVPN", r.source()),
         Some("openvpn_tcp") => format!("{} · OpenVPN TCP", r.source()),
+        Some(AUTO_PROTOCOL) => format!("{} · Automatic", r.source()),
         _ => r.source(),
     }
 }
@@ -1604,6 +1607,7 @@ mod tests {
         assert_eq!("Nord", via(&nl()));
         assert_eq!("Nord · OpenVPN TCP", via(&with("openvpn_tcp")));
         assert_eq!("Nord · OpenVPN", via(&with("openvpn_udp")));
+        assert_eq!("Nord · Automatic", via(&with("auto")));
         assert_ne!(id_of(&nl()), id_of(&with("openvpn_tcp")));
     }
 }
