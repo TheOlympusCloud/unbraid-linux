@@ -431,8 +431,9 @@ export global StatsPage {
     // Statistics are recorded; off, the page offers them, unless the saved ones are opened.
     in property <bool> recording;
     in property <OffView> off;
-    // The first read is in: the sections have something to show.
+    // The first read is in: the sections have something to show, if only that the file can't be read ([unread]).
     in property <bool> loaded;
+    in property <bool> unread;
     // Day, Week or Month: 0, 1 or 2.
     in property <int> period: 1;
     // The section open: "" for the hub, or "usage", "live", "flows", "journal", "tunnels", "tunnel:<id>", "speed",
@@ -489,6 +490,11 @@ export global StatsPage {
     callback cancel-test();
     // M-Lab's privacy policy, in the browser.
     callback privacy();
+
+    // What stands where there is no data: [text], unless there may be some that can't be read.
+    public pure function missing(text: string) -> string {
+        return root.unread ? "Couldn't read the statistics." : text;
+    }
 
     // An exit's colour from a hue: a route's (0 and up), or -1 text, -2 Direct, -3 faint, -4 neutral (text at 75 %),
     // -5 the accent.
@@ -1104,7 +1110,7 @@ component Hub inherits Rectangle {
                             StatsPage.go("tunnels");
                         }
                         if !StatsPage.hub.tested: Sub {
-                            text: "No speed tests yet";
+                            text: StatsPage.missing("No speed tests yet");
                         }
                         if StatsPage.hub.tested: Num {
                             parts: [{ value: StatsPage.hub.best, unit: "Mbps" }];
@@ -1143,7 +1149,7 @@ component Hub inherits Rectangle {
                     StatsPage.go("flows");
                 }
                 if StatsPage.empty: Sub {
-                    text: "No data in this period yet.";
+                    text: StatsPage.missing("No data in this period yet.");
                 }
                 if !StatsPage.empty: HorizontalLayout {
                     spacing: 14px;
@@ -1185,7 +1191,7 @@ component Hub inherits Rectangle {
                         StatsPage.go("flows");
                     }
                     if StatsPage.hub.apps.length == 0: Sub {
-                        text: "No data in this period yet.";
+                        text: StatsPage.missing("No data in this period yet.");
                     }
                     for app in StatsPage.hub.apps: HorizontalLayout {
                         height: 34px;
@@ -1223,7 +1229,7 @@ component Hub inherits Rectangle {
                         StatsPage.go("tunnels");
                     }
                     if StatsPage.hub.exits.length == 0: Sub {
-                        text: "No data in this period yet.";
+                        text: StatsPage.missing("No data in this period yet.");
                     }
                     for exit in StatsPage.hub.exits: HorizontalLayout {
                         height: 34px;
@@ -1283,7 +1289,7 @@ component UsageSection inherits Section {
         text: StatsPage.usage.label;
     }
     if StatsPage.usage.providers.length == 0: Empty {
-        text: "No data in this period yet.";
+        text: StatsPage.missing("No data in this period yet.");
     }
     for share[i] in StatsPage.usage.providers: GroupRow {
         i: i;
@@ -1606,7 +1612,7 @@ component FlowsSection inherits Section {
     sub: StatsPage.flows.sub;
     picker: true;
     if StatsPage.flows.empty: Empty {
-        text: "No data in this period yet.";
+        text: StatsPage.missing("No data in this period yet.");
     }
     if !StatsPage.flows.empty: SectionLabel {
         text: "Routes · data and their apps";
@@ -1699,6 +1705,9 @@ component FlowsSection inherits Section {
 component JournalSection inherits Section {
     overline: "Last 13 weeks";
     title: "Journal";
+    if StatsPage.unread: Empty {
+        text: StatsPage.missing("");
+    }
     Hero {
         over: "This week";
         parts: StatsPage.journal.week;
@@ -1829,7 +1838,7 @@ component TunnelsSection inherits Section {
         sub: StatsPage.tunnels.sub;
     }
     if !StatsPage.tunnels.tested: Empty {
-        text: "No speed tests yet. Run one to see what each route can do.";
+        text: StatsPage.missing("No speed tests yet. Run one to see what each route can do.");
     }
     SectionLabel {
         text: "Per route · Mbps";
@@ -1902,7 +1911,7 @@ component TunnelSection inherits Section {
         sub: StatsPage.tunnel.sub;
     }
     if !StatsPage.tunnel.tested: Empty {
-        text: "No speed test of this route in this period yet.";
+        text: StatsPage.missing("No speed test of this route in this period yet.");
     }
     SectionLabel {
         text: "Servers · share of this route's data";
@@ -1989,7 +1998,7 @@ component HistorySection inherits Section {
         sub: StatsPage.history.sub;
     }
     if !StatsPage.history.tested: Empty {
-        text: "No speed tests yet.";
+        text: StatsPage.missing("No speed tests yet.");
     }
     // Column heads over the three numbers, aligned with the rows' first line.
     if StatsPage.history.rows.length > 0: HorizontalLayout {

@@ -294,11 +294,13 @@ pub struct Data {
     pub servers: Vec<(String, i64)>,
     /// The names apps had when first seen, by key.
     pub names: IndexMap<String, String>,
+    /// The file is there but can't be read: there is nothing above, and the page says so.
+    pub unread: bool,
 }
 
 /// Reads [`Data`] for `period` as of `today`, with the servers of `tunnel` (a stats id) when one is open. It blocks on
-/// the statistics worker: call it off the window's thread. None when the file can't be read.
-pub fn read(period: Period, today: NaiveDate, tunnel: Option<&str>) -> Option<Data> {
+/// the statistics worker: call it off the window's thread.
+pub fn read(period: Period, today: NaiveDate, tunnel: Option<&str>) -> Data {
     let (a, b) = range(period, today);
     let (from, to) = (epoch_day(a), epoch_day(b));
     let (lo, hi) = (start_ms(heat_start(today)), start_ms(days(today, 1)));
@@ -312,7 +314,9 @@ pub fn read(period: Period, today: NaiveDate, tunnel: Option<&str>) -> Option<Da
         spans: w.spans(lo, hi),
         servers: tunnel.map(|t| w.servers(&t, from, to)).unwrap_or_default(),
         names: w.app_names(),
+        unread: false,
     })
+    .unwrap_or_else(|| Data { unread: true, ..Data::default() })
 }
 
 // ---- inputs ----------------------------------------------------------------------------------------------------------
@@ -873,8 +877,9 @@ pub struct OffView {
 pub struct StatsView {
     pub recording: bool,
     pub off: OffView,
-    /// The first read is in: the sections have something to show.
+    /// The first read is in: the sections have something to show, if only that the file can't be read (`unread`).
     pub loaded: bool,
+    pub unread: bool,
     pub period: i32,
     /// The section open, and the exit whose page the speed test or its History was opened from ([`opened`]).
     pub section: String,
@@ -951,6 +956,7 @@ pub fn view(i: &Inputs) -> StatsView {
         recording: i.setup.prefs.stats,
         off: off(i.has_data),
         loaded: i.data.is_some(),
+        unread: d.unread,
         period: Period::ALL.iter().position(|x| *x == p).unwrap_or(1) as i32,
         section: opened(i.section).0.into(),
         from: opened(i.section).1.into(),

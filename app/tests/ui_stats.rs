@@ -221,6 +221,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         saved: v.off.saved,
     });
     page.set_loaded(v.loaded);
+    page.set_unread(v.unread);
     page.set_period(v.period);
     page.set_section(s(&v.section));
     page.set_from(s(&v.from));
@@ -789,6 +790,27 @@ fn calendar_levels_differ() {
     assert_eq!(0.0, alpha(0.0));
     let levels = [0.5, 2.0, 4.0, 8.0].map(alpha);
     assert!(levels[0] > 0.0 && levels.windows(2).all(|l| l[1] - l[0] >= 0.15), "{levels:?}");
+}
+
+/// A file that can't be read is said where its figures would stand, and what needs no file still opens.
+#[test]
+fn an_unreadable_file_is_no_empty_one() {
+    headless();
+    let mut w = connected();
+    let missing = |w: &World, section: &str, file: &str| {
+        let v = w.view(Period::Week, section, None);
+        assert!(v.loaded, "{section}: a page, not a blank");
+        let shot = shot_of(&v, false, true);
+        render(&shot, 1280, 800, &shots_dir().join(file));
+        StatsPage::get(&shot).invoke_missing("No data".into()).to_string()
+    };
+    w.data = Data::default();
+    assert_eq!("No data", missing(&w, "", "stats-empty.png"));
+    w.data.unread = true;
+    for (section, file) in [("", "stats-unread.png"), ("journal", "stats-unread-journal.png")] {
+        assert_eq!("Couldn't read the statistics.", missing(&w, section, file));
+    }
+    assert!(!w.view(Period::Week, "speed", None).speed.empty, "connected: a speed test can still run");
 }
 
 /// Recording off with statistics kept: the page that offers them, and its consent sheet over the whole window.

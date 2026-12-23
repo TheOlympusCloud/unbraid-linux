@@ -70,11 +70,13 @@ static WORKER: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
 
 /// Runs `f` on the worker; failures are logged, never thrown into the app.
 pub(crate) fn post(f: impl FnOnce(&mut Worker) -> Result<()> + Send + 'static) {
-    let _ = WORKER.send(Box::new(move |w: &mut Worker| {
-        if let Err(e) = f(w) {
-            log::w("Unbraid", &format!("stats: {}", probe::kind(&e)));
-        }
-    }));
+    let _ = WORKER.send(Box::new(move |w: &mut Worker| logged(f(w))));
+}
+
+fn logged(r: Result<()>) {
+    if let Err(e) = r {
+        log::w("Unbraid", &format!("stats: {}", probe::kind(&e)));
+    }
 }
 
 /// Also when recording is off: what was kept goes when the consent text says, not only when Stats is used. Call it at
@@ -171,6 +173,8 @@ pub struct Worker {
     pause_tick: Option<JoinHandle<()>>,
     /// Installed apps' names noted this run, by key, written with their data.
     app_labels: HashMap<String, String>,
+    /// Why a query of the [`read`] under way failed: what it returned is not all there is.
+    unread: Option<Error>,
     /// Bumped by every new or stopped subscription: callbacks carrying an older value are dropped.
     generation: i32,
     c: Collector,
@@ -203,6 +207,7 @@ impl Worker {
             open: None,
             pause_tick: None,
             app_labels: HashMap::new(),
+            unread: None,
             generation: 0,
             c: Collector { count_from: i64::MAX, ..Collector::default() },
         }
@@ -329,7 +334,25 @@ impl Worker {
             }
             Ok(all)
         };
-        all().unwrap_or_default()
+        all().unwrap_or_else(|e| {
+            self.unread = Some(e);
+            vec![]
+        })
+    }
+
+    /// `f`'s result, after writing what is pending; none when the file is there but can't be read.
+    fn read_now<T>(&mut self, f: impl FnOnce(&mut Worker) -> T) -> Option<T> {
+        logged(self.flush_now(false));
+        logged(self.maybe_prune());
+        self.unread = None;
+        let all = f(self);
+        match self.unread.take() {
+            None => Some(all),
+            Some(e) => {
+                logged(Err(e));
+                None
+            }
+        }
     }
 
     pub fn exits(&mut self) -> IndexMap<String, Exit> {
@@ -630,16 +653,14 @@ pub fn size() -> u64 {
 }
 
 /// Runs a read on the worker after writing pending sums, so it sees the latest and never races a delete. What was saved
-/// before still shows when that write fails (a full disk). It blocks: call it off the window's thread, and never from the
-/// worker itself.
+/// before still shows when that write fails (a full disk); none when it can't be read either. It blocks: call it off the
+/// window's thread, and never from the worker itself.
 pub fn read<T: Send + 'static>(f: impl FnOnce(&mut Worker) -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = mpsc::channel();
     let _ = WORKER.send(Box::new(move |w: &mut Worker| {
-        let _ = w.flush_now(false);
-        let _ = w.maybe_prune();
-        let _ = tx.send(f(w));
+        let _ = tx.send(w.read_now(f));
     }));
-    rx.recv().ok()
+    rx.recv().ok().flatten()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1446,6 +1467,33 @@ mod tests {
         w.db().unwrap().exec_sql("DELETE FROM daily", []).unwrap();
         w.prune_now().unwrap();
         assert!(w.app_names().is_empty());
+    }
+
+    /// A write that fails (a full disk) leaves what was saved on show. A file that can't be read is no empty one.
+    #[test]
+    fn a_failed_write_still_shows_what_was_saved_and_a_failed_read_is_said() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = Worker::new(Some(tmp.path().to_path_buf()));
+        let (now, d) = (now_ms(), day_of(now_ms()));
+        assert_eq!(Some(vec![]), w.read_now(|w| w.apps(d, d)), "nothing recorded yet");
+        w.add(now, "firefox", "nl", None, 5, 50);
+        w.flush_now(true).unwrap();
+        let saved = Some(vec![("firefox".to_string(), "nl".to_string(), 55)]);
+
+        w.db().unwrap().exec_sql("PRAGMA query_only = 1", []).unwrap();
+        w.pruned_day = -1;
+        w.add(now, "firefox", "nl", None, 1, 1);
+        assert!(w.flush_now(true).is_err() && w.maybe_prune().is_err(), "nothing can be written");
+        assert_eq!(saved, w.read_now(|w| w.apps(d, d)));
+
+        // Damaged in one place, then as a whole.
+        w.db().unwrap().exec_sql("PRAGMA query_only = 0", []).unwrap();
+        w.db().unwrap().exec_sql("DROP TABLE test", []).unwrap();
+        assert_eq!(None, w.read_now(|w| (w.apps(d, d), w.tests())));
+        assert!(w.read_now(|w| w.apps(d, d)).is_some(), "the failure is that read's alone");
+        fs::write(tmp.path().join(FILE), "not a database ".repeat(100)).unwrap();
+        let mut w = Worker::new(Some(tmp.path().to_path_buf()));
+        assert_eq!(None, w.read_now(|w| w.apps(d, d)));
     }
 
     /// A pause is in the file from its start, so a process killed before it ends leaves it; what can't be saved still

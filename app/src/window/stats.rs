@@ -220,6 +220,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
         saved: v.off.saved,
     });
     page.set_loaded(v.loaded);
+    page.set_unread(v.unread);
     page.set_period(v.period);
     page.set_section(text(&v.section));
     page.set_from(text(&v.from));
@@ -663,7 +664,7 @@ fn read(win: &Win, today: chrono::NaiveDate) {
         post(move |win| {
             let mut g = win.stats.borrow_mut();
             if g.read_for.as_ref().is_some_and(|(p, t)| *p == period && t.as_str() == tunnel.as_str()) {
-                g.data = data;
+                g.data = Some(data);
             }
         });
     });
