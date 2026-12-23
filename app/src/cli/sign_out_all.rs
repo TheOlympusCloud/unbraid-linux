@@ -12,5 +12,6 @@ pub(super) fn sign_out_all(ui: &Arc<Ui>, yes: bool) -> Reply {
     let store = ui.store().clone();
     let providers: Vec<String> = store.current_accounts().into_keys().collect();
     ui.sign_out_all();
-    signed_out(ui, &providers, move || store.current_accounts().is_empty() && !store.current().tailscale())
+    // Tailscale's setting stays, so it says nothing of how far this is.
+    signed_out(ui, &providers, || !*ui.signed_in.borrow() && store.current_accounts().is_empty())
 }
