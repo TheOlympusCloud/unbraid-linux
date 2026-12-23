@@ -125,7 +125,9 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let mut groups = vec![Group {
         error: match () {
             _ if s.tailscale() && url.is_some_and(|u| ts_login::control(u).is_none()) => ts_login::CONTROL_ERROR.into(),
-            _ if i.ts_key_slow => "Sign-in hasn't finished. Check your connection and the server address.".into(),
+            _ if i.ts_key_slow => {
+                "Sign-in hasn't finished. Check the key, your connection and the server address.".into()
+            }
             _ => String::new(),
         },
         caption: if asks {
@@ -194,11 +196,6 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     // Signing out and moving to another server both take the routes through this tailnet's exit nodes.
     let unless_refused = |key: &str, d: Dialog| refused.as_ref().map_or(d, |r| choose_first(key, r));
     let gone = crate::ui::tailscale_text(s);
-    let moving = [
-        signed_in.map(|_| format!("Changing it signs this computer out of {} first.", ts_server_name(url))),
-        h.ts_auth_key.as_ref().map(|_| "Changing it forgets the key you saved.".into()),
-        gone.clone(),
-    ];
     let dialogs = vec![
         unless_refused(
             "tsout",
@@ -218,10 +215,11 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
                 ..prompt(
                     "tsserver",
                     "Server",
-                    std::iter::once("Where this computer signs in.".into())
-                        .chain(moving.into_iter().flatten())
-                        .collect::<Vec<String>>()
-                        .join(" "),
+                    format!(
+                        "Where this computer signs in. {}",
+                        crate::ui::server_change_text(s, i.ts_node, i.vpn).unwrap_or_default()
+                    )
+                    .trim_end(),
                     row("Save", "").act(Act::TsServer, ""),
                 )
             },
@@ -407,7 +405,7 @@ mod tests {
             (g.rows[1].sub.clone().leak() as &str, g.rows[2].title.clone().leak() as &str)
         });
         w.ts_key_slow = true;
-        assert!(first(&w).error.starts_with("Sign-in hasn't finished."));
+        assert!(first(&w).error.contains("Check the key"));
         w.ts_key_slow = false;
         w.setup.home.ts_control_url = Some("https://hs.example.org:99999".into());
         assert_eq!(ts_login::CONTROL_ERROR, first(&w).error);
@@ -438,14 +436,31 @@ mod tests {
             (d.confirm.act, d.text)
         };
         assert_eq!((Act::TsServer, "Where this computer signs in.".into()), ask(&w));
+        let says = |w: &World, takes: &str| {
+            assert_eq!((Act::TsServer, format!("Where this computer signs in. {takes}")), ask(w));
+        };
+        // Signed in, it can be signed out there only while connected.
+        w.ts_node = Some(SignIn::Key);
+        says(
+            &w,
+            "Connect before you change the server: unbraid can only sign this computer out of Tailscale while connected. \
+             Otherwise it stays listed there.",
+        );
+        w.vpn = vpn(Phase::On, Some("Running"));
+        says(&w, "If you change the server, this computer is signed out of Tailscale first.");
+        // Not signed in, only the routes go.
+        w.ts_node = Some(SignIn::Asks);
+        w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });
+        says(&w, "If you change the server, the route through the old server's exit node is removed. No app chose it.");
         w.ts_node = Some(SignIn::Key);
         w.setup.home.ts_auth_key = Some("tskey-1".into());
-        w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });
         w.setup.apps.insert("steam".into(), "ts".into());
-        let all = "Where this computer signs in. Changing it signs this computer out of Tailscale first. Changing it \
-                   forgets the key you saved. The route through it is removed. 1 app chose it and follows the default \
-                   route from now on.";
-        assert_eq!((Act::TsServer, all.into()), ask(&w));
+        says(
+            &w,
+            "If you change the server, this computer is signed out of Tailscale first, the key you saved is forgotten \
+             and the route through the old server's exit node is removed. 1 app chose it and follows the default route \
+             from now on.",
+        );
         w.setup.default_route = "ts".into();
         assert_eq!(Act::ChooseDefault, ask(&w).0);
     }

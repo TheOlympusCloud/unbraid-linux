@@ -21,6 +21,7 @@ pub mod status;
 pub mod tour;
 pub mod welcome;
 
+use crate::APP;
 use crate::error::{Challenge, Error};
 use crate::exit_check::{self, ExitReport};
 use crate::manual::clean_name;
@@ -90,6 +91,40 @@ pub fn server_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
 /// Who signing out of Tailscale affects, none when no route uses an exit node: asked before, said once a command did.
 pub fn tailscale_text(s: &Setup) -> Option<String> {
     routes::gone_text(s, &ts_routes(s))
+}
+
+/// What another control server takes, said before the change, none when nothing: the sign-in to the old one (`node`), which
+/// only a running connection can end there, a saved key and the routes through its exit nodes.
+pub fn server_change_text(s: &Setup, node: Option<SignIn>, vpn: &VpnState) -> Option<String> {
+    let old = settings::ts_server_name(s.home.ts_control_url.as_deref());
+    let gone = ts_routes(s);
+    let signed_in = ts_login::signed_in(node).is_some();
+    let connected = vpn.phase == Phase::On && s.tailscale();
+    let goes = [
+        (signed_in && connected).then(|| format!("this computer is signed out of {old} first")),
+        s.home.ts_auth_key.as_ref().map(|_| "the key you saved is forgotten".into()),
+        match gone.len() {
+            0 => None,
+            1 => Some("the route through the old server's exit node is removed".into()),
+            _ => Some("the routes through the old server's exit nodes are removed".into()),
+        },
+    ];
+    let goes = match &goes.into_iter().flatten().collect::<Vec<String>>()[..] {
+        [] => None,
+        [one] => Some(one.clone()),
+        [first @ .., last] => Some(format!("{} and {last}", first.join(", "))),
+    };
+    let text = [
+        goes.map(|g| format!("If you change the server, {g}.")),
+        (!gone.is_empty()).then(|| routes::affected(s, &gone)),
+        (signed_in && !connected).then(|| {
+            format!(
+                "Connect before you change the server: {APP} can only sign this computer out of {old} while connected. \
+                 Otherwise it stays listed there."
+            )
+        }),
+    ];
+    Some(text.into_iter().flatten().collect::<Vec<_>>().join(" ")).filter(|t| !t.is_empty())
 }
 
 /// Who removing saved server `id` affects, none when no route uses it: asked before, said once a command did.

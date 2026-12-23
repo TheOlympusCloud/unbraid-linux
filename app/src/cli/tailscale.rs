@@ -5,7 +5,7 @@ use super::serve::{WAIT, on_off, table, until, wait_for};
 use super::*;
 use crate::taildrop;
 use crate::ts_login::{self, SignIn};
-use crate::ui::{Ui, settings as logic, tailscale_refused, tailscale_text};
+use crate::ui::{Ui, server_change_text, settings as logic, tailscale_refused, tailscale_text};
 use crate::vpn::TsNode;
 use serde_json::json;
 use std::sync::Arc;
@@ -176,9 +176,9 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             if !moves && auth_key.is_none() {
                 return Reply::ok("Nothing changed");
             }
-            if let Some(who) = tailscale_text(&s).filter(|_| moves && !yes && tailscale_refused(&s).is_none()) {
-                let old = logic::ts_server_name(s.home.ts_control_url.as_deref());
-                return Reply::fail(ASK, format!("This signs out of {old} first. {who} Again with --yes"));
+            if moves && !yes && tailscale_text(&s).is_some() && tailscale_refused(&s).is_none() {
+                let takes = server_change_text(&s, *ui.store().ts_node.borrow(), &v).unwrap_or_default();
+                return Reply::fail(ASK, format!("{takes} Again with --yes"));
             }
             match ui.set_tailscale_server(url, auth_key.clone()) {
                 Err(refused) => Reply::fail(FAILED, refused.text()),
@@ -311,11 +311,25 @@ mod tests {
         };
         let before = w.setup();
         assert_eq!((OK, "Nothing changed".into()), said(server(Some("default"), None, false)));
-        let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
+        let who = "the route through the old server's exit node is removed. 1 app chose it and follows the default route \
+                   from now on.";
+        let connect = "Connect before you change the server: unbraid can only sign this computer out of Tailscale while \
+                       connected. Otherwise it stays listed there.";
         assert_eq!(
-            (ASK, format!("This signs out of Tailscale first. {who} Again with --yes")),
+            (ASK, format!("If you change the server, {who} {connect} Again with --yes")),
             said(server(Some(hs), None, false))
         );
+        w.live.state.send_modify(|v| v.phase = crate::vpn::Phase::On);
+        assert_eq!(
+            (
+                ASK,
+                format!(
+                    "If you change the server, this computer is signed out of Tailscale first and {who} Again with --yes"
+                )
+            ),
+            said(server(Some(hs), None, false))
+        );
+        w.live.state.send_modify(|v| v.phase = crate::vpn::Phase::Off);
         assert_eq!((USAGE, "Use a full https:// address".into()), said(server(Some("https://hs:99999"), None, true)));
         assert_eq!(before, w.setup());
         assert_eq!((OK, String::new()), said(server(None, Some("tskey-1"), false)));

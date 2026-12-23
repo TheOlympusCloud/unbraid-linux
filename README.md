@@ -246,9 +246,10 @@ link to another address is shown and asks first. The key is erased once it signe
 saying how you signed in.
 
 Another server is another tailnet: unbraid signs this computer out of the old one first, then removes the routes through
-its exit nodes (their apps follow the default route), after warning you. `unbraid tailscale server` does the same and
-needs `--yes` when such routes would go. Saving the same server changes nothing. If the saved sign-in can't be read,
-connecting says so and nothing is deleted: try again, or sign out of Tailscale and sign in again.
+its exit nodes (their apps follow the default route), after warning you. It can sign out there only while connected, so
+connect before the change. `unbraid tailscale server` does the same and needs `--yes` when such routes would go. Saving
+the same server changes nothing. If the saved sign-in can't be read, connecting says so and nothing is deleted: try
+again, or sign out of Tailscale and sign in again.
 
 ### Sending files over your tailnet
 

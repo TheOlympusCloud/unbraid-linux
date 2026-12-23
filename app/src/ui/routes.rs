@@ -261,7 +261,7 @@ pub fn default_label(total: Option<usize>, chosen: usize) -> String {
 
 /// Who loses a choice when routes `gone` are removed: how many apps chose one in the setup in use, and the saved
 /// profiles that list one.
-fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
+pub(super) fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
     let (it, goes) = if gone.len() == 1 { ("it", "It also goes") } else { ("one of them", "They also go") };
     let mut t = match s.apps.values().filter(|r| gone.contains(*r)).count() {
         0 => format!("No app chose {it}."),
