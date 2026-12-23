@@ -356,6 +356,14 @@ mod tests {
         let mut s = base();
         s.home.tailscale = true;
         let w = world(s, &[("nord", "{}"), ("mullvad", "not an account")]);
+        // A VPN that won't stop: said each time.
+        for _ in 0..2 {
+            ctl::REFUSES.store(true, Ordering::SeqCst);
+            let r = ask(&w, Cmd::SignOutAll { yes: true });
+            ctl::REFUSES.store(false, Ordering::SeqCst);
+            assert_eq!((FAILED, "Couldn't stop the VPN to sign out. Try again."), (r.code, r.text.as_str()));
+        }
+        w.ui.notice.send_replace(None);
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
         let r = ask(&w, Cmd::SignOutAll { yes: true });
         ctl::LOGS_OUT.store(true, Ordering::SeqCst);
