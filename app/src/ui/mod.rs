@@ -855,6 +855,18 @@ impl Ui {
         }))
     }
 
+    /// Signs in with the browser: a saved key goes, or the engine would keep signing in with it.
+    pub fn forget_ts_key(&self) {
+        self.live.ts_try.send_replace(Some(SignIn::Browser));
+        if self.store.current().home.ts_auth_key.is_some() {
+            self.store.edit(|s| {
+                let mut s = s.clone();
+                s.home.ts_auth_key = None;
+                s
+            });
+        }
+    }
+
     /// Turns Tailscale off, drops its exit routes (their apps follow the default) and logs this device out of its tailnet.
     /// Refused, changing nothing, while one of those routes is a default.
     pub fn sign_out_tailscale(self: &Arc<Self>) -> Option<CarriesDefault> {
@@ -2443,6 +2455,14 @@ pub(crate) mod tests {
         ctl::REFUSES.store(false, Ordering::SeqCst);
         assert_eq!((Ok(""), 0), ended);
         assert_eq!(Some("https://hs.example.com".into()), w.setup().home.ts_control_url);
+    }
+
+    /// Signing in with the browser: a saved key goes, or the engine would sign in with it.
+    #[test]
+    fn a_browser_sign_in_forgets_the_key() {
+        let (w, _) = on_tailscale();
+        w.ui.forget_ts_key();
+        assert_eq!((None, Some(SignIn::Browser)), (w.setup().home.ts_auth_key, *w.live.ts_try.borrow()));
     }
 
     /// Signing out of everything deletes the Tailscale node too, or the next connection would still be signed in; one left

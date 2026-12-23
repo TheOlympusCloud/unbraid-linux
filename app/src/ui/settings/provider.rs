@@ -292,6 +292,8 @@ mod tests {
             device: Some(&device),
             plan: Some("Paid until 22 Nov 2026"),
             ts_node: None,
+            ts_waiting: false,
+            ts_key_slow: false,
             sending: None,
             login: w.login,
             theme: Theme::System,

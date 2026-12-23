@@ -16,7 +16,9 @@ pub use behaviour::set_direct_ping;
 pub use dns::{save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
 pub use local::{PICK_HOME_CONFIG, home_subnets, remove_home_wg, set_lan, set_subnets};
 pub use provider::provider_opts;
-pub use tailscale::{allow_suffix, set_tailscale, tailscale_sub, ts_server_name, ts_signed_in};
+pub use tailscale::{
+    AwaitedLink, KEY_SLOW, allow_suffix, set_tailscale, tailscale_sub, ts_key_waits, ts_server_name, ts_signed_in,
+};
 
 use about::{about_page, legal_page, notices};
 use behaviour::behaviour_page;
@@ -30,7 +32,7 @@ use tailscale::tailscale_page;
 
 use crate::desktop_settings::Theme;
 use crate::manual::clean_name;
-use crate::model::{CarriesDefault, Filter, OWN, Route, Setup, own_dns, take_graphemes};
+use crate::model::{CarriesDefault, Filter, Home, OWN, Route, Setup, own_dns, take_graphemes};
 use crate::providers::{Device, Opt, Provider};
 use crate::taildrop::Sending;
 use crate::ts_login::{self, SignIn};
@@ -40,6 +42,7 @@ use crate::vpn::{Phase, VpnState};
 use crate::{APP, VERSION_NAME};
 use indexmap::IndexMap;
 use std::collections::HashSet;
+use std::time::Duration;
 
 /// What a row, or a dialog's button, does when clicked; `arg` on the row says what it acts on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,7 +61,7 @@ pub enum Act {
     /// Opens or closes the page's Advanced settings.
     Advanced,
     Tailscale,
-    /// Signs in to Tailscale at `arg`.
+    /// Signs in to Tailscale with the browser.
     TsLogin,
     /// Lets the tailnet's DNS answer for names under `arg`, or stops.
     Suffix,
@@ -100,6 +103,8 @@ pub enum Act {
     SaveFilter,
     SignOutTailscale,
     TsServer,
+    /// Signs in to Tailscale with the auth key typed.
+    TsKey,
     /// Sends files to tailnet device `arg` (its Tailscale ID): the file chooser opens.
     SendFiles,
     CancelSend,
@@ -375,6 +380,10 @@ pub struct Inputs<'a> {
     pub plan: Option<&'a str>,
     /// The Tailscale node kept on this computer, even with Tailscale off ([`crate::store::Store::ts_node`]).
     pub ts_node: Option<SignIn>,
+    /// A browser sign-in waits for its page ([`AwaitedLink`]).
+    pub ts_waiting: bool,
+    /// A key hasn't signed in after [`KEY_SLOW`] ([`ts_key_waits`]).
+    pub ts_key_slow: bool,
     /// The last send of files to a tailnet device ([`crate::taildrop::sending`]).
     pub sending: Option<&'a Sending>,
     /// Starting at login ([`crate::autostart::Autostart`]): whether, connecting too, and minimised to the tray.
@@ -499,6 +508,7 @@ pub fn valid(key: &str, a: &str) -> bool {
             !Filter { id: Some("nextdns".into()), value: a.into(), ..Filter::default() }.servers().is_empty()
         }
         "tsserver" => a.trim().is_empty() || ts_login::control(a).is_some(),
+        "tskey" => !a.trim().is_empty(),
         "subnets" => home_subnets(a).is_some(),
         k if k.starts_with("limit:") => a.is_empty() || a.parse::<i32>().is_ok_and(|n| (1..=999).contains(&n)),
         k if k.starts_with("server:") => !clean_name(a, NAME).is_empty(),
@@ -531,6 +541,9 @@ pub(super) mod tests {
         pub(super) login: (bool, bool, bool),
         pub(super) size: u64,
         pub(super) sending: Option<Sending>,
+        pub(super) ts_node: Option<SignIn>,
+        pub(super) ts_waiting: bool,
+        pub(super) ts_key_slow: bool,
     }
 
     impl World {
@@ -572,6 +585,9 @@ pub(super) mod tests {
                 login: (false, true, true),
                 size: 0,
                 sending: None,
+                ts_node: None,
+                ts_waiting: false,
+                ts_key_slow: false,
             }
         }
 
@@ -597,7 +613,9 @@ pub(super) mod tests {
                 opts: &self.opts,
                 device: None,
                 plan: None,
-                ts_node: None,
+                ts_node: self.ts_node,
+                ts_waiting: self.ts_waiting,
+                ts_key_slow: self.ts_key_slow,
                 sending: self.sending.as_ref(),
                 login: self.login,
                 theme: Theme::System,
@@ -626,6 +644,7 @@ pub(super) mod tests {
                 && !valid("tsserver", "http://hs.example.com")
                 && !valid("tsserver", "https://hs.example.com:65536")
         );
+        assert!(!valid("tskey", " ") && valid("tskey", "tskey-auth-1"));
         assert!(valid("filter:own", "tls://dns.example.com") && !valid("filter:own", "dns.example.com"));
         assert!(valid("filter:own", "9.9.9.9, tls://dns.example.com") && !valid("filter:own", "9.9.9.9, nope"));
         let three = ["a", "b", "c"].map(|c| format!("https://{}.example.com/dns-query", c.repeat(60))).join(", ");

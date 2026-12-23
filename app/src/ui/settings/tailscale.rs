@@ -1,20 +1,24 @@
-//! Tailscale: reaching the tailnet, its exit nodes, sending files, the control server and signing out.
+//! Tailscale: reaching the tailnet, signing in and out, its server, its exit nodes and sending files.
 
 use super::*;
 use crate::compiler::official_ts;
 use crate::ts_login::{self, SignIn};
 use crate::ui::stats::bytes_text;
+use std::time::Instant;
 
 /// The Tailscale row while Tailscale is off.
 const IDLE: &str = "Reach your tailnet from every app";
+/// How long a key may take to sign in before the page says it hasn't.
+pub const KEY_SLOW: Duration = Duration::from_secs(20);
 
 /// The Tailscale row's line: off, waiting for the connection, or what the tailnet says of itself.
-pub fn tailscale_sub(enabled: bool, connected: bool, state: Option<&str>) -> String {
-    match state {
-        _ if !enabled => IDLE.into(),
-        _ if !connected => format!("Connects with {APP}"),
+pub fn tailscale_sub(h: &Home, vpn: &VpnState) -> String {
+    match vpn.ts_state.as_deref() {
+        _ if !h.tailscale => IDLE.into(),
+        _ if vpn.phase != Phase::On && h.ts_auth_key.is_some() => format!("Key saved · turn on {APP} to sign in"),
+        _ if vpn.phase != Phase::On => format!("Connects with {APP}"),
         Some("NeedsLogin") => "Sign-in needed".into(),
-        Some("NeedsMachineAuth") => "Waiting for approval in the Tailscale admin console".into(),
+        Some("NeedsMachineAuth") => "Waiting for your administrator to approve this computer".into(),
         Some("InUseOtherUser") => "In use by another user on this device".into(),
         None | Some("" | "Starting" | "NoState") => "Starting".into(),
         Some("Running") => "Connected".into(),
@@ -38,29 +42,100 @@ pub fn ts_signed_in(how: SignIn, control_url: Option<&str>) -> (&'static str, St
     }
 }
 
+/// The browser sign-in row's line: what a click does now.
+fn ts_browser_sub(control_url: Option<&str>, off: bool, waiting: bool) -> String {
+    match control_url {
+        _ if waiting => "Getting the sign-in page…".into(),
+        _ if off => format!("Turns on {APP}, then opens the sign-in page"),
+        None => "Opens the sign-in page of Tailscale".into(),
+        url => format!("Follow the steps on {}. Whoever runs it may need to finish it.", ts_server_name(url)),
+    }
+}
+
+/// A key sign-in that still asks to sign in: never while starting or waiting for approval, never a browser one.
+pub fn ts_key_waits(trying: Option<SignIn>, vpn: &VpnState) -> bool {
+    trying == Some(SignIn::Key) && vpn.phase == Phase::On && vpn.ts_state.as_deref() == Some("NeedsLogin")
+}
+
+/// A browser sign-in asked for before the engine has its link: it opens as soon as the link comes.
+pub struct AwaitedLink {
+    pub since: Instant,
+    /// A link from before a saved key was forgotten: never opened, the engine brings another.
+    pub old: Option<String>,
+}
+
+impl AwaitedLink {
+    /// A start that never brings a link ends here.
+    pub const LIMIT: Duration = Duration::from_secs(45);
+
+    /// The link to open now, if any, and whether the wait is over.
+    pub fn look(&self, vpn: &VpnState, now: Instant) -> (Option<String>, bool) {
+        let link = vpn.ts_login_url.clone().filter(|u| Some(u) != self.old.as_ref());
+        let done = matches!(vpn.ts_state.as_deref(), Some("Running" | "NeedsMachineAuth"));
+        let over = link.is_some() || done || now.duration_since(self.since) >= Self::LIMIT;
+        (link, over)
+    }
+}
+
 pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let s = i.setup;
     let h = &s.home;
-    let status = tailscale_sub(h.tailscale, i.vpn.phase == Phase::On, i.vpn.ts_state.as_deref());
+    let url = h.ts_control_url.as_deref();
+    let on = i.vpn.phase == Phase::On;
     let reach_sub = if h.tailscale {
-        status
+        tailscale_sub(h, i.vpn)
     } else if s.ts_exit().is_some() {
         "Off · Tailscale still runs for your exit-node route".into()
     } else {
         "From apps routed through unbraid".into()
     };
-    let login = i.vpn.ts_login_url.as_ref().filter(|_| s.tailscale()).map(|u| Row {
-        cta: true,
-        ..row("Sign in to Tailscale", "Opens your browser").act(Act::TsLogin, u).end(End::External)
-    });
-    let mut groups = vec![group(
-        "",
-        std::iter::once(
-            row("Reach your tailnet", reach_sub).act(Act::Tailscale, "").icon(Glyph::Hub).switch(h.tailscale),
-        )
-        .chain(login)
-        .collect(),
-    )];
+    let server = row("Server", ts_server_name(url)).act(Act::Dialog, "tsserver").icon(Glyph::Dns).end(End::Chevron);
+    let key = |title: &str, sub: &str| row(title, sub).act(Act::Dialog, "tskey").icon(Glyph::VpnKey).end(End::Chevron);
+    let mut rows =
+        vec![row("Reach your tailnet", reach_sub).act(Act::Tailscale, "").icon(Glyph::Hub).switch(h.tailscale)];
+    // Signing in again needs no sign-out first: these rows are then under Advanced settings.
+    let again = [server.clone(), key("Sign in with another auth key", "This computer joins again, as a new device")];
+    let signed_in = ts_login::signed_in(i.ts_node);
+    let asks = s.tailscale() && signed_in.is_none() && !(on && i.vpn.ts_state.as_deref() == Some("NeedsMachineAuth"));
+    if let Some(how) = signed_in.filter(|_| s.tailscale()) {
+        let (title, sub) = ts_signed_in(how, url);
+        rows.push(row(title, sub).icon(Glyph::VpnKey));
+    } else if asks {
+        rows.extend([
+            server,
+            Row {
+                cta: true,
+                ..row(
+                    if url.is_none() { "Sign in with your browser" } else { "Open registration page" },
+                    ts_browser_sub(url, !on, i.ts_waiting),
+                )
+                .act(Act::TsLogin, "")
+                .end(End::External)
+            },
+            key(
+                "Sign in with an auth key",
+                if h.ts_auth_key.is_some() && !on {
+                    "Key saved · click to use another one"
+                } else {
+                    "No browser: paste a key"
+                },
+            ),
+        ]);
+    }
+    let mut groups = vec![Group {
+        error: match () {
+            _ if s.tailscale() && url.is_some_and(|u| ts_login::control(u).is_none()) => ts_login::CONTROL_ERROR.into(),
+            _ if i.ts_key_slow => "Sign-in hasn't finished. Check your connection and the server address.".into(),
+            _ => String::new(),
+        },
+        caption: if asks {
+            "Using Headscale? Change the server first. Both ways to sign in work with Tailscale and with your own server."
+                .into()
+        } else {
+            String::new()
+        },
+        ..group("", rows)
+    }];
     if s.tailscale() && !i.vpn.ts_exit_nodes.is_empty() {
         let mut nodes = i.vpn.ts_exit_nodes.clone();
         nodes.sort_by_key(|n| !n.online);
@@ -99,13 +174,9 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             };
             row(format!("Device names under {d}"), sub).act(Act::Suffix, d).switch(on)
         });
-        let server = row("Control server", h.ts_control_url.clone().unwrap_or_else(|| "Tailscale (default)".into()))
-            .act(Act::Dialog, "tsserver")
-            .icon(Glyph::Dns)
-            .end(End::Chevron);
         groups.extend(advanced(
-            format!("Control server: {}", h.ts_control_url.as_deref().unwrap_or("Tailscale")),
-            std::iter::once(server).chain(suffix).collect(),
+            format!("Server: {}", ts_server_name(url)),
+            again.into_iter().filter(|_| !asks).chain(suffix).collect(),
         ));
     }
     // Whatever the sign-in's state, and also with Tailscale off while its node is still kept on the computer.
@@ -119,27 +190,58 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             ],
         ));
     }
-    let sign_out = || {
-        prompt(
-            "tsout",
-            "Sign out of Tailscale?",
-            crate::ui::tailscale_text(s).unwrap_or_else(|| "It isn't used by any route.".into()),
-            row("Sign out", "").act(Act::SignOutTailscale, "").danger(),
-        )
-    };
+    let refused = crate::ui::tailscale_refused(s);
+    // Signing out and moving to another server both take the routes through this tailnet's exit nodes.
+    let unless_refused = |key: &str, d: Dialog| refused.as_ref().map_or(d, |r| choose_first(key, r));
+    let gone = crate::ui::tailscale_text(s);
+    let moving = [
+        signed_in.map(|_| format!("Changing it signs this computer out of {} first.", ts_server_name(url))),
+        h.ts_auth_key.as_ref().map(|_| "Changing it forgets the key you saved.".into()),
+        gone.clone(),
+    ];
     let dialogs = vec![
-        crate::ui::tailscale_refused(s).map_or_else(sign_out, |r| choose_first("tsout", &r)),
+        unless_refused(
+            "tsout",
+            prompt(
+                "tsout",
+                "Sign out of Tailscale?",
+                gone.unwrap_or_else(|| "It isn't used by any route.".into()),
+                row("Sign out", "").act(Act::SignOutTailscale, "").danger(),
+            ),
+        ),
+        unless_refused(
+            "tsserver",
+            Dialog {
+                inputs: vec![input("Server address", "https://headscale.example.com", url.unwrap_or_default())],
+                hint: "Leave it empty for Tailscale. Your own server needs its full https:// address.".into(),
+                error: "Use a full https:// address".into(),
+                ..prompt(
+                    "tsserver",
+                    "Server",
+                    std::iter::once("Where this computer signs in.".into())
+                        .chain(moving.into_iter().flatten())
+                        .collect::<Vec<String>>()
+                        .join(" "),
+                    row("Save", "").act(Act::TsServer, ""),
+                )
+            },
+        ),
         Dialog {
-            inputs: vec![
-                input("Server URL", "https://headscale.example.com", h.ts_control_url.clone().unwrap_or_default()),
-                Input { secret: true, ..input("Auth key (optional)", "Signs in without a browser", "") },
-            ],
-            error: "Use a full https:// address".into(),
+            inputs: vec![Input { secret: true, ..input("Auth key", "Paste the key", "") }],
+            hint: "For a personal computer, use a key without a tag, and not Ephemeral. A tagged key can limit which \
+                   devices and exit nodes this computer can use. An ephemeral one is removed whenever the computer goes \
+                   offline."
+                .into(),
             ..prompt(
-                "tsserver",
-                "Control server",
-                "For a self-hosted Headscale. Changing it signs this computer out of the current tailnet.",
-                row("Save", "").act(Act::TsServer, ""),
+                "tskey",
+                "Sign in with an auth key",
+                format!(
+                    "Signs in to {}.{} Where to get a key: Tailscale admin console › Settings › Keys. On your own server, \
+                     ask whoever runs it. A single-use key is enough.",
+                    ts_server_name(url),
+                    if on { String::new() } else { format!(" {APP} is off, so the key is saved and used when it connects.") }
+                ),
+                row(if on { "Sign in" } else { "Save key" }, "").act(Act::TsKey, ""),
             )
         },
     ];
@@ -199,15 +301,153 @@ mod tests {
     use super::*;
     use crate::ui::settings::tests::{World, titles};
 
+    fn vpn(phase: Phase, state: Option<&str>) -> VpnState {
+        VpnState { phase, ts_state: state.map(str::to_string), ..VpnState::default() }
+    }
+
     /// Tailscale's states read as what they are; no status yet while connected is starting, not idle.
     #[test]
     fn tailscale_status_text() {
-        assert_eq!("Starting", tailscale_sub(true, true, None));
-        assert_eq!("Starting", tailscale_sub(true, true, Some("")));
-        assert_eq!("In use by another user on this device", tailscale_sub(true, true, Some("InUseOtherUser")));
-        assert_eq!("Sign-in needed", tailscale_sub(true, true, Some("NeedsLogin")));
-        assert_eq!("Connected", tailscale_sub(true, true, Some("Running")));
-        assert_eq!("Connects with unbraid", tailscale_sub(true, false, None));
+        let h = Home { tailscale: true, ..Home::default() };
+        let sub = |state| tailscale_sub(&h, &vpn(Phase::On, state));
+        assert_eq!("Starting", sub(None));
+        assert_eq!("Starting", sub(Some("")));
+        assert_eq!("In use by another user on this device", sub(Some("InUseOtherUser")));
+        assert_eq!("Sign-in needed", sub(Some("NeedsLogin")));
+        assert_eq!("Waiting for your administrator to approve this computer", sub(Some("NeedsMachineAuth")));
+        assert_eq!("Connected", sub(Some("Running")));
+        assert_eq!("Connects with unbraid", tailscale_sub(&h, &vpn(Phase::Off, None)));
+    }
+
+    /// A key saved while unbraid is off says so; once connected the engine's own state speaks again.
+    #[test]
+    fn a_key_saved_while_off_says_so() {
+        let mut h = Home { tailscale: true, ts_auth_key: Some("tskey-1".into()), ..Home::default() };
+        assert_eq!("Key saved · turn on unbraid to sign in", tailscale_sub(&h, &vpn(Phase::Off, None)));
+        assert_eq!("Sign-in needed", tailscale_sub(&h, &vpn(Phase::On, Some("NeedsLogin"))));
+        h.tailscale = false;
+        assert_eq!("Reach your tailnet from every app", tailscale_sub(&h, &vpn(Phase::Off, None)));
+    }
+
+    #[test]
+    fn rows_name_the_server_and_what_a_click_does() {
+        assert_eq!("Tailscale", ts_server_name(None));
+        assert_eq!("headscale.example.com", ts_server_name(Some("https://headscale.example.com:8443/")));
+        let hs = Some("https://hs.example.org");
+        assert_eq!(
+            ("Signed in with an auth key", "Tailscale · the key was erased after sign-in".into()),
+            ts_signed_in(SignIn::Key, None)
+        );
+        assert_eq!(("Signed in with your browser", "hs.example.org".into()), ts_signed_in(SignIn::Browser, hs));
+        assert_eq!(("Signed in", "Tailscale".into()), ts_signed_in(SignIn::Unknown, None));
+        assert_eq!("Turns on unbraid, then opens the sign-in page", ts_browser_sub(None, true, false));
+        assert_eq!("Getting the sign-in page…", ts_browser_sub(None, true, true));
+        assert_eq!("Opens the sign-in page of Tailscale", ts_browser_sub(None, false, false));
+        assert_eq!(
+            "Follow the steps on hs.example.org. Whoever runs it may need to finish it.",
+            ts_browser_sub(hs, false, false)
+        );
+    }
+
+    /// The notice after a while is for a key that still asks to sign in: nothing else.
+    #[test]
+    fn only_a_key_that_still_asks_is_slow() {
+        assert!(ts_key_waits(Some(SignIn::Key), &vpn(Phase::On, Some("NeedsLogin"))));
+        assert!(!ts_key_waits(Some(SignIn::Browser), &vpn(Phase::On, Some("NeedsLogin"))));
+        assert!(!ts_key_waits(None, &vpn(Phase::On, Some("NeedsLogin"))));
+        assert!(!ts_key_waits(Some(SignIn::Key), &vpn(Phase::Connecting, Some("NeedsLogin"))));
+        for s in [None, Some("NoState"), Some("Starting"), Some("NeedsMachineAuth"), Some("Running")] {
+            assert!(!ts_key_waits(Some(SignIn::Key), &vpn(Phase::On, s)), "{s:?}");
+        }
+    }
+
+    /// A browser sign-in opens the link that comes, never the one from before the saved key went; it waits no longer once
+    /// signed in, or after a while without any.
+    #[test]
+    fn a_browser_sign_in_opens_the_link_that_comes() {
+        let since = Instant::now();
+        let wait = AwaitedLink { since, old: Some("https://login.tailscale.com/a/old".into()) };
+        let look = |url: Option<&str>, state: &str, after: u64| {
+            let v = VpnState { ts_login_url: url.map(str::to_string), ..vpn(Phase::On, Some(state)) };
+            wait.look(&v, since + Duration::from_secs(after))
+        };
+        assert_eq!((None, false), look(None, "NeedsLogin", 1));
+        assert_eq!((None, false), look(wait.old.as_deref(), "NeedsLogin", 44));
+        let new = "https://login.tailscale.com/a/new";
+        assert_eq!((Some(new.into()), true), look(Some(new), "NeedsLogin", 1));
+        for state in ["Running", "NeedsMachineAuth"] {
+            assert_eq!((None, true), look(None, state, 1));
+        }
+        assert_eq!((None, true), look(None, "NeedsLogin", 45));
+    }
+
+    /// Before signing in, both ways side by side with the server they go to; signed in, one line says how and where, and
+    /// another server or key is under Advanced settings; waiting for approval, nothing is left to do here.
+    #[test]
+    fn signing_in_offers_both_ways() {
+        let mut w = World::new().at(&["tailscale"]);
+        let first = |w: &World| w.view().groups[0].clone();
+        assert_eq!(vec!["Reach your tailnet"], titles(&first(&w)));
+        w.setup.home.tailscale = true;
+        let both = ["Reach your tailnet", "Server", "Sign in with your browser", "Sign in with an auth key"];
+        for asks in [None, Some(SignIn::Asks)] {
+            w.ts_node = asks;
+            let g = first(&w);
+            assert_eq!(both.to_vec(), titles(&g));
+            assert!(g.caption.starts_with("Using Headscale? Change the server first."));
+            assert_eq!(
+                vec![(Act::Dialog, "tsserver"), (Act::TsLogin, ""), (Act::Dialog, "tskey")],
+                g.rows[1..].iter().map(|r| (r.act, r.arg.as_str())).collect::<Vec<_>>()
+            );
+            assert!(w.view().groups.iter().all(|g| !g.advanced), "nothing more to set");
+        }
+        w.setup.home.ts_control_url = Some("https://hs.example.org".into());
+        assert_eq!(("hs.example.org", "Open registration page"), {
+            let g = first(&w);
+            (g.rows[1].sub.clone().leak() as &str, g.rows[2].title.clone().leak() as &str)
+        });
+        w.ts_key_slow = true;
+        assert!(first(&w).error.starts_with("Sign-in hasn't finished."));
+        w.ts_key_slow = false;
+        w.setup.home.ts_control_url = Some("https://hs.example.org:99999".into());
+        assert_eq!(ts_login::CONTROL_ERROR, first(&w).error);
+        w.setup.home.ts_control_url = None;
+
+        let set = |w: &World| {
+            let groups = w.view().groups;
+            titles(groups.iter().find(|g| g.advanced).unwrap())[1..].iter().map(|t| t.to_string()).collect::<Vec<_>>()
+        };
+        w.ts_node = Some(SignIn::Browser);
+        let g = first(&w);
+        assert_eq!((vec!["Reach your tailnet", "Signed in with your browser"], ""), (titles(&g), g.caption.as_str()));
+        assert_eq!(vec!["Server", "Sign in with another auth key"], set(&w));
+        w.ts_node = Some(SignIn::Asks);
+        w.vpn = vpn(Phase::On, Some("NeedsMachineAuth"));
+        assert_eq!(vec!["Reach your tailnet"], titles(&first(&w)));
+        assert_eq!(vec!["Server", "Sign in with another auth key"], set(&w));
+    }
+
+    /// The server's dialog says first what a change takes: the sign-in, a saved key and the exit routes. While one of
+    /// those is a default, it says to choose another first.
+    #[test]
+    fn changing_the_server_warns_first() {
+        let mut w = World::new().at(&["tailscale"]);
+        w.setup.home.tailscale = true;
+        let ask = |w: &World| {
+            let d = w.view().dialogs.into_iter().find(|d| d.key == "tsserver").unwrap();
+            (d.confirm.act, d.text)
+        };
+        assert_eq!((Act::TsServer, "Where this computer signs in.".into()), ask(&w));
+        w.ts_node = Some(SignIn::Key);
+        w.setup.home.ts_auth_key = Some("tskey-1".into());
+        w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });
+        w.setup.apps.insert("steam".into(), "ts".into());
+        let all = "Where this computer signs in. Changing it signs this computer out of Tailscale first. Changing it \
+                   forgets the key you saved. The route through it is removed. 1 app chose it and follows the default \
+                   route from now on.";
+        assert_eq!((Act::TsServer, all.into()), ask(&w));
+        w.setup.default_route = "ts".into();
+        assert_eq!(Act::ChooseDefault, ask(&w).0);
     }
 
     /// Signing out takes the routes through an exit device with it: while one is a default, its dialog says to choose

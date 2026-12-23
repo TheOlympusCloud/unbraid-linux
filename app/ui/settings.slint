@@ -13,7 +13,7 @@ import { ImporterPage } from "importer.slint";
 export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
-    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, send-files, cancel-send, subnets,
+    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, subnets,
     delete-stats, limit, sign-out, rename-server, remove-server
 }
 
@@ -125,7 +125,8 @@ export global SettingsPage {
     callback open-url(url: string);
     callback dismiss-notice();
     callback set-tailscale(on: bool);
-    callback ts-login(url: string);
+    // Signs in to Tailscale with the browser.
+    callback ts-login();
     // The tailnet's DNS may answer every lookup under [suffix], or not.
     callback allow-suffix(suffix: string, on: bool);
     callback set-lan(on: bool);
@@ -162,7 +163,8 @@ export global SettingsPage {
     callback import-shadowsocks();
     callback import-fortinet();
     callback sign-out-tailscale();
-    callback set-tailscale-server(url: string, key: string);
+    callback set-tailscale-server(url: string);
+    callback set-tailscale-key(key: string);
     // Opens the file chooser for files to send to tailnet device [id]; stops the send that runs.
     callback send-files(id: string);
     callback cancel-send();
@@ -182,8 +184,8 @@ export global SettingsPage {
             : g == SettingsGlyph.routes ? Icons.routes : g == SettingsGlyph.sliders ? Icons.sliders : "";
     }
 
-    // What a click on [r] does; [a] and [b] are what's typed in its dialog's fields.
-    public function run(r: SettingsRow, a: string, b: string) {
+    // What a click on [r] does; [a] is what's typed in its dialog's field.
+    public function run(r: SettingsRow, a: string) {
         if r.act == SettingsAct.open {
             self.open(r.arg);
         } else if r.act == SettingsAct.pick {
@@ -196,7 +198,7 @@ export global SettingsPage {
         } else if r.act == SettingsAct.tailscale {
             self.set-tailscale(!r.checked);
         } else if r.act == SettingsAct.ts-login {
-            self.ts-login(r.arg);
+            self.ts-login();
         } else if r.act == SettingsAct.suffix {
             self.allow-suffix(r.arg, !r.checked);
         } else if r.act == SettingsAct.lan {
@@ -254,7 +256,9 @@ export global SettingsPage {
         } else if r.act == SettingsAct.sign-out-tailscale {
             self.sign-out-tailscale();
         } else if r.act == SettingsAct.ts-server {
-            self.set-tailscale-server(a, b);
+            self.set-tailscale-server(a);
+        } else if r.act == SettingsAct.ts-key {
+            self.set-tailscale-key(a);
         } else if r.act == SettingsAct.send-files {
             self.send-files(r.arg);
         } else if r.act == SettingsAct.cancel-send {
@@ -582,7 +586,7 @@ export component SettingsScreen inherits Rectangle {
             if r.act == SettingsAct.open || r.act == SettingsAct.pick {
                 root.advanced = "";
             }
-            SettingsPage.run(r, "", "");
+            SettingsPage.run(r, "");
         }
     }
 
@@ -775,16 +779,18 @@ export component SettingsScreen inherits Rectangle {
 
 // The dialog or sheet open, over the whole window: make it the window's last child.
 export component SettingsDialogs inherits Rectangle {
-    // What's typed in the open dialog's fields.
+    // What's typed in the open dialog's field.
     private property <string> a;
-    private property <string> b;
 
     // A button or row of dialog [d]: it closes, unless it opens another or the sheet stays.
     function act(d: SettingsDialog, r: SettingsRow) {
         if r.act != SettingsAct.dialog && !d.stays {
             SettingsPage.dialog = "";
         }
-        SettingsPage.run(r, root.a, root.b);
+        SettingsPage.run(r, root.a);
+        if SettingsPage.dialog == "" {
+            root.a = ""; // it can be a secret
+        }
     }
 
     for d in SettingsPage.dialogs: Rectangle {
@@ -796,7 +802,6 @@ export component SettingsDialogs inherits Rectangle {
             init => {
                 if SettingsPage.fresh {
                     root.a = d.inputs.length > 0 ? d.inputs[0].value : "";
-                    root.b = d.inputs.length > 1 ? d.inputs[1].value : "";
                     SettingsPage.fresh = false;
                 }
             }
@@ -805,6 +810,7 @@ export component SettingsDialogs inherits Rectangle {
             }
             dismissed => {
                 SettingsPage.dialog = "";
+                root.a = "";
             }
             if d.text != "": Sub {
                 text: d.text;
@@ -818,12 +824,6 @@ export component SettingsDialogs inherits Rectangle {
                 changed(text) => {
                     root.a = SettingsPage.clean(d.key, text);
                 }
-            }
-            if d.inputs.length > 1: DialogField {
-                label: d.inputs[1].label;
-                placeholder: d.inputs[1].placeholder;
-                secret: d.inputs[1].secret;
-                value <=> root.b;
             }
             if d.hint != "" && SettingsPage.valid(d.key, root.a): Caption {
                 text: d.hint;

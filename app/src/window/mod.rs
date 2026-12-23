@@ -20,6 +20,8 @@ pub use keys::{Ask, keys};
 use crate::desktop_settings as ds;
 use crate::instance::{self, Args};
 use crate::model::Setup;
+use crate::ts_login::SignIn;
+use crate::ui::settings::AwaitedLink;
 use crate::ui::{Ui, tour};
 use crate::vpn::{self, VpnState};
 use crate::{APP, VERSION_NAME, app, cli, desktop, stats as recorded, tray};
@@ -32,7 +34,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The sidebar's pages, by index.
 pub const ROUTES: usize = 0;
@@ -63,6 +65,8 @@ pub struct State {
     pub was_on: bool,
     /// A Tailscale sign-in link to ask about (a host other than the control server's), or one refused.
     pub ts: Option<crate::ts_login::Check>,
+    /// A Tailscale sign-in in the browser that waits for its link.
+    pub ts_link: Option<AwaitedLink>,
     /// The page last shown, to let it go when another shows.
     pub shown: Option<usize>,
     /// What showed at the last redraw, pages and dialogs: when it changes, the window's keys get the focus back.
@@ -490,6 +494,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(ui.fetches.subscribe());
     follow(ui.refreshed.subscribe());
     follow(app::store().ts_node.subscribe());
+    follow(live.ts_try.subscribe());
     follow(ds::theme().subscribe());
     follow(ds::close_to_tray().subscribe());
     follow(ds::remember_window().subscribe());
@@ -848,9 +853,43 @@ impl Win {
         stats::forget(self);
     }
 
+    /// Signs in to Tailscale with the browser, not with a saved key: its page opens at once, or as soon as the engine has
+    /// it, which takes a connection.
+    pub(crate) fn ts_browser(&self) {
+        if self.s.borrow().ts_link.is_some() {
+            return; // clicked again while it is on its way
+        }
+        let had_key = self.ui.setup().borrow().home.ts_auth_key.is_some();
+        let vpn = self.ui.vpn().borrow().clone();
+        self.ui.forget_ts_key();
+        match vpn.ts_login_url {
+            Some(url) if !had_key => self.ts_login(&url),
+            old => {
+                self.s.borrow_mut().ts_link = Some(AwaitedLink { since: Instant::now(), old });
+                slint::Timer::single_shot(AwaitedLink::LIMIT, poke);
+                if matches!(vpn.phase, vpn::Phase::Off | vpn::Phase::Paused) {
+                    self.connect();
+                } else {
+                    self.refresh();
+                }
+            }
+        }
+    }
+
+    /// The link a browser sign-in waits for, opened once it is there.
+    fn awaited_link(&self, vpn: &vpn::VpnState) {
+        let look = self.s.borrow().ts_link.as_ref().map(|l| l.look(vpn, Instant::now()));
+        let Some((link, true)) = look else { return };
+        self.s.borrow_mut().ts_link = None;
+        if let Some(url) = link {
+            self.ts_login(&url);
+        }
+    }
+
     /// A Tailscale sign-in link: opened when it goes to the control server, asked about when it goes elsewhere,
     /// refused when it isn't a secure web address.
     pub(crate) fn ts_login(&self, url: &str) {
+        self.ui.live().ts_try.send_replace(Some(SignIn::Browser));
         let control = self.ui.setup().borrow().home.ts_control_url.clone();
         let c = crate::ts_login::check(url, control.as_deref());
         if c.verdict == crate::ts_login::Verdict::Open {
@@ -878,6 +917,7 @@ impl Win {
         let ui = &self.ui;
         let setup = ui.setup().borrow().clone();
         let vpn = ui.vpn().borrow().clone();
+        self.awaited_link(&vpn);
         let w = &self.w;
         Ink::get(w).set_light(!ds::dark(*ds::theme().borrow(), *locked(&SYSTEM_DARK)));
 
