@@ -18,14 +18,20 @@
 //! ([`KeyProvider::port_entry`]); entries 2 and 4 have no WireGuard. DNS 10.128.0.1 (the in-tunnel DNS in AirVPN's
 //! configs; a pasted .conf overrides it and the port). Every plan allows 5 connections at once, each to a different
 //! server: two tunnels to the *same* server need two devices' keys.
+//!
+//! The device unbraid made can be given a new key now and then ([`Provider::rotate`]).
 
 use super::key_provider::{self, Account, KeyProvider};
+use super::mullvad::wg_keys;
 use super::surfshark::Source;
-use super::{AUTO, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Provider, encode, is_io, plans};
+use super::{
+    AUTO, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Provider, ROTATE_CHOICES, ROTATE_OPT, encode, is_io, plans,
+};
 use crate::catalog::{self, Entry};
 use crate::error::{Challenge, Error, Result};
 use crate::manual::require;
 use crate::model::{Country, Link, Location, Server, eq_ignore_case};
+use crate::wg_conf::valid_wg_key;
 use crate::{APP, addr, http};
 use indexmap::IndexMap;
 use regex::Regex;
@@ -107,6 +113,8 @@ const KEY_REFUSED: &str = "AirVPN didn't accept that API key. Check it in the Cl
 const DNS_LISTS: &str = "https://airvpn.org/dns/";
 const DEVICE: &str = "device";
 const PORTS: [i32; 3] = [1637, 47107, 51820];
+/// How long (ms) a renewal may wait for its new key before the old one still listed means it was lost.
+const LOST: i64 = 3_600_000;
 /// Taken at entry 3 only: the page's Alternative entry, its second.
 const ALTERNATIVE_ONLY: i32 = 51820;
 static API_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[0-9a-fA-F]{64}$").unwrap());
@@ -186,17 +194,17 @@ impl Provider for AirVpn {
     }
 
     fn defaults(&self) -> IndexMap<String, String> {
-        IndexMap::from([(PORT_OPT.to_string(), AUTO.to_string()), (ENTRY_OPT.to_string(), "1".to_string())])
+        IndexMap::from([(PORT_OPT, AUTO), (ENTRY_OPT, "1"), (ROTATE_OPT, "off")].map(|(k, v)| (k.into(), v.into())))
     }
 
-    fn options(&self, _account: &str) -> Vec<Opt> {
+    fn options(&self, account: &str) -> Vec<Opt> {
         let ports = std::iter::once((AUTO.to_string(), "Automatic".to_string()))
             .chain(PORTS.map(|p| {
                 let only = if p == ALTERNATIVE_ONLY { " (Alternative entry)" } else { "" };
                 (p.to_string(), format!("UDP {p}{only}"))
             }))
             .collect();
-        vec![
+        let mut all = vec![
             Opt {
                 choices: ports,
                 advanced: true,
@@ -211,7 +219,20 @@ impl Provider for AirVpn {
                     "Alternative reaches each server on another address, for networks that block the standard one",
                 )
             },
-        ]
+        ];
+        // Only the device unbraid made: renewing one of the user's own would cut off their other apps.
+        if key_provider::account(account).is_ok_and(|a| own_device(&a).is_some()) {
+            all.push(Opt {
+                choices: ROTATE_CHOICES.map(|(k, v)| (k.into(), v.into())).to_vec(),
+                advanced: true,
+                ..Opt::new(
+                    ROTATE_OPT,
+                    "New key",
+                    &format!("How often AirVPN gives {APP}'s device a new key and tunnel address, when {APP} connects"),
+                )
+            });
+        }
+        all
     }
 
     /// Shown in the Client Area for every plan.
@@ -260,18 +281,101 @@ impl Provider for AirVpn {
         user_info(blob)?.sessions.map(|s| s.len() as i32)
     }
 
-    /// With an API key: the device was deleted, or renewed (a new key), in the Client Area.
+    /// With an API key: the device was deleted, or renewed (a new key), in the Client Area; not while unbraid renews it.
     fn revoked(&self, blob: &str) -> bool {
         let check = || -> Result<bool> {
             let a = key_provider::account(blob)?;
             let Some(key) = &a.api_key else { return Ok(false) };
             let mine = |d: &DeviceInfo| {
+                if a.renewing > 0 {
+                    return a.device_id.as_ref() == Some(&d.id) && d.status != "deleted";
+                }
                 a.device_id.as_ref().map_or(Some(&d.name) == a.device.as_ref(), |id| d.id == *id)
                     && d.key == a.device_key
             };
             Ok(!devices(key)?.iter().any(mine))
         };
         check().unwrap_or(false)
+    }
+
+    /// A new key for unbraid's own device (`devices?action=renew`, which AirVPN queues, dropping the old key at once).
+    /// The time is saved just before asking, so a renewal cut short is finished, never asked for twice: a later check
+    /// only looks for the new key and fetches its config. If the old key is still listed after [`LOST`] and no other has
+    /// been seen, the request was lost or refused, and the old key stays.
+    fn rotate(
+        &self,
+        account: &str,
+        days: Option<i64>,
+        now: i64,
+        finish_only: bool,
+        save: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<bool> {
+        let mut a = key_provider::account(account)?;
+        let Some((key, id)) = own_device(&a).map(|(k, i)| (k.to_string(), i.to_string())) else { return Ok(false) };
+        if a.renewing == 0 && (finish_only || days.is_none_or(|d| now - a.key_at < d * 86_400_000)) {
+            return Ok(false);
+        }
+        let mine = || {
+            let found = devices(&key)?.into_iter().find(|d| d.id == id && d.status != "deleted");
+            found.ok_or_else(|| Error::Auth {
+                message: format!("{APP}'s AirVPN device is gone. Sign in again"),
+                url: Some(DEVICES.into()),
+            })
+        };
+        if a.renewing == 0 {
+            // Renewed elsewhere: `revoked` tells the user.
+            if mine()?.key != a.device_key {
+                return Ok(false);
+            }
+            (a.renewing, a.renewal_key_seen) = (now, false);
+            if !save(&encode(&a)?) {
+                return Ok(false);
+            }
+            let r = reply(&api("devices", &key, &[("action", "renew"), ("id", &id)])?)?;
+            // A refusal may answer a resent copy of a request that went through: kept, and settled by what the list shows.
+            if r.error.is_some() {
+                return Err(Error::Fail("AirVPN didn't renew the key. It is checked again".into()));
+            }
+        }
+        // Health rounds look once; a start waits up to 20 s for AirVPN's queue.
+        let tries = if finish_only { 1 } else { 11 };
+        let outgoing = a.device_key.clone().unwrap_or_default().trim().to_string();
+        let mut lagging = false;
+        for i in 1..=tries {
+            let d = mine()?;
+            let listed = d.key.as_deref().unwrap_or_default().trim();
+            let ready = d.status == "ready";
+            if ready && listed != outgoing && wg_keys::whole(listed) {
+                // Kept even if reading or checking its config fails.
+                if !a.renewal_key_seen {
+                    a.renewal_key_seen = true;
+                    if !save(&encode(&a)?) {
+                        return Ok(false);
+                    }
+                }
+                match signed(&key, &d, true, Some(&a))? {
+                    Some(new) => return Ok(save(&encode(&Account { key_at: now, ..new })?)),
+                    None if lagging || i == tries => return Err(older_key(&d)),
+                    None => lagging = true,
+                }
+            } else if lagging {
+                // Once another key was listed, a list that shows the old one again can't prove the renewal was lost.
+                return Err(older_key(&d));
+            } else if ready
+                && !a.renewal_key_seen
+                && listed == outgoing
+                && valid_wg_key(listed)
+                && now - a.renewing > LOST
+            {
+                a.renewing = 0;
+                save(&encode(&a)?);
+                return Ok(false);
+            }
+            if i < tries {
+                pause(2_000);
+            }
+        }
+        Err(Error::Fail("AirVPN is still making the new key. It is tried again".into()))
     }
 
     /// Removes the device unbraid made; one of the user's own stays. A device already gone counts as removed.
@@ -392,6 +496,12 @@ impl KeyProvider for AirVpn {
     }
 }
 
+/// The API key and id of the device unbraid made; none for one of the user's own or a pasted config.
+fn own_device(a: &Account) -> Option<(&str, &str)> {
+    a.own_device.then_some(())?;
+    a.api_key.as_deref().zip(a.device_id.as_deref())
+}
+
 /// What AirVPN says of the account; none without an API key, or when it refuses or fails.
 fn user_info(blob: &str) -> Option<UserInfo> {
     let body = api("userinfo", &key_provider::account(blob).ok()?.api_key?, &[]).ok()?;
@@ -430,7 +540,7 @@ fn from_api(key: &str, wanted: Option<&str>) -> Result<String> {
             )));
         }
     };
-    signed(key, d, false)
+    signed_in(key, d, false)
 }
 
 /// Adds a device, names it and waits until it is ready; none when AirVPN refuses to add one. Only a device AirVPN's
@@ -477,7 +587,7 @@ fn own(key: &str, before: &[DeviceInfo]) -> Result<Option<String>> {
                     && d.status == "ready"
                     && d.key.as_deref().is_some_and(|k| !k.trim().is_empty())
             }) {
-                return signed(key, &d, true);
+                return signed_in(key, &d, true);
             }
         }
         Err(Error::Fail("AirVPN is still setting up the new device. Try again in a minute".into()))
@@ -508,8 +618,18 @@ fn remove(key: &str, id: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// Device `d`'s config from the generator, as an account.
-fn signed(key: &str, d: &DeviceInfo, own: bool) -> Result<String> {
+/// Device `d`'s config, as a new sign-in's account.
+fn signed_in(key: &str, d: &DeviceInfo, own: bool) -> Result<String> {
+    encode(&signed(key, d, own, None)?.ok_or_else(|| older_key(d))?)
+}
+
+fn older_key(d: &DeviceInfo) -> Error {
+    Error::Fail(format!("AirVPN sent an older key for {}. Try again in a minute", d.name))
+}
+
+/// Device `d`'s config from the generator, as an account; none while that is still the one of `outgoing`, the account a
+/// renewal replaces.
+fn signed(key: &str, d: &DeviceInfo, own: bool, outgoing: Option<&Account>) -> Result<Option<Account>> {
     let listed = parse(&status()?, "")?;
     let server = listed
         .iter()
@@ -532,21 +652,44 @@ fn signed(key: &str, d: &DeviceInfo, own: bool) -> Result<String> {
         return Err(Error::Fail(format!("AirVPN didn't make a config for {}. Try again later", d.name)));
     }
     let a = key_provider::account(&key_provider::sign_in(&AirVpn, &IndexMap::from([("key".to_string(), conf)]))?)?;
+    let listed = d.key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let made = wg_keys::public_of(&a.private_key);
+    let older = listed.is_some() && made.as_deref() != listed;
+    let has = |ip: &str| a.address.iter().any(|a| a.split('/').next() == Some(ip));
+    let ipv4 = d.ipv4.as_deref().filter(|ip| !ip.is_empty());
+    let own_address = ipv4.is_some_and(has);
+    if let Some(o) = outgoing {
+        if !ipv4.is_some_and(|ip| ip != "0.0.0.0" && addr::assigned(ip) == Some(ip)) {
+            return Err(Error::Fail(format!(
+                "AirVPN hasn't listed the new IPv4 address for {}. Try again in a minute",
+                d.name
+            )));
+        }
+        // A whole config from before the renewal may still carry the old address.
+        let before = a.public_key == o.public_key
+            && a.preshared_key == o.preshared_key
+            && o.address.iter().filter_map(|a| addr::assigned(a)).any(has);
+        if older && made.as_deref() == o.device_key.as_deref().map(str::trim) && (own_address || before) {
+            return Ok(None);
+        }
+    }
     // A device AirVPN doesn't know gets the Default device's config: the address must be this device's own.
-    if let Some(ip) = d.ipv4.as_deref().filter(|ip| !ip.is_empty())
-        && !a.address.iter().any(|a| a.split('/').next() == Some(ip))
-    {
+    if ipv4.is_some() && !own_address {
         return Err(Error::Fail("AirVPN sent another device's config. Try again".into()));
     }
+    if older {
+        return Err(older_key(d));
+    }
     let device_id = Some(d.id.clone()).filter(|id| !id.is_empty());
-    encode(&Account {
+    Ok(Some(Account {
         api_key: Some(key.into()),
         device: Some(d.name.clone()),
         device_key: d.key.clone(),
         device_id,
         own_device: own,
+        key_at: chrono::Utc::now().timestamp_millis(),
         ..a
-    })
+    }))
 }
 
 pub(crate) fn devices(key: &str) -> Result<Vec<DeviceInfo>> {

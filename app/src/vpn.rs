@@ -17,7 +17,7 @@ use crate::model::{Link, Location, Route, Server, Setup};
 use crate::net::NetMonitor;
 use crate::providers::{self, AUTO, PORT_OPT};
 use crate::store::Store;
-use crate::{APP, app, apps, clock, desktop, linux_pass, log, redact, speed_test, stats, taildrop, ts_login};
+use crate::{APP, app, apps, clock, desktop, linux_pass, log, redact, rotation, speed_test, stats, taildrop, ts_login};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::{IndexMap, IndexSet};
@@ -727,11 +727,16 @@ impl Session {
         if setup.default_missing() {
             return Err(Error::State(MISSING_DEFAULT.into()));
         }
+        // After a loss, first with the tunnels there are: the user waits for apps to work again, not for the providers.
+        let again = self.hold.is_some();
+        // Due keys are replaced before any tunnel is built with them.
+        if !again {
+            let (store, setup) = (self.store.clone(), setup.clone());
+            blocking(move || rotation::run(&store, &setup, now_ms(), false)).await;
+        }
         let accounts = self.store.current_accounts();
         // The app's own tests get a fresh way in with each engine start (see apply); none until it runs.
         self.live.set_probe(None);
-        // After a loss, first with the tunnels there are: the user waits for apps to work again, not for the providers.
-        let again = self.hold.is_some();
         let keep = if again { self.links.clone() } else { IndexMap::new() };
         let picked = self.pick_links(&setup, keep, &accounts, IndexSet::new(), again).await;
         self.apply(&setup, &picked, &accounts).await?;
@@ -1900,6 +1905,11 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
             continue;
         }
         let regular = now >= round;
+        // A new key whose reply got lost may already be the only one the provider takes: finished as soon as it can be.
+        if regular {
+            let store = store.clone();
+            blocking(move || rotation::run(&store, &store.current(), now_ms(), true)).await;
+        }
         // A provider whose new key is still reaching its servers isn't judged yet.
         let setting_up = providers::setting_up(now_ms());
         let running = live.running();
@@ -2332,6 +2342,51 @@ mod tests {
         let accounts = IndexMap::new();
         s.note_refusals(&setup, &accounts, &Picked { links: IndexMap::new(), remember: IndexMap::new(), blocked });
         assert_eq!(vec!["2"], s.refused_for(&setup, &accounts).keys().collect::<Vec<_>>());
+    }
+
+    /// A new key cut short is settled before any tunnel is built; not while apps wait for a lost engine.
+    #[test]
+    fn keys_are_settled_before_connecting() {
+        use crate::providers::{airvpn, key_provider};
+        let _held = providers::tests::offline();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        // AirVPN still lists the old key, hours after the new one was asked for: that request was lost.
+        let key = "dW5icmFpZC10ZXN0LXByaXZhdGUta2V5LTAwMDAwMDE=";
+        *airvpn::API_CALL.write().unwrap() = Arc::new(move |service, _, _| {
+            let list =
+                format!(r#"{{"devices":[{{"id":"d","name":"d","status":"ready","wireguard_public_key":"{key}"}}]}}"#);
+            if service == "devices" { Ok(list) } else { Err(Error::Io("down".into())) }
+        });
+        let asked = key_provider::Account {
+            api_key: Some("k".into()),
+            device_key: Some(key.into()),
+            device_id: Some("d".into()),
+            own_device: true,
+            renewing: 1,
+            ..key_provider::Account::new(key, vec!["10.0.0.2/32".into()], vec![], 1637, 1320)
+        };
+        let setup = Setup {
+            routes: vec![Route::new("1", Location::of("airvpn"))],
+            default_route: "1".into(),
+            ..Setup::default()
+        };
+        for (lost, settled) in [(true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = session(dir.path());
+            s.store.update(|_| setup.clone());
+            assert!(s.store.account("airvpn", Some(&providers::encode(&asked).unwrap())));
+            if lost {
+                connected(&mut s, &setup);
+                rt.block_on(s.lost(s.session, None));
+                assert!(s.hold.is_some());
+                rt.block_on(s.on(Msg::Reconnect));
+            } else {
+                rt.block_on(s.handle(Cmd::Start(1)));
+            }
+            let now = key_provider::account(&s.store.current_accounts()["airvpn"]).unwrap();
+            assert_eq!(settled, now.renewing == 0, "lost: {lost}");
+        }
     }
 
     /// As if `setup` had connected.

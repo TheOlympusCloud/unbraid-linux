@@ -5,6 +5,7 @@ use crate::compiler::{CLASH, clashes};
 use crate::error::{Error, Result};
 use crate::model::{DIRECT, Link, Location, Route, Server, Setup, WgPeer};
 use crate::providers::{ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord};
+use crate::store::same_account;
 use indexmap::{IndexMap, IndexSet};
 use std::collections::BTreeMap;
 
@@ -187,7 +188,7 @@ pub fn pick<'p>(
             Ok(Link::Ts { server: Server { name: r.name(), host: node.clone(), ..Server::default() } })
         } else {
             let unchanged = applied.and_then(|a| a.route(Some(&r.id))).is_some_and(|a| !a.imported() && a.loc == r.loc)
-                && applied_accounts.get(&r.loc.provider) == accounts.get(&r.loc.provider);
+                && same_account(&r.loc.provider, applied_accounts.get(&r.loc.provider), accounts.get(&r.loc.provider));
             match keep.get(&r.id).filter(|l| unchanged && trusted(l, r, accounts, providers) && addr::usable_link(l)) {
                 Some(l) => Ok(l.clone()),
                 None if offline && !accounts.contains_key(&r.loc.provider) => {
@@ -444,7 +445,7 @@ mod tests {
     use super::*;
     use crate::compiler::tests::{opts, pairs, strs};
     use crate::model::Country;
-    use crate::providers::Field;
+    use crate::providers::{Field, encode, key_provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -687,6 +688,25 @@ mod tests {
         };
         assert_eq!(b(), run(&Fake::new(vec![a()])));
         assert_eq!(a(), run(&Fake { trusted: false, ..Fake::new(vec![a()]) }));
+    }
+
+    /// Asking for a new key moves no tunnel; the new key does.
+    #[test]
+    fn a_tunnel_is_kept_until_its_new_key_is_there() {
+        let blob = |key: &str, renewing: i64| {
+            let a = key_provider::Account::new(key, vec!["10.0.0.2/32".into()], vec![], 1637, 1320);
+            pairs(&[("airvpn", &encode(&key_provider::Account { renewing, ..a }).unwrap())])
+        };
+        let s = setup(vec![Route::new("1", Location::of("airvpn"))]);
+        let keep = IndexMap::from([("1".to_string(), link(&b()))]);
+        let kept = |accounts: &IndexMap<String, String>| {
+            let was = blob("old", 0);
+            let r =
+                pick(&s, &keep, Some(&s), &was, accounts, &none(), &IndexSet::new(), &none(), true, &none(), &|_| None);
+            r.links.contains_key("1")
+        };
+        assert!(kept(&blob("old", 0)) && kept(&blob("old", 5)));
+        assert!(!kept(&blob("new", 0)) && !kept(&none()));
     }
 
     #[test]

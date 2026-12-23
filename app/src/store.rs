@@ -5,12 +5,13 @@
 use crate::error::{Error, Result};
 use crate::keyring::Ask;
 use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
-use crate::providers::{expressvpn, ivpn, key_provider, mullvad, nord, pia, windscribe};
+use crate::providers::{encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, windscribe};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -33,8 +34,21 @@ const OWNER: &str = "cacheOwner";
 /// A saved tunnel's owner tag: SHA-256 over the provider and the account blob that selected the tunnel, so a record
 /// proves which account it came from without a second copy of that account.
 fn fingerprint(provider: &str, blob: &str) -> String {
-    let text = format!("unbraid.link-cache.1\n{provider}\n{blob}");
+    let text = format!("unbraid.link-cache.1\n{provider}\n{}", without_intent(provider, blob));
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `blob` as the account it stands for: AirVPN's without the note that a new key was asked for, saved before the key is
+/// ([`crate::providers::Provider::rotate`]). Until then the tunnels are still that account's.
+fn without_intent<'b>(provider: &str, blob: &'b str) -> Cow<'b, str> {
+    let account = key_provider::account(blob).ok().filter(|a| provider == "airvpn" && a.renewing != 0);
+    let plain = account.and_then(|a| encode(&key_provider::Account { renewing: 0, renewal_key_seen: false, ..a }).ok());
+    plain.map_or(Cow::Borrowed(blob), Cow::Owned)
+}
+
+/// Whether `a` and `b` are one account of `provider`, so a tunnel made with one is the other's.
+pub fn same_account(provider: &str, a: Option<&String>, b: Option<&String>) -> bool {
+    a.map(|a| without_intent(provider, a)) == b.map(|b| without_intent(provider, b))
 }
 
 /// Whether a record without an [`OWNER`] tag, as older versions wrote them, proves that `blob`'s account selected it:
@@ -446,7 +460,11 @@ impl Store {
     }
 
     fn save_accounts(&self) -> bool {
-        let text = serde_json::to_string(&*self.accounts.borrow()).ok();
+        self.write_accounts(&self.current_accounts())
+    }
+
+    fn write_accounts(&self, accounts: &IndexMap<String, String>) -> bool {
+        let text = serde_json::to_string(accounts).ok();
         let ok = text.is_some_and(|t| self.seal(ACCOUNTS, &t));
         if !ok {
             crate::log::e("Unbraid", "store: accounts not saved");
@@ -569,6 +587,25 @@ impl Store {
         let ok = self.save_accounts();
         if blob.is_none() {
             self.remember_links_locked(&IndexMap::new(), &IndexMap::new());
+        }
+        ok
+    }
+
+    /// Replaces `provider`'s account with `blob` only while it is still `expect`, so a sign-out or a new sign-in
+    /// meanwhile wins. False, with nothing changed, when it wasn't or the change couldn't be written.
+    pub fn replace_account(&self, provider: &str, expect: &str, blob: &str) -> bool {
+        if self.locked() {
+            return false;
+        }
+        let _g = self.sync.lock().unwrap();
+        let mut next = self.current_accounts();
+        if next.get(provider).map(String::as_str) != Some(expect) {
+            return false;
+        }
+        next.insert(provider.into(), blob.into());
+        let ok = self.write_accounts(&next);
+        if ok {
+            self.accounts.send_replace(next);
         }
         ok
     }
@@ -836,6 +873,35 @@ mod tests {
         assert_eq!(vec!["nord|DE"], usable(dir.path()));
         assert!(s.account("nord", None));
         assert_eq!(Some("{}".into()), s.unseal("links.bin").unwrap());
+    }
+
+    /// A renewed key replaces only the account it was made for, and nothing changes when it can't be saved. Its request,
+    /// noted before the key is there, doesn't make it another account.
+    #[test]
+    fn a_replaced_account_is_still_the_one_it_was() {
+        let blob = |key: &str, renewing: i64| {
+            let a = key_provider::Account::new(key, vec!["10.0.0.2/32".into()], vec![], 1637, 1320);
+            encode(&key_provider::Account { renewing, renewal_key_seen: renewing > 0, ..a }).unwrap()
+        };
+        let (old, asked, new) = (blob(A, 0), blob(A, 5), blob(B, 0));
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        assert!(!s.replace_account("airvpn", &old, &new), "signed out");
+        assert!(s.account("airvpn", Some(&old)));
+        let nl = IndexMap::from([("airvpn|NL".to_string(), wg(A, None))]);
+        s.remember_links(&nl, &one("airvpn", &old));
+        assert!(!s.replace_account("airvpn", &asked, &new) && s.current_accounts() == one("airvpn", &old));
+        writable(dir.path(), false);
+        assert!(!s.replace_account("airvpn", &old, &asked) && s.current_accounts() == one("airvpn", &old));
+        writable(dir.path(), true);
+
+        assert!(s.replace_account("airvpn", &old, &asked));
+        assert_eq!(one("airvpn", &asked), store(dir.path()).current_accounts());
+        assert_eq!(vec!["airvpn|NL"], usable(dir.path()));
+        assert!(same_account("airvpn", Some(&old), Some(&asked)) && !same_account("airvpn", Some(&old), None));
+        assert!(!same_account("mullvad", Some(&old), Some(&asked)), "AirVPN's note only");
+        assert!(s.replace_account("airvpn", &asked, &new));
+        assert!(usable(dir.path()).is_empty() && !same_account("airvpn", Some(&asked), Some(&new)));
     }
 
     /// Records from older versions carry no tag: one is kept only where the account's own key or login is in it. A tag

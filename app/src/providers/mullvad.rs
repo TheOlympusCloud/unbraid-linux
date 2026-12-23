@@ -45,6 +45,16 @@ pub(crate) mod wg_keys {
         let public = PublicKey::from(&StaticSecret::from(raw));
         Keys { private: STANDARD.encode(raw), public: STANDARD.encode(public.as_bytes()) }
     }
+
+    /// The public key of `private`; none when that isn't a key.
+    pub(crate) fn public_of(private: &str) -> Option<String> {
+        Some(keys(STANDARD.decode(private).ok()?.try_into().ok()?).public)
+    }
+
+    /// Whether `key` is a public key as a provider writes one: its one spelling in Base64, and not the zero key.
+    pub(crate) fn whole(key: &str) -> bool {
+        STANDARD.decode(key).is_ok_and(|k| k.len() == 32 && k.iter().any(|b| *b != 0))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

@@ -667,7 +667,7 @@ impl Ui {
             .collect();
         clean.extend(asked.map(|c| c.keep.clone()).unwrap_or_default());
         // No release of this provider runs meanwhile: it could remove the device this sign-in uses.
-        let turn = self.slots.turn(id);
+        let turn = crate::rotation::turn(id);
         let saved = {
             let _turn = held(&turn);
             let blob = p.sign_in(&clean)?;
