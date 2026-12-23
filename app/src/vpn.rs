@@ -3325,8 +3325,8 @@ mod tests {
         until(live, "saved again", |v| v.phase == Phase::On).await;
         assert_eq!((both.clone(), (block + 1) % 8), (seen().await, store.fake_block()));
 
-        // Neither an edit nor what ran before it starts: apps are offline, but for those on Direct. Not one more failure
-        // after those above, or the next try would only be due after [`until`] gives up.
+        // Neither an edit nor what ran before it starts: apps are offline, but for those on Direct. From a clean count:
+        // after the failures above, the next try would come only when [`until`] gives up.
         long().await;
         broken.store(true, Ordering::SeqCst);
         store.update(|s| Setup { prefs: crate::model::Prefs { lan: !s.prefs.lan, ..s.prefs.clone() }, ..s.clone() });

@@ -400,10 +400,8 @@ mod tests {
             assert!(w.view().groups.iter().all(|g| !g.advanced), "nothing more to set");
         }
         w.setup.home.ts_control_url = Some("https://hs.example.org".into());
-        assert_eq!(("hs.example.org", "Open registration page"), {
-            let g = first(&w);
-            (g.rows[1].sub.clone().leak() as &str, g.rows[2].title.clone().leak() as &str)
-        });
+        let g = first(&w);
+        assert_eq!(("hs.example.org", "Open registration page"), (g.rows[1].sub.as_str(), g.rows[2].title.as_str()));
         w.ts_key_slow = true;
         assert!(first(&w).error.contains("Check the key"));
         w.ts_key_slow = false;

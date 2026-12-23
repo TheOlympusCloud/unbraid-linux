@@ -1605,12 +1605,12 @@ mod tests {
             assert_eq!(0, unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) });
             Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
         };
-        let linear = |what: &str, scan: &dyn Fn(&str), text: &dyn Fn(usize) -> String| {
+        let linear = |what: &str, scan: &dyn Fn(&str, usize), text: &dyn Fn(usize) -> String| {
             let cost = |n: usize| {
                 let text = text(n);
                 let once = |_| {
                     let started = cpu();
-                    scan(&text);
+                    scan(&text, n);
                     cpu() - started
                 };
                 (0..3).map(once).min().unwrap()
@@ -1618,18 +1618,18 @@ mod tests {
             let (small, large) = (cost(1_150), cost(9_200));
             assert!(large < small * 16, "{what}: {small:?}, then {large:?} for eight times the text");
         };
-        let sections = |n: usize| move |t: &str| assert_eq!(n, pem_sections(t).len());
+        let one = |t: &str, _| assert_eq!(1, pem_sections(t).len());
         // BEGIN lines that never close (250 KB of them), then one real certificate.
         let noise = |n: usize| "-----BEGIN CERTIFICATE-----\n".repeat(n);
         let real = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
-        linear("one that closes", &sections(1), &|n| noise(n) + real);
-        let refused = |t: &str| rejects("The <ca> block is empty or malformed", parse_ovpn(t, "x", "u", "p"));
+        linear("one that closes", &one, &|n| noise(n) + real);
+        let refused = |t: &str, _| rejects("The <ca> block is empty or malformed", parse_ovpn(t, "x", "u", "p"));
         linear("parse", &refused, &|n| format!("client\ndev tun\nremote h 1\n<ca>\n{}</ca>\n", noise(n)));
         // Many different labels, and many closed pairs.
         let labels = |n: usize, mark: &str| (1..=n).map(|i| format!("-----{mark} L{i}-----\n")).collect::<String>();
-        linear("labels", &sections(1), &|n| labels(n, "BEGIN") + &labels(n, "END"));
-        let pairs = |t: &str| assert!(pem_sections(t).len() >= 1_150);
-        linear("pairs", &pairs, &|n| "-----BEGIN A-----\nx\n-----END A-----\n".repeat(n));
+        linear("labels", &one, &|n| labels(n, "BEGIN") + &labels(n, "END"));
+        let each = |t: &str, n| assert_eq!(n, pem_sections(t).len());
+        linear("pairs", &each, &|n| "-----BEGIN A-----\nx\n-----END A-----\n".repeat(n));
     }
 
     #[test]
