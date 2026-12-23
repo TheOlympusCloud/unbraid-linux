@@ -635,6 +635,18 @@ pub fn offline(i: Input) -> Input {
     Input { setup, links: IndexMap::new(), probe: None, ts_suffix: None, ts_login_pending: false, blocked, ..i }
 }
 
+/// [`offline`]'s Linux config `json` without stand-in addresses, for when their block couldn't be noted down. Only an app
+/// that is on Direct while the default isn't still has names looked up, if it asks for itself. Every other lookup is
+/// refused, as it may be one the system's resolver makes for an app on a route.
+pub fn no_stand_ins(json: &str) -> String {
+    let mut c: Value = serde_json::from_str(json).expect("the compiler's own config");
+    for (list, key) in [("servers", "tag"), ("rules", "server")] {
+        c["dns"][list].as_array_mut().expect("a list").retain(|x| x[key] != "fake");
+    }
+    c["dns"]["rules"].as_array_mut().expect("a list").push(json!({"action": "reject"}));
+    c.to_string()
+}
+
 /// `cidr` with its host bits cleared ("192.168.1.0/16" → "192.168.0.0/16"), as the system reads it; none if not IPv4.
 pub fn canonical(cidr: &str) -> Option<String> {
     let (a, len) = ipv4(cidr)?;
@@ -1600,6 +1612,27 @@ PersistentKeepalive = 25
         assert_eq!("reject", single(rules(&c), |r| r["package_name_regex"] == json!(["."]))["action"]);
         // A default that no longer exists is refused like the rest, instead of nothing starting.
         assert_eq!(Some(&refuse), rules(&off(Setup { default_route: "gone".into(), ..example() })).last());
+    }
+
+    /// Offline without stand-in addresses, lookups are refused but for names only the computer's own network knows and
+    /// those a Direct app asks for itself. The system's resolver asks for every app, so what it asks may be for one on a
+    /// route: refused, also with Direct as the default.
+    #[test]
+    fn offline_without_stand_ins() {
+        for (default, asks) in [("nl", 1), (DIRECT, 0)] {
+            let s = g_setup(vec![g_nl(), g_se()], default, &[("firefox", "nl"), ("steam", "se"), ("spotify", DIRECT)]);
+            let i = Input::new(s, IndexMap::new(), "app.unbraid", true, "tailscale", "cache.db");
+            let own = Some("/usr/lib/unbraid/bin/unbraid");
+            let config = no_stand_ins(&crate::linux_pass::config(&raw(&offline(i)), g_apps, own, 1000));
+            keep("compiled-linux", &config);
+            assert!(!config.contains("fake"));
+            let c: Value = serde_json::from_str(&config).unwrap();
+            let answered: Vec<&Value> = dns_rules(&c).iter().filter(|r| r.get("server").is_some()).collect();
+            assert_eq!(&json!({"preferred_by": ["local"], "server": "local"}), answered[0]);
+            assert_eq!(asks, answered.len() - 1, "{default}");
+            assert!(answered[1..].iter().all(|r| r.to_string().contains("spotify") && r["server"] == "local"));
+            assert_eq!(Some(&json!({"action": "reject"})), dns_rules(&c).last());
+        }
     }
 
     fn ss_plain() -> SsProfile {

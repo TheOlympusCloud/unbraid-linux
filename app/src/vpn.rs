@@ -752,8 +752,13 @@ impl Session {
     /// Stops what the engine runs and starts `json` in its place, on stand-in addresses from `block`. While it fails with
     /// `restarting` unset, what ran still does.
     async fn launch(&mut self, json: String, block: i32) -> Result<()> {
-        // The block is spent before the engine can hand out any of it, also if the start fails or the app dies now: a new
-        // table that couldn't be noted down doesn't start, or the next process would hand it out again.
+        self.spend(block).await?;
+        self.start(json).await
+    }
+
+    /// Notes `block` down as spent. That comes before the engine can hand out any of it, also if the start fails or the app
+    /// dies now: a new table that couldn't be noted down doesn't start, or the next process would hand it out again.
+    async fn spend(&mut self, block: i32) -> Result<()> {
         if self.last_block != Some(block) {
             let store = self.store.clone();
             engine(
@@ -762,6 +767,11 @@ impl Session {
             )?;
         }
         self.last_block = Some(block);
+        Ok(())
+    }
+
+    /// [`Session::launch`], once its block is spent.
+    async fn start(&mut self, json: String) -> Result<()> {
         // Before the new engine runs a tunnel that carries TCP only, no health check may still send UDP to it.
         let (tcp_only, live) = (compiler::tcp_only(&json), self.live);
         if !tcp_only.is_subset(&live.tcp_only.read().unwrap()) {
@@ -962,8 +972,9 @@ impl Session {
         }
     }
 
-    /// Has the engine refuse everything but apps on Direct, as the setup is saved now ([`compiler::offline`]). False if
-    /// not even that starts.
+    /// Has the engine refuse everything but apps on Direct, as the setup is saved now ([`compiler::offline`]). A block that
+    /// can't be noted down (a full disk) is no reason to let the others out: then it starts without stand-in addresses.
+    /// False if not even that starts.
     async fn refuse_all(&mut self) -> bool {
         let setup = self.store.current();
         let input = |new| compiler::offline(self.input(&setup, &IndexMap::new(), &IndexSet::new(), None, new));
@@ -971,8 +982,15 @@ impl Session {
         if self.last_good.is_some() && compile(&same, &self.own).await.ok() == self.last_good {
             return true;
         }
-        let Ok(json) = compile(&next, &self.own).await else { return false };
-        engine(self.engine.check(&json).await, "").is_ok() && self.launch(json, next.fake_block).await.is_ok()
+        let Ok(mut json) = compile(&next, &self.own).await else { return false };
+        if self.engine.check(&json).await.is_err() {
+            return false;
+        }
+        if let Err(e) = self.spend(next.fake_block).await {
+            log::e(TAG, &format!("offline: {}", redact::log(&e)));
+            json = compiler::no_stand_ins(&json);
+        }
+        self.last_good.as_ref() == Some(&json) || self.start(json).await.is_ok()
     }
 
     /// Nothing the user set up runs any more, and they didn't ask for that: neither the last change nor what ran before
@@ -3049,13 +3067,14 @@ mod tests {
         assert_eq!(600_000, lost_wait(usize::MAX));
     }
 
-    /// The engine restarted under connected apps, as an update of its package does, gone for longer, unable to start any
-    /// setup, and handed to another user. Two programs (copies of curl) fetch the address a web server sees them come
-    /// from: one on the default route, a Shadowsocks exit leaving from 127.0.0.2, one on Direct, from 127.0.0.1. A local
-    /// proxy stands in for the TUN.
+    /// The engine restarted under connected apps, as an update of its package does, gone for longer, on a full disk,
+    /// unable to start any setup, and handed to another user. Two programs (copies of curl) fetch the address a web
+    /// server sees them come from: one on the default route, a Shadowsocks exit leaving from 127.0.0.2, one on Direct,
+    /// from 127.0.0.1. A local proxy stands in for the TUN.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restarted_engine_is_connected_again() {
         use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = |n: &str| tmp.path().join(n);
         let Some((_exit, bin)) = daemon(&dir("exit")) else { return };
@@ -3163,6 +3182,26 @@ mod tests {
         });
         let v = until(live, "back", |v| v.phase == Phase::On).await;
         assert_eq!((None, both.clone()), (v.error, seen().await));
+
+        // The next addresses can't be noted down, as on a full disk: apps are offline all the same, on none of them. A
+        // try that fails for that leaves the engine as it is.
+        let mode = |m| std::fs::set_permissions(dir("store"), std::fs::Permissions::from_mode(m)).unwrap();
+        let block = store.fake_block();
+        long().await;
+        mode(0o500);
+        restart(&mut service, &|| ());
+        until(live, "offline on a full disk", |v| v.offline).await;
+        assert_eq!([String::new(), both[1].clone()], seen().await);
+        let held =
+            || locked(&me, |s| (s.live.state().offline, s.last_good.as_ref()?.contains("fakeip"), s.starts).into());
+        let before = held().await.flatten().unwrap();
+        assert_eq!((true, false, block), (before.0, before.1, store.fake_block()));
+        me.send(Msg::Reconnect).unwrap();
+        assert_eq!(Some(before), held().await.flatten());
+        mode(0o700);
+        me.send(Msg::Reconnect).unwrap();
+        until(live, "saved again", |v| v.phase == Phase::On).await;
+        assert_eq!((both.clone(), (block + 1) % 8), (seen().await, store.fake_block()));
 
         // Neither an edit nor what ran before it starts: apps are offline, but for those on Direct.
         broken.store(true, Ordering::SeqCst);
