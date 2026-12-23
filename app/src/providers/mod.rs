@@ -54,16 +54,6 @@ pub fn mtu(value: Option<&str>) -> i32 {
     value.and_then(|v| v.parse::<i32>().ok()).filter(|m| (MTU_MIN..=MTU_MAX).contains(m)).unwrap_or(MTU_MIN)
 }
 
-/// `server` as `list` (the provider's current one) has it; as saved when there is no list; gone if it lacks it.
-pub fn as_listed(server: &Server, list: Option<Vec<Server>>) -> Result<Server> {
-    match list {
-        None => Ok(server.clone()),
-        Some(l) => {
-            l.into_iter().find(|s| s.host == server.host).ok_or_else(|| Error::NoLongerOffered(server.name.clone()))
-        }
-    }
-}
-
 /// Whether the earlier app counted `e` as an I/O failure, one a provider may fall back from: every kind but bad input
 /// and a bad state.
 pub(crate) fn is_io(e: &Error) -> bool {
