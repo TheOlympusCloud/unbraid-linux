@@ -22,8 +22,8 @@ pub enum AppCmd {
     /// Give an app a route ("default" to follow the default, "direct" to skip the VPN, "block" to refuse all it
     /// sends), or a new route at a place
     ///
-    /// A blocked app still reaches devices on a network this computer is directly on, and names it looks up through the
-    /// system may still be looked up: those lookups can't be tied to the app.
+    /// A blocked app still reaches devices on your local network and the networks of another VPN beside unbraid, and
+    /// names it looks up through the system may still be looked up: those lookups can't be tied to the app.
     Set {
         /// The app: its key (unbraid app list) or name
         app: String,

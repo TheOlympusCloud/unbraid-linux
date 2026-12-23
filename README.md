@@ -289,10 +289,10 @@ follows the route of the app that opens it. A name that many websites share, suc
 that uses other names too needs each one added, and a browser that uses its own secure DNS keeps its app's route, since
 unbraid knows a website by the name that is looked up.
 
-`unbraid app set <app> block` refuses all an app sends, through your home networks and tailnet too. Devices on a network
-your computer reaches directly stay reachable, as that traffic goes around the engine. Lookups made through
-systemd-resolved can't be tied to the app that asked, so the names it uses may still be looked up; nothing is then sent
-to them.
+`unbraid app set <app> block` refuses all an app sends, through your home networks and tailnet too. Devices on your
+local network, and the networks of another VPN beside unbraid, stay reachable, as that traffic goes around the engine.
+Lookups made through systemd-resolved can't be tied to the app that asked, so the names it uses may still be looked up;
+nothing is then sent to them.
 
 ### Your own DNS servers
 
