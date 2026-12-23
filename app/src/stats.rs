@@ -34,9 +34,10 @@ const FILE: &str = "stats.db";
 pub const HOME: &str = "home";
 const HOUR: i64 = 3_600_000;
 const TESTS_KEPT: i32 = 100;
-/// The column `shared` (an app whose user id others use) stays 0: a program here is known by its own path. The table may
-/// exist when upgrading: 2.8.2 opens this version's file too, and calls it version 3 again.
-const APP_TABLE: &str = "CREATE TABLE IF NOT EXISTS appname(pkg TEXT PRIMARY KEY, name TEXT NOT NULL, shared INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID";
+/// How often what is pending, and the open span's end, are saved.
+const SAVE_EVERY: Duration = Duration::from_secs(25);
+/// The table may exist when upgrading: 2.8.2 opens this version's file too, and calls it version 3 again.
+const APP_TABLE: &str = "CREATE TABLE IF NOT EXISTS appname(pkg TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID";
 /// A test's combined run: its start (0 = tested alone) and how many exits shared the line.
 const RUN_COLUMNS: &str = "grp INTEGER NOT NULL DEFAULT 0, n INTEGER NOT NULL DEFAULT 1";
 
@@ -526,8 +527,6 @@ pub fn legacy(id: &str) -> bool {
 
 // ---- sessions: protected and paused spans, from the service state ------------------------------------------------
 
-const PAUSE_TICK: Duration = Duration::from_secs(25);
-
 /// On every phase change (Off when stats are turned off): closes the running span, opens the next while recording.
 pub fn phase(p: Phase) {
     post(move |w| w.phase_now(p, recording()));
@@ -548,7 +547,7 @@ impl Worker {
         if let (Some((_, true)), Some(rt)) = (self.open, RT.get()) {
             self.pause_tick = Some(rt.spawn(async {
                 loop {
-                    tokio::time::sleep(PAUSE_TICK).await;
+                    tokio::time::sleep(SAVE_EVERY).await;
                     post(Worker::checkpoint_now);
                 }
             }));
@@ -1063,7 +1062,7 @@ fn write_status(generation: i32) {
             w.sample((quiet + 500) / 1000);
         }
         let up = elapsed_realtime();
-        if up - w.c.last_flush > 25_000 {
+        if up - w.c.last_flush > SAVE_EVERY.as_millis() as i64 {
             w.c.last_flush = up;
             w.flush_now(false)?;
             w.checkpoint_now()?;
