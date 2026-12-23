@@ -8,11 +8,15 @@ use std::time::{Duration, Instant};
 
 /// Tracks the network the engine leaves through, the main routing table's IPv4 default route (which the engine's routes
 /// leave alone), as "interface gateway": a VPN that carries all traffic, whatever its interface, counts like any other.
+/// Two networks whose routers have the same address (192.168.1.1, say) are told apart by the router's hardware address:
+/// each move between such networks adds a number to the name, so no two of them are ever the same.
 /// The engine follows the interface by itself; the app only needs to know when the network changed, to retry blocked
 /// routes and to stop judging servers by checks made on another network.
 // shortcut: IPv4 default route only, polled every 3 s; follow netlink or NetworkManager events if IPv6-only networks matter.
 pub struct NetMonitor {
     routes: PathBuf,
+    /// The computer's neighbours, by address: their hardware addresses.
+    arp: PathBuf,
     network: Mutex<Option<String>>,
     /// Called when the computer moves to another network (not on the first one).
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -22,14 +26,42 @@ pub struct NetMonitor {
 
 impl Default for NetMonitor {
     fn default() -> Self {
-        NetMonitor::new("/proc/net/route")
+        NetMonitor::new("/proc/net/route", "/proc/net/arp")
+    }
+}
+
+/// The network as last seen: its default route, its router's hardware address once known, and how many times the router
+/// behind one default route turned out to be another.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Seen {
+    route: String,
+    router: Option<String>,
+    moves: u32,
+}
+
+impl Seen {
+    /// The network after a look that found `route` and, if the computer knows it now, `router`.
+    fn next(&self, route: &str, router: Option<String>) -> Seen {
+        let same = self.route == route;
+        // Not known for a moment (the entry expired, or the computer just joined) says nothing.
+        let other = same && matches!((&self.router, &router), (Some(a), Some(b)) if a != b);
+        Seen {
+            route: route.into(),
+            router: router.or_else(|| self.router.clone().filter(|_| same)),
+            moves: self.moves + u32::from(other),
+        }
+    }
+
+    fn name(&self) -> String {
+        if self.moves == 0 { self.route.clone() } else { format!("{} #{}", self.route, self.moves) }
     }
 }
 
 impl NetMonitor {
-    pub fn new(routes: impl Into<PathBuf>) -> Self {
+    pub fn new(routes: impl Into<PathBuf>, arp: impl Into<PathBuf>) -> Self {
         NetMonitor {
             routes: routes.into(),
+            arp: arp.into(),
             network: Mutex::new(None),
             on_change: Mutex::new(None),
             job: Mutex::new(None),
@@ -46,14 +78,15 @@ impl NetMonitor {
 
     pub fn start(self: &Arc<Self>) {
         let mut job = lock(&self.job);
-        *lock(&self.network) = self.read();
+        let mut seen = Seen::default();
+        *lock(&self.network) = self.look(&mut seen);
         let (stop, stopped) = mpsc::channel::<()>();
         *job = Some(stop);
         let me = Arc::clone(self);
         thread::spawn(move || {
             let mut lost_at: Option<Instant> = None;
             while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_secs(3)) {
-                let now = me.read();
+                let now = me.look(&mut seen);
                 let mut network = lock(&me.network);
                 if now == *network {
                     lost_at = None;
@@ -79,6 +112,26 @@ impl NetMonitor {
 
     pub fn stop(&self) {
         *lock(&self.job) = None;
+    }
+
+    /// The network now, after what was `seen` before, which it updates.
+    fn look(&self, seen: &mut Seen) -> Option<String> {
+        let route = self.read()?;
+        *seen = seen.next(&route, self.router(&route));
+        Some(seen.name())
+    }
+
+    /// The hardware address of `route`'s gateway, while the computer knows it: none on a link without one (a VPN).
+    fn router(&self, route: &str) -> Option<String> {
+        let (interface, gateway) = route.split_once(' ')?;
+        let text = std::fs::read_to_string(&self.arp).ok()?;
+        // IP address, HW type, flags, HW address, mask, device.
+        let known = text
+            .lines()
+            .skip(1)
+            .map(|l| l.split_whitespace().collect::<Vec<_>>())
+            .find(|f| f.len() >= 6 && f[0] == gateway && f[5] == interface && f[3] != "00:00:00:00:00:00")?;
+        Some(known[3].into())
     }
 
     /// The default route with the lowest metric, as the engine picks it: "interface gateway", or none without one.
@@ -117,16 +170,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("route");
         std::fs::write(&f, format!("{HEADER}\nwlp2s0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\nenp3s0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\nenp3s0\t0000000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n")).unwrap();
-        assert_eq!(Some("enp3s0 10.0.0.1".to_string()), NetMonitor::new(&f).read());
+        assert_eq!(Some("enp3s0 10.0.0.1".to_string()), NetMonitor::new(&f, "").read());
         // A VPN that carries all traffic (FortiClient and openfortivpn on ppp0, OpenVPN on tun0) takes the default route:
         // the engine's tunnels now leave through it, whatever its interface is called.
         for vpn in ["ppp0", "tun0"] {
             std::fs::write(&f, format!("{HEADER}\n{vpn}\t00000000\t00000000\t0001\t0\t0\t50\t00000000\t0\t0\t0\nwlp2s0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n")).unwrap();
-            assert_eq!(Some(format!("{vpn} 0.0.0.0")), NetMonitor::new(&f).read());
+            assert_eq!(Some(format!("{vpn} 0.0.0.0")), NetMonitor::new(&f, "").read());
         }
         std::fs::write(&f, format!("{HEADER}\nwlp2s0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n"))
             .unwrap();
-        assert_eq!(None, NetMonitor::new(&f).read());
-        assert_eq!(None, NetMonitor::new(dir.path().join("missing")).read());
+        assert_eq!(None, NetMonitor::new(&f, "").read());
+        assert_eq!(None, NetMonitor::new(dir.path().join("missing"), "").read());
+    }
+
+    /// Another Wi-Fi whose router has the same address is another network, and going back is one more; a router not known
+    /// for a moment changes nothing.
+    #[test]
+    fn networks_behind_the_same_gateway_address_are_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (routes, arp) = (dir.path().join("route"), dir.path().join("arp"));
+        let wifi = |gateway: &str| {
+            let line = format!("wlp2s0\t00000000\t{gateway}\t0003\t0\t0\t600\t00000000\t0\t0\t0");
+            std::fs::write(&routes, format!("{HEADER}\n{line}\n")).unwrap();
+        };
+        let router = |mac: Option<&str>| {
+            let entry = |ip: &str, mac: &str, device: &str| {
+                format!("{ip}      0x1         0x2         {mac}     *        {device}\n")
+            };
+            let mut text =
+                "IP address       HW type     Flags       HW address            Mask     Device\n".to_string();
+            text += &entry("192.168.1.1", "02:00:00:00:00:99", "enp3s0"); // on another interface
+            text += &entry("192.168.1.7", "02:00:00:00:00:07", "wlp2s0"); // a neighbour, not the router
+            if let Some(mac) = mac {
+                text += &entry("192.168.1.1", mac, "wlp2s0");
+            }
+            std::fs::write(&arp, text).unwrap();
+        };
+        let (home, cafe) = (Some("a4:2b:b0:00:00:01"), Some("e8:de:27:00:00:02"));
+        let net = NetMonitor::new(&routes, &arp);
+        let mut seen = Seen::default();
+        let mut name = |mac: Option<&str>| {
+            router(mac);
+            net.look(&mut seen).unwrap()
+        };
+        wifi("0101A8C0");
+        let first = name(None);
+        assert_eq!("wlp2s0 192.168.1.1", first);
+        for mac in [home, None, Some("00:00:00:00:00:00"), home] {
+            assert_eq!(first, name(mac), "{mac:?}");
+        }
+        let second = name(cafe);
+        assert_eq!((second.clone(), second.clone()), (name(None), name(cafe)));
+        let back = name(home);
+        assert!(first != second && second != back && back != first, "{first}, {second}, {back}");
+        // Another gateway address starts over: its router was never seen.
+        wifi("0100000A");
+        assert_ne!(back, name(None));
     }
 }
