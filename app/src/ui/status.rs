@@ -12,8 +12,9 @@ pub enum Tone {
 pub const OLD_LIST_MS: i64 = 60 * 86_400_000;
 
 /// A provider's status from what the app already knows (no extra calls): `refused` its account, its key still
-/// `setting_up`, its routes `blocked` for a passing reason, a route `dropping` (its warning), its only list published
-/// long ago (`old_list`, that date), its saved server list over a day old (not `list_fresh`), its routes `connected`.
+/// `setting_up`, its routes `blocked` for a passing reason, a route `dropping` or in vain on this network (its
+/// warning), its only list published long ago (`old_list`, that date), its saved server list over a day old (not
+/// `list_fresh`), its routes `connected`.
 #[allow(clippy::too_many_arguments)]
 pub fn provider_status(
     name: &str,

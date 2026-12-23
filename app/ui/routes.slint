@@ -35,12 +35,15 @@ export struct RouteAction {
     ask: Question,
 }
 
-// A sheet: its title, a line above its actions ([lead]), its actions and a note under them.
+// A sheet: its title, a line above its actions ([lead]), its actions and a note under them. With [check], an own
+// server's internet check too, on while [checked].
 export struct Sheet {
     title: string,
     lead: string,
     actions: [RouteAction],
     note: string,
+    check: bool,
+    checked: bool,
 }
 
 // The address a route's exit reported, a check under way, or one that failed; "" shows nothing.
@@ -106,6 +109,8 @@ export global RoutesPage {
     in property <string> sub: "Click to connect";
     // [sub] is the connection's error.
     in property <bool> sub-bad;
+    // The connection was lost and is tried again.
+    in property <bool> lost;
     // What a click on the band or the power button does, for screen readers.
     in property <string> label: "Connect";
     // The power button opens Pause and Disconnect; otherwise it connects.
@@ -173,6 +178,8 @@ export global RoutesPage {
     pure callback vpn-dns-of(id: string) -> bool;
     pure callback valid-destinations(text: string) -> bool;
     callback set-destinations(id: string, text: string, vpn-dns: bool);
+    // Whether own server [id] is checked for internet access.
+    callback set-check-internet(id: string, on: bool);
     // The question shown instead when the route carries a default by now ("" title when it was removed).
     callback remove-route(id: string) -> Question;
     // Takes route [id] out of the profile shown (not in use) only.
@@ -888,14 +895,14 @@ component StatusBand inherits Rectangle {
                 alignment: center;
                 Overline {
                     text: RoutesPage.status.to-uppercase();
-                    color: RoutesPage.switching ? Ink.dim : RoutesPage.state-color(RoutesPage.phase);
+                    color: RoutesPage.switching ? Ink.dim : RoutesPage.lost ? Ink.bad : RoutesPage.state-color(RoutesPage.phase);
                     overflow: elide;
                     accessible-role: none;
                 }
                 Headline {
                     text: RoutesPage.title.to-uppercase();
                     font-size: 60px;
-                    color: RoutesPage.switching || RoutesPage.phase == Phase.connecting ? Ink.text : RoutesPage.state-color(RoutesPage.phase);
+                    color: RoutesPage.lost ? Ink.bad : RoutesPage.switching || RoutesPage.phase == Phase.connecting ? Ink.text : RoutesPage.state-color(RoutesPage.phase);
                     overflow: elide;
                     accessible-role: none;
                 }
@@ -981,6 +988,7 @@ component StatusBand inherits Rectangle {
 component RouteSheet inherits BottomSheet {
     in property <Sheet> sheet;
     callback act(action: RouteAction);
+    callback check(on: bool);
     label: root.sheet.title;
     VerticalLayout {
         padding-bottom: 16px;
@@ -1003,6 +1011,24 @@ component RouteSheet inherits BottomSheet {
             ink: a.danger ? Ink.bad : Ink.text;
             clicked => {
                 root.act(a);
+            }
+        }
+        if root.sheet.check: HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 14px;
+            RowText {
+                title: "Check internet access";
+                sub: "Shows Not answering when this server stops reaching the internet. Turn off for a server that only reaches a private network.";
+            }
+            Toggle {
+                label: "Check internet access";
+                on: root.sheet.checked;
+                toggled(on) => {
+                    root.check(on);
+                }
             }
         }
         if root.sheet.note != "": SheetNote {
@@ -1356,6 +1382,10 @@ export component RoutesScreen inherits Rectangle {
         }
         act(a) => {
             root.act(root.sheet-id, root.sheet-name, a);
+        }
+        check(on) => {
+            root.sheet.checked = on;
+            RoutesPage.set-check-internet(root.sheet-id, on);
         }
     }
     if ProfilesPage.sheet-open: ProfileSheet {

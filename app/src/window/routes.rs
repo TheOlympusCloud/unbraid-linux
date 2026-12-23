@@ -73,6 +73,8 @@ fn sheet(s: &logic::Sheet) -> Sheet {
         lead: text(&s.lead),
         actions: list(s.actions.iter().map(action).collect()),
         note: text(&s.note),
+        check: s.check.is_some(),
+        checked: s.check == Some(true),
     }
 }
 
@@ -172,6 +174,9 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_valid_destinations(|t| crate::compiler::destinations(&t).is_some());
     page.on_set_destinations(|id, t, vpn_dns| {
         with(|win| win.ui.set_destinations(&id, &t, vpn_dns));
+    });
+    page.on_set_check_internet(|id, on| {
+        with(|win| win.ui.set_check_internet(&id, on));
     });
     page.on_remove_route(|id| {
         let refused = with(|win| win.ui.remove_route(&id)).flatten();
@@ -337,6 +342,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_title(text(&v.title));
     page.set_sub(text(&v.sub));
     page.set_sub_bad(v.sub_bad);
+    page.set_lost(v.lost);
     page.set_label(text(&v.label));
     page.set_power_menu(v.power_menu);
     page.set_paused_ring(v.paused_ring);

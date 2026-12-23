@@ -1505,6 +1505,18 @@ impl Ui {
         });
     }
 
+    /// Whether the app checks that own-server route `id` reaches the internet ([`Route::checks_internet`]). About the
+    /// server, not a profile: it holds wherever the route is listed.
+    pub fn set_check_internet(&self, id: &str, on: bool) {
+        self.store.edit(|s| {
+            let mut s = s.clone();
+            for r in s.routes.iter_mut().filter(|r| r.id == id && r.own_server()) {
+                r.check_internet = Some(on);
+            }
+            s
+        });
+    }
+
     /// Saves the domains and networks typed for route `id` (nothing while they can't be, see
     /// [`crate::compiler::destinations`]), and whether its VPN's own DNS answers for the domains. The profile shown keeps
     /// listing the route, so they keep applying. A profile not in use first gets its own copy of a route it shares

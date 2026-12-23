@@ -46,6 +46,9 @@ pub enum RouteCmd {
         #[arg(long)]
         vpn_dns: Option<Switch>,
     },
+    /// Check that a route on one of your own servers still reaches the internet, and say so when it doesn't: on or off
+    /// (for a server that only reaches a private network)
+    CheckInternet { route: String, on: Switch },
     /// unbraid's DNS filter on this route: on, off, or as its provider's page says
     Protection { route: String, setting: Protection },
     /// Remove a route: its apps follow the default
@@ -97,6 +100,7 @@ fn route_json(s: &Setup, r: &Route, apps: usize) -> Value {
         "city": l.city, "server": l.pinned.as_ref().map(|p| &p.name), "group": l.group, "protocol": l.protocol,
         "own_server": r.own, "tailscale_exit": r.ts_exit, "destinations": r.destinations,
         "vpn_dns": r.vpn_dns, "protection": r.filter, "protected": s.protects(r), "apps": apps,
+        "check_internet": r.own_server().then(|| r.checks_internet()),
     })
 }
 
@@ -249,6 +253,16 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 Reply::ok("").with(json!({ "destinations": d, "vpn_dns": vpn_dns }))
             })
         }
+        RouteCmd::CheckInternet { route: key, on } => match find_route(&s, key) {
+            Err(e) => e,
+            Ok(r) if !r.own_server() => {
+                Reply::fail(FAILED, "Only a route on one of your own servers has this check; a provider's always has")
+            }
+            Ok(r) => {
+                ui.set_check_internet(&r.id, on.on());
+                Reply::ok("")
+            }
+        },
         RouteCmd::Protection { route: key, setting } => match find_route(&s, key) {
             Err(e) => e,
             Ok(r) if r.imported() => Reply::fail(
@@ -306,6 +320,30 @@ mod tests {
     use crate::model::{Location, Profile};
     use crate::ui::tests::base;
     use indexmap::IndexMap;
+
+    /// The internet check of a route on an own server, as its sheet's switch: shown in the list, and refused for a
+    /// provider's route.
+    #[test]
+    fn the_internet_check_is_an_own_servers() {
+        let mut s = base();
+        s.routes.push(Route {
+            wg: Some(crate::model::WgPeer::new("Lab", "k", vec![], "p", "h.example:51820", vec!["10.0.0.0/8".into()])),
+            ..Route::new("lab", Location::default())
+        });
+        let w = nord(s);
+        let check = |route: &str, on| ask(&w, Cmd::Route(RouteCmd::CheckInternet { route: route.into(), on }));
+        let listed = || {
+            let l = ask(&w, Cmd::Route(RouteCmd::List));
+            let of = |id: &str| l.data["routes"].as_array().unwrap().iter().find(|r| r["id"] == id).unwrap().clone();
+            (of("lab")["check_internet"].clone(), of("nl")["check_internet"].clone())
+        };
+        assert_eq!((json!(false), Value::Null), listed()); // it only reaches a private network
+        assert_eq!(OK, check("Lab", Switch::On).code);
+        assert_eq!((json!(true), Value::Null), listed());
+        assert_eq!(FAILED, check("nl", Switch::On).code);
+        assert_eq!(None, w.setup().route(Some("nl")).unwrap().check_internet);
+        assert_eq!(NOT_FOUND, check("gone", Switch::Off).code);
+    }
 
     /// The command line adds, points, names and removes routes on the window's own model: the window sees each
     /// change, made as its picker and menus make it.

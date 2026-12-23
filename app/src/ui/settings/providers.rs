@@ -24,11 +24,12 @@ pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
                         && i.running.and_then(|run| run.route(Some(&r.id))).is_some_and(|x| x.loc == r.loc)
                 });
             let unit = i.accounts.get(id).map_or_else(|| "connection".into(), |a| pr.limit(a).unit);
-            let dropping = active
-                .iter()
-                .find(|r| i.vpn.dropping.contains(&r.id))
-                .filter(|_| on)
-                .map(|r| limits::dropping(&r.name(), pr.name(), &unit));
+            let failing = |r: &&Route| match &r.id {
+                id if i.vpn.stalled.contains(id) => Some(format!("{} doesn't work on this network", r.name())),
+                id if i.vpn.dropping.contains(id) => Some(limits::dropping(&r.name(), pr.name(), &unit)),
+                _ => None,
+            };
+            let dropping = active.iter().filter(|_| on).find_map(failing);
             let old = pr
                 .list_source()
                 .and_then(|c| i.list_dates.get(&c).copied())

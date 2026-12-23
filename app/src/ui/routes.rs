@@ -120,13 +120,15 @@ pub fn choose_first(r: &CarriesDefault) -> Question {
     }
 }
 
-/// A sheet: its title, a line above its actions (`lead`), the actions, and a note under them.
+/// A sheet: its title, a line above its actions (`lead`), the actions, a note under them, and an own server's *Check
+/// internet access* (`check`: whether it is on).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sheet {
     pub title: String,
     pub lead: String,
     pub actions: Vec<RouteAction>,
     pub note: String,
+    pub check: Option<bool>,
 }
 
 /// An app in a route's stack of icons: its key, for its icon, and the initial shown without one.
@@ -202,6 +204,8 @@ pub struct RoutesView {
     pub sub: String,
     /// `sub` is the connection's error.
     pub sub_bad: bool,
+    /// The connection was lost and is tried again: shown as no protection, not as a connect.
+    pub lost: bool,
     /// What a click on the band or the power button does, for screen readers.
     pub label: String,
     /// The power button opens Pause and Disconnect; otherwise it connects.
@@ -336,6 +340,22 @@ pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNo
     vpn.ts_exit_nodes.iter().find(|n| used && n.ip == *ip && !n.online)
 }
 
+/// Why route `r` carries nothing now, on its card: its Tailscale exit device is offline, no server of its provider works on
+/// this network, or an own server's internet check fails. Empty when none.
+fn warning(vpn: &VpnState, r: &Route) -> String {
+    match offline_exit(vpn, Some(r)) {
+        Some(n) => format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name),
+        None if vpn.stalled.contains(&r.id) => "Doesn't work on this network".into(),
+        None if !vpn.not_answering.contains(&r.id) => String::new(),
+        None if r.forti.is_some() => {
+            "Not answering. Check the gateway, or turn off Check internet access if it only reaches a private network."
+                .into()
+        }
+        // A provider's downloaded file may simply have expired.
+        None => "Not answering. If this file came from a provider, it may have expired: download a new one.".into(),
+    }
+}
+
 /// Server name and, where the provider publishes it, its load: "nl1256 · 9% load". Nothing for an own server: its name
 /// is the route's, and nobody says its load.
 pub fn server_id(r: &Route, s: &Server) -> String {
@@ -409,16 +429,24 @@ pub fn apps_label(pkgs: &[&str], labels: &IndexMap<&str, &str>) -> String {
     }
 }
 
-/// The band's first line: the connection's state, its clock while on ("Connected · 01:02:03"), when a pause ends.
-pub fn status_line(vpn: &VpnState, switching: bool, now: i64) -> String {
+/// The connection was lost, with why, and is tried again ([`VpnState::offline`]: with apps held back meanwhile).
+fn lost(vpn: &VpnState) -> bool {
+    vpn.phase == Phase::Connecting && vpn.error.is_some()
+}
+
+/// The band's first line: the connection's state, while on its clock ("Connected · 01:02:03") or how many routes wait for
+/// their exit device (`waiting`), when a pause ends.
+pub fn status_line(vpn: &VpnState, switching: bool, waiting: usize, now: i64) -> String {
     if switching {
         return "Switching profile".into();
     }
     match vpn.phase {
+        Phase::On if waiting > 0 => format!("Connected · {} waiting", super::settings::routes_word(waiting)),
         Phase::On => {
             let s = ((now - vpn.since) / 1000).max(0);
             format!("Connected · {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
         }
+        Phase::Connecting if lost(vpn) => "Connection lost · trying again".into(),
         Phase::Connecting => "Connecting".into(),
         Phase::Off => "Not connected".into(),
         Phase::Paused if vpn.paused_until > 0 => {
@@ -496,6 +524,10 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
     }
     let name = shown.route(Some(id)).map(Route::name).unwrap_or_default();
     sheet.title = name.clone();
+    // A Shadowsocks plugin carries TCP only: the engine sends nothing else through it.
+    if shown.route(Some(id)).and_then(|r| r.ss.as_ref()).is_some_and(|p| p.plugin.is_some()) {
+        sheet.lead = "Calls and other UDP traffic don't go through this server.".into();
+    }
     menu.push(action(Act::ChangeLocation, "Change location…"));
     sheet.actions.push(action(Act::ChangeLocation, "Change location"));
     if id == shown.default_route {
@@ -529,6 +561,8 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
         }
         return (menu, sheet);
     }
+    // An own server may not reach the internet by design (a home network only): its check is the user's call.
+    sheet.check = s.route(Some(id)).filter(|r| r.own_server()).map(Route::checks_internet);
     if s.route(Some(id)).is_some_and(Route::imported) {
         menu.push(action(Act::Rename, "Rename…"));
         sheet.actions.push(action(Act::Rename, "Rename"));
@@ -571,7 +605,7 @@ fn power_sheet(lockdown: bool) -> Sheet {
         }
         .into(),
         actions,
-        note: String::new(),
+        ..Sheet::default()
     }
 }
 
@@ -647,8 +681,8 @@ pub fn view(i: &Inputs) -> RoutesView {
         let pkgs = by_route.get(id).cloned().unwrap_or_default();
         let (apps, more) = marks(&pkgs, &labels);
         let (menu, sheet) = route_actions(s, &shown, draft, i.apps, id);
-        let offline = offline_exit(vpn, route).filter(|_| lit);
-        let exit = if route.is_some() && offline.is_none() { exit_of(id) } else { ExitLine::default() };
+        let exit =
+            if route.is_some() && offline_exit(vpn, route).is_none() { exit_of(id) } else { ExitLine::default() };
         RouteCard {
             id: id.into(),
             direct: route.is_none(),
@@ -667,9 +701,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             more,
             wide: exit.ip && exit.text.contains(':'),
             exit,
-            warning: offline
-                .map(|n| format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name))
-                .unwrap_or_default(),
+            warning: route.filter(|_| lit).map(|r| warning(vpn, r)).unwrap_or_default(),
             menu,
             sheet,
         }
@@ -787,18 +819,26 @@ pub fn view(i: &Inputs) -> RoutesView {
         },
         phase: vpn.phase,
         switching: i.switching.is_some(),
-        status: status_line(vpn, i.switching.is_some(), i.now),
+        status: status_line(
+            vpn,
+            i.switching.is_some(),
+            s.active_routes().into_iter().filter(|r| offline_exit(vpn, Some(r)).is_some()).count(),
+            i.now,
+        ),
         title: match vpn.phase {
             _ if i.switching.is_some() => "Switching",
             Phase::On if s.direct_only() => "Connected",
             Phase::On => "Protected",
             Phase::Paused => "Paused",
+            Phase::Connecting if vpn.offline => "Offline",
+            Phase::Connecting if lost(vpn) => "Unprotected",
             Phase::Connecting => "Connecting",
             Phase::Off => "Unprotected",
         }
         .into(),
         sub,
         sub_bad: error.is_some(),
+        lost: lost(vpn),
         label: match vpn.phase {
             Phase::On | Phase::Connecting => "Pause or disconnect",
             Phase::Paused => "Resume",
@@ -842,7 +882,7 @@ pub fn view(i: &Inputs) -> RoutesView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Location, Profile, WgPeer};
+    use crate::model::{FortiProfile, Location, Profile, SsProfile, WgPeer};
 
     const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 
@@ -1296,9 +1336,71 @@ mod tests {
         assert_eq!(None, named(&vpn(false, "Running", ip), None));
         let mut f = Fixture::new(Setup { routes: vec![route], default_route: "ts".into(), ..Setup::default() });
         f.vpn = vpn(false, "Running", ip);
-        let d = f.view(None).default_route;
+        let v = f.view(None);
+        let d = v.default_route;
         assert_eq!("home-mac is offline: its apps have no internet. Click to choose another exit.", d.warning);
-        assert_eq!(ExitLine::default(), d.exit);
+        assert_eq!((ExitLine::default(), "Connected · 1 route waiting"), (d.exit, v.status.as_str()));
+        assert_eq!("Connected · 2 routes waiting", status_line(&f.vpn, false, 2, 0));
+        f.vpn = vpn(true, "Running", ip);
+        assert!(f.view(None).status.starts_with("Connected · ") && !f.view(None).status.contains("waiting"));
+    }
+
+    /// A card says why its route carries nothing: no server works here, or an own server's internet check fails. Only
+    /// while connected, and only for the profile in use.
+    #[test]
+    fn a_route_that_carries_nothing_says_why() {
+        let mut s = set_up().save_as("Home").save_as("Work");
+        let own = s.routes[3].id.clone();
+        s.routes.push(Route { forti: Some(FortiProfile::default()), ..Route::new("fg", Location::default()) });
+        s.apps.insert("outlook".into(), "fg".into());
+        s.apps.insert("backup".into(), own.clone());
+        let mut f = Fixture::new(s.clone());
+        let ids = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<IndexSet<_>>();
+        f.vpn = VpnState {
+            phase: Phase::On,
+            stalled: ids(&[&s.default_route]),
+            not_answering: ids(&[&own, "fg"]),
+            ..Default::default()
+        };
+        let warnings = |v: RoutesView| -> IndexMap<String, String> {
+            let cards = [v.default_route].into_iter().chain(v.exceptions);
+            cards.filter(|c| !c.warning.is_empty()).map(|c| (c.id, c.warning)).collect()
+        };
+        let w = warnings(f.view(None));
+        assert_eq!("Doesn't work on this network", w[&s.default_route]);
+        assert!(w[&own].contains("download a new one") && w["fg"].contains("Check the gateway"));
+        assert_eq!(3, w.len());
+        assert!(warnings(f.view(Some("Home"))).is_empty());
+        f.vpn.phase = Phase::Connecting;
+        assert!(warnings(f.view(None)).is_empty());
+    }
+
+    /// An own server's sheet has its internet check, as chosen or as its config says; a provider's route and a profile not
+    /// in use have none. One behind a Shadowsocks plugin says it carries no UDP.
+    #[test]
+    fn an_own_servers_sheet_has_its_check() {
+        let mut s = set_up().save_as("Home").save_as("Work");
+        let own = s.routes[3].id.clone();
+        s.routes.push(Route { forti: Some(FortiProfile::default()), ..Route::new("fg", Location::default()) });
+        let ss = SsProfile {
+            name: "ss".into(),
+            server: "h.example".into(),
+            port: 8388,
+            method: "aes-256-gcm".into(),
+            password: "pw".into(),
+            plugin: Some("obfs-local".into()),
+            plugin_opts: None,
+        };
+        s.routes.push(Route { ss: Some(ss), ..Route::new("ss", Location::default()) });
+        let sheet = |s: &Setup, draft, id: &str| route_actions(s, s, draft, &[], id).1;
+        assert_eq!(
+            [None, Some(true), Some(false), Some(true)],
+            [&s.routes[0].id, &own, "fg", "ss"].map(|id| sheet(&s, None, id).check)
+        );
+        assert_eq!(None, sheet(&s, Some("Home"), &own).check);
+        assert_eq!(("", true), (sheet(&s, None, &own).lead.as_str(), sheet(&s, None, "ss").lead.contains("UDP")));
+        s.routes[3].check_internet = Some(false);
+        assert_eq!(Some(false), sheet(&s, None, &own).check);
     }
 
     /// The band says what is happening, most pressing first: a switch, an error, a key being set up, then the state.
@@ -1333,6 +1435,16 @@ mod tests {
         assert_eq!("NordVPN refused", at(&vpn, None).sub);
         vpn.error = None;
         assert_eq!("NordVPN is setting up your key. Its routes can take a minute to work", at(&vpn, None).sub);
+        // A lost connection that is tried again isn't shown as a first connect: apps are offline, or not protected.
+        vpn = VpnState { phase: Phase::Connecting, ..Default::default() };
+        assert_eq!(("Connecting", false), (at(&vpn, None).title.as_str(), at(&vpn, None).lost));
+        vpn.error = Some("Apps use the normal connection".into());
+        for (offline, title) in [(false, "Unprotected"), (true, "Offline")] {
+            vpn.offline = offline;
+            let v = at(&vpn, None);
+            assert_eq!((title, "Connection lost · trying again", true), (v.title.as_str(), v.status.as_str(), v.lost));
+            assert_eq!(("Apps use the normal connection", true), (v.sub.as_str(), v.sub_bad));
+        }
         vpn = VpnState { phase: Phase::Paused, lockdown: true, paused_until: 0, ..Default::default() };
         let v = at(&vpn, None);
         assert_eq!(
@@ -1355,7 +1467,7 @@ mod tests {
         };
         assert_eq!(0.5, paused_left(&vpn, 31_000));
         assert_eq!(0.0, paused_left(&vpn, 90_000));
-        assert_eq!(format!("Paused · resumes about {}", clock(61_000)), status_line(&vpn, false, 31_000));
+        assert_eq!(format!("Paused · resumes about {}", clock(61_000)), status_line(&vpn, false, 0, 31_000));
         assert_eq!(1.0, paused_left(&VpnState { phase: Phase::Paused, ..Default::default() }, 31_000));
     }
 

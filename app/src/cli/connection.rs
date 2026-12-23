@@ -37,7 +37,9 @@ pub(super) fn connect(ui: &Arc<Ui>, wait: bool) -> Reply {
     let vpn = ui.vpn();
     let done = || {
         let v = vpn.borrow();
-        v.phase == Phase::On || v.error.is_some() && v.phase != Phase::Connecting
+        // Connecting with an error: the connection was lost, and this try, once taken up, didn't bring it back.
+        v.phase == Phase::On
+            || v.error.is_some() && (v.phase != Phase::Connecting || ui.live().asked.borrow().is_none())
     };
     until(Duration::from_secs(1), || vpn.borrow().phase != Phase::Off);
     if !until(WAIT, done) {
@@ -91,6 +93,9 @@ pub(super) fn status(ui: &Arc<Ui>) -> Reply {
         "routes": routes,
         "stuck": v.stuck,
         "dropping": v.dropping,
+        "stalled": v.stalled,
+        "not_answering": v.not_answering,
+        "offline": v.offline,
         "tailscale": { "state": v.ts_state, "login_url": v.ts_login_url },
         "unreadable": recovery::reason(ui.store()),
         "unsaved": *ui.store().unsaved.borrow(),

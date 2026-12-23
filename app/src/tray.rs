@@ -109,6 +109,8 @@ pub fn status_line(s: &State, now: i64) -> String {
         Phase::Paused if s.paused_until <= now => "Resuming…".into(),
         // Whole minutes, rounded up: a pause of 15 minutes starts at 15 and ends at 1.
         Phase::Paused => format!("Paused · {} min left", (s.paused_until - now + 59_999) / 60_000),
+        // After a loss: where apps are meanwhile.
+        Phase::Connecting if !s.summary.is_empty() => format!("{} · connecting…", s.summary),
         Phase::Connecting => "Connecting…".into(),
         Phase::Off => "Not connected".into(),
     }
@@ -374,7 +376,8 @@ mod tests {
             ],
             texts(&menu(&paused, NOW))
         );
-        let connecting = State { phase: Phase::Connecting, profiles: vec![], profile: None, ..on() };
+        let connecting =
+            State { phase: Phase::Connecting, summary: String::new(), profiles: vec![], profile: None, ..on() };
         assert_eq!(
             vec!["(Connecting…)", "—", "Disconnect", "—", "Open dashboard", "Quit"],
             texts(&menu(&connecting, NOW))
@@ -429,6 +432,9 @@ mod tests {
         assert_eq!("Resuming…", status_line(&paused(0), NOW));
         assert_eq!("Resuming…", status_line(&paused(-30_000), NOW));
         assert_eq!("Paused", status_line(&State { phase: Phase::Paused, paused_until: 0, ..on() }, NOW));
+        // A lost connection that is tried again says where apps are meanwhile.
+        let lost = State { phase: Phase::Connecting, summary: "Apps are offline".into(), ..on() };
+        assert_eq!("Apps are offline · connecting…", status_line(&lost, NOW));
         // The tooltip shows the connection's own line, as the command line's status does.
         assert_eq!("unbraid · NL default  ·  US 1", tooltip(&on()));
         assert_eq!("unbraid", tooltip(&State::default()));

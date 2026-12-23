@@ -80,6 +80,18 @@ can't leave single apps out of a tunnel, so Direct apps pass through the engine 
 the computer has a route of its own for, such as your local network or a work VPN's networks, goes there as the system
 routes it, around the engine. Only the default route and the routes your apps use are connected.
 
+While connected, unbraid checks about once a minute that each route still carries traffic. A provider's route that
+stopped is moved to another server of its location, and with the port on Automatic to another port; when that doesn't
+help, the next tries wait 2, 5, 15 and 30 minutes, and then the route says *Doesn't work on this network*. One of your
+own servers is never moved: it says *Not answering*. *Check internet access* in the route's sheet turns this off for a
+server that only reaches a private network, and is off from the start for a FortiGate gateway, whose settings don't say
+which it is. A Shadowsocks server with a plugin carries TCP only, so calls and other UDP traffic don't work through it.
+
+If a changed setup doesn't start and neither does the one before it, apps on a route stay offline, those on Direct keep
+working, and unbraid keeps trying to connect again: after a while, or at once when you change something or the network
+does. If the engine itself stops, unbraid connects again as soon as it is back; until then apps use your normal
+connection, since on Linux nothing else holds them back, and a notification says so.
+
 For NordVPN, unbraid picks a server from the provider's low-load recommendations when it connects, unless you pinned
 one. Server lists come from each provider's public API where there is one, and otherwise from
 [gluetun-servers](https://github.com/qdm12/gluetun-servers).
@@ -195,6 +207,7 @@ unbraid server fortigate --gateway vpn.example.com:443 --username me --password-
 unbraid route add --own Work
 unbraid route destinations Work --set "corp.example.com 10.20.0.0/16" --vpn-dns on
 unbraid app set firefox Sweden                            # a route by id or name, default or direct
+unbraid route check-internet Work off                     # a server that only reaches a private network
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid profile use Travel                                # what no profile holds yet is saved first, as Previous
 unbraid settings direct-ping on                           # ping over your normal connection

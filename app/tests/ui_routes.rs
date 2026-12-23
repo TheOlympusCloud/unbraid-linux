@@ -96,6 +96,8 @@ fn sheet(s: &logic::Sheet) -> Sheet {
         lead: text(&s.lead),
         actions: list(s.actions.iter().map(action).collect()),
         note: text(&s.note),
+        check: s.check.is_some(),
+        checked: s.check == Some(true),
     }
 }
 
@@ -143,6 +145,7 @@ fn show_routes(shot: &Shot, v: &logic::RoutesView) {
     page.set_title(text(&v.title));
     page.set_sub(text(&v.sub));
     page.set_sub_bad(v.sub_bad);
+    page.set_lost(v.lost);
     page.set_label(text(&v.label));
     page.set_power_menu(v.power_menu);
     page.set_paused_ring(v.paused_ring);
@@ -430,6 +433,37 @@ fn route_menu_and_sheet() {
     shot.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Escape.into() });
     let px = shoot(&shot, 1280, 800, Duration::from_secs(1));
     assert_eq!(GROUND, at(&px, 1280, 600, 700), "Esc closed the sheet");
+}
+
+/// An own server's sheet has its internet check, whose switch calls the page. A lost connection shows in red while it is
+/// tried again.
+#[test]
+fn own_server_check_and_a_lost_connection() {
+    headless();
+    let dir = shots_dir();
+    let s = Setup { default_route: "lab".into(), ..set_up() };
+    let shot = routes_shot(&s, None, &listed(), false, true);
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let a = asked.clone();
+    RoutesPage::get(&shot).on_set_check_internet(move |id, on| a.borrow_mut().push((id.to_string(), on)));
+    shoot(&shot, 1280, 800, Duration::from_secs(20));
+    click(&shot, 400.0, 398.0, PointerEventButton::Left);
+    render(&shot, 1280, 800, &dir.join("routes-own-server-sheet.png"));
+    click(&shot, 910.0, 752.0, PointerEventButton::Left);
+    render(&shot, 1280, 800, &dir.join("routes-own-server-unchecked.png"));
+    click(&shot, 910.0, 752.0, PointerEventButton::Left);
+    assert_eq!([("lab".to_string(), false), ("lab".to_string(), true)], asked.borrow()[..]);
+
+    let lost = VpnState {
+        phase: vpn::Phase::Connecting,
+        error: Some("Apps on a route are offline while unbraid tries to connect again.".into()),
+        offline: true,
+        ..VpnState::default()
+    };
+    let shot = routes_shot(&s, None, &listed(), false, true);
+    show_routes(&shot, &routes_view(&s, None, &listed(), &lost));
+    let px = render(&shot, 1280, 800, &dir.join("routes-lost.png"));
+    assert!(px.iter().filter(|p| near([p.r, p.g, p.b], BAD)).count() > 500, "the title, its line and why, in red");
 }
 
 /// A route that became a default while its removal was being asked about: the page says why it stays, and leads to

@@ -423,7 +423,7 @@ pub fn shown(stack: &[String], accounts: &IndexMap<String, String>) -> Vec<Strin
     s
 }
 
-fn routes_word(n: usize) -> String {
+pub(super) fn routes_word(n: usize) -> String {
     format!("{n} {}", if n == 1 { "route" } else { "routes" })
 }
 
