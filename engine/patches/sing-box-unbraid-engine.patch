@@ -150,14 +150,14 @@ index d9f4d7c..a157a14 100644
  )
  
 diff --git a/experimental/boxdd/cmd_worker.go b/experimental/boxdd/cmd_worker.go
-index ce43d9f..548bc0f 100644
+index ce43d9f..3b04f75 100644
 --- a/experimental/boxdd/cmd_worker.go
 +++ b/experimental/boxdd/cmd_worker.go
 @@ -69,6 +69,7 @@ func runWorker() error {
  	RegisterApplicationServiceServer(server, &applicationService{
  		startedService: daemon.NewStartedService(daemon.ServiceOptions{Context: include.Context(context.Background())}),
  	})
-+	registerSignInService(server)
++	RegisterSignInServiceServer(server, &signInService{})
  	relayErrorChannel := make(chan error, 1)
  	relay, err := startWorkerDaemonRelay(workerDaemonRelaySocketPath, parent, func(relayError error) {
  		select {
@@ -297,14 +297,14 @@ index 40df83a..8878ed5 100644
  	},
  }
 diff --git a/experimental/boxdd/server.go b/experimental/boxdd/server.go
-index ad9df8a..40e3ba6 100644
+index ad9df8a..0bea030 100644
 --- a/experimental/boxdd/server.go
 +++ b/experimental/boxdd/server.go
 @@ -88,6 +88,7 @@ func newDaemon() (*Daemon, error) {
  	daemon.RegisterStartedServiceServer(d.server, d.startedService)
  	daemon.RegisterManagedServiceServer(d.server, managedService)
  	RegisterDesktopServiceServer(d.server, &desktopService{daemon: d})
-+	registerEngineService(d.server, d)
++	RegisterEngineServiceServer(d.server, &engineService{daemon: d})
  	healthServer := health.NewServer()
  	healthServer.SetServingStatus(daemon.StartedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
  	healthServer.SetServingStatus(daemon.ManagedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
@@ -324,12 +324,12 @@ index ad9df8a..40e3ba6 100644
  	managedPrefix := "/" + daemon.ManagedService_ServiceDesc.ServiceName + "/"
 -	return strings.HasPrefix(method, startedPrefix) || strings.HasPrefix(method, managedPrefix)
 +	return strings.HasPrefix(method, startedPrefix) || strings.HasPrefix(method, managedPrefix) ||
-+		strings.HasPrefix(method, "/"+engineServiceName+"/") // Unbraid
++		strings.HasPrefix(method, "/"+EngineService_ServiceDesc.ServiceName+"/") // Unbraid
  }
  
  func (d *Daemon) authorizeOwnerLocked(userID string) error {
 diff --git a/experimental/boxdd/snapshot.go b/experimental/boxdd/snapshot.go
-index 408ba86..1036edc 100644
+index 408ba86..5bd986a 100644
 --- a/experimental/boxdd/snapshot.go
 +++ b/experimental/boxdd/snapshot.go
 @@ -57,7 +57,13 @@ func loadOwnerState() (ownerState, error) {
@@ -338,7 +338,7 @@ index 408ba86..1036edc 100644
  func saveOwner(userID string, sessionID uint32) error {
 -	content, err := json.Marshal(ownerState{UserID: userID, SessionID: sessionID})
 +	state := ownerState{UserID: userID, SessionID: sessionID}
-+	// Unbraid: every call of the owner's comes here, one of them every few seconds; only a change is written to the disk.
++	// Unbraid: every call of the owner's comes here, one of them every 15 seconds; only a change is written to the disk.
 +	saved, err := loadOwnerState()
 +	if err == nil && saved == state {
 +		return nil
@@ -349,10 +349,10 @@ index 408ba86..1036edc 100644
  	}
 diff --git a/experimental/boxdd/unbraid_service.go b/experimental/boxdd/unbraid_service.go
 new file mode 100644
-index 0000000..9aedfe8
+index 0000000..79df2f7
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_service.go
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,73 @@
 +package main
 +
 +import (
@@ -361,7 +361,6 @@ index 0000000..9aedfe8
 +
 +	"github.com/sagernet/sing-box/experimental/libbox"
 +
-+	"google.golang.org/grpc"
 +	"google.golang.org/grpc/codes"
 +	"google.golang.org/grpc/status"
 +	"google.golang.org/protobuf/types/known/emptypb"
@@ -369,83 +368,63 @@ index 0000000..9aedfe8
 +
 +// Unbraid: the services of unbraid_service.proto. The work is libbox's, the same code the Android app calls.
 +
-+const engineServiceName = "unbraid.EngineService"
++var (
++	_ EngineServiceServer = (*engineService)(nil)
++	_ SignInServiceServer = (*signInService)(nil)
++)
 +
 +// For the user who owns the engine: ownerProtectedMethod names this service.
-+func registerEngineService(server *grpc.Server, d *Daemon) {
-+	server.RegisterService(&grpc.ServiceDesc{
-+		ServiceName: engineServiceName,
-+		HandlerType: (*any)(nil),
-+		Methods: []grpc.MethodDesc{
-+			unaryMethod(engineServiceName, "FakeIPRemaining", func(ctx context.Context, _ *emptypb.Empty) (*FakeIPCount, error) {
-+				return &FakeIPCount{Remaining: libbox.FakeIPRemaining()}, nil
-+			}),
-+			unaryMethod(engineServiceName, "TailscaleDNSConfig", func(ctx context.Context, request *TailscaleDNSRequest) (*TailscaleDNS, error) {
-+				config, err := d.startedService.TailscaleDNSConfig(request.EndpointTag)
-+				return &TailscaleDNS{Json: config}, err
-+			}),
-+			unaryMethod(engineServiceName, "SetTaildropReceiveAllowed", func(ctx context.Context, request *TaildropReceive) (*emptypb.Empty, error) {
-+				libbox.SetTaildropReceiveAllowed(request.Allowed)
-+				return &emptypb.Empty{}, nil
-+			}),
-+		},
-+	}, d)
++type engineService struct {
++	UnimplementedEngineServiceServer
++	daemon *Daemon
 +}
 +
-+const signInServiceName = "unbraid.SignInService"
++func (s *engineService) FakeIPRemaining(ctx context.Context, empty *emptypb.Empty) (*FakeIPCount, error) {
++	return &FakeIPCount{Remaining: libbox.FakeIPRemaining()}, nil
++}
++
++func (s *engineService) TailscaleDNSConfig(ctx context.Context, request *TailscaleDNSRequest) (*TailscaleDNS, error) {
++	config, err := s.daemon.startedService.TailscaleDNSConfig(request.EndpointTag)
++	if err != nil {
++		return nil, err
++	}
++	return &TailscaleDNS{Json: config}, nil
++}
++
++func (s *engineService) SetTaildropReceiveAllowed(ctx context.Context, request *TaildropReceive) (*emptypb.Empty, error) {
++	libbox.SetTaildropReceiveAllowed(request.Allowed)
++	return &emptypb.Empty{}, nil
++}
 +
 +// For the app's own worker only: its socket is what keeps other users out.
-+func registerSignInService(server *grpc.Server) {
-+	server.RegisterService(&grpc.ServiceDesc{
-+		ServiceName: signInServiceName,
-+		HandlerType: (*any)(nil),
-+		Methods: []grpc.MethodDesc{
-+			unaryMethod(signInServiceName, "Kyber1024KeyPair", func(ctx context.Context, _ *emptypb.Empty) (*KyberKeyPair, error) {
-+				pair, err := libbox.Kyber1024KeyPair()
-+				if err != nil {
-+					return nil, err
-+				}
-+				public, private, _ := strings.Cut(pair, "|")
-+				return &KyberKeyPair{PublicKey: public, PrivateKey: private}, nil
-+			}),
-+			unaryMethod(signInServiceName, "Kyber1024PSK", func(ctx context.Context, request *KyberExchange) (*KyberPSK, error) {
-+				key, err := libbox.Kyber1024PSK(request.PrivateKey, request.Ciphertext)
-+				if err != nil {
-+					return nil, status.Error(codes.InvalidArgument, err.Error())
-+				}
-+				return &KyberPSK{Psk: key}, nil
-+			}),
-+			unaryMethod(signInServiceName, "ProtonSignInProof", func(ctx context.Context, request *ProtonSignIn) (*ProtonProof, error) {
-+				proof, err := libbox.ProtonSignInProof(request.Version, request.Username, request.Password, request.Salt, request.Modulus, request.ServerEphemeral)
-+				if err != nil {
-+					return nil, status.Error(codes.InvalidArgument, err.Error())
-+				}
-+				lines := strings.Split(proof, "\n")
-+				return &ProtonProof{ClientEphemeral: lines[0], ClientProof: lines[1], ExpectedServerProof: lines[2]}, nil
-+			}),
-+		},
-+	}, struct{}{})
++type signInService struct {
++	UnimplementedSignInServiceServer
 +}
 +
-+// One call of a service, as protoc-gen-go-grpc writes it out: through the server's interceptor, which checks the caller.
-+func unaryMethod[Request, Response any](service string, name string, call func(context.Context, *Request) (*Response, error)) grpc.MethodDesc {
-+	return grpc.MethodDesc{
-+		MethodName: name,
-+		Handler: func(server any, ctx context.Context, decode func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-+			request := new(Request)
-+			err := decode(request)
-+			if err != nil {
-+				return nil, err
-+			}
-+			if interceptor == nil {
-+				return call(ctx, request)
-+			}
-+			info := &grpc.UnaryServerInfo{Server: server, FullMethod: "/" + service + "/" + name}
-+			return interceptor(ctx, request, info, func(ctx context.Context, request any) (any, error) {
-+				return call(ctx, request.(*Request))
-+			})
-+		},
++func (s *signInService) Kyber1024KeyPair(ctx context.Context, empty *emptypb.Empty) (*KyberKeyPair, error) {
++	pair, err := libbox.Kyber1024KeyPair()
++	if err != nil {
++		return nil, err
 +	}
++	public, private, _ := strings.Cut(pair, "|")
++	return &KyberKeyPair{PublicKey: public, PrivateKey: private}, nil
++}
++
++func (s *signInService) Kyber1024PSK(ctx context.Context, request *KyberExchange) (*KyberPSK, error) {
++	key, err := libbox.Kyber1024PSK(request.PrivateKey, request.Ciphertext)
++	if err != nil {
++		return nil, status.Error(codes.InvalidArgument, err.Error())
++	}
++	return &KyberPSK{Psk: key}, nil
++}
++
++func (s *signInService) ProtonSignInProof(ctx context.Context, request *ProtonSignIn) (*ProtonProof, error) {
++	proof, err := libbox.ProtonSignInProof(request.Version, request.Username, request.Password, request.Salt, request.Modulus, request.ServerEphemeral)
++	if err != nil {
++		return nil, status.Error(codes.InvalidArgument, err.Error())
++	}
++	lines := strings.Split(proof, "\n")
++	return &ProtonProof{ClientEphemeral: lines[0], ClientProof: lines[1], ExpectedServerProof: lines[2]}, nil
 +}
 diff --git a/experimental/boxdd/unbraid_service.pb.go b/experimental/boxdd/unbraid_service.pb.go
 new file mode 100644
@@ -1057,15 +1036,14 @@ index 0000000..6632cd0
 +}
 diff --git a/experimental/boxdd/unbraid_service.proto b/experimental/boxdd/unbraid_service.proto
 new file mode 100644
-index 0000000..defa45e
+index 0000000..6619bc8
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_service.proto
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,73 @@
 +syntax = "proto3";
 +
-+// Unbraid: what its Android app calls in libbox and sing-box's own services don't offer, by libbox's names. The app's
-+// client is made from a copy of this file, app/proto/boxdd/unbraid_service.proto. unbraid_service.pb.go holds the messages,
-+// made as cmd/internal/protogen does; unbraid_service.go registers the services itself.
++// Unbraid: what its Android app calls in libbox and sing-box's own services don't offer, by libbox's names. The app
++// keeps a copy of this file in app/proto/boxdd, which its client is made from.
 +package unbraid;
 +option go_package = "github.com/sagernet/sing-box/experimental/boxdd;main";
 +
@@ -1135,9 +1113,401 @@ index 0000000..defa45e
 +  string client_proof = 2;
 +  string expected_server_proof = 3;
 +}
+diff --git a/experimental/boxdd/unbraid_service_grpc.pb.go b/experimental/boxdd/unbraid_service_grpc.pb.go
+new file mode 100644
+index 0000000..3c4115b
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service_grpc.pb.go
+@@ -0,0 +1,386 @@
++package main
++
++import (
++	context "context"
++	grpc "google.golang.org/grpc"
++	codes "google.golang.org/grpc/codes"
++	status "google.golang.org/grpc/status"
++	emptypb "google.golang.org/protobuf/types/known/emptypb"
++)
++
++// This is a compile-time assertion to ensure that this generated file
++// is compatible with the grpc package it is being compiled against.
++// Requires gRPC-Go v1.64.0 or later.
++const _ = grpc.SupportPackageIsVersion9
++
++const (
++	EngineService_FakeIPRemaining_FullMethodName           = "/unbraid.EngineService/FakeIPRemaining"
++	EngineService_TailscaleDNSConfig_FullMethodName        = "/unbraid.EngineService/TailscaleDNSConfig"
++	EngineService_SetTaildropReceiveAllowed_FullMethodName = "/unbraid.EngineService/SetTaildropReceiveAllowed"
++)
++
++// EngineServiceClient is the client API for EngineService service.
++//
++// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
++//
++// The running engine, served by the daemon to the user who owns it.
++type EngineServiceClient interface {
++	// Stand-in addresses left before lookups of new names fail.
++	FakeIPRemaining(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*FakeIPCount, error)
++	// The DNS settings the tailnet's administrator set.
++	TailscaleDNSConfig(ctx context.Context, in *TailscaleDNSRequest, opts ...grpc.CallOption) (*TailscaleDNS, error)
++	// Receiving files, on or off until the daemon ends, whatever starts or stops meanwhile. Off also ends running uploads.
++	SetTaildropReceiveAllowed(ctx context.Context, in *TaildropReceive, opts ...grpc.CallOption) (*emptypb.Empty, error)
++}
++
++type engineServiceClient struct {
++	cc grpc.ClientConnInterface
++}
++
++func NewEngineServiceClient(cc grpc.ClientConnInterface) EngineServiceClient {
++	return &engineServiceClient{cc}
++}
++
++func (c *engineServiceClient) FakeIPRemaining(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*FakeIPCount, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(FakeIPCount)
++	err := c.cc.Invoke(ctx, EngineService_FakeIPRemaining_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) TailscaleDNSConfig(ctx context.Context, in *TailscaleDNSRequest, opts ...grpc.CallOption) (*TailscaleDNS, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(TailscaleDNS)
++	err := c.cc.Invoke(ctx, EngineService_TailscaleDNSConfig_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) SetTaildropReceiveAllowed(ctx context.Context, in *TaildropReceive, opts ...grpc.CallOption) (*emptypb.Empty, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(emptypb.Empty)
++	err := c.cc.Invoke(ctx, EngineService_SetTaildropReceiveAllowed_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// EngineServiceServer is the server API for EngineService service.
++// All implementations must embed UnimplementedEngineServiceServer
++// for forward compatibility.
++//
++// The running engine, served by the daemon to the user who owns it.
++type EngineServiceServer interface {
++	// Stand-in addresses left before lookups of new names fail.
++	FakeIPRemaining(context.Context, *emptypb.Empty) (*FakeIPCount, error)
++	// The DNS settings the tailnet's administrator set.
++	TailscaleDNSConfig(context.Context, *TailscaleDNSRequest) (*TailscaleDNS, error)
++	// Receiving files, on or off until the daemon ends, whatever starts or stops meanwhile. Off also ends running uploads.
++	SetTaildropReceiveAllowed(context.Context, *TaildropReceive) (*emptypb.Empty, error)
++	mustEmbedUnimplementedEngineServiceServer()
++}
++
++// UnimplementedEngineServiceServer must be embedded to have
++// forward compatible implementations.
++//
++// NOTE: this should be embedded by value instead of pointer to avoid a nil
++// pointer dereference when methods are called.
++type UnimplementedEngineServiceServer struct{}
++
++func (UnimplementedEngineServiceServer) FakeIPRemaining(context.Context, *emptypb.Empty) (*FakeIPCount, error) {
++	return nil, status.Error(codes.Unimplemented, "method FakeIPRemaining not implemented")
++}
++func (UnimplementedEngineServiceServer) TailscaleDNSConfig(context.Context, *TailscaleDNSRequest) (*TailscaleDNS, error) {
++	return nil, status.Error(codes.Unimplemented, "method TailscaleDNSConfig not implemented")
++}
++func (UnimplementedEngineServiceServer) SetTaildropReceiveAllowed(context.Context, *TaildropReceive) (*emptypb.Empty, error) {
++	return nil, status.Error(codes.Unimplemented, "method SetTaildropReceiveAllowed not implemented")
++}
++func (UnimplementedEngineServiceServer) mustEmbedUnimplementedEngineServiceServer() {}
++func (UnimplementedEngineServiceServer) testEmbeddedByValue()                       {}
++
++// UnsafeEngineServiceServer may be embedded to opt out of forward compatibility for this service.
++// Use of this interface is not recommended, as added methods to EngineServiceServer will
++// result in compilation errors.
++type UnsafeEngineServiceServer interface {
++	mustEmbedUnimplementedEngineServiceServer()
++}
++
++func RegisterEngineServiceServer(s grpc.ServiceRegistrar, srv EngineServiceServer) {
++	// If the following call panics, it indicates UnimplementedEngineServiceServer was
++	// embedded by pointer and is nil.  This will cause panics if an
++	// unimplemented method is ever invoked, so we test this at initialization
++	// time to prevent it from happening at runtime later due to I/O.
++	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
++		t.testEmbeddedByValue()
++	}
++	s.RegisterService(&EngineService_ServiceDesc, srv)
++}
++
++func _EngineService_FakeIPRemaining_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(emptypb.Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).FakeIPRemaining(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_FakeIPRemaining_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).FakeIPRemaining(ctx, req.(*emptypb.Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_TailscaleDNSConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(TailscaleDNSRequest)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).TailscaleDNSConfig(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_TailscaleDNSConfig_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).TailscaleDNSConfig(ctx, req.(*TailscaleDNSRequest))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_SetTaildropReceiveAllowed_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(TaildropReceive)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).SetTaildropReceiveAllowed(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_SetTaildropReceiveAllowed_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).SetTaildropReceiveAllowed(ctx, req.(*TaildropReceive))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++// EngineService_ServiceDesc is the grpc.ServiceDesc for EngineService service.
++// It's only intended for direct use with grpc.RegisterService,
++// and not to be introspected or modified (even as a copy)
++var EngineService_ServiceDesc = grpc.ServiceDesc{
++	ServiceName: "unbraid.EngineService",
++	HandlerType: (*EngineServiceServer)(nil),
++	Methods: []grpc.MethodDesc{
++		{
++			MethodName: "FakeIPRemaining",
++			Handler:    _EngineService_FakeIPRemaining_Handler,
++		},
++		{
++			MethodName: "TailscaleDNSConfig",
++			Handler:    _EngineService_TailscaleDNSConfig_Handler,
++		},
++		{
++			MethodName: "SetTaildropReceiveAllowed",
++			Handler:    _EngineService_SetTaildropReceiveAllowed_Handler,
++		},
++	},
++	Streams:  []grpc.StreamDesc{},
++	Metadata: "experimental/boxdd/unbraid_service.proto",
++}
++
++const (
++	SignInService_Kyber1024KeyPair_FullMethodName  = "/unbraid.SignInService/Kyber1024KeyPair"
++	SignInService_Kyber1024PSK_FullMethodName      = "/unbraid.SignInService/Kyber1024PSK"
++	SignInService_ProtonSignInProof_FullMethodName = "/unbraid.SignInService/ProtonSignInProof"
++)
++
++// SignInServiceClient is the client API for SignInService service.
++//
++// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
++//
++// Signing in to a provider, served by the app's own worker: it comes before anybody owns the daemon, and an account's
++// password has no business in a system service.
++type SignInServiceClient interface {
++	Kyber1024KeyPair(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*KyberKeyPair, error)
++	Kyber1024PSK(ctx context.Context, in *KyberExchange, opts ...grpc.CallOption) (*KyberPSK, error)
++	ProtonSignInProof(ctx context.Context, in *ProtonSignIn, opts ...grpc.CallOption) (*ProtonProof, error)
++}
++
++type signInServiceClient struct {
++	cc grpc.ClientConnInterface
++}
++
++func NewSignInServiceClient(cc grpc.ClientConnInterface) SignInServiceClient {
++	return &signInServiceClient{cc}
++}
++
++func (c *signInServiceClient) Kyber1024KeyPair(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*KyberKeyPair, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(KyberKeyPair)
++	err := c.cc.Invoke(ctx, SignInService_Kyber1024KeyPair_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *signInServiceClient) Kyber1024PSK(ctx context.Context, in *KyberExchange, opts ...grpc.CallOption) (*KyberPSK, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(KyberPSK)
++	err := c.cc.Invoke(ctx, SignInService_Kyber1024PSK_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *signInServiceClient) ProtonSignInProof(ctx context.Context, in *ProtonSignIn, opts ...grpc.CallOption) (*ProtonProof, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(ProtonProof)
++	err := c.cc.Invoke(ctx, SignInService_ProtonSignInProof_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// SignInServiceServer is the server API for SignInService service.
++// All implementations must embed UnimplementedSignInServiceServer
++// for forward compatibility.
++//
++// Signing in to a provider, served by the app's own worker: it comes before anybody owns the daemon, and an account's
++// password has no business in a system service.
++type SignInServiceServer interface {
++	Kyber1024KeyPair(context.Context, *emptypb.Empty) (*KyberKeyPair, error)
++	Kyber1024PSK(context.Context, *KyberExchange) (*KyberPSK, error)
++	ProtonSignInProof(context.Context, *ProtonSignIn) (*ProtonProof, error)
++	mustEmbedUnimplementedSignInServiceServer()
++}
++
++// UnimplementedSignInServiceServer must be embedded to have
++// forward compatible implementations.
++//
++// NOTE: this should be embedded by value instead of pointer to avoid a nil
++// pointer dereference when methods are called.
++type UnimplementedSignInServiceServer struct{}
++
++func (UnimplementedSignInServiceServer) Kyber1024KeyPair(context.Context, *emptypb.Empty) (*KyberKeyPair, error) {
++	return nil, status.Error(codes.Unimplemented, "method Kyber1024KeyPair not implemented")
++}
++func (UnimplementedSignInServiceServer) Kyber1024PSK(context.Context, *KyberExchange) (*KyberPSK, error) {
++	return nil, status.Error(codes.Unimplemented, "method Kyber1024PSK not implemented")
++}
++func (UnimplementedSignInServiceServer) ProtonSignInProof(context.Context, *ProtonSignIn) (*ProtonProof, error) {
++	return nil, status.Error(codes.Unimplemented, "method ProtonSignInProof not implemented")
++}
++func (UnimplementedSignInServiceServer) mustEmbedUnimplementedSignInServiceServer() {}
++func (UnimplementedSignInServiceServer) testEmbeddedByValue()                       {}
++
++// UnsafeSignInServiceServer may be embedded to opt out of forward compatibility for this service.
++// Use of this interface is not recommended, as added methods to SignInServiceServer will
++// result in compilation errors.
++type UnsafeSignInServiceServer interface {
++	mustEmbedUnimplementedSignInServiceServer()
++}
++
++func RegisterSignInServiceServer(s grpc.ServiceRegistrar, srv SignInServiceServer) {
++	// If the following call panics, it indicates UnimplementedSignInServiceServer was
++	// embedded by pointer and is nil.  This will cause panics if an
++	// unimplemented method is ever invoked, so we test this at initialization
++	// time to prevent it from happening at runtime later due to I/O.
++	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
++		t.testEmbeddedByValue()
++	}
++	s.RegisterService(&SignInService_ServiceDesc, srv)
++}
++
++func _SignInService_Kyber1024KeyPair_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(emptypb.Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(SignInServiceServer).Kyber1024KeyPair(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: SignInService_Kyber1024KeyPair_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(SignInServiceServer).Kyber1024KeyPair(ctx, req.(*emptypb.Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _SignInService_Kyber1024PSK_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(KyberExchange)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(SignInServiceServer).Kyber1024PSK(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: SignInService_Kyber1024PSK_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(SignInServiceServer).Kyber1024PSK(ctx, req.(*KyberExchange))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _SignInService_ProtonSignInProof_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(ProtonSignIn)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(SignInServiceServer).ProtonSignInProof(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: SignInService_ProtonSignInProof_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(SignInServiceServer).ProtonSignInProof(ctx, req.(*ProtonSignIn))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++// SignInService_ServiceDesc is the grpc.ServiceDesc for SignInService service.
++// It's only intended for direct use with grpc.RegisterService,
++// and not to be introspected or modified (even as a copy)
++var SignInService_ServiceDesc = grpc.ServiceDesc{
++	ServiceName: "unbraid.SignInService",
++	HandlerType: (*SignInServiceServer)(nil),
++	Methods: []grpc.MethodDesc{
++		{
++			MethodName: "Kyber1024KeyPair",
++			Handler:    _SignInService_Kyber1024KeyPair_Handler,
++		},
++		{
++			MethodName: "Kyber1024PSK",
++			Handler:    _SignInService_Kyber1024PSK_Handler,
++		},
++		{
++			MethodName: "ProtonSignInProof",
++			Handler:    _SignInService_ProtonSignInProof_Handler,
++		},
++	},
++	Streams:  []grpc.StreamDesc{},
++	Metadata: "experimental/boxdd/unbraid_service.proto",
++}
 diff --git a/experimental/boxdd/unbraid_service_test.go b/experimental/boxdd/unbraid_service_test.go
 new file mode 100644
-index 0000000..8a02dac
+index 0000000..493591b
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_service_test.go
 @@ -0,0 +1,326 @@
@@ -1292,7 +1662,7 @@ index 0000000..8a02dac
 +	}
 +}
 +
-+// Every call of the owner's saves the owner again: one made every few seconds must not write to the disk each time.
++// Every call of the owner's saves the owner again: one made every 15 seconds must not write to the disk each time.
 +func TestUnbraidSameOwnerIsNotSavedAgain(t *testing.T) {
 +	unbraidDaemon(t, nil)
 +	saved := func(uid int) os.FileInfo {
@@ -1319,7 +1689,7 @@ index 0000000..8a02dac
 +func unbraidSignIn(t *testing.T) func(method string, request, response proto.Message) error {
 +	t.Helper()
 +	server := grpc.NewServer()
-+	registerSignInService(server)
++	RegisterSignInServiceServer(server, &signInService{})
 +	return unbraidServe(t, server)
 +}
 +

@@ -1,8 +1,7 @@
 syntax = "proto3";
 
-// Unbraid: what its Android app calls in libbox and sing-box's own services don't offer, by libbox's names. The app's
-// client is made from a copy of this file, app/proto/boxdd/unbraid_service.proto. unbraid_service.pb.go holds the messages,
-// made as cmd/internal/protogen does; unbraid_service.go registers the services itself.
+// Unbraid: what its Android app calls in libbox and sing-box's own services don't offer, by libbox's names. The app
+// keeps a copy of this file in app/proto/boxdd, which its client is made from.
 package unbraid;
 option go_package = "github.com/sagernet/sing-box/experimental/boxdd;main";
 
