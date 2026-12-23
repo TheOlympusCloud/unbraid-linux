@@ -799,7 +799,8 @@ impl Ui {
         auth_key: Option<String>,
     ) -> Result<JoinHandle<Result<&'static str, String>>, CarriesDefault> {
         let s = self.store.current();
-        let moves = url != s.home.ts_control_url;
+        let moves = !ts_login::same_server(url.as_deref(), s.home.ts_control_url.as_deref());
+        let url = if moves { url } else { s.home.ts_control_url.clone() };
         if !moves && auth_key.is_none() {
             return Ok(self.rt.spawn(async { Ok("") }));
         }
@@ -2415,12 +2416,14 @@ pub(crate) mod tests {
         let (w, hs) = on_tailscale();
         w.ui.store.update(|s| Setup { home: Home { ts_control_url: hs.clone(), ..s.home.clone() }, ..s.clone() });
         let before = w.setup();
-        assert_eq!((Ok(""), 0), switch(&w, hs.as_deref(), None));
-        assert_eq!((before.clone(), Some(SignIn::Key)), (w.setup(), *w.ui.store.ts_node.borrow()));
+        for same in ["https://hs.example.com", "HTTPS://HS.example.com:443/"] {
+            assert_eq!((Ok(""), 0), switch(&w, Some(same), None));
+            assert_eq!((before.clone(), Some(SignIn::Key)), (w.setup(), *w.ui.store.ts_node.borrow()));
+        }
         assert_eq!(Some("old.ts.net".into()), w.ui.store.ts_suffix());
 
         w.live.state.send_modify(|v| v.phase = Phase::On);
-        assert_eq!((Ok(""), 1), switch(&w, hs.as_deref(), Some("hskey-1")));
+        assert_eq!((Ok(""), 1), switch(&w, Some("https://hs.example.com/"), Some("hskey-1")));
         let s = w.setup();
         assert_eq!((before.routes, before.apps, hs), (s.routes, s.apps, s.home.ts_control_url));
         assert_eq!((Some("hskey-1".into()), None), (s.home.ts_auth_key, *w.ui.store.ts_node.borrow()));

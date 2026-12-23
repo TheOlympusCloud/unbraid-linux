@@ -172,7 +172,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 Some(u) if logic::valid("tsserver", u) => Some(u.to_string()),
                 Some(_) => return Reply::fail(USAGE, "Use a full https:// address"),
             };
-            let moves = url != s.home.ts_control_url;
+            let moves = !ts_login::same_server(url.as_deref(), s.home.ts_control_url.as_deref());
             if !moves && auth_key.is_none() {
                 return Reply::ok("Nothing changed");
             }
