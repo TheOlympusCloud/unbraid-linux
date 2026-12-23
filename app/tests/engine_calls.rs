@@ -174,12 +174,12 @@ async fn a_used_up_block_gives_no_address_twice() {
         let Some(ip) = ask(i) else { break i };
         assert!(given.insert(ip, i).is_none(), "{ip} was given twice");
         // As often as a busy computer's would be counted.
-        if i % 500 == 0 && due.is_none() && step(e.fake_ip_remaining().await.unwrap(), Some(0)) != Step::Nothing {
+        if i % 500 == 0 && due.is_none() && step(e.fake_ip_remaining().await.unwrap(), 0) != Step::Nothing {
             due = Some(i);
         }
     };
     assert!(due.is_some_and(|d| d + 2_500 < used_up), "due at {due:?}, used up at {used_up}");
-    assert_eq!(Step::Exhausted, step(e.fake_ip_remaining().await.unwrap(), Some(0)));
+    assert_eq!(Step::Exhausted, step(e.fake_ip_remaining().await.unwrap(), 0));
     assert_eq!(None, ask(used_up + 1));
     let first = *given.iter().find(|(_, i)| **i == 0).unwrap().0;
     assert_eq!(Some(first), ask(0));

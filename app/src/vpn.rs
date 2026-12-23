@@ -978,7 +978,7 @@ impl Session {
     /// Nothing the user set up runs any more, and they didn't ask for that: neither the last change nor what ran before
     /// started, or the engine ended. While the engine is there, apps stay offline, but for those on Direct, and never on
     /// the normal connection; without one they are on it, as nothing else holds them back on Linux. Connecting is tried
-    /// again after a while ([`fake_pool::lost_wait`]), or at once when the setup, the sign-ins or the network change or
+    /// again after a while ([`lost_wait`]), or at once when the setup, the sign-ins or the network change or
     /// the engine comes back. Disconnect and Pause work as always. An engine that meanwhile is another user's ends the
     /// connection: it is taken over only when asked, never by itself.
     async fn lose(&mut self, why: String) {
@@ -1029,7 +1029,7 @@ impl Session {
             alert(&format!("{APP}: {title}"), &error);
         }
         self.hold = Some(Hold { why, state });
-        let (wait, me) = (fake_pool::lost_wait(self.losses), self.me.clone());
+        let (wait, me) = (lost_wait(self.losses), self.me.clone());
         self.losses += 1;
         replace(&mut self.retry, async move {
             tokio::time::sleep(Duration::from_millis(wait as u64)).await;
@@ -1752,6 +1752,12 @@ impl Session {
     }
 }
 
+/// How long apps wait before try number `n` (0: the first) to connect again after the connection was lost, unless
+/// something changes (ms).
+fn lost_wait(n: usize) -> i64 {
+    [5_000, 15_000, 30_000, 60_000, 120_000, 300_000].get(n).copied().unwrap_or(600_000)
+}
+
 /// Asks the engine how many stand-in addresses it can still give, and has it move to the next block in time
 /// ([`fake_pool`]).
 async fn watch_pool(me: Inbox, engine: &'static Engine) {
@@ -1762,7 +1768,7 @@ async fn watch_pool(me: Inbox, engine: &'static Engine) {
         // the new one's look overdue.
         let left = engine.fake_ip_remaining().await.unwrap_or(-1);
         let Some((start, started)) = locked(&me, |s| (s.starts, s.started)).await else { return };
-        let since = Some(clock::elapsed_realtime() - started);
+        let since = clock::elapsed_realtime() - started;
         let step = fake_pool::step(left, since);
         wait = fake_pool::next_check(step, since);
         match step {
@@ -3034,6 +3040,13 @@ mod tests {
             Ok(v) => v.unwrap().clone(),
             Err(_) => panic!("{what}: {:?}", live.state()),
         }
+    }
+
+    #[test]
+    fn tries_slow_down_and_never_stop() {
+        let waits: Vec<i64> = (0..9).map(lost_wait).collect();
+        assert_eq!([5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 600_000, 600_000], waits[..]);
+        assert_eq!(600_000, lost_wait(usize::MAX));
     }
 
     /// The engine restarted under connected apps, as an update of its package does, gone for longer, unable to start any

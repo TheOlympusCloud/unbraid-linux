@@ -23,12 +23,12 @@ pub enum Step {
 }
 
 /// `remaining`: what the engine can still hand out, negative while it runs none. `since`: milliseconds since the block
-/// last changed (a start or a move), none if unknown.
-pub fn step(remaining: i32, since: Option<i64>) -> Step {
+/// last changed (a start or a move).
+pub fn step(remaining: i32, since: i64) -> Step {
     let left = remaining - UNUSED;
     if remaining < 0 || 4 * left >= CAPACITY - UNUSED {
         Step::Nothing // a quarter or more left
-    } else if since.is_some_and(|s| (0..SPACING).contains(&s)) {
+    } else if since < SPACING {
         if left <= 0 { Step::Exhausted } else { Step::Wait }
     } else {
         Step::Rotate
@@ -37,17 +37,11 @@ pub fn step(remaining: i32, since: Option<i64>) -> Step {
 
 /// Milliseconds to the next check after `step` at `since`: [`EVERY`], or less when a low block waits for the spacing,
 /// so the move comes as soon as it is due.
-pub fn next_check(step: Step, since: Option<i64>) -> i64 {
-    match (step, since) {
-        (Step::Wait | Step::Exhausted, Some(s)) if s >= 0 => (SPACING - s).clamp(1, EVERY),
-        _ => EVERY,
+pub fn next_check(step: Step, since: i64) -> i64 {
+    match step {
+        Step::Wait | Step::Exhausted => (SPACING - since).clamp(1, EVERY),
+        Step::Nothing | Step::Rotate => EVERY,
     }
-}
-
-/// How long apps wait before try number `n` (0: the first) to connect again after the connection was lost, unless
-/// something changes (ms).
-pub fn lost_wait(n: usize) -> i64 {
-    [5_000, 15_000, 30_000, 60_000, 120_000, 300_000].get(n).copied().unwrap_or(600_000)
 }
 
 #[cfg(test)]
@@ -66,16 +60,16 @@ mod tests {
     #[test]
     fn less_than_a_quarter_left_moves_to_the_next_block() {
         let quarter = UNUSED + 3_328; // of the 13,309 it gives: the first count that is still a quarter
-        assert_eq!(Step::Nothing, step(quarter, None));
-        assert_eq!(Step::Rotate, step(quarter - 1, None));
-        assert_eq!(Step::Rotate, step(UNUSED + 1, Some(SPACING * 5)));
-        assert_eq!(Step::Rotate, step(UNUSED, Some(SPACING)));
-        assert_eq!(Step::Rotate, step(0, Some(SPACING)));
+        assert_eq!(Step::Nothing, step(quarter, SPACING));
+        assert_eq!(Step::Rotate, step(quarter - 1, SPACING));
+        assert_eq!(Step::Rotate, step(UNUSED + 1, SPACING * 5));
+        assert_eq!(Step::Rotate, step(UNUSED, SPACING));
+        assert_eq!(Step::Rotate, step(0, SPACING));
     }
 
     #[test]
     fn plenty_left_or_no_table_does_nothing() {
-        for since in [None, Some(0), Some(SPACING * 9)] {
+        for since in [0, SPACING * 9] {
             assert_eq!(Step::Nothing, step(CAPACITY, since));
             assert_eq!(Step::Nothing, step(-1, since)); // the engine runs none
         }
@@ -83,28 +77,21 @@ mod tests {
 
     #[test]
     fn running_low_again_waits_for_the_spacing() {
-        assert_eq!(Step::Wait, step(6_000, Some(0)));
-        assert_eq!(Step::Wait, step(UNUSED + 1, Some(SPACING - 1)));
-        assert_eq!(Step::Exhausted, step(UNUSED, Some(SPACING - 1)));
-        assert_eq!(Step::Exhausted, step(0, Some(SPACING - 1)));
-        assert_eq!(Step::Rotate, step(UNUSED + 1, Some(SPACING)));
-    }
-
-    /// The time since the block changed can't be trusted then, so the move can't wait forever.
-    #[test]
-    fn a_clock_that_went_back_doesnt_wait() {
-        assert_eq!(Step::Rotate, step(1, Some(-1)));
-        assert_eq!(EVERY, next_check(Step::Wait, Some(-1)));
+        assert_eq!(Step::Wait, step(6_000, 0));
+        assert_eq!(Step::Wait, step(UNUSED + 1, SPACING - 1));
+        assert_eq!(Step::Exhausted, step(UNUSED, SPACING - 1));
+        assert_eq!(Step::Exhausted, step(0, SPACING - 1));
+        assert_eq!(Step::Rotate, step(UNUSED + 1, SPACING));
     }
 
     #[test]
     fn the_next_check_comes_when_the_move_is_due() {
-        assert_eq!(EVERY, next_check(Step::Nothing, Some(SPACING - 1)));
-        assert_eq!(EVERY, next_check(Step::Rotate, Some(SPACING)));
-        assert_eq!(EVERY, next_check(Step::Wait, Some(0)));
-        assert_eq!(4_000, next_check(Step::Wait, Some(SPACING - 4_000)));
-        assert_eq!(1, next_check(Step::Exhausted, Some(SPACING - 1)));
-        assert_eq!(1, next_check(Step::Exhausted, Some(SPACING + 5))); // a slow count: already due
+        assert_eq!(EVERY, next_check(Step::Nothing, SPACING - 1));
+        assert_eq!(EVERY, next_check(Step::Rotate, SPACING));
+        assert_eq!(EVERY, next_check(Step::Wait, 0));
+        assert_eq!(4_000, next_check(Step::Wait, SPACING - 4_000));
+        assert_eq!(1, next_check(Step::Exhausted, SPACING - 1));
+        assert_eq!(1, next_check(Step::Exhausted, SPACING + 5)); // a slow count: already due
     }
 
     /// A page that asks for new names without end: blocks change every ten minutes, never sooner, and one comes back
@@ -115,25 +102,18 @@ mod tests {
         let mut moves = vec![];
         while moves.len() < 9 {
             left = (left - 5_000).max(0);
-            let s = step(left, Some(now - changed));
+            let s = step(left, now - changed);
             if s == Step::Rotate {
                 block = crate::compiler::next_block(block, false);
                 (changed, left) = (now, CAPACITY);
                 moves.push((now, block));
             }
-            now += next_check(s, Some(now - changed));
+            now += next_check(s, now - changed);
         }
         assert!(moves.windows(2).all(|w| w[1].0 - w[0].0 >= SPACING), "{moves:?}");
         assert!(moves.windows(2).all(|w| w[1].0 - w[0].0 <= SPACING + EVERY), "{moves:?}");
         for (k, (_, b)) in moves.iter().enumerate().skip(7) {
             assert!(moves[k - 7..k].iter().all(|(_, other)| other != b), "{moves:?}");
         }
-    }
-
-    #[test]
-    fn tries_slow_down_and_never_stop() {
-        let waits: Vec<i64> = (0..9).map(lost_wait).collect();
-        assert_eq!([5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 600_000, 600_000], waits[..]);
-        assert_eq!(600_000, lost_wait(usize::MAX));
     }
 }
