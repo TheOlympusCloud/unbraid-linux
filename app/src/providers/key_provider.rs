@@ -1549,6 +1549,37 @@ mod tests {
             refused("can't be read right now", AirVpn.connect(&over("openvpn_tcp"), &blob));
         }
 
+        /// AirVPN's own week of delay and loss for a server, for Stats: gaps stay gaps; errors and odd names give nothing.
+        #[test]
+        fn airvpn_server_quality() {
+            let _held = offline();
+            let body = r#"{"name":"Chara","panels":{"ploss":{"unit":"percent","series":{"ploss":[[1,0],[2,0.4],[3,null]]}},
+                "rtt":{"unit":"ms","series":{"rtt":[[1,2.131],[2,4.0],[3,null],[4,1.8],[5,-1],[6]]}}},"result":"ok"}"#;
+            let q = airvpn::parse_quality(body).unwrap();
+            assert_eq!(
+                vec![false, false, true, false, true, true],
+                q.delay.iter().map(|v| v.is_nan()).collect::<Vec<_>>()
+            );
+            assert_eq!("Delay 2.6 ms on average (1.8 to 4), packet loss 0.2% (at most 0.4%)", q.line());
+            for none in [r#"{"error":"Unknown server"}"#, r#"{"panels":{}}"#, "<html>", "[]"] {
+                assert!(airvpn::parse_quality(none).is_none(), "{none}");
+            }
+
+            let asked = Arc::new(Mutex::new(vec![]));
+            let log = asked.clone();
+            *airvpn::HISTORY.write().unwrap() = Arc::new(move |name| {
+                log.lock().unwrap().push(name.to_string());
+                if name == "Chara" { Ok(body.into()) } else { Err(Error::Io("offline".into())) }
+            });
+            for odd in ["../x", "Chara&x=1", "", "C", "9Chara", "Chará", &"a".repeat(32)] {
+                assert!(AirVpn.quality(odd).is_none(), "{odd}");
+            }
+            assert!(AirVpn.quality("Chara").is_some() && AirVpn.quality("Chara").is_some());
+            assert!(AirVpn.quality("Aladfar").is_none() && AirVpn.quality("Aladfar").is_none());
+            // An answer is kept a while; no answer is asked for again.
+            assert_eq!(vec!["Chara", "Aladfar", "Aladfar"], *asked.lock().unwrap());
+        }
+
         /// New keys for unbraid's own AirVPN device.
         mod renewal {
             use super::*;

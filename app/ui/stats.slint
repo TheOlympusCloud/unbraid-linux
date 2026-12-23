@@ -229,6 +229,19 @@ export struct ServerRow {
     frac: float,
 }
 
+// How a tunnel's main server did, as its provider measured it: the offer to ask ([ask], the button; [offer], what it
+// does), a [note] (beside the button when no answer came), or the answer: its [label], the samples and both in words.
+// Each is empty while it isn't shown.
+export struct QualityView {
+    ask: string,
+    offer: string,
+    note: string,
+    label: string,
+    delay: [float],
+    loss: [float],
+    line: string,
+}
+
 export struct TunnelView {
     // The exit's stats id; "" unless a tunnel is open.
     id: string,
@@ -239,6 +252,7 @@ export struct TunnelView {
     best: string,
     sub: string,
     servers: [ServerRow],
+    quality: QualityView,
 }
 
 // An exit of a combined run, under its History row.
@@ -473,6 +487,8 @@ export global StatsPage {
     // App flows' list: for exit [id] only ("" for all), then all of it or its first twelve.
     callback filter-flows(id: string);
     callback toggle-all-flows();
+    // Asks the open tunnel's provider how its server did (TunnelView.quality).
+    callback ask-quality();
     // The Journal's day, as an epoch day.
     callback pick-day(day: int);
     // The consent sheet's Turn on.
@@ -1933,6 +1949,55 @@ component TunnelSection inherits Section {
                 text: server.pct;
                 font-size: 14px;
                 vertical-alignment: center;
+            }
+        }
+    }
+    if StatsPage.tunnel.quality.offer != "": CaptionRow {
+        text: StatsPage.tunnel.quality.offer;
+    }
+    if StatsPage.tunnel.quality.note != "": CaptionRow {
+        text: StatsPage.tunnel.quality.note;
+    }
+    if StatsPage.tunnel.quality.ask != "": Links {
+        LinkButton {
+            icon: Icons.stats;
+            text: StatsPage.tunnel.quality.ask;
+            clicked => {
+                StatsPage.ask-quality();
+            }
+        }
+    }
+    if StatsPage.tunnel.quality.label != "": SectionLabel {
+        text: StatsPage.tunnel.quality.label;
+    }
+    if StatsPage.tunnel.quality.label != "": HorizontalLayout {
+        padding-left: Metrics.gutter;
+        padding-right: Metrics.gutter;
+        Rectangle {
+            border-radius: 22px;
+            background: Ink.surface;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+                Caption {
+                    text: "Delay · ms";
+                }
+                Spark {
+                    values: StatsPage.tunnel.quality.delay;
+                    color: StatsPage.ink(StatsPage.tunnel.hue);
+                }
+                Caption {
+                    text: "Packet loss · %";
+                }
+                Spark {
+                    values: StatsPage.tunnel.quality.loss;
+                    color: Ink.bad;
+                }
+                Sub {
+                    text: StatsPage.tunnel.quality.line;
+                    color: Ink.text;
+                    wrap: word-wrap;
+                }
             }
         }
     }

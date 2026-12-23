@@ -29,7 +29,8 @@ connects to, and why.
   - IVPN: `api.ivpn.net`.
   - Surfshark: `api.surfshark.com`.
   - Windscribe: `assets.windscribe.com`.
-  - AirVPN: `airvpn.org`.
+  - AirVPN: `airvpn.org`. It publishes how its servers did; when you ask about one (on its route's page in Stats, or
+    with `unbraid provider server`), it learns that server's name.
   - ExpressVPN, Proton VPN, Surfshark and AirVPN: the server lists that the gluetun project publishes on GitHub
     (`raw.githubusercontent.com`). Nothing about you is sent with these requests.
 - **Tailscale**, when you turn it on: its control server (Tailscale's own, or your Headscale server), the relay servers
