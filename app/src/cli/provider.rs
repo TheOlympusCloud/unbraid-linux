@@ -311,6 +311,7 @@ mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
     use crate::providers::tests::offline;
+    use crate::ts_login::SignIn;
     use crate::ui::tests::{base, ctl, signing_out, world};
     use std::sync::atomic::Ordering;
 
@@ -364,6 +365,7 @@ mod tests {
             assert_eq!((FAILED, "Couldn't stop the VPN to sign out. Try again."), (r.code, r.text.as_str()));
         }
         w.ui.notice.send_replace(None);
+        w.ui.store().set_ts_node(Some(SignIn::Browser));
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
         let r = ask(&w, Cmd::SignOutAll { yes: true });
         ctl::LOGS_OUT.store(true, Ordering::SeqCst);
@@ -377,6 +379,7 @@ mod tests {
         // With only Tailscale left: said each time it fails, and no longer once it works.
         let tailscale = left.lines().next().unwrap();
         for (works, said) in [(false, tailscale), (false, tailscale), (true, "")] {
+            w.ui.store().set_ts_node(Some(SignIn::Browser));
             ctl::LOGS_OUT.store(works, Ordering::SeqCst);
             let r = ask(&w, Cmd::SignOutAll { yes: true });
             ctl::LOGS_OUT.store(true, Ordering::SeqCst);
@@ -385,15 +388,19 @@ mod tests {
         assert_eq!(None, *w.ui.notice.borrow());
     }
 
-    /// With Tailscale off no log-out is tried again: what the notice says of the last one stands.
+    /// Without a sign-in left to end, with Tailscale off or still on, what the notice says of the last one stands.
     #[test]
     fn signing_out_of_everything_keeps_the_word_of_a_failed_log_out() {
         let _turn = signing_out();
-        let w = world(base(), &[("nord", "{}")]);
-        w.ui.notice.send_replace(Some(crate::ui::TAILSCALE_LEFT.into()));
-        let r = ask(&w, Cmd::SignOutAll { yes: true });
-        assert_eq!((OK, ""), (r.code, r.text.as_str()));
-        assert_eq!(Some(crate::ui::TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
+        for tailscale in [false, true] {
+            let mut s = base();
+            s.home.tailscale = tailscale;
+            let w = world(s, &[("nord", "{}")]);
+            w.ui.notice.send_replace(Some(crate::ui::TAILSCALE_LEFT.into()));
+            let r = ask(&w, Cmd::SignOutAll { yes: true });
+            assert_eq!((OK, ""), (r.code, r.text.as_str()));
+            assert_eq!(Some(crate::ui::TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
+        }
     }
 
     /// A question's secret field isn't taken from the command line either.

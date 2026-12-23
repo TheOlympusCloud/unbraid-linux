@@ -743,10 +743,9 @@ impl Ui {
     }
 
     /// Stops the VPN and waits for the engine to let go of its files. With `logout_tailscale` the node is first logged
-    /// out of its tailnet, which only works while the engine runs. None = not asked; false = couldn't, so the device
-    /// lingers in the admin console.
-    async fn stop_vpn(&self, logout_tailscale: bool) -> Option<bool> {
-        let out = if logout_tailscale { Some(ctl::tailscale_logout().await) } else { None };
+    /// out of its tailnet, which only works while the engine runs: whether it was.
+    async fn stop_vpn(&self, logout_tailscale: bool) -> bool {
+        let out = logout_tailscale && ctl::tailscale_logout().await;
         ctl::stop();
         let mut state = self.live.state.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(5), state.wait_for(|v| v.phase == Phase::Off)).await;
@@ -767,10 +766,14 @@ impl Ui {
         done
     }
 
-    fn tailscale_left(&self, logged_out: Option<bool>) {
-        if logged_out == Some(false) {
-            self.warn(TAILSCALE_LEFT);
+    /// Says what is left to do by hand once `node` is gone, if anything ("" nothing): a tailnet it was signed in to and not
+    /// logged out of still lists this computer.
+    fn tailscale_left(&self, node: Option<SignIn>, logged_out: bool) -> &'static str {
+        if logged_out || ts_login::signed_in(node).is_none() {
+            return "";
         }
+        self.warn(TAILSCALE_LEFT);
+        TAILSCALE_LEFT
     }
 
     /// Nothing left to route through: back to the first-run screen, but never by stopping a running VPN (its apps stay
@@ -836,10 +839,7 @@ impl Ui {
                     blocking(save).await
                 });
                 let Some(saved) = switched.await else { return Err(not_stopped("switch servers")) };
-                if logged_out == Some(false) {
-                    left = TAILSCALE_LEFT;
-                    ui.warn(left);
-                }
+                left = ui.tailscale_left(node, logged_out);
                 saved
             } else {
                 blocking(save).await
@@ -878,12 +878,13 @@ impl Ui {
             Ok(hold) => hold,
             Err(refused) => return Some(refused),
         };
-        let had = self.store.current().tailscale();
+        let tailscale = self.store.current().tailscale();
+        let node = *self.store.ts_node.borrow();
         self.live.ts_try.send_replace(None);
         let ui = self.clone();
         self.rt.spawn(async move {
             let _hold = hold;
-            let logged_out = ui.stop_vpn(had).await;
+            let logged_out = ui.stop_vpn(tailscale).await;
             let store = ui.store.clone();
             let off = ui.while_stopped("turn Tailscale off", async move {
                 let st = store.clone();
@@ -902,8 +903,7 @@ impl Ui {
             if off.await.is_none() {
                 return;
             }
-            // Off already (only a node left behind): the engine isn't running, so the tailnet still lists this computer.
-            ui.tailscale_left(if had { logged_out } else { Some(false) });
+            ui.tailscale_left(node, logged_out);
             ui.reset_if_empty();
         });
         None
@@ -912,14 +912,15 @@ impl Ui {
     /// Signs out of everything: back to the first-run screen. The work's handle, for who waits for its end.
     pub fn sign_out_all(self: &Arc<Self>) -> JoinHandle<()> {
         let tailscale = self.store.current().tailscale();
-        let node = self.store.ts_node.borrow().is_some();
+        let node = *self.store.ts_node.borrow();
+        self.live.ts_try.send_replace(None);
         let ui = self.clone();
         self.rt.spawn(async move {
             let logged_out = ui.stop_vpn(tailscale).await;
             let (list, store) = (ui.slots.list.clone(), ui.store.clone());
             let out = async move {
                 // Else the next connection would still be signed in to the tailnet.
-                if node {
+                if node.is_some() {
                     let _ = ctl::forget_tailscale(&store).await;
                 }
                 blocking(move || list.sign_out_all(now_ms())).await
@@ -936,7 +937,7 @@ impl Ui {
             });
             ui.import_draft.send_modify(Draft::clear);
             ui.signed_in.send_replace(false);
-            ui.tailscale_left(if tailscale { logged_out } else { node.then_some(false) });
+            ui.tailscale_left(node, logged_out);
             // Released only now: a running tunnel would lose its key while still carrying traffic.
             ui.slots.ask();
         })
@@ -2312,6 +2313,7 @@ pub(crate) mod tests {
         let mut s = Setup::fresh();
         s.home.tailscale = true;
         let w = world(s, &[]);
+        w.ui.store.set_ts_node(Some(SignIn::Browser));
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
         assert_eq!(None, w.ui.sign_out_tailscale());
         until("Tailscale off", || !*w.ui.signed_in.borrow());
@@ -2505,6 +2507,31 @@ pub(crate) mod tests {
         assert_eq!(Some(SignIn::Unknown), *w.ui.store.ts_node.borrow());
     }
 
+    /// A node that only asked to sign in is in no tailnet: it goes without a word, and so does the key it was trying.
+    #[test]
+    fn no_tailnet_is_named_that_was_never_joined() {
+        let _turn = signing_out();
+        ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+        for tailscale in [true, false] {
+            for everything in [true, false] {
+                let w = world(base(), &[("nord", "{}")]);
+                w.ui.store.update(|s| Setup { home: Home { tailscale, ..s.home.clone() }, ..s.clone() });
+                w.ui.store.set_ts_node(Some(SignIn::Asks));
+                w.live.ts_try.send_replace(Some(SignIn::Key));
+                if everything {
+                    w.rt.block_on(w.ui.sign_out_all()).unwrap();
+                } else {
+                    assert_eq!(None, w.ui.sign_out_tailscale());
+                    until("the node gone", || w.ui.store.ts_node.borrow().is_none());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let left = (*w.ui.store.ts_node.borrow(), *w.live.ts_try.borrow(), w.ui.notice.borrow().clone());
+                assert_eq!((None, None, None), left, "Tailscale on: {tailscale}, everything: {everything}");
+            }
+        }
+        ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+    }
+
     /// A quick double click asks for the same place, server or exit twice: one route.
     #[test]
     fn asking_twice_adds_one_route() {
@@ -2686,6 +2713,7 @@ pub(crate) mod tests {
             f.errors.insert("pia".into(), "Wrong password".into());
         });
         w.ui.import_draft.send_modify(Draft::shadowsocks);
+        w.ui.store.set_ts_node(Some(SignIn::Browser));
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
         w.ui.sign_out_all();
         until("signed out", || !*w.ui.signed_in.borrow() && notice().is_some_and(|n| n.contains("at AirVPN")));

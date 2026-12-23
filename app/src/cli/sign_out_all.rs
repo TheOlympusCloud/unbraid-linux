@@ -2,6 +2,7 @@
 
 use super::serve::signed_out;
 use super::*;
+use crate::ts_login;
 use crate::ui::{TAILSCALE_LEFT, Ui, not_stopped};
 use std::sync::Arc;
 
@@ -11,9 +12,9 @@ pub(super) fn sign_out_all(ui: &Arc<Ui>, yes: bool) -> Reply {
     }
     let store = ui.store().clone();
     let providers: Vec<String> = store.current_accounts().into_keys().collect();
-    // What the last try left in the notice: said anew if this one fails too. With Tailscale off no log-out is tried
-    // again: what the notice says of it stands.
-    if store.current().tailscale() {
+    // What the last try left in the notice: said anew if this one fails too. With no sign-in left to end, what it says of
+    // the last one stands.
+    if ts_login::signed_in(*store.ts_node.borrow()).is_some() {
         ui.unwarn(TAILSCALE_LEFT);
     }
     ui.unwarn(&not_stopped("sign out"));
