@@ -50,7 +50,7 @@ struct Node {
     health: String,
     #[serde(rename = "currentload")]
     load: Option<i32>,
-    warning: String,
+    warning: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -569,7 +569,7 @@ pub(crate) fn parse(body: &str, server_key: &str) -> Result<Vec<Entry>> {
             ips: std::iter::once(n.ip).chain(Some(n.ip3).filter(|ip| addr::server(ip))).collect(),
             load: n.load.map_or(-1, |l| l.clamp(0, 100)),
             warning: (n.health == "warning")
-                .then(|| Some(n.warning.trim()).filter(|w| !w.is_empty()).unwrap_or("Warning").into()),
+                .then(|| n.warning.as_deref().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("Warning").into()),
             ..Entry::default()
         })
         .collect())
