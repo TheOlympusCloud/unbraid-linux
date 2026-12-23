@@ -29,7 +29,7 @@ Routes can mix providers. One app can use Mullvad in Sweden while another uses N
 ## How it works on Linux
 
 ```
-apps -> TUN -> unbraid-engine -> rules: DNS, your domains and networks, home, LAN, the app's route, default
+apps -> TUN -> unbraid-engine -> rules: DNS, your domains, networks and websites, home, LAN, the app's route, default
                                  |- one WireGuard, OpenVPN, Shadowsocks or FortiGate exit per location
                                  |- Tailscale node (home)
                                  '- direct
@@ -65,20 +65,21 @@ accounts); that part follows the default route.
 An app follows the default route until you choose one for it, and what you choose stays when the default changes, also
 when it is the default's own route. A route that carries a default can't be removed until another is chosen; if a route
 an app was on is gone, the app is blocked rather than moved, and without its default route unbraid doesn't connect.
-While an app is on a VPN route other than the default, a connection the engine knows is yours but can't tie to a program
-is refused rather than sent through the default route. That isn't every one: a program that sends one UDP packet and
-quits can leave no trace of whose it was, and that packet follows the default route, with your real address if that is
-Direct. Connections from containers, virtual machines and other users have no program of yours behind them and keep the
-default route too. Ping never says which program sent it: with Direct as the default route and apps on a VPN it is
-refused, unless you turn on *Ping over your normal connection* (Settings, VPN behaviour).
+While an app is on Block, or on a VPN route other than the default, a connection the engine knows is yours but can't tie
+to a program is refused rather than sent through the default route. That isn't every one: a program that sends one UDP
+packet and quits can leave no trace of whose it was, and that packet follows the default route, with your real address
+if that is Direct. Connections from containers, virtual machines and other users have no program of yours behind them
+and keep the default route too. Ping never says which program sent it: with Direct as the default route and apps on a
+VPN it is refused, unless you turn on *Ping over your normal connection* (Settings, VPN behaviour). While an app is on
+Block it is refused whatever that says.
 
 DNS is answered with fake addresses and looked up again on the exit the app really uses, so a site sees the country you
 picked for that app, and the lookups your router would have seen go through the engine too. A name under a domain one of
 your networks gives, such as a work VPN's own domain, is the exception: no exit knows it, so it is looked up on that
-network, through it, unless you send that domain through a route (Domains and networks through a route, below). Linux
-can't leave single apps out of a tunnel, so Direct apps pass through the engine and leave directly. Traffic to a network
-the computer has a route of its own for, such as your local network or a work VPN's networks, goes there as the system
-routes it, around the engine. Only the default route and the routes your apps use are connected.
+network, through it, unless you gave that name a route (Domains and networks through a route, and Websites and Block,
+below). Linux can't leave single apps out of a tunnel, so Direct apps pass through the engine and leave directly.
+Traffic to a network the computer has a route of its own for, such as your local network or a work VPN's networks, goes
+there as the system routes it, around the engine. Only the default route and the routes your apps use are connected.
 
 While connected, unbraid checks about once a minute that each route still carries traffic. A provider's route that
 stopped is moved to another server of its location, and with the port on Automatic to another port; when that doesn't
@@ -204,8 +205,8 @@ unbraid quit
 ### The command line
 
 Everything the window sets up can be set up from a terminal too: providers, your own servers, Tailscale, routes and
-their domains and networks, apps, profiles, protection and the app's settings. The running unbraid carries out each
-command exactly as the window does it, so a change shows in the window at once, and the other way round. A command
+their domains and networks, apps, websites, profiles, protection and the app's settings. The running unbraid carries out
+each command exactly as the window does it, so a change shows in the window at once, and the other way round. A command
 starts unbraid in the background when it isn't running (it needs your desktop session, as the window does).
 
 ```bash
@@ -216,7 +217,8 @@ unbraid server import ~/work.conf --name Work            # WireGuard, OpenVPN or
 unbraid server fortigate --gateway vpn.example.com:443 --username me --password-file ~/.forti
 unbraid route add --own Work
 unbraid route destinations Work --set "corp.example.com 10.20.0.0/16" --vpn-dns on
-unbraid app set firefox Sweden                            # a route by id or name, default or direct
+unbraid app set firefox Sweden                            # a route by id or name, default, direct or block
+unbraid website set example.com Sweden                    # whichever app opens it; direct or block too
 unbraid route check-internet Work off                     # a server that only reaches a private network
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid profile use Travel                                # what no profile holds yet is saved first, as Previous
@@ -265,6 +267,28 @@ without it; everything else still goes to your servers.
 For Tailscale, Settings, Local & home access, Advanced, Home subnets and domains through Tailscale takes domains beside
 the subnets: their lookups go to your tailnet's DNS (MagicDNS, and the nameserver the Tailscale admin console sets for
 that domain) and their connections through Tailscale, while Reach your tailnet is on.
+
+### Websites and Block
+
+A website can have a route of its own, Direct or Block, which beats the route of the app that opens it:
+
+```bash
+unbraid website set https://www.example.com/news Sweden   # example.com and every name under it
+unbraid website set ads.example.com block
+unbraid website list                                      # where each goes, and which don't apply and why
+unbraid website remove example.com
+```
+
+Websites and the routes' own domains are one list: the more specific name wins, and a name in both stays with Domains
+and networks. A name your tailnet or your local network answers keeps its answer, unless the website is on Block. A
+website opened at an address on your local network goes there. A name that many websites share, such as `co.uk`, can't
+be added. A service that uses other names too needs each one added, and a browser that uses its own secure DNS keeps its
+app's route, since unbraid knows a website by the name that is looked up.
+
+`unbraid app set <app> block` refuses all an app sends, through your home networks and tailnet too. Devices on a network
+your computer reaches directly stay reachable, as that traffic goes around the engine. Lookups made through
+systemd-resolved can't be tied to the app that asked, so the names it uses may still be looked up; nothing is then sent
+to them.
 
 ### Your own DNS servers
 
@@ -341,8 +365,8 @@ UNBRAID_ENGINE_BIN=$PWD/engine/out/unbraid-engine cargo run --release --manifest
 
 ```bash
 (cd app && cargo test)        # the unit tests, every screen and the window's flows drawn headless, and the real engine
-                              #   (once engine/build.sh built it) checking every compiled config and routing three
-                              #   programs through their own exits
+                              #   (once engine/build.sh built it) checking every compiled config and routing programs,
+                              #   websites and blocks
 engine/build.sh test          # the engine's patch tests
 DISPLAY=:99 packaging/test.sh   # installs, runs and removes the packages in clean Debian 13, Ubuntu 24.04 and Arch,
                                 #   checks that Debian 12 refuses the package, and keeps the built Arch package in dist/
@@ -368,7 +392,7 @@ and an X display (an `Xvfb :99` is fine), and no root.
 - Files sent to this computer over your tailnet (Taildrop) are also accepted from devices your tailnet's access rules
   allow, a tagged server for example; the Android app takes them from your own devices only.
 - Some apps' DNS lookups other than addresses (HTTPS, SVCB, TXT records) go through systemd-resolved, so they follow the
-  default route rather than the app's.
+  default route rather than the app's, and a blocked app's names may still be looked up.
 - The optional Google Play tip jar is not part of this version.
 
 ## Privacy

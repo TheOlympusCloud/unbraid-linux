@@ -22,6 +22,7 @@ mod sign_out_all;
 mod speed_test;
 mod stats;
 mod tailscale;
+mod website;
 
 pub use app::AppCmd;
 pub use consent::{APPS_DISCLOSURE, ConsentCmd, VPN_DISCLOSURE};
@@ -39,6 +40,7 @@ pub use settings::{SettingsCmd, Theme};
 pub use speed_test::SpeedTestArgs;
 pub use stats::StatsCmd;
 pub use tailscale::TailscaleCmd;
+pub use website::WebsiteCmd;
 
 use crate::instance::{self, Args as Start};
 use crate::ui::importer;
@@ -71,7 +73,7 @@ Exit codes:
   3  unbraid isn't running and wasn't started (--no-start), or couldn't start
   4  it needs your answer first: a provider's connection limit (--over-limit), a sign-in question, a weak cipher
      (--accept-weak), a consent (unbraid consent), a confirmation (--yes) or settings it can't open (unbraid recovery)
-  5  no such route, app, profile, provider, server, place or device";
+  5  no such route, app, website, profile, provider, server, place or device";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -97,7 +99,7 @@ pub struct Cli {
     /// Don't start unbraid when it isn't running: exit with code 3 instead
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub no_start: bool,
-    /// Show or change this saved profile rather than the one in use (route and app commands)
+    /// Show or change this saved profile rather than the one in use (route, app and website commands)
     #[arg(long, global = true, value_name = "NAME", help_heading = GLOBAL)]
     pub profile: Option<String>,
     /// When a change would take a provider over its connection limit: apply it anyway, or put both routes on the
@@ -198,6 +200,9 @@ pub enum Cmd {
     /// Apps and the route each takes
     #[command(subcommand)]
     App(AppCmd),
+    /// Websites with a route of their own, whichever app opens them
+    #[command(subcommand)]
+    Website(WebsiteCmd),
     /// A provider's countries, cities and servers to route through
     Locations(LocationsArgs),
     /// Favourite places, listed first in the window's picker

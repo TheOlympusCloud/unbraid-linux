@@ -1,10 +1,9 @@
 //! `unbraid app`: the installed apps and the route each takes.
 
 use super::place::{Target, place, same};
-use super::route::find_route;
+use super::route::exit_id;
 use super::serve::{as_shown, change, table, until};
 use super::*;
-use crate::model::DIRECT;
 use crate::ui::{Ui, apps as apps_logic, picker};
 use serde_json::json;
 use std::sync::Arc;
@@ -20,11 +19,15 @@ pub enum AppCmd {
         #[arg(long)]
         all: bool,
     },
-    /// Give an app a route ("default" to follow the default, "direct" to skip the VPN), or a new route at a place
+    /// Give an app a route ("default" to follow the default, "direct" to skip the VPN, "block" to refuse all it
+    /// sends), or a new route at a place
+    ///
+    /// A blocked app still reaches devices on a network this computer is directly on, and names it looks up through the
+    /// system may still be looked up: those lookups can't be tied to the app.
     Set {
         /// The app: its key (unbraid app list) or name
         app: String,
-        /// The route: its id or name, "default" or "direct"
+        /// The route: its id or name, "default", "direct" or "block"
         #[arg(required_unless_present_any = ["provider", "own", "tailscale_exit"])]
         route: Option<String>,
         #[command(flatten)]
@@ -157,9 +160,8 @@ pub(super) fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
             let r = r.as_deref().unwrap_or("default");
             let to = match r {
                 "default" => None,
-                d if d.eq_ignore_ascii_case(DIRECT) => Some(DIRECT.to_string()),
-                k => match find_route(&s, k) {
-                    Ok(x) => Some(x.id.clone()),
+                k => match exit_id(&s, k) {
+                    Ok(id) => Some(id),
                     Err(e) => return e,
                 },
             };
@@ -211,6 +213,23 @@ mod tests {
         let r = answer(&w.ui, Request { cmd: set(), profile: None, over_limit: Some(OverLimit::Apply) });
         assert_eq!(OK, r.code, "{}", r.text);
         assert_eq!(Some("nl"), w.setup().apps.get("firefox").map(String::as_str));
+    }
+
+    /// "block", however it is written, is a choice of its own: the list says so, and "default" ends it.
+    #[test]
+    fn an_app_can_be_blocked() {
+        let w = nord(base().save_as("Home"));
+        w.ui.disclosed.send_replace(true);
+        w.ui.apps.send_replace(vec![apps_logic::AppInfo::new("firefox", "Firefox")]);
+        let set =
+            |to: &str| Cmd::App(AppCmd::Set { app: "Firefox".into(), route: Some(to.into()), place: Place::default() });
+        let r = ask(&w, set("Block"));
+        assert_eq!(OK, r.code, "{}", r.text);
+        assert_eq!(Some("block"), w.setup().apps.get("firefox").map(String::as_str));
+        let list = ask(&w, Cmd::App(AppCmd::List { all: false }));
+        assert!(list.text.lines().any(|l| l.contains("Firefox") && l.contains("Block")), "{}", list.text);
+        assert_eq!(OK, ask(&w, set("default")).code);
+        assert!(w.setup().apps.is_empty());
     }
 
     /// The installed apps are read only once the user agreed to it.

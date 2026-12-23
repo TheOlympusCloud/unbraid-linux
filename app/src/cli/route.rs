@@ -3,16 +3,18 @@
 use super::place::{Target, place, same};
 use super::serve::{as_shown, change, table};
 use super::*;
-use crate::model::{CarriesDefault, DIRECT, Route, Setup};
+use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Setup};
 use crate::ui::routes::{missing_apps_text, remove_text};
 use crate::ui::{Ui, picker, settings as logic};
+use crate::vpn::MISSING_SITES;
+use indexmap::IndexMap;
 use serde_json::json;
 use std::sync::Arc;
 
 #[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum RouteCmd {
-    /// The routes, the default marked, with their apps and domains and networks
+    /// The routes, the default marked, with their apps, websites, and domains and networks
     List,
     /// Add a route (or reuse the one already exiting there)
     Add {
@@ -91,15 +93,29 @@ pub(super) fn find_route<'a>(s: &'a Setup, key: &str) -> Result<&'a Route, Reply
     }
 }
 
+/// What an app or a website can be set to: "direct", "block", or a route by its id or name.
+pub(super) fn exit_id(s: &Setup, key: &str) -> Result<String, Reply> {
+    match [DIRECT, BLOCK].into_iter().find(|word| key.eq_ignore_ascii_case(word)) {
+        Some(word) => Ok(word.into()),
+        None => find_route(s, key).map(|r| r.id.clone()),
+    }
+}
+
+/// How many of `list` (the apps or the websites) are on route `r`.
+fn on(list: &IndexMap<String, String>, r: &Route) -> usize {
+    list.values().filter(|v| **v == r.id).count()
+}
+
 /// What the command line shows of a route: never its keys or passwords.
-fn route_json(s: &Setup, r: &Route, apps: usize) -> Value {
+fn route_json(s: &Setup, r: &Route) -> Value {
     let l = &r.loc;
     json!({
         "id": r.id, "name": r.name(), "via": r.source(), "code": r.code(), "default": s.default_route == r.id,
         "provider": (!r.imported()).then_some(&l.provider), "country": l.country, "country_code": l.country_code,
         "city": l.city, "server": l.pinned.as_ref().map(|p| &p.name), "group": l.group, "protocol": l.protocol,
         "own_server": r.own, "tailscale_exit": r.ts_exit, "destinations": r.destinations,
-        "vpn_dns": r.vpn_dns, "protection": r.filter, "protected": s.protects(r), "apps": apps,
+        "vpn_dns": r.vpn_dns, "protection": r.filter, "protected": s.protects(r), "apps": on(&s.apps, r),
+        "websites": on(&s.sites, r),
         "check_internet": r.own_server().then(|| r.checks_internet()),
     })
 }
@@ -113,7 +129,6 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
         RouteCmd::List => {
             let hidden = ui.store().current().hidden_routes(req.profile.as_deref());
             let shown: Vec<&Route> = s.routes.iter().filter(|r| !hidden.contains(&r.id)).collect();
-            let apps = |id: &str| s.apps.values().filter(|v| *v == id).count();
             let rows: Vec<Vec<String>> = shown
                 .iter()
                 .map(|r| {
@@ -123,12 +138,13 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                         r.id.clone(),
                         r.name(),
                         place,
-                        apps(&r.id).to_string(),
+                        on(&s.apps, r).to_string(),
+                        on(&s.sites, r).to_string(),
                         r.destinations.join(", "),
                     ]
                 })
                 .collect();
-            let mut text = table(&["", "ID", "NAME", "VIA", "APPS", "DOMAINS AND NETWORKS"], &rows);
+            let mut text = table(&["", "ID", "NAME", "VIA", "APPS", "WEBSITES", "DOMAINS AND NETWORKS"], &rows);
             if s.default_route == DIRECT {
                 text.push_str("\nDefault: Direct");
             } else if s.default_missing() {
@@ -138,9 +154,14 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             if !lost.is_empty() {
                 text.push_str(&format!("\n{} ({})", missing_apps_text(lost.len()), lost.join(", ")));
             }
-            let data: Vec<Value> = shown.iter().map(|r| route_json(&s, r, apps(&r.id))).collect();
+            let sites = s.sites_on_missing();
+            if !sites.is_empty() {
+                text.push_str(&format!("\n{MISSING_SITES} ({})", sites.join(", ")));
+            }
+            let data: Vec<Value> = shown.iter().map(|r| route_json(&s, r)).collect();
             Reply::ok(text).with(json!({
-                "default": s.default_route, "default_missing": s.default_missing(), "apps_on_missing": lost, "routes": data,
+                "default": s.default_route, "default_missing": s.default_missing(), "apps_on_missing": lost,
+                "websites_on_missing": sites, "routes": data,
             }))
         }
         RouteCmd::Add { place: p, default } => {
