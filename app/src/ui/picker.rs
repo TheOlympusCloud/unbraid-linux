@@ -709,6 +709,7 @@ pub fn view(i: &Inputs) -> PickerView {
         sub: match current {
             _ if route.is_some_and(|r| r.ts_exit.is_some()) => "Tailscale exit node".into(),
             _ if route.is_some_and(Route::imported) => "Your own server".into(),
+            None if target == "default" => "Apps that follow the default go where you pick".into(),
             None => "Pick where this route exits".into(),
             Some(c) => {
                 let how = c
@@ -1087,7 +1088,10 @@ mod tests {
             "a saved server opens on My servers"
         );
         let v = w.view("default", &w.open("default"));
-        assert_eq!(("Default route", "Choose a location"), (v.overline.as_str(), v.title.as_str()));
+        assert_eq!(
+            ("Default route", "Choose a location", "Apps that follow the default go where you pick"),
+            (v.overline.as_str(), v.title.as_str(), v.sub.as_str())
+        );
         assert_eq!(
             (Lead::Direct, "Direct", "No VPN: apps use your normal connection"),
             (v.rows[0].lead, v.rows[0].title.as_str(), v.rows[0].sub.as_str())

@@ -36,6 +36,8 @@ export struct ProfileSheetView {
     keeps-default: string,
     keeps-exceptions: [string],
     save: string,
+    // Asked before deleting it: which routes go with it.
+    delete-text: string,
 }
 
 // A profile shown but not in use; an empty name shows no bar.
@@ -849,7 +851,7 @@ export component ProfileSheet inherits Rectangle {
             root.deleting = false;
         }
         Sub {
-            text: "Your routes stay as they are now.";
+            text: ProfilesPage.sheet.delete-text;
             color: Ink.text;
             wrap: word-wrap;
         }

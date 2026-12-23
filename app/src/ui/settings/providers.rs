@@ -132,15 +132,15 @@ fn providers_dialogs(i: &Inputs) -> Vec<Dialog> {
                 row("Save", "").act(Act::RenameServer, &sv.id),
             )
         });
-        let why = if used == 0 {
-            "It isn't used by any route."
-        } else {
-            "The routes using it are removed too; their apps follow the default route."
-        };
+        let key = format!("remove:{}", sv.id);
+        if let Some(r) = crate::ui::server_refused(s, &sv.id) {
+            d.push(choose_first(key, &r));
+            continue;
+        }
         d.push(prompt(
-            format!("remove:{}", sv.id),
+            key,
             format!("Remove {}?", sv.name()),
-            why,
+            crate::ui::server_text(s, &sv.id).unwrap_or_else(|| "It isn't used by any route.".into()),
             row("Remove", "").act(Act::RemoveServer, &sv.id).danger(),
         ));
     }
@@ -175,6 +175,39 @@ mod tests {
         assert_eq!("Mullvad, Private Internet Access, IVPN, Proton VPN and more", add.rows[0].sub);
         assert_eq!((Act::Fortinet, "FortiGate SSL VPN"), (add.rows[3].act, add.rows[3].title.as_str()));
         assert_eq!("PureVPN, CyberGhost: download, then import", add.rows[4].sub);
+    }
+
+    /// A server that carries a default isn't removed: its dialog leads to choosing another default, in use or in the
+    /// profile that has it.
+    #[test]
+    fn a_server_with_a_default_is_not_removed() {
+        let mut w = World::new();
+        let ask = |w: &World| w.view().dialogs.into_iter().find(|d| d.key == "remove:s1").unwrap();
+        assert_eq!(("Remove Home lab?", Act::RemoveServer), (ask(&w).title.as_str(), ask(&w).confirm.act));
+        assert_eq!("The route through it is removed. No app chose it.", ask(&w).text);
+        // Its routes, the apps on them and the other profiles that list them.
+        let lab = w.setup.route(Some("lab")).unwrap().clone();
+        w.setup.routes.push(Route { id: "lab2".into(), ..lab });
+        w.setup.apps.extend([("steam".into(), "lab".into()), ("mail".into(), "lab2".into())]);
+        w.setup.profiles = vec![crate::model::Profile::with_apps("Desk", "nl", &[("mail", "lab2")])];
+        assert_eq!(
+            "The routes through it are removed. 2 apps chose one of them and follow the default route from now on. \
+             They also go from Desk.",
+            ask(&w).text
+        );
+        w.setup.default_route = "lab".into();
+        let d = ask(&w);
+        assert_eq!(
+            (
+                "Choose another default first",
+                "Home lab carries your default route. Choose another default route first."
+            ),
+            (d.title.as_str(), d.text.as_str())
+        );
+        assert_eq!((Act::ChooseDefault, "", false), (d.confirm.act, d.confirm.arg.as_str(), d.confirm.danger));
+        w.setup.default_route = "nl".into();
+        w.setup.profiles = vec![crate::model::Profile::new("Trip", "lab")];
+        assert_eq!((Act::ChooseDefault, "Trip"), (ask(&w).confirm.act, ask(&w).confirm.arg.as_str()));
     }
 
     /// Signed in to nothing, the list says how to start; with no server of its own, Add connection stands alone.

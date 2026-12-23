@@ -3,7 +3,8 @@
 use super::place::{Target, place, same};
 use super::serve::{as_shown, change, table};
 use super::*;
-use crate::model::{DIRECT, Route, Setup};
+use crate::model::{CarriesDefault, DIRECT, Route, Setup};
+use crate::ui::routes::{missing_apps_text, remove_text};
 use crate::ui::{Ui, picker};
 use serde_json::json;
 use std::sync::Arc;
@@ -49,7 +50,7 @@ pub enum RouteCmd {
     Protection { route: String, setting: Protection },
     /// Remove a route: its apps follow the default
     Remove { route: String },
-    /// Take a route out of the profile given with --profile (it stays for the others)
+    /// Take a route out of the profile given with --profile (it stays while another one lists it)
     Drop { route: String },
 }
 
@@ -61,8 +62,13 @@ pub enum Protection {
     Provider,
 }
 
+const MISSING_DEFAULT: &str = "The default route no longer exists. Choose another: unbraid route default ROUTE";
+
 /// Route `key` in `s`: its id, "default", or its name when no other route has it.
 pub(super) fn find_route<'a>(s: &'a Setup, key: &str) -> Result<&'a Route, Reply> {
+    if key == "default" && s.default_missing() {
+        return Err(Reply::fail(NOT_FOUND, MISSING_DEFAULT));
+    }
     let key = if key == "default" { s.default_route.as_str() } else { key };
     if let Some(r) = s.route(Some(key)) {
         return Ok(r);
@@ -121,9 +127,17 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             let mut text = table(&["", "ID", "NAME", "VIA", "APPS", "DOMAINS AND NETWORKS"], &rows);
             if s.default_route == DIRECT {
                 text.push_str("\nDefault: Direct");
+            } else if s.default_missing() {
+                text.push_str(&format!("\n{MISSING_DEFAULT}"));
+            }
+            let lost = s.apps_on_missing();
+            if !lost.is_empty() {
+                text.push_str(&format!("\n{} ({})", missing_apps_text(lost.len()), lost.join(", ")));
             }
             let data: Vec<Value> = shown.iter().map(|r| route_json(&s, r, apps(&r.id))).collect();
-            Reply::ok(text).with(json!({ "default": s.default_route, "routes": data }))
+            Reply::ok(text).with(json!({
+                "default": s.default_route, "default_missing": s.default_missing(), "apps_on_missing": lost, "routes": data,
+            }))
         }
         RouteCmd::Add { place: p, default } => {
             let t = match place(ui, p) {
@@ -257,12 +271,11 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
         RouteCmd::Remove { route: key } => match find_route(&s, key) {
             Err(e) => e,
             Ok(r) => {
-                let id = r.id.clone();
-                ui.remove_route(&id);
-                if ui.store().current().route(Some(&id)).is_some() {
-                    Reply::fail(FAILED, "The last route stays while it's the default: make another the default first")
-                } else {
-                    Reply::ok("")
+                // Said once it is done: the command was the answer the window asks for.
+                let text = remove_text(&ui.store().current(), &r.id);
+                match ui.remove_route(&r.id) {
+                    Some(refused) => Reply::fail(FAILED, refused.text()),
+                    None => Reply::ok(text),
                 }
             }
         },
@@ -271,9 +284,14 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
         }
         RouteCmd::Drop { route: key } => match find_route(&s, key) {
             Err(e) => e,
+            Ok(r) if r.id == s.default_route => {
+                let profiles = req.profile.iter().cloned().collect();
+                Reply::fail(FAILED, CarriesDefault { name: r.name(), live: false, profiles }.text())
+            }
             Ok(r) => change(ui, req, || {
                 ui.drop_route(&r.id);
-                Reply::ok("")
+                let gone = ui.store().current().route(Some(&r.id)).is_none();
+                Reply::ok(if gone { "No other profile lists this route, so it is removed." } else { "" })
             }),
         },
     }
@@ -285,6 +303,7 @@ mod tests {
     use crate::cli::serve::answer;
     use crate::cli::serve::tests::{ask, at, nord};
     use crate::limits::LIMIT_OPT;
+    use crate::model::{Location, Profile};
     use crate::ui::tests::base;
     use indexmap::IndexMap;
 
@@ -336,6 +355,102 @@ mod tests {
         assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Default { route: "direct".into() })).code);
         assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Remove { route: id.clone() })).code);
         assert!(w.setup().route(Some(&id)).is_none());
+    }
+
+    /// A route that carries a default, in use or in a saved profile, isn't removed, nor dropped from that profile; one
+    /// that goes says whose choices went with it.
+    #[test]
+    fn a_default_is_not_removed() {
+        let mut s = base();
+        s.routes.push(Route::new("it", Location::country("nord", 106, "IT", "Italy")));
+        s.default_route = "us".into();
+        s.apps = IndexMap::from([("firefox".to_string(), "it".to_string())]);
+        s.profiles = vec![Profile::new("Trip", "nl"), Profile::with_apps("Home", "us", &[("spotify", "it")])];
+        let w = nord(s);
+        let remove = |id: &str| ask(&w, Cmd::Route(RouteCmd::Remove { route: id.into() }));
+        let r = remove("us");
+        assert_eq!(FAILED, r.code);
+        assert!(r.text.contains("carries your default route"), "{}", r.text);
+        let r = remove("nl");
+        assert_eq!(FAILED, r.code);
+        assert!(r.text.contains("carries the default route of Trip"), "{}", r.text);
+        let drop = Request {
+            cmd: Cmd::Route(RouteCmd::Drop { route: "nl".into() }),
+            profile: Some("Trip".into()),
+            over_limit: None,
+        };
+        assert_eq!(FAILED, answer(&w.ui, drop).code);
+        assert_eq!(3, w.setup().routes.len());
+        let r = remove("it");
+        assert_eq!(OK, r.code);
+        assert!(r.text.starts_with("1 app chose it") && r.text.contains("It also goes from Home."), "{}", r.text);
+        assert!(w.setup().apps.is_empty() && w.setup().profiles[1].apps.is_empty());
+        assert_eq!("us", w.setup().default_route);
+    }
+
+    /// While a removal under way holds a route (Tailscale's sign-out), a command that would make it a default, one way
+    /// or another, says that it didn't.
+    #[test]
+    fn a_held_route_is_not_made_the_default() {
+        let mut s = base();
+        s.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) });
+        let w = nord(s);
+        let exits = |s: &Setup| s.routes.iter().filter(|r| r.ts_exit.is_some()).map(|r| r.id.clone()).collect();
+        let hold = w.ui.store().reserve(exits, "Tailscale").expect("no default");
+        let node = || Place { tailscale_exit: Some("100.64.0.9".into()), ..Place::default() };
+        let default = || RouteCmd::Default { route: "ts".into() };
+        for cmd in [
+            default(),
+            RouteCmd::Set { route: "default".into(), place: node() },
+            RouteCmd::Add { place: node(), default: true },
+        ] {
+            let r = ask(&w, Cmd::Route(cmd.clone()));
+            assert_eq!(FAILED, r.code, "{cmd:?}: {}", r.text);
+            assert!(r.text.contains("a route that is being removed"), "{}", r.text);
+            assert_eq!("nl", w.setup().default_route);
+        }
+        assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Default { route: "us".into() })).code, "any other still can be");
+        drop(hold);
+        assert_eq!(OK, ask(&w, Cmd::Route(default())).code);
+        assert_eq!("ts", w.setup().default_route);
+    }
+
+    /// Taken out of the last profile that lists it, a route goes, and the answer says so.
+    #[test]
+    fn a_route_leaving_its_last_profile_goes() {
+        let s = base()
+            .save_as("Home")
+            .add("Trip", true)
+            .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["us".into()], ..p })
+            .editing(None, |p| Profile { added: vec![], ..p });
+        let w = nord(s);
+        let drop = Request {
+            cmd: Cmd::Route(RouteCmd::Drop { route: "us".into() }),
+            profile: Some("Trip".into()),
+            over_limit: None,
+        };
+        let r = answer(&w.ui, drop);
+        assert_eq!((OK, "No other profile lists this route, so it is removed."), (r.code, r.text.as_str()));
+        assert_eq!(1, w.setup().routes.len());
+    }
+
+    /// A default or an app's route that no longer exists is said, and another default can be chosen.
+    #[test]
+    fn missing_routes_are_said() {
+        let mut s = base();
+        s.default_route = "gone".into();
+        s.apps = IndexMap::from([("firefox".to_string(), "lost".to_string())]);
+        let w = nord(s);
+        let r = ask(&w, Cmd::Route(RouteCmd::List));
+        assert_eq!(
+            (json!(true), json!(["firefox"])),
+            (r.data["default_missing"].clone(), r.data["apps_on_missing"].clone())
+        );
+        assert!(r.text.contains("The default route no longer exists") && r.text.contains("(firefox)"), "{}", r.text);
+        let r = ask(&w, Cmd::Route(RouteCmd::Set { route: "default".into(), place: at("de") }));
+        assert_eq!(NOT_FOUND, r.code);
+        assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Default { route: "nl".into() })).code);
+        assert_eq!(json!(false), ask(&w, Cmd::Route(RouteCmd::List)).data["default_missing"]);
     }
 
     /// On the profile in use, a route added with --default is the default, for a provider's place and a Tailscale

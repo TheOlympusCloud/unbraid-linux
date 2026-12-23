@@ -4,10 +4,11 @@
 
 use crate::error::{Error, Result};
 use crate::keyring::Ask;
-use crate::model::{Country, Link, Setup, VERSION};
+use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,21 @@ enum Job {
     Flush(mpsc::Sender<()>),
 }
 
+/// Which routes are about to be removed from a setup.
+pub type Going = fn(&Setup) -> IndexSet<String>;
+
+/// Routes held for a removal under way ([`Store::reserve`]) until this is dropped, however the removal ends.
+pub struct Hold {
+    store: Arc<Store>,
+    number: u64,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.store.reserved.lock().unwrap().remove(&self.number);
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     key_of: KeySource,
@@ -61,6 +77,10 @@ pub struct Store {
     sync: Mutex<()>,
     // Its own lock, not the one saves hold: a tap's edit never waits for a write under way. Changes still apply one at a time.
     changing: Mutex<()>,
+    /// The routes about to be removed, each set as [`Store::reserve`] named it, by its [`Hold`]'s number.
+    reserved: Mutex<BTreeMap<u64, Going>>,
+    /// Set when a change was dropped because it would make one of them a default, for a command to say so.
+    pub held_back: AtomicBool,
     queued: Arc<AtomicBool>,
     writer: Mutex<mpsc::Sender<Job>>,
 }
@@ -105,6 +125,8 @@ impl Store {
                 catalog_dates: watch::Sender::new(IndexMap::new()),
                 sync: Mutex::new(()),
                 changing: Mutex::new(()),
+                reserved: Mutex::default(),
+                held_back: AtomicBool::new(false),
                 queued,
                 writer: Mutex::new(tx),
             }
@@ -121,19 +143,18 @@ impl Store {
     /// Reads the saved setup and accounts into memory, then says what couldn't be opened ([`Store::unreadable`]): that
     /// stays on disk as it is, and what does open still loads.
     fn read_saved(&self) {
-        let new = || Setup { version: VERSION, ..Setup::default() };
         // Once for both files: asking may wait on an unlock prompt.
         let trouble = if self.sealed()
             && let Err(e) = self.key()
         {
             crate::log::e("Unbraid", &format!("store: no key: {e}"));
-            self.setup.send_replace(new());
+            self.setup.send_replace(Setup::fresh());
             self.accounts.send_replace(IndexMap::new());
             Some(Trouble::Key)
         } else {
             let (setup, accounts) = (self.read_setup(), self.read_accounts());
             let trouble = setup.as_ref().err().into_iter().chain(accounts.as_ref().err()).next().copied();
-            self.setup.send_replace(setup.ok().flatten().unwrap_or_else(new));
+            self.setup.send_replace(setup.ok().flatten().unwrap_or_else(Setup::fresh));
             self.accounts.send_replace(accounts.unwrap_or_default());
             trouble
         };
@@ -217,7 +238,7 @@ impl Store {
             return false;
         }
         // Memory as a new install whatever comes next: nothing read before the reset comes back with a later reopen.
-        self.setup.send_replace(Setup { version: VERSION, ..Setup::default() });
+        self.setup.send_replace(Setup::fresh());
         self.accounts.send_replace(IndexMap::new());
         *self.older.lock().unwrap() = None;
         self.failed(Some(false), Some(false));
@@ -302,15 +323,15 @@ impl Store {
         self.accounts.borrow().clone()
     }
 
-    /// Applies `f`; false when it couldn't be written (see `unsaved`), so callers keep a pasted secret on the clipboard.
-    /// While the saved settings can't be opened nothing changes: false, as it is for every change here.
+    /// Applies `f`; false when it was dropped (see `held_back`) or couldn't be written (see `unsaved`), so callers keep
+    /// a pasted secret on the clipboard. While the saved settings can't be opened nothing changes: false, as it is for
+    /// every change here.
     pub fn update(&self, f: impl FnOnce(&Setup) -> Setup) -> bool {
         if self.locked() {
             return false;
         }
         let _g = self.sync.lock().unwrap();
-        self.change(f);
-        self.save_setup()
+        self.change(f) && self.save_setup()
     }
 
     /// Applies `f` at once and writes it on the store's writer, so a tap never waits for the keyring and the disk. Each
@@ -334,10 +355,38 @@ impl Store {
         }
     }
 
-    // Wherever a route is removed, profiles that used it are mended here.
-    fn change(&self, f: impl FnOnce(&Setup) -> Setup) {
+    // Wherever a route is removed, the profiles that used it are mended here. A change that makes a [`Store::reserve`]d
+    // route a default is dropped: false.
+    fn change(&self, f: impl FnOnce(&Setup) -> Setup) -> bool {
         let _c = self.changing.lock().unwrap();
-        self.setup.send_modify(|s| *s = f(s).tidy());
+        self.setup.send_if_modified(|s| {
+            let new = f(s);
+            let gone = s.routes.iter().map(|r| r.id.clone()).filter(|id| new.route(Some(id)).is_none()).collect();
+            let new = new.tidy(&gone).after(s);
+            let applies =
+                self.reserved.lock().unwrap().values().all(|going| new.refuses_removing(&going(&new), "").is_none());
+            if applies {
+                *s = new;
+            } else {
+                self.held_back.store(true, Ordering::SeqCst);
+            }
+            applies
+        })
+    }
+
+    /// Holds the routes `going` names, which are about to be removed (as `name`): why they can't go
+    /// ([`Setup::refuses_removing`]), with nothing held; else no change can make one of them a default until the
+    /// [`Hold`] is dropped.
+    pub fn reserve(self: &Arc<Self>, going: Going, name: &str) -> std::result::Result<Hold, CarriesDefault> {
+        let _c = self.changing.lock().unwrap();
+        let s = self.current();
+        if let Some(refused) = s.refuses_removing(&going(&s), name) {
+            return Err(refused);
+        }
+        let mut held = self.reserved.lock().unwrap();
+        let number = held.last_key_value().map_or(0, |(n, _)| n + 1);
+        held.insert(number, going);
+        Ok(Hold { store: self.clone(), number })
     }
 
     // A keyring hiccup must not crash a tap: the change stays in memory, the banner says so, and a retry writes it.
@@ -636,6 +685,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Location, Profile, Route};
     use std::os::unix::fs::PermissionsExt;
 
     fn key() -> [u8; 32] {
@@ -895,7 +945,7 @@ mod tests {
             assert!(!dir.path().join(f).exists(), "{f}");
         }
         assert!(dir.path().join("stats.db").exists() && dir.path().join("unbraid_ui.properties").exists());
-        assert_eq!(Setup { version: VERSION, ..Setup::default() }, s.current());
+        assert_eq!(Setup::fresh(), s.current());
         assert!(accounts(&s).is_empty());
         assert!(s.update(|s| Setup { default_route: "new".into(), ..s.clone() }));
         assert!(s.account("nord", Some("b2")));
@@ -925,7 +975,51 @@ mod tests {
         assert!(s.unreadable.borrow().is_some());
         assert!(s.reopen());
         assert!(accounts(&s).is_empty());
-        assert_eq!(Setup { version: VERSION, ..Setup::default() }, s.current());
+        assert_eq!(Setup::fresh(), s.current());
+    }
+
+    /// While a removal is under way (Tailscale's sign-out), no edit can make one of its routes a default.
+    #[test]
+    fn a_reserved_route_cant_become_a_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let ts = Route { ts_exit: Some("100.64.0.1".into()), ..Route::new("t", Location::default()) };
+        let nl = Route::new("nl", Location::default());
+        assert!(s.update(|_| Setup {
+            routes: vec![ts, nl],
+            default_route: "nl".into(),
+            apps: IndexMap::from([("app".into(), "t".into())]),
+            ..Setup::default()
+        }));
+        fn gone(s: &Setup) -> IndexSet<String> {
+            s.routes.iter().filter(|r| r.ts_exit.is_some()).map(|r| r.id.clone()).collect()
+        }
+        let make_default = |id: &'static str| s.update(move |s| Setup { default_route: id.into(), ..s.clone() });
+        let hold = s.reserve(gone, "Tailscale").expect("only an app's route: may go");
+        let other = s.reserve(gone, "Tailscale").expect("a second removal of the same routes");
+        make_default("t"); // from another page or a command, meanwhile
+        assert_eq!("nl", s.current().default_route);
+        s.update(|s| {
+            s.clone().add("Trip", false).editing(Some("Trip"), |p| Profile { default_route: "t".into(), ..p })
+        });
+        assert_eq!(Vec::<Profile>::new(), s.current().profiles);
+        s.update(|s| {
+            let mut s = s.clone();
+            s.apps.insert("other".into(), "t".into());
+            s
+        }); // anything else still applies
+        assert_eq!("t", s.current().apps["other"]);
+        drop(hold);
+        make_default("t");
+        assert_eq!("nl", s.current().default_route, "the other one still holds them");
+        drop(other);
+        make_default("t");
+        assert_eq!("t", s.current().default_route);
+        // Now a default: refused, with nothing held.
+        assert_eq!("Tailscale", s.reserve(gone, "Tailscale").err().unwrap().name);
+        make_default("nl");
+        make_default("t");
+        assert_eq!("t", s.current().default_route);
     }
 
     /// A reset confirmed after the settings opened again deletes nothing.

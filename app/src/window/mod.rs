@@ -441,7 +441,8 @@ pub fn tray_action(a: tray::Action) {
         tray::Action::Disconnect => vpn::stop(),
         tray::Action::Pause(m) => vpn::pause(m),
         tray::Action::Resume => vpn::start(),
-        // A switch that waits on the window (an empty profile, a provider's limit to answer) opens it on Routes.
+        // A switch that waits on the window (an empty profile, a setup to save first, a provider's limit to answer) opens
+        // it on Routes.
         tray::Action::Profile(name) => post(move |win| {
             if win.ui.use_profile_outside(&name) {
                 win.set_tab(ROUTES);
@@ -481,6 +482,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(ui.signing.subscribe());
     follow(ui.import_draft.subscribe());
     follow(ui.limit_ask.subscribe());
+    follow(ui.switch_ask.subscribe());
     follow(ui.viewing.subscribe());
     follow(ui.routes_wanted.subscribe());
     follow(ui.countries.subscribe());
@@ -566,6 +568,13 @@ impl Win {
         self.s.borrow_mut().picker = Some(target.into());
         picker::opened(self, target);
         self.refresh();
+    }
+
+    /// The picker for the default route of saved profile `name`, or of the setup in use with "": over Routes, showing it.
+    pub fn choose_default(&self, name: &str) {
+        self.ui.view(Some(name).filter(|n| !n.is_empty()));
+        self.set_tab(ROUTES);
+        self.open_picker("default");
     }
 
     pub fn close_picker(&self) {
@@ -967,6 +976,7 @@ impl Win {
         }
         if stage >= 2 {
             routes::show_limit(self);
+            routes::show_switch(self, &setup);
             if picker_open {
                 picker::show(self, &setup, &vpn);
             }
@@ -983,7 +993,7 @@ impl Win {
     fn sidebar(&self, setup: &Setup, vpn: &VpnState) {
         let w = &self.w;
         w.set_phase(phase(vpn.phase));
-        w.set_exit(setup.route(Some(&setup.default_route)).map_or_else(|| "Direct".into(), |r| r.name()).into());
+        w.set_exit(setup.default_name().into());
         w.set_summary(vpn::live().summary.borrow().as_str().into());
         let viewing = self.ui.viewing.borrow().clone();
         let shown = viewing.as_ref().or(setup.profile.as_ref());

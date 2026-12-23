@@ -83,6 +83,7 @@ fn setup() -> Setup {
             Profile::with_apps("Work", "nl", &[("firefox-private", "it")]),
             Profile::with_apps("Home", "nl", &[("firefox", "us")]),
         ],
+        added: vec!["lab".into()],
         ..Setup::default()
     };
     for (k, v) in [
@@ -215,6 +216,9 @@ fn show(page: &AppsPage, v: &AppsView) {
         note: text(&r.note),
         today: text(&r.today),
     })));
+    page.set_empty(text(&v.empty));
+    page.set_empty_action(text(&v.empty_action));
+    page.set_empty_system(v.empty_system);
     page.set_selected(text(&v.selected));
     page.set_selected_index(v.selected_index);
     let d = &v.detail;
@@ -250,7 +254,6 @@ fn show(page: &AppsPage, v: &AppsView) {
         lookups: d.lookups,
         lookups_sub: text(&d.lookups_sub),
         lookups_on: d.lookups_on,
-        own: d.own,
         today: text(&d.today),
     });
 }
@@ -299,7 +302,6 @@ fn window(apps: Vec<AppInfo>, table: Table) -> (AppsWindow, Rc<RefCell<State>>) 
     page.on_add_program(on0(|s| s.asked.push("add a program".into())));
     page.on_back(on0(|s| s.asked.push("back".into())));
     page.on_use_profile(on0(|s| s.asked.push("use profile".into())));
-    page.on_use_default(on(|s, key| s.asked.push(format!("use default {key}"))));
     page.on_new_route(on(|s, key| s.asked.push(format!("new route app:{key}"))));
     page.on_copy_path(on(|s, path| s.asked.push(format!("copy {path}"))));
     page.on_filter_lookups(on(|s, key| s.asked.push(format!("lookups {key}"))));
@@ -325,7 +327,7 @@ fn window(apps: Vec<AppInfo>, table: Table) -> (AppsWindow, Rc<RefCell<State>>) 
         move |key, route| {
             let mut s = state.borrow_mut();
             s.asked.push(format!("assign {key} {route}"));
-            if route == s.setup.default_route {
+            if route.is_empty() {
                 s.setup.apps.shift_remove(key.as_str());
             } else {
                 s.setup.apps.insert(key.into(), route.into());
@@ -430,18 +432,19 @@ fn a_right_click_offers_the_routes() {
     assert_eq!([0x23, 0x2A, 0x2E], at(&pixels, 1280, 700, 340), "the menu opens above the row, as tall as its rows");
     assert_eq!([0x23, 0x2A, 0x2E], at(&pixels, 1280, 700, 690));
     assert_eq!([0x0F, 0x12, 0x14], at(&pixels, 1280, 700, 326), "and no taller");
-    // United States: the second route, under the label.
-    click(&w, 700.0, 421.0, PointerEventButton::Left);
+    // United States: under the label, Follow default and the default's own route.
+    click(&w, 700.0, 459.0, PointerEventButton::Left);
     assert_eq!(vec!["assign spotify us"], state.borrow().asked);
     let spotify = state.borrow().view.rows.iter().find(|r| r.key == "spotify").cloned().unwrap();
     assert_eq!(("US", true), (spotify.code.as_str(), spotify.filled));
-    // Again, Italy; then the default route, from the menu's own row.
+    // Again, Italy; then Follow default, the first row.
     click(&w, 598.0, 747.0, PointerEventButton::Right);
-    click(&w, 700.0, 459.0, PointerEventButton::Left);
+    click(&w, 700.0, 497.0, PointerEventButton::Left);
     assert_eq!(Some("it"), state.borrow().setup.apps.get("spotify").map(String::as_str));
     click(&w, 598.0, 747.0, PointerEventButton::Right);
-    click(&w, 700.0, 582.0, PointerEventButton::Left);
-    assert_eq!("use default spotify", state.borrow().asked.last().unwrap());
+    click(&w, 700.0, 383.0, PointerEventButton::Left);
+    assert_eq!("assign spotify ", state.borrow().asked.last().unwrap());
+    assert!(state.borrow().setup.follows("spotify"));
     click(&w, 598.0, 747.0, PointerEventButton::Right);
     click(&w, 700.0, 667.0, PointerEventButton::Left);
     assert_eq!("copy /tmp/unbraid-ui-test/opt/spotify/spotify", state.borrow().asked.last().unwrap());

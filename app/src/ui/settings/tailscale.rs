@@ -105,13 +105,16 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             ],
         ));
     }
-    let dialogs = vec![
+    let sign_out = || {
         prompt(
             "tsout",
             "Sign out of Tailscale?",
-            "Tailscale exit routes are removed. Their apps follow the default route.",
+            crate::ui::tailscale_text(s).unwrap_or_else(|| "It isn't used by any route.".into()),
             row("Sign out", "").act(Act::SignOutTailscale, "").danger(),
-        ),
+        )
+    };
+    let dialogs = vec![
+        crate::ui::tailscale_refused(s).map_or_else(sign_out, |r| choose_first("tsout", &r)),
         Dialog {
             inputs: vec![
                 input("Server URL", "https://headscale.example.com", h.ts_control_url.clone().unwrap_or_default()),
@@ -194,6 +197,25 @@ mod tests {
         assert_eq!("Sign-in needed", tailscale_sub(true, true, Some("NeedsLogin")));
         assert_eq!("Connected", tailscale_sub(true, true, Some("Running")));
         assert_eq!("Connects with unbraid", tailscale_sub(true, false, None));
+    }
+
+    /// Signing out takes the routes through an exit device with it: while one is a default, its dialog says to choose
+    /// another first.
+    #[test]
+    fn a_default_through_tailscale_refuses_signing_out() {
+        let mut w = World::new().at(&["tailscale"]);
+        w.setup.home.tailscale = true;
+        let ask = |w: &World| {
+            let d = w.view().dialogs.into_iter().find(|d| d.key == "tsout").unwrap();
+            (d.confirm.act, d.text)
+        };
+        assert_eq!((Act::SignOutTailscale, "It isn't used by any route.".into()), ask(&w));
+        w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });
+        w.setup.apps.insert("steam".into(), "ts".into());
+        let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
+        assert_eq!((Act::SignOutTailscale, who.into()), ask(&w));
+        w.setup.default_route = "ts".into();
+        assert_eq!(Act::ChooseDefault, ask(&w).0);
     }
 
     /// Sending files: the devices that take them, online first and only those clickable; while a send runs no other

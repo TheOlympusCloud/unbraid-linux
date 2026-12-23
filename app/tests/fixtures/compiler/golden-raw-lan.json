@@ -311,6 +311,23 @@
                 "outbound": "r-se"
             },
             {
+                "action": "reject",
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {
+                        "package_name_regex": [
+                            "."
+                        ],
+                        "invert": true
+                    },
+                    {
+                        "network": "icmp",
+                        "invert": true
+                    }
+                ]
+            },
+            {
                 "action": "resolve",
                 "server": "dns-r-nl"
             },

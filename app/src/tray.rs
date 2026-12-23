@@ -3,7 +3,7 @@
 //! without the AppIndicator extension: there [`Tray::shown`] stays false, and the window closes as without a tray
 //! ([`crate::desktop_settings`]). A click only becomes an [`Action`] for the window, which does it as its own buttons do.
 
-use crate::model::{Route, Setup};
+use crate::model::Setup;
 use crate::vpn::{Phase, VpnState};
 use ksni::menu::{RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{MenuItem, TrayMethods};
@@ -32,7 +32,7 @@ pub enum Action {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub phase: Phase,
-    /// The default route's name ("Direct" without one).
+    /// The default route's name ([`Setup::default_name`]).
     pub route: String,
     /// The connection's one line ([`crate::vpn::Live::summary`]), for the tooltip.
     pub summary: String,
@@ -47,7 +47,7 @@ pub struct State {
 pub fn state(vpn: &VpnState, summary: &str, setup: &Setup) -> State {
     State {
         phase: vpn.phase,
-        route: setup.route(Some(&setup.default_route)).map_or_else(|| "Direct".into(), Route::name),
+        route: setup.default_name(),
         summary: summary.into(),
         paused_until: vpn.paused_until,
         profiles: setup.profiles.iter().map(|p| p.name.clone()).collect(),
@@ -317,7 +317,7 @@ async fn follow(handle: ksni::Handle<Sni>, mut rx: watch::Receiver<State>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Location, Profile};
+    use crate::model::{Location, Profile, Route};
 
     fn texts(m: &[Item]) -> Vec<String> {
         m.iter()
@@ -461,6 +461,8 @@ mod tests {
             ..Setup::default()
         };
         assert_eq!("Direct", state(&VpnState::default(), "", &direct).route);
+        let gone = Setup { default_route: "gone".into(), ..direct };
+        assert_eq!("No default route", state(&VpnState::default(), "", &gone).route);
     }
 
     /// Connected shows the logo in its colour; connecting and disconnected without it; paused adds the pause badge.

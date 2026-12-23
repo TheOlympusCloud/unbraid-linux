@@ -145,9 +145,17 @@ pub fn shared(
     Ok(out)
 }
 
+/// The setup's default route names a route it no longer has: nothing starts, so no app ends up on the normal connection.
+pub const MISSING_DEFAULT: &str = "Your default route no longer exists. Choose one in unbraid.";
+
 pub fn compile(i: &Input) -> Result<String> {
     let s = &i.setup;
-    // Blocked routes get no tunnel, DNS server or probe; their apps still match, to be refused.
+    if s.default_missing() {
+        return Err(Error::Fail(MISSING_DEFAULT.into()));
+    }
+    // Blocked routes get no tunnel, DNS server or probe; their apps still match, to be refused. So do apps on a route
+    // that no longer exists.
+    let refused = |id: &str| i.blocked.contains(id) || (id != DIRECT && id != FILTERED && s.route(Some(id)).is_none());
     let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| !i.blocked.contains(&r.id)).collect();
     let default_blocked = i.blocked.contains(&s.default_route);
     let exits: HashSet<&String> = active.iter().filter_map(|r| r.ts_exit.as_ref()).collect();
@@ -247,7 +255,8 @@ pub fn compile(i: &Input) -> Result<String> {
     if ts {
         probe_tags.entry(TS_TAG.into()).or_insert_with(|| default_dns.clone());
     }
-    // Apps with their own route, grouped. Direct only appears here under lockdown (otherwise left out by the system).
+    // Apps with their own route, grouped. Direct only appears here under lockdown (otherwise left out by the system); also
+    // on the Direct default while that asks the filter, as those apps' lookups go to the computer's DNS.
     let mut per_app: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (pkg, route) in &s.apps {
         per_app
@@ -255,14 +264,11 @@ pub fn compile(i: &Input) -> Result<String> {
             .or_default()
             .push(pkg.clone());
     }
-    per_app.retain(|id, _| {
-        *id != s.default_route
-            && match id.as_str() {
-                DIRECT => i.lockdown,
-                FILTERED => true,
-                _ => s.active_routes().iter().any(|r| r.id == *id),
-            }
-    });
+    per_app
+        .retain(|id, _| (*id != s.default_route || (id == DIRECT && direct_filtered)) && (id != DIRECT || i.lockdown));
+    // A connection whose app isn't known may be one of an app kept on another VPN route, or on one that is refused. An
+    // app on Direct isn't put at risk by going out through the default.
+    let unnamed_refused = per_app.keys().any(|id| id != DIRECT && id != FILTERED);
     per_app.values_mut().for_each(|p| p.sort());
     // Domains and networks the user sends through a route, or the tailnet, whichever app reaches them. A route without
     // a tunnel now refuses them rather than let another route carry them; the tailnet's domains apply only while it can
@@ -370,7 +376,7 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     // Other query types (HTTPS, SVCB, TXT…) go to the asking app's own exit, never the ISP.
     for (id, pkgs) in &per_app {
-        dns_rules.push(if i.blocked.contains(id) {
+        dns_rules.push(if refused(id) {
             json!({"package_name": pkgs, "action": "reject"})
         } else {
             json!({"package_name": pkgs, "server": dns_for(id)})
@@ -537,7 +543,7 @@ pub fn compile(i: &Input) -> Result<String> {
         })
     };
     for (id, p) in &per_app {
-        if i.blocked.contains(id) {
+        if refused(id) {
             rules.push(json!({"package_name": p, "action": "reject", "no_drop": true}));
             continue;
         }
@@ -553,6 +559,18 @@ pub fn compile(i: &Input) -> Result<String> {
     if default_blocked {
         rules.push(json!({"action": "reject", "no_drop": true}));
     } else {
+        // Refused before the default's sign-in exception and its lookup, so the name isn't asked there either; after the
+        // LAN and home rules for addresses. A ping never has an app: it follows a VPN default, and with Direct as the
+        // default it is refused too.
+        let unnamed = json!({"package_name_regex": ["."], "invert": true});
+        if unnamed_refused && s.default_route != DIRECT {
+            let not_ping = json!({"network": "icmp", "invert": true});
+            rules.push(json!({"type": "logical", "mode": "and", "rules": [unnamed, not_ping], "action": "reject"}));
+        } else if unnamed_refused {
+            let mut all = unnamed;
+            all["action"] = json!("reject");
+            rules.push(all);
+        }
         if on_ts(&s.default_route) {
             rules.extend(login_rules(json!({"outbound": "direct"})));
         }
@@ -1516,6 +1534,62 @@ PersistentKeepalive = 25
         }
     }
 
+    /// A default route the setup no longer has is refused with its own message, never run as Direct or as another route.
+    #[test]
+    fn missing_default_refuses() {
+        let gone = Setup { default_route: "gone".into(), ..example() };
+        let no_route_left = Setup { apps: pairs(&[("com.x", DIRECT)]), home: Home::default(), ..gone.clone() };
+        for s in [no_route_left, gone] {
+            let e = compile(&input(&s)).unwrap_err();
+            assert_eq!(MISSING_DEFAULT, e.to_string());
+        }
+        // Direct chosen as the default is a real choice and still runs.
+        let direct = Setup { default_route: DIRECT.into(), home: Home::default(), ..example() };
+        assert_eq!("direct", compiled(&direct)["route"]["final"]);
+    }
+
+    /// An app set to a route the setup no longer has is refused, connections and lookups, instead of following the default.
+    #[test]
+    fn app_on_missing_route_is_blocked() {
+        for lockdown in [false, true] {
+            for default in ["nl", DIRECT] {
+                let s = Setup { default_route: default.into(), ..plus(example(), vec![], &[("com.g", "gone")]) };
+                assert_eq!(["com.g"], s.apps_on_missing()[..]);
+                let c = with_blocked(&s, lockdown, &[]);
+                let mine = |r: &Value| r["package_name"] == json!(["com.g"]);
+                assert_eq!(
+                    &json!({"package_name": ["com.g"], "action": "reject", "no_drop": true}),
+                    single(rules(&c), mine)
+                );
+                assert_eq!("reject", single(dns_rules(&c), mine)["action"]);
+                assert!(!c.to_string().contains("r-gone"));
+                assert!(!has(&excluded(&c), "com.g"));
+                // The other apps keep their routes.
+                assert!(rules(&c).iter().any(|r| r["outbound"] == "r-us"));
+            }
+        }
+    }
+
+    /// What an older version wrote after its only route was removed: the default fell to Direct, and the app set to
+    /// Direct kept its entry. It still goes out directly, with its lookups at the filter only if that is asked for it.
+    #[test]
+    fn an_app_set_to_direct_keeps_its_choice_under_a_direct_default() {
+        let s: Setup = serde_json::from_str(
+            r#"{"routes":[],"defaultRoute":"direct","apps":{"org.example.bank":"direct"},
+            "home":{"tailscale":true,"subnets":["192.168.1.0/24"]},"prefs":{"filter":{"id":"quad9","direct":true}},"version":1}"#,
+        )
+        .unwrap();
+        let c = json(&Input { lockdown: true, ..input(&s) });
+        let bank = |r: &&Value| r["package_name"] == json!(["org.example.bank"]);
+        let mine: Vec<&Value> = rules(&c).iter().filter(bank).collect();
+        assert_eq!((&json!("local"), &json!("direct")), (&mine[0]["server"], &mine[1]["outbound"]));
+        assert_eq!("local", dns_rules(&c).iter().find(bank).unwrap()["server"]);
+        assert_eq!("dns-filter", c["dns"]["final"]);
+        // One that follows the Direct default has its lookups at the filter, and no rule of its own.
+        let c = json(&Input { lockdown: true, ..input(&Setup { apps: IndexMap::new(), ..s }) });
+        assert!(!c.to_string().contains("package_name"));
+    }
+
     #[test]
     fn unused_routes_do_not_connect() {
         let c = compiled(&Setup { apps: pairs(&[("com.a", "us")]), ..example() });
@@ -1638,6 +1712,43 @@ PersistentKeepalive = 25
                 > rs.iter().position(|r| r.get("ip_cidr").is_some()).unwrap()
         );
         assert!(icmp(&Setup { apps: pairs(&[("com.x", DIRECT)]), ..direct_default }).is_empty());
+    }
+
+    /// A connection with no known app could be a VPN app's: refused when the default would send it elsewhere.
+    #[test]
+    fn unknown_owner_is_refused_when_an_app_uses_a_vpn() {
+        let unknown = json!({"package_name_regex": ["."], "invert": true, "action": "reject"});
+        let not_ping = json!({"type": "logical", "mode": "and", "action": "reject", "rules": [
+            {"package_name_regex": ["."], "invert": true}, {"network": "icmp", "invert": true}]});
+        let count = |c: &Value, rule: &Value| rules(c).iter().filter(|r| *r == rule).count();
+        let direct_default = Setup { default_route: DIRECT.into(), ..example() };
+        let c = compiled(&direct_default);
+        assert_eq!((1, 0), (count(&c, &unknown), count(&c, &not_ping)));
+        // After every app rule and the LAN and home rules, before the default's own lookup.
+        let r = rules(&c);
+        let at = r.iter().position(|r| *r == unknown).unwrap();
+        assert!(at > r.iter().rposition(|r| r.get("package_name").is_some()).unwrap());
+        assert!(at > r.iter().position(|r| has(&r["ip_cidr"], "192.168.0.0/16")).unwrap_or(0));
+        assert_eq!(json!({"action": "resolve", "server": "local"}), r[at + 1]);
+        // Lookups and the app's own tests come first and are left alone.
+        assert!(r.iter().position(|r| r["action"] == "hijack-dns").unwrap() < at);
+        assert!(!c["dns"].to_string().contains("package_name_regex"));
+        // A VPN as the default carries pings, but not what may belong to an app on another one.
+        let c = compiled(&example());
+        assert_eq!((0, 1), (count(&c, &unknown), count(&c, &not_ping)));
+        // An app on a route that is blocked or missing still counts (its apps are refused).
+        assert_eq!(1, count(&with_blocked(&direct_default, false, &["us"]), &unknown));
+        let with = |s: &Setup, apps: &[(&str, &str)]| Setup { apps: pairs(apps), ..s.clone() };
+        assert_eq!(1, count(&compiled(&with(&direct_default, &[("com.a", "gone"), ("com.x", DIRECT)])), &unknown));
+        // No app on a VPN of its own: nothing to protect.
+        for lockdown in [false, true] {
+            for s in [&direct_default, &example()] {
+                for apps in [&[("com.x", DIRECT)][..], &[]] {
+                    let c = with_blocked(&with(s, apps), lockdown, &[]);
+                    assert!(!c.to_string().contains("package_name_regex"));
+                }
+            }
+        }
     }
 
     /// Over plain HTTP the Headscale key exchange could be faked, so such a control URL is refused, not used.

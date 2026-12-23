@@ -54,7 +54,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, HomeConfig, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, HomeConfig, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -191,6 +191,9 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_remove_home_wg(|| edit(logic::remove_home_wg));
+    p.on_choose_default(|name| {
+        with(|win| win.choose_default(&name));
+    });
     p.on_set_opt(|provider, key, value| {
         with(|win| win.ui.set_opt(&provider, &key, &value));
         page(|g| g.read_for = None);
@@ -255,7 +258,12 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_sign_out_tailscale(|| {
-        with(|win| win.ui.sign_out_tailscale());
+        // Refused while it carries a default: the dialog said so before, unless that changed meanwhile.
+        with(|win| {
+            if let Some(r) = win.ui.sign_out_tailscale() {
+                win.ui.notice.send_replace(Some(r.text()));
+            }
+        });
     });
     p.on_set_tailscale_server(|url, key| {
         with(|win| {
@@ -285,7 +293,11 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| win.ui.rename_server(&id, &name));
     });
     p.on_remove_server(|id| {
-        with(|win| win.ui.remove_server(&id));
+        with(|win| {
+            if let Some(r) = win.ui.remove_server(&id) {
+                win.ui.notice.send_replace(Some(r.text()));
+            }
+        });
     });
 
     let imp = ImporterPage::get(w);

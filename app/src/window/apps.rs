@@ -83,7 +83,6 @@ fn detail(win: &Win, d: &logic::AppDetail) -> AppDetail {
         lookups: d.lookups,
         lookups_sub: text(&d.lookups_sub),
         lookups_on: d.lookups_on,
-        own: d.own,
         today: text(&d.today),
     }
 }
@@ -126,7 +125,7 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| {
             let viewing = win.ui.viewing.borrow().clone();
             if let Some(name) = viewing {
-                win.ui.use_profile(&name);
+                win.ui.choose_profile(&name);
             }
         });
     });
@@ -138,10 +137,7 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_select(|key| table(|t, _| t.selected = Some(key.into())));
     page.on_step(|by| table(|t, rows| t.step(rows, by)));
     page.on_assign(|key, route| {
-        with(|win| win.ui.assign(&key, Some(&route)));
-    });
-    page.on_use_default(|key| {
-        with(|win| win.ui.assign(&key, None));
+        with(|win| win.ui.assign(&key, Some(route.as_str()).filter(|r| !r.is_empty())));
     });
     page.on_new_route(|key| {
         with(|win| win.open_picker(&format!("app:{key}")));
@@ -159,13 +155,12 @@ pub(super) fn reselected(win: &Win) {
     }
 }
 
-/// Apps left the screen: its search, filter, order and selection go with it.
+/// Apps left the screen: the selection goes with it; its search, filters and order stay.
 pub(super) fn left(win: &Win) {
     let mut g = win.apps.borrow_mut();
     g.minute = None;
     g.last = None;
-    g.table = Table::default();
-    g.viewing = None;
+    g.table.left();
 }
 
 pub(super) fn show(win: &Win, setup: &Setup) {
@@ -213,6 +208,9 @@ pub(super) fn show(win: &Win, setup: &Setup) {
     if old.is_none_or(|o| o.rows != v.rows) {
         page.set_rows(list(v.rows.iter().map(|r| row(win, r)).collect()));
     }
+    page.set_empty(text(&v.empty));
+    page.set_empty_action(text(&v.empty_action));
+    page.set_empty_system(v.empty_system);
     page.set_selected(text(&v.selected));
     page.set_selected_index(v.selected_index);
     if old.is_none_or(|o| o.detail != v.detail) {

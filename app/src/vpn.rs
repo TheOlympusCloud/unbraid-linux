@@ -5,7 +5,7 @@
 //! it knows ([`Session`]); the engine keeps the tunnels while the app's window is closed. What watches the connection
 //! (edits, health checks, the engine's and Tailscale's status, timers) tells that task what it saw.
 
-use crate::compiler::{self, Input, TS_TAG};
+use crate::compiler::{self, Input, MISSING_DEFAULT, TS_TAG};
 use crate::engine::{self, Engine};
 use crate::engine_api::daemon::{TailscaleEndpointStatus, TailscalePeer};
 use crate::error::{Error, Result};
@@ -622,6 +622,10 @@ impl Session {
         }
         self.net.start();
         let setup = self.store.current();
+        // Nothing stands in for a default that no longer exists: said before any provider is asked for a tunnel.
+        if setup.default_missing() {
+            return Err(Error::State(MISSING_DEFAULT.into()));
+        }
         let accounts = self.store.current_accounts();
         // The app's own tests get a fresh way in with each engine start (see apply); none until it runs.
         self.live.set_probe(None);
@@ -1636,12 +1640,19 @@ fn stuck(setup: &Setup, blocked: &IndexMap<String, Error>) -> IndexMap<String, b
     out
 }
 
-/// One line for Routes: which routes' apps are blocked and why.
+/// Said while apps are on a route that no longer exists.
+pub const MISSING_APPS: &str = "Apps on a route that no longer exists are blocked. Choose a route for them in unbraid.";
+
+/// What Routes says of blocked apps: which routes' and why, and those whose route no longer exists.
 fn blocked_text(setup: &Setup, blocked: &IndexMap<String, Error>) -> Option<String> {
-    let (_, e) = blocked.first()?;
-    let names: Vec<String> =
-        blocked.keys().map(|id| setup.route(Some(id)).map_or_else(|| id.clone(), |r| r.name())).collect();
-    Some(format!("Apps on {} are blocked: {}", names.join(", "), redact::message(e, "no connection")))
+    let routes = blocked.first().map(|(_, e)| {
+        let names: Vec<String> =
+            blocked.keys().map(|id| setup.route(Some(id)).map_or_else(|| id.clone(), |r| r.name())).collect();
+        format!("Apps on {} are blocked: {}", names.join(", "), redact::message(e, "no connection"))
+    });
+    let missing = (!setup.apps_on_missing().is_empty()).then(|| MISSING_APPS.to_string());
+    let said: Vec<String> = routes.into_iter().chain(missing).collect();
+    (!said.is_empty()).then(|| said.join(" "))
 }
 
 /// One line on what runs: each active route's code with "default" or its number of apps.
@@ -2023,6 +2034,11 @@ mod tests {
             blocked_text(&base(), &io)
         );
         assert_eq!(None, blocked_text(&base(), &IndexMap::new()));
+        // Apps on a route that no longer exists are blocked too, whatever else is.
+        let mut gone = base();
+        gone.apps.insert("steam".into(), "gone".into());
+        assert_eq!(Some(MISSING_APPS.to_string()), blocked_text(&gone, &IndexMap::new()));
+        assert!(blocked_text(&gone, &io).unwrap().ends_with(&format!(" {MISSING_APPS}")));
         // Providers with blocked routes, and whether one refused its account; an imported route has no provider.
         let mut s = base();
         s.routes.push(Route {

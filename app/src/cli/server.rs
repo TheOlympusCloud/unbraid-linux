@@ -5,7 +5,7 @@ use super::serve::table;
 use super::*;
 use crate::model::{OwnServer, Setup};
 use crate::ui::importer::Draft;
-use crate::ui::{Ui, settings as logic};
+use crate::ui::{Ui, server_text, settings as logic};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -177,8 +177,11 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
         ServerCmd::Remove { server: key } => match find_server(&s, key) {
             Err(e) => e,
             Ok(v) => {
-                ui.remove_server(&v.id);
-                Reply::ok("")
+                let text = server_text(&s, &v.id);
+                match ui.remove_server(&v.id) {
+                    Some(refused) => Reply::fail(FAILED, refused.text()),
+                    None => Reply::ok(text.unwrap_or_default()),
+                }
             }
         },
     }
@@ -221,7 +224,8 @@ mod tests {
             let all = format!("{} {}", r.text, r.data);
             assert!(all.contains("Home") && !all.contains(PRIVATE), "{all}");
         }
-        assert_eq!(OK, ask(&w, Cmd::Server(ServerCmd::Remove { server: id })).code);
+        let r = ask(&w, Cmd::Server(ServerCmd::Remove { server: id }));
+        assert_eq!((OK, "The route through it is removed. No app chose it."), (r.code, r.text.as_str()));
         assert!(w.setup().servers.is_empty() && !w.setup().routes.iter().any(|r| r.wg.is_some()));
     }
 }

@@ -13,14 +13,26 @@ import { ProfilesPage, ProfilesScreen, ProfileSheet, UseBar, UseBarView, NotSet 
 export { Phase }
 
 // What an item of a route's menu or sheet, or of the power sheet, does.
-export enum Act { change-location, rename, destinations, make-default, make-direct-default, assign-in-apps, remove, drop, pause, disconnect }
+export enum Act { change-location, rename, destinations, make-default, make-direct-default, choose-default, assign-in-apps, remove, drop, pause, disconnect }
 
-// One item of a menu or a sheet; [danger] ones are in the bad ink. [minutes] for a pause.
+// What a prompt asks before an action ("" for no question): its words, and what its yes does. [profile]: the saved
+// profile whose default is to be chosen, "" for the setup in use.
+export struct Question {
+    title: string,
+    text: string,
+    confirm: string,
+    danger: bool,
+    act: Act,
+    profile: string,
+}
+
+// One item of a menu or a sheet; [danger] ones are in the bad ink. [minutes] for a pause. [ask] is asked first.
 export struct RouteAction {
     act: Act,
     text: string,
     danger: bool,
     minutes: int,
+    ask: Question,
 }
 
 // A sheet: its title, a line above its actions ([lead]), its actions and a note under them.
@@ -44,7 +56,8 @@ export struct AppMark {
     letter: string,
 }
 
-// A route: the default route's card, or an exception's row. Direct is no route: no code, no colour.
+// A route's row: the default route's, or an exception's. Direct is no route: no code, no colour. [warning] is why it
+// carries nothing now, in the bad ink.
 export struct RouteCard {
     id: string,
     direct: bool,
@@ -58,6 +71,7 @@ export struct RouteCard {
     apps: [AppMark],
     more: int,
     exit: ExitLine,
+    warning: string,
     wide: bool,
     menu: [RouteAction],
     sheet: Sheet,
@@ -75,6 +89,7 @@ export struct ExitRow {
 
 // The home network's row; an empty [sub] shows none.
 export struct HomeRow {
+    title: string,
     sub: string,
     login-url: string,
     lit: bool,
@@ -111,6 +126,14 @@ export global RoutesPage {
     in property <UseBarView> use-bar;
     // An empty profile's default route, not chosen yet.
     in property <bool> not-set;
+    // The default names a route that no longer exists: another one to choose.
+    in property <bool> default-missing;
+    // Apps on a route that no longer exists, in words ("" for none).
+    in property <string> missing-apps;
+    // The profile a switch waits for, asked about first: no profile holds the setup in use ("" for none). [previous]:
+    // an older Previous profile would be replaced.
+    in property <string> switch-to;
+    in property <bool> previous;
     in property <RouteCard> default-route;
     in property <[RouteCard]> exceptions;
     in property <bool> all-default;
@@ -130,6 +153,15 @@ export global RoutesPage {
     callback new-route();
     // Not set's Choose: the picker, for the default route.
     callback choose-default();
+    // The same, for the default of saved profile [name], or of the setup in use with "".
+    callback choose-default-of(name: string);
+    // The apps on a route that no longer exists follow the default from now on.
+    callback follow-default();
+    // The answer to [switch-to]: the setup in use saved as [name] (blank: Previous), then the switch; what is wrong
+    // with the name, or "". Then: the switch without saving, and neither.
+    callback save-and-switch(name: string) -> string;
+    callback switch-anyway();
+    callback stay();
     callback change-location(id: string);
     // Route [id] (or "direct") as the default route.
     callback make-default(id: string);
@@ -141,7 +173,8 @@ export global RoutesPage {
     pure callback vpn-dns-of(id: string) -> bool;
     pure callback valid-destinations(text: string) -> bool;
     callback set-destinations(id: string, text: string, vpn-dns: bool);
-    callback remove-route(id: string);
+    // The question shown instead when the route carries a default by now ("" title when it was removed).
+    callback remove-route(id: string) -> Question;
     // Takes route [id] out of the profile shown (not in use) only.
     callback drop-route(id: string);
     callback retry-switch(name: string);
@@ -365,138 +398,29 @@ component AppStack inherits HorizontalLayout {
     }
 }
 
-// The default route as the hero: where everything else exits, large, and how many apps that is. No icons: it is
-// "the rest".
-component DefaultTile {
-    in property <RouteCard> card;
-    in property <bool> lit;
-    callback clicked();
-    callback act(action: RouteAction);
-    // Where its menu opens: the right click.
-    private property <length> menu-x;
-    private property <length> menu-y;
-    // Press: the corners tighten 28 → 16 px and the card squishes, then both spring back.
-    private property <length> corner: tap.pressed ? 16px : 28px;
-    animate corner {
-        duration: Motion.fast-spatial;
-        easing: spring(0.4);
-    }
-    min-height: body.min-height;
-    preferred-height: body.preferred-height;
-    squish := Squish {
-        pressed: tap.pressed;
-    }
-    frame := Rectangle {
-        x: Metrics.gutter + (1 - squish.scale) * (root.width - 2 * Metrics.gutter) / 2;
-        y: (1 - squish.scale) * root.height / 2;
-        width: (root.width - 2 * Metrics.gutter) * squish.scale;
-        height: root.height * squish.scale;
-        border-radius: root.corner;
-        background: Ink.surface-top;
-        border-width: 1px;
-        border-color: (root.card.direct ? Ink.line : Ink.route(root.card.hue)).with-alpha(root.lit ? 0.45 : 0.25);
-        tap := CardTap {
-            border-radius: root.corner;
-            label: root.card.name + ", " + root.card.apps-label;
-            clicked => {
-                root.clicked();
-            }
-            menu(x, y) => {
-                root.menu-x = frame.x + x;
-                root.menu-y = frame.y + y;
-                menu.show();
-            }
-        }
-    }
-    body := VerticalLayout {
-        padding-left: Metrics.gutter + 20px;
-        padding-right: Metrics.gutter + 20px;
-        padding-top: 18px;
-        padding-bottom: 18px;
-        spacing: 10px;
-        HorizontalLayout {
-            spacing: 8px;
-            Overline {
-                horizontal-stretch: 1;
-                text: root.card.apps-label.to-uppercase();
-                overflow: elide;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-            Icon {
-                icon: Icons.chevron;
-                size: 20px;
-                tint: Ink.dim;
-            }
-        }
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: start;
-            Middle {
-                RouteMark {
-                    code: root.card.code;
-                    color: root.lit && !root.card.direct ? Ink.route(root.card.hue) : Ink.faint;
-                    direct: root.card.direct;
-                    accessible-role: none;
-                }
-            }
-            Title {
-                text: root.card.name;
-                font-size: 24px;
-                overflow: elide;
-                accessible-role: none;
-            }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            Caption {
-                text: root.card.place;
-                overflow: elide;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-            if root.card.server != "": Code {
-                text: root.card.server;
-                color: Ink.dim;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-        }
-        if root.card.exit.text != "": ExitText {
-            exit: root.card.exit;
-        }
-    }
-    menu := RouteMenu {
-        x: root.menu-x;
-        y: root.menu-y;
-        actions: root.card.menu;
-        act(a) => {
-            root.act(a);
-        }
-    }
-}
-
 // The apps column of every row on Routes: one width, so the exits and their chips line up.
 global Rows {
     out property <length> apps-column: 136px;
 }
 
-// One exception: its apps on the left (five icons at most, then +N), where they exit on the right, its chip closing the
-// row. Direct's row has no fill, only a dashed outline.
+// One route: its apps on the left (five icons at most, then +N), where they exit on the right, its chip closing the
+// row. Direct's row has no fill, only a dashed outline. The default route's row ([main]) is outlined in its colour.
 component RouteRow {
     in property <RouteCard> card;
     in property <bool> lit;
+    in property <bool> main;
     in property <int> i;
-    in property <int> n;
+    in property <int> n: 1;
     callback clicked();
     callback act(action: RouteAction);
     // Where its menu opens: the right click.
     private property <length> menu-x;
     private property <length> menu-y;
-    private property <length> top-r: self.i == 0 ? 22px : 6px;
-    private property <length> bottom-r: self.i == self.n - 1 ? 22px : 6px;
-    private property <color> fill: self.card.direct ? transparent : Ink.surface;
+    private property <length> top-r: self.main ? 24px : self.i == 0 ? 22px : 6px;
+    private property <length> bottom-r: self.main ? 24px : self.i == self.n - 1 ? 22px : 6px;
+    private property <color> tint: !self.lit ? Ink.line : self.card.direct ? Ink.direct : Ink.route(self.card.hue);
+    private property <color> fill: self.main && self.lit && !self.card.direct ? Ink.surface.mix(self.tint, 88%)
+        : self.main || !self.card.direct ? Ink.surface : transparent;
     min-height: max(72px + 2px, body.min-height);
     preferred-height: max(72px + 2px, body.preferred-height);
     squish := Squish {
@@ -508,11 +432,13 @@ component RouteRow {
         width: (root.width - 2 * Metrics.gutter) * squish.scale;
         height: (root.height - 2px) * squish.scale;
         background: root.fill;
+        border-width: root.main ? 1.5px : 0px;
+        border-color: root.tint;
         border-top-left-radius: root.top-r;
         border-top-right-radius: root.top-r;
         border-bottom-left-radius: root.bottom-r;
         border-bottom-right-radius: root.bottom-r;
-        if root.card.direct: Dashed {
+        if root.card.direct && !root.main: Dashed {
             width: parent.width;
             height: parent.height;
             top-radius: root.top-r;
@@ -523,7 +449,8 @@ component RouteRow {
             border-top-right-radius: root.top-r;
             border-bottom-left-radius: root.bottom-r;
             border-bottom-right-radius: root.bottom-r;
-            label: root.card.name + ", " + root.card.place + ", " + root.card.apps-label;
+            label: root.card.name + ", " + root.card.place + ", " + root.card.apps-label
+                + (root.card.warning != "" ? ". " + root.card.warning : "");
             clicked => {
                 root.clicked();
             }
@@ -549,11 +476,14 @@ component RouteRow {
                 AppStack {
                     apps: root.card.apps;
                     more: root.card.more;
-                    edge: root.card.direct ? Ink.ground : root.fill;
+                    edge: root.card.direct && !root.main ? Ink.ground : root.fill;
                 }
                 Caption {
                     text: root.card.apps-label;
                     color: root.card.no-apps ? Ink.dim : Ink.text;
+                    // The default's says more: how many, and how many chose it.
+                    wrap: root.main ? TextWrap.word-wrap : TextWrap.no-wrap;
+                    max-lines: root.main ? 2 : 1;
                     overflow: elide;
                     accessible-role: none;
                 }
@@ -572,6 +502,20 @@ component RouteRow {
                     text: root.card.place;
                     horizontal-alignment: right;
                     overflow: elide;
+                    accessible-role: none;
+                }
+                if root.card.server != "": Code {
+                    text: root.card.server;
+                    color: Ink.dim;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                if root.card.warning != "": Caption {
+                    text: root.card.warning;
+                    color: Ink.bad;
+                    horizontal-alignment: right;
+                    wrap: word-wrap;
                     accessible-role: none;
                 }
                 if !root.card.wide && root.card.exit.text != "": ExitText {
@@ -612,8 +556,10 @@ component RouteRow {
     }
 }
 
-// A card on Routes that asks for one thing: its action does it, the close button puts it away.
+// A card on Routes that asks for one thing: its action does it, the close button puts it away. One that [stays] has no
+// close button: it goes once it is settled.
 component Notice inherits HorizontalLayout {
+    in property <bool> stays;
     in property <string> icon;
     in property <color> tint;
     in property <string> text;
@@ -664,7 +610,7 @@ component Notice inherits HorizontalLayout {
                     root.acted();
                 }
             }
-            VerticalLayout {
+            if !root.stays: VerticalLayout {
                 alignment: center;
                 IconTap {
                     icon: Icons.close;
@@ -732,15 +678,16 @@ component ExitsCard inherits Rectangle {
     }
 }
 
-// The home network: every app reaches it, through Tailscale or WireGuard, laid out like the route rows.
+// The home network: what every app reaches through Tailscale or WireGuard, laid out like the route rows.
 component HomeCard inherits HorizontalLayout {
     in property <HomeRow> home;
     padding-left: Metrics.gutter;
     padding-right: Metrics.gutter;
-    padding-top: 12px;
     Rectangle {
-        border-radius: 28px;
+        border-radius: 24px;
         background: Ink.home-surface;
+        border-width: 1.5px;
+        border-color: root.home.lit ? Ink.route(3) : Ink.line;
         VerticalLayout {
             padding-left: 16px;
             padding-right: 16px;
@@ -777,7 +724,7 @@ component HomeCard inherits HorizontalLayout {
                     spacing: 3px;
                     alignment: center;
                     Title {
-                        text: "Home network";
+                        text: root.home.title;
                         horizontal-alignment: right;
                         overflow: elide;
                     }
@@ -1064,6 +1011,45 @@ component RouteSheet inherits BottomSheet {
     }
 }
 
+// A switch that would lose the setup in use, which no profile holds: save it first, switch without, or stay.
+export component SwitchPrompt inherits Prompt {
+    private property <string> name;
+    private property <string> wrong;
+    title: "Save your current setup first?";
+    confirm: "Save";
+    other: "Don't save";
+    confirmed => {
+        self.wrong = RoutesPage.save-and-switch(self.name);
+    }
+    othered => {
+        RoutesPage.switch-anyway();
+    }
+    dismissed => {
+        RoutesPage.stay();
+    }
+    Sub {
+        text: "No profile holds the routes your apps use now. Without saving, " + RoutesPage.switch-to + " replaces them.";
+        wrap: word-wrap;
+    }
+    DialogField {
+        label: "Save as";
+        placeholder: "Previous";
+        value <=> root.name;
+        changed(text) => {
+            root.wrong = "";
+        }
+    }
+    if RoutesPage.previous && root.name.replace-all(" ", "") == "" && root.wrong == "": Caption {
+        text: "Left blank, it replaces your older Previous profile.";
+        wrap: word-wrap;
+    }
+    if root.wrong != "": Caption {
+        text: root.wrong;
+        color: Ink.bad;
+        wrap: word-wrap;
+    }
+}
+
 export component RoutesScreen inherits Rectangle {
     // The sheet open over the page: a route's (its id), Pause and Disconnect ("power"), or none ("").
     private property <string> sheet-id;
@@ -1076,6 +1062,9 @@ export component RoutesScreen inherits Rectangle {
     private property <string> carrying;
     private property <string> carried;
     private property <bool> carried-dns;
+    // A question before an action on route [asked-id] ("" title for none).
+    private property <Question> question;
+    private property <string> asked-id;
     // Bumped to scroll the list back to its top (Routes clicked again while shown).
     private property <int> tops;
     // Where the tour's stops point: the power button and the default route's card, in the window.
@@ -1083,9 +1072,18 @@ export component RoutesScreen inherits Rectangle {
     out property <{x: length, y: length, width: length, height: length}> default-spot;
     background: Ink.ground;
 
-    // What an action of a menu or a sheet does to route [id] (named [name]).
+    // What an action of a menu or a sheet does to route [id] (named [name]): its question first, when it has one.
     function act(id: string, name: string, a: RouteAction) {
         root.sheet-id = "";
+        if a.ask.title != "" {
+            root.asked-id = id;
+            root.question = a.ask;
+        } else {
+            root.run(id, name, a);
+        }
+    }
+
+    function run(id: string, name: string, a: RouteAction) {
         if a.act == Act.change-location {
             RoutesPage.change-location(id);
         } else if a.act == Act.rename {
@@ -1099,10 +1097,12 @@ export component RoutesScreen inherits Rectangle {
             RoutesPage.make-default(id);
         } else if a.act == Act.make-direct-default {
             RoutesPage.make-default("direct");
+        } else if a.act == Act.choose-default {
+            RoutesPage.choose-default-of(a.ask.profile);
         } else if a.act == Act.assign-in-apps {
             RoutesPage.assign-in-apps();
         } else if a.act == Act.remove {
-            RoutesPage.remove-route(id);
+            root.question = RoutesPage.remove-route(id);
         } else if a.act == Act.drop {
             RoutesPage.drop-route(id);
         } else if a.act == Act.pause {
@@ -1226,9 +1226,29 @@ export component RoutesScreen inherits Rectangle {
                             ProfilesPage.full = false;
                         }
                     }
+                    if RoutesPage.missing-apps != "": Notice {
+                        icon: Icons.error;
+                        tint: Ink.bad;
+                        text: RoutesPage.missing-apps;
+                        action: "Follow default";
+                        stays: true;
+                        acted => {
+                            RoutesPage.follow-default();
+                        }
+                    }
                     SectionLabel {
                         text: "Default route";
                         tall: true;
+                    }
+                    if RoutesPage.default-missing: Notice {
+                        icon: Icons.error;
+                        tint: Ink.bad;
+                        text: "Your default route no longer exists. Choose one.";
+                        action: "Choose";
+                        stays: true;
+                        acted => {
+                            RoutesPage.choose-default();
+                        }
                     }
                     // An empty profile has no default route yet: one to choose, never Direct by accident.
                     if RoutesPage.not-set: NotSet {
@@ -1236,10 +1256,11 @@ export component RoutesScreen inherits Rectangle {
                             RoutesPage.choose-default();
                         }
                     }
-                    if !RoutesPage.not-set: Rise {
+                    if !RoutesPage.not-set && !RoutesPage.default-missing: Rise {
                         index: 0;
                         play: RoutesPage.reveal;
-                        DefaultTile {
+                        RouteRow {
+                            main: true;
                             property <{x: length, y: length, width: length, height: length}> spot: { x: self.absolute-position.x, y: self.absolute-position.y, width: self.width, height: self.height };
                             init => {
                                 root.default-spot = self.spot;
@@ -1287,6 +1308,13 @@ export component RoutesScreen inherits Rectangle {
                             wrap: word-wrap;
                         }
                     }
+                    if RoutesPage.home.sub != "": SectionLabel {
+                        text: "Home network";
+                        tall: true;
+                    }
+                    if RoutesPage.home.sub != "": HomeCard {
+                        home: RoutesPage.home;
+                    }
                     if RoutesPage.nord-note: HorizontalLayout {
                         padding-left: 24px;
                         padding-right: Metrics.gutter;
@@ -1310,9 +1338,6 @@ export component RoutesScreen inherits Rectangle {
                     spacing: 18px;
                     alignment: start;
                     ExitsCard { }
-                    if RoutesPage.home.sub != "": HomeCard {
-                        home: RoutesPage.home;
-                    }
                 }
             }
         }
@@ -1338,6 +1363,28 @@ export component RoutesScreen inherits Rectangle {
         y: -root.absolute-position.y;
         width: root.absolute-position.x + root.width;
         height: root.absolute-position.y + root.height;
+    }
+    if root.question.title != "": Prompt {
+        x: -root.absolute-position.x;
+        y: -root.absolute-position.y;
+        width: root.absolute-position.x + root.width;
+        height: root.absolute-position.y + root.height;
+        title: root.question.title;
+        confirm: root.question.confirm;
+        danger: root.question.danger;
+        confirmed => {
+            // Closed first: the action may answer with another question.
+            let asked = root.question;
+            root.question = { title: "" };
+            root.run(root.asked-id, "", { act: asked.act, ask: asked });
+        }
+        dismissed => {
+            root.question = { title: "" };
+        }
+        Sub {
+            text: root.question.text;
+            wrap: word-wrap;
+        }
     }
     if root.renaming != "": Prompt {
         x: -root.absolute-position.x;

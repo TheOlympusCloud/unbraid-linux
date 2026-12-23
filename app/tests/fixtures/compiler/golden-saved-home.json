@@ -713,6 +713,24 @@
                 "type": "logical"
             },
             {
+                "action": "reject",
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {
+                        "user_id": [
+                            1000
+                        ]
+                    },
+                    {
+                        "process_path_regex": [
+                            "."
+                        ],
+                        "invert": true
+                    }
+                ]
+            },
+            {
                 "action": "resolve",
                 "server": "dns-filter"
             },

@@ -4,7 +4,7 @@ use super::place::same;
 use super::serve::{on_off, table, until, wait_for};
 use super::*;
 use crate::taildrop;
-use crate::ui::{Ui, settings as logic};
+use crate::ui::{Ui, settings as logic, tailscale_text};
 use crate::vpn::{Phase, TsNode};
 use serde_json::json;
 use std::sync::Arc;
@@ -170,12 +170,19 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             })
         }
         TailscaleCmd::SignOut => {
-            ui.sign_out_tailscale();
+            if let Some(refused) = ui.sign_out_tailscale() {
+                return Reply::fail(FAILED, refused.text());
+            }
             let store = ui.store().clone();
-            wait_for(ui, "Signing out of Tailscale", move || {
+            let r = wait_for(ui, "Signing out of Tailscale", move || {
                 let h = store.current().home;
                 !h.tailscale && h.ts_auth_key.is_none()
-            })
+            });
+            if r.code != OK {
+                return r;
+            }
+            // Who it affected, then what is left to do by hand, if anything.
+            Reply::ok(format!("{}\n{}", tailscale_text(&s).unwrap_or_default(), r.text).trim())
         }
         TailscaleCmd::Subnets { set, clear } => {
             let text = match (set, clear) {
@@ -228,5 +235,29 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             taildrop::cancel();
             Reply::ok("")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::serve::tests::{ask, nord};
+    use crate::model::{Location, Route};
+    use crate::ui::tests::{base, signing_out};
+
+    /// Signing out answers with what went and whose choices went with it.
+    #[test]
+    fn signing_out_says_who_it_affects() {
+        let _turn = signing_out();
+        let mut s = base();
+        s.home.tailscale = true;
+        s.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) });
+        s.apps.insert("firefox".into(), "ts".into());
+        let w = nord(s);
+        let r = ask(&w, Cmd::Tailscale(TailscaleCmd::SignOut));
+        assert_eq!(OK, r.code, "{}", r.text);
+        let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
+        assert!(r.text.starts_with(who), "{}", r.text);
+        assert!(w.setup().route(Some("ts")).is_none() && w.setup().apps.is_empty());
     }
 }
