@@ -91,10 +91,11 @@ carries TCP only, so calls and other UDP traffic don't work through it.
 
 If a changed setup doesn't start and neither does the one before it, apps on a route stay offline, those on Direct keep
 working, and unbraid keeps trying to connect again: after a while, or at once when you change something or the network
-does. Each change and each try restarts the engine's tunnel, and for a moment (about a tenth of a second) nothing holds
-apps back. On a full disk routes stay offline too, but most names can't be looked up then, by Direct apps either. If
-the engine itself stops, unbraid connects again as soon as it is back; until then apps use your normal connection, since
-on Linux nothing else holds them back, and a notification says so.
+does. Each of these tries, and any change that restarts the tunnel, leaves a short moment in which nothing holds apps
+back. If the disk is full when the engine has to start again, apps on a route stay offline too, but until there is room
+most names can't be looked up, by Direct apps either. If the engine itself stops, unbraid connects again as soon as it
+is back; until then apps use your normal connection, since on Linux nothing else holds them back, and a notification
+says so.
 
 For NordVPN, unbraid picks a server from the provider's low-load recommendations when it connects, unless you pinned
 one. Server lists come from each provider's public API where there is one, and otherwise from
