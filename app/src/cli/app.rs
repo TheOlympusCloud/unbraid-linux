@@ -4,7 +4,7 @@ use super::place::{Target, place, same};
 use super::route::find_route;
 use super::serve::{as_shown, change, table, until};
 use super::*;
-use crate::model::{DIRECT, Route};
+use crate::model::DIRECT;
 use crate::ui::{Ui, apps as apps_logic, picker};
 use serde_json::json;
 use std::sync::Arc;
@@ -99,10 +99,10 @@ pub(super) fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
                     let r = route_of(a);
                     let via = if !a.routable {
                         "default (can't be told apart)".into()
-                    } else if r == DIRECT {
-                        "Direct".into()
+                    } else if r.is_empty() {
+                        "Not set".into()
                     } else {
-                        s.route(Some(&r)).map_or("a route that no longer exists".into(), Route::name)
+                        s.route_name(&r)
                     };
                     let via = match a.follows(&s) {
                         Some(k) => format!("{via} (with {k})"),

@@ -2,7 +2,7 @@
 
 use super::serve::{keep_view, no_profile, settle, table};
 use super::*;
-use crate::model::{DIRECT, PREVIOUS, Route};
+use crate::model::PREVIOUS;
 use crate::ui::Ui;
 use crate::ui::profiles::goes_with;
 use serde_json::json;
@@ -58,11 +58,7 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
                 .iter()
                 .map(|p| {
                     let mark = if s.profile.as_deref() == Some(p.name.as_str()) { "*" } else { "" };
-                    let default = match s.route(Some(&p.default_route)).map(Route::name) {
-                        Some(n) => n,
-                        None if p.ready() && p.default_route != DIRECT => "no longer exists".into(),
-                        None => p.default_route.clone(),
-                    };
+                    let default = if p.ready() { s.route_name(&p.default_route) } else { "Not set".into() };
                     vec![mark.into(), p.name.clone(), default, p.apps.len().to_string()]
                 })
                 .collect();
@@ -154,7 +150,7 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
 mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
-    use crate::model::Profile;
+    use crate::model::{DIRECT, Profile};
     use crate::ui::tests::base;
 
     /// A setup no profile holds is saved as Previous before a switch, unless --discard says to lose it.
@@ -187,6 +183,24 @@ mod tests {
         assert_eq!(FAILED, r.code);
         assert!(r.text.contains("--discard"), "{}", r.text);
         assert_eq!(None, w.setup().profile);
+    }
+
+    /// The list names each profile's default as the window does: a route, Direct, one that is gone, or none yet.
+    #[test]
+    fn the_list_names_each_default() {
+        let mut s = base();
+        s.profiles =
+            [("Trip", "us"), ("Desk", DIRECT), ("Old", "gone"), ("New", "")].map(|(n, r)| Profile::new(n, r)).to_vec();
+        let r = ask(&nord(s), Cmd::Profile(ProfileArgs { name: None, cmd: Some(ProfileCmd::List) }));
+        let of = |name: &str| r.text.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
+        for (name, default) in [
+            ("Trip", "United States"),
+            ("Desk", "Direct"),
+            ("Old", "A route that no longer exists"),
+            ("New", "Not set"),
+        ] {
+            assert!(of(name).contains(default), "{name}: {}", r.text);
+        }
     }
 
     #[test]

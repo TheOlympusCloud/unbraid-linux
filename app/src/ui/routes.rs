@@ -271,18 +271,18 @@ pub fn remove_text(chose: usize, others: &[String]) -> String {
     t
 }
 
-/// Asked before taking a route out of profile `draft`, not in use, where `chose` apps chose it; `elsewhere`: another
-/// profile or the setup in use lists it; `removes`: none does, so it goes altogether.
-pub fn drop_text(draft: &str, chose: usize, elsewhere: bool, removes: bool) -> String {
+/// Asked before taking a route out of profile `draft`, not in use, where `chose` apps chose it; `removes`: no other
+/// profile and not the setup in use lists it, so it goes altogether.
+pub fn drop_text(draft: &str, chose: usize, removes: bool) -> String {
     let apps = match chose {
         0 => format!("No app in {draft} chose it."),
         1 => format!("In {draft}, 1 app that chose it follows {draft}'s default route from now on."),
         n => format!("In {draft}, {n} apps that chose it follow {draft}'s default route from now on."),
     };
-    let route = match (removes, elsewhere) {
-        (true, _) => "No other profile lists this route, so it is removed.",
-        (_, true) => "The route stays for other profiles.",
-        _ => "No other profile uses it.",
+    let route = if removes {
+        "No other profile lists this route, so it is removed."
+    } else {
+        "The route stays for other profiles."
     };
     format!("{apps} {route}")
 }
@@ -500,12 +500,9 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
     if let Some(d) = draft {
         if id != shown.default_route {
             let removes = drop_removes(s, d, id);
-            let live = s.profile.is_none()
-                && (s.default_route == id || s.apps.values().any(|r| r == id) || s.added.iter().any(|r| r == id));
-            let elsewhere = live || s.saved().iter().any(|p| p.name != d && p.own().contains(id));
             let title = if removes { format!("Remove {name}?") } else { format!("Remove {name} from {d}?") };
             let drop = RouteAction {
-                ask: Some(removal(title, drop_text(d, chose, elsewhere, removes), Act::Drop)),
+                ask: Some(removal(title, drop_text(d, chose, removes), Act::Drop)),
                 ..action(Act::Drop, drop_label(d, removes))
             };
             menu.extend([make_default.clone(), drop.clone()]);

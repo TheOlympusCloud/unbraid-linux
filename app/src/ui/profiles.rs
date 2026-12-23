@@ -2,7 +2,7 @@
 //! sheet names a new one or edits one; a bar under Routes' header offers Use for one shown but not in use.
 
 use crate::model::{
-    DIRECT, MAX_PROFILES, PREVIOUS, PROFILE_NAME, Profile, Route, Setup, eq_ignore_case, graphemes, take_graphemes,
+    MAX_PROFILES, PREVIOUS, PROFILE_NAME, Profile, Route, Setup, eq_ignore_case, graphemes, take_graphemes,
 };
 use indexmap::IndexMap;
 
@@ -41,15 +41,6 @@ fn delete_text(s: &Setup, name: &str) -> String {
     }
 }
 
-/// Route `id` in words: its name, Direct, or that it no longer exists.
-fn default_name(s: &Setup, id: &str) -> String {
-    match s.route(Some(id)) {
-        Some(r) => r.name(),
-        None if id == DIRECT => "Direct".into(),
-        None => "Default route no longer exists".into(),
-    }
-}
-
 /// What a profile keeps, in words: "Netherlands · 3 apps elsewhere" (apps on a route other than its default).
 pub fn summary(s: &Setup, p: &Profile) -> String {
     if !p.ready() {
@@ -60,7 +51,7 @@ pub fn summary(s: &Setup, p: &Profile) -> String {
         1 => "1 app elsewhere".into(),
         n => format!("{n} apps elsewhere"),
     };
-    format!("{} · {elsewhere}", default_name(s, &p.default_route))
+    format!("{} · {elsewhere}", s.route_name(&p.default_route))
 }
 
 /// Under Routes' header while a profile is shown but not in use: what is in use, Back to it (Close with none), and Use,
@@ -179,17 +170,7 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
     }
     let ex: Vec<String> = by_route
         .iter()
-        .map(|(id, n)| {
-            format!(
-                "{} · {}",
-                if *id == DIRECT {
-                    "Direct".into()
-                } else {
-                    s.route(Some(id)).map_or_else(|| "A route that no longer exists".into(), Route::name)
-                },
-                if *n == 1 { "1 app".into() } else { format!("{n} apps") }
-            )
-        })
+        .map(|(id, n)| format!("{} · {}", s.route_name(id), if *n == 1 { "1 app".into() } else { format!("{n} apps") }))
         .collect();
     let mut keeps_exceptions: Vec<String> =
         if ex.is_empty() { vec!["None".into()] } else { ex.iter().take(3).cloned().collect() };
@@ -219,7 +200,7 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
         } else {
             format!("Up to {PROFILE_NAME} characters")
         },
-        keeps_default: if !shown.ready() { "Not set".into() } else { default_name(s, &shown.default_route) },
+        keeps_default: if !shown.ready() { "Not set".into() } else { s.route_name(&shown.default_route) },
         keeps_exceptions,
         save: if editing.is_none() { "Save profile" } else { "Save" }.into(),
         delete_text: editing.map(|e| delete_text(s, e)).unwrap_or_default(),
@@ -229,7 +210,7 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Location;
+    use crate::model::{DIRECT, Location};
 
     fn base() -> Setup {
         Setup {
@@ -261,7 +242,7 @@ mod tests {
             summary(&s, &Profile::with_apps("Work", "it", &[("a", "us"), ("b", "it")]))
         );
         assert_eq!("Direct · no apps elsewhere", summary(&s, &Profile::new("Trip", DIRECT)));
-        assert_eq!("Default route no longer exists · no apps elsewhere", summary(&s, &Profile::new("Old", "gone")));
+        assert_eq!("A route that no longer exists · no apps elsewhere", summary(&s, &Profile::new("Old", "gone")));
         assert_eq!("Empty · no default route yet", summary(&s, &Profile::new("New", "")));
     }
 

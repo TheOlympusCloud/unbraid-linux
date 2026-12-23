@@ -35,9 +35,6 @@ impl AppInfo {
     }
 }
 
-/// A route the setup names that no longer exists.
-const MISSING: &str = "A route that no longer exists";
-
 /// The column the table sorts by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sort {
@@ -290,12 +287,7 @@ pub fn view(
     let stats = setup.prefs.stats;
     let draft = viewing.is_some() && viewing != setup.profile.as_deref();
     let place = |a: &AppInfo| setup.route_of(a.follows(setup).unwrap_or(&a.pkg));
-    let name_of = |id: &str| match setup.route(Some(id)) {
-        Some(r) => r.name(),
-        None if id == DIRECT => "Direct".into(),
-        None if id.is_empty() => String::new(),
-        None => MISSING.into(),
-    };
+    let name_of = |id: &str| if id.is_empty() { String::new() } else { setup.route_name(id) };
     let label_of = |key: &str| apps.iter().find(|a| a.pkg == key).map_or(key, |a| a.label.as_str()).to_string();
     let direct = apps.iter().filter(|a| setup.apps.get(&a.pkg).is_some_and(|r| r == DIRECT)).count();
     let routed = apps.iter().filter(|a| setup.apps.contains_key(&a.pkg)).count() - direct;
@@ -415,7 +407,7 @@ pub fn view(
             let note = match follows {
                 Some(o) => format!("Runs as {}", label_of(o)),
                 None if !a.routable => "Default only".into(),
-                None if route.is_none() && current != DIRECT && !current.is_empty() => MISSING.into(),
+                None if route.is_none() && current != DIRECT && !current.is_empty() => setup.route_name(&current),
                 None => String::new(),
             };
             AppRow {

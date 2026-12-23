@@ -938,13 +938,18 @@ impl Setup {
         self.missing(&self.default_route)
     }
 
-    /// What the tray and the sidebar call the default: its route's name, or "Direct"; never that for one that is missing.
-    pub fn default_name(&self) -> String {
-        match self.route(Some(&self.default_route)) {
+    /// Route `id` in words: its name, Direct, or that it no longer exists.
+    pub fn route_name(&self, id: &str) -> String {
+        match self.route(Some(id)) {
             Some(r) => r.name(),
-            None if self.default_missing() => "No default route".into(),
-            None => "Direct".into(),
+            None if id == DIRECT => "Direct".into(),
+            None => "A route that no longer exists".into(),
         }
+    }
+
+    /// The default in the tray's and the sidebar's few words: as [`Setup::route_name`], shorter when it is missing.
+    pub fn default_name(&self) -> String {
+        if self.default_missing() { "No default route".into() } else { self.route_name(&self.default_route) }
     }
 
     /// Apps whose chosen route no longer exists: blocked until they get another route or follow the default.
