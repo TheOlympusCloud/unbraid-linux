@@ -377,6 +377,8 @@ pub struct Inputs<'a> {
     /// empty until read.
     pub opts: &'a [Opt],
     pub device: Option<&'a Device>,
+    /// What the open provider page's provider counts in use now, every app's.
+    pub in_use: Option<i32>,
     pub plan: Option<&'a str>,
     /// The Tailscale node kept on this computer, even with Tailscale off ([`crate::store::Store::ts_node`]).
     pub ts_node: Option<SignIn>,
@@ -612,6 +614,7 @@ pub(super) mod tests {
                 tags: &tags,
                 opts: &self.opts,
                 device: None,
+                in_use: None,
                 plan: None,
                 ts_node: self.ts_node,
                 ts_waiting: self.ts_waiting,

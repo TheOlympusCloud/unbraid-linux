@@ -246,6 +246,7 @@ impl World {
             opts: &self.opts,
             device: None,
             plan: None,
+            in_use: None,
             ts_node: self.ts_node,
             ts_waiting: false,
             ts_key_slow: false,

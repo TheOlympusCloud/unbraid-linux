@@ -29,6 +29,7 @@ pub struct Glue {
     read_for: Option<String>,
     opts: Vec<Opt>,
     device: Option<Device>,
+    in_use: Option<i32>,
     plan: Option<String>,
     /// Starting at login, read when a page shows.
     login: Option<(bool, bool, bool)>,
@@ -422,6 +423,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         tags: &tags,
         opts: &g.opts,
         device: g.device.as_ref(),
+        in_use: g.in_use,
         plan: g.plan.as_deref(),
         ts_node: *app::store().ts_node.borrow(),
         ts_waiting: win.s.borrow().ts_link.is_some(),
@@ -483,9 +485,21 @@ fn read_provider(g: &mut Glue, page: Option<&str>, accounts: &IndexMap<String, S
         return;
     }
     g.read_for = id.clone();
-    (g.opts, g.device, g.plan) = (vec![], None, None);
+    (g.opts, g.device, g.plan, g.in_use) = (vec![], None, None, None);
     let Some(id) = id else { return };
     let (Some(p), Some(account)) = (providers::get(&id), accounts.get(&id).cloned()) else { return };
+    // Asked apart, so a slow provider doesn't hold back the rest; kept for the warning before a change too.
+    let (at, acc) = (id.clone(), account.clone());
+    app::runtime().spawn_blocking(move || {
+        let live = crate::vpn::live();
+        let in_use = live.counts.ask(p, &acc, || live.tunnels(&at));
+        post(move |win| {
+            let mut g = win.settings.borrow_mut();
+            if g.read_for.as_deref() == Some(at.as_str()) {
+                g.in_use = in_use;
+            }
+        });
+    });
     app::runtime().spawn_blocking(move || {
         let opts = logic::provider_opts(p, &account);
         let (device, plan) = (p.device(&account), p.plan(&account));

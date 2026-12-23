@@ -664,6 +664,7 @@ impl Win {
         let first = !self.w.window().is_visible();
         VISIBLE.store(true, Ordering::SeqCst);
         let _ = self.w.show();
+        self.ui.shown.send_replace(true);
         if !first {
             // Already shown, maybe behind other windows or minimised: it comes to the front. On Wayland the compositor
             // decides; without an activation token it may only flag the window.
@@ -686,6 +687,7 @@ impl Win {
         self.save_place();
         VISIBLE.store(false, Ordering::SeqCst);
         let _ = self.w.hide();
+        self.ui.shown.send_replace(false);
         self.refresh();
     }
 

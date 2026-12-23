@@ -662,7 +662,7 @@ fn limit_sheet() {
     headless();
     let dir = shots_dir();
     let shot = routes_shot(&set_up(), None, &listed(), false, true);
-    let v = limit_sheet::view(&unbraid::limits::warning("NordVPN", 10, "connection", 11), Some("nl1256"));
+    let v = limit_sheet::view(&unbraid::limits::warning("NordVPN", 10, "connection", 11, 0), Some("nl1256"));
     let page = LimitSheetPage::get(&shot);
     page.set_text(text(&v.text));
     page.set_share(text(&v.share));

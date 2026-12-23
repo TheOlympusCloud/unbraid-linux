@@ -241,7 +241,9 @@ fn a_welcome_and_sign_in() {
     win.w.set_intro_on(true);
     win.hide();
     assert!(!win.w.get_intro_on(), "hiding the window ends the introduction");
+    assert!(!*win.ui.shown.borrow());
     win.show();
+    assert!(*win.ui.shown.borrow(), "the model knows the window is open");
     click(&win.w, 873.0, 738.0); // Next
     shot(&win, "2-welcome-routes", 1280, 800);
     click(&win.w, 873.0, 736.0); // Next

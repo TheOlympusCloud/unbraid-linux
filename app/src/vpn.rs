@@ -11,6 +11,7 @@ use crate::engine_api::daemon::{TailscaleEndpointStatus, TailscalePeer};
 use crate::error::{Error, Result};
 use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
+use crate::limits::Counts;
 use crate::link_picker::{self, Picked};
 use crate::model::{Link, Location, Route, Server, Setup};
 use crate::net::NetMonitor;
@@ -128,6 +129,8 @@ pub struct Live {
     pub metered: AtomicBool,
     /// Servers ("provider|ip") that failed the last health check: the next connect, even a manual one, avoids them.
     pub failing: RwLock<IndexSet<String>>,
+    /// Connections of the accounts' other apps, for the warning before a change goes over a limit.
+    pub counts: Counts,
     /// The newest start, stop or pause the connection hasn't handled yet; see [`vpn_on`].
     pub asked: watch::Sender<Option<Ask>>,
     /// One line on what runs, for the tray and the command line.
@@ -154,6 +157,16 @@ impl Live {
     }
     pub fn running(&self) -> Option<Setup> {
         self.running.read().unwrap().clone()
+    }
+    /// Separate tunnels the engine runs now to `provider`.
+    pub fn tunnels(&self, provider: &str) -> i32 {
+        let running = self.running.read().unwrap();
+        let mine = |id: &str| {
+            let route = running.as_ref().and_then(|s| s.route(Some(id)));
+            route.is_some_and(|r| !r.imported() && r.loc.provider == provider)
+        };
+        let tags = self.tags.read().unwrap();
+        tags.iter().filter(|(id, _)| mine(id)).map(|(_, tag)| tag).collect::<IndexSet<_>>().len() as i32
     }
     pub fn probe(&self) -> Option<(u16, String)> {
         self.probe.read().unwrap().clone()

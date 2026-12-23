@@ -39,7 +39,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
             limits::effective(&lim, s.opt(id, LIMIT_OPT).as_deref()),
             &lim.unit,
             if lim.per_tunnel { tunnels } else { 1 },
-            i.device.and_then(|d| d.used),
+            i.in_use.or(i.device.and_then(|d| d.used)),
         ),
     )
     .act(Act::Dialog, format!("limit:{id}"))
@@ -290,6 +290,7 @@ mod tests {
             tags: &tags,
             opts: &[],
             device: Some(&device),
+            in_use: None,
             plan: Some("Paid until 22 Nov 2026"),
             ts_node: None,
             ts_waiting: false,

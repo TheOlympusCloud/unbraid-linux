@@ -163,13 +163,17 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 let limit = p.limit(account);
                 let device = p.device(account);
                 let plan = p.plan(account);
+                let live = ui.live();
+                let in_use =
+                    live.counts.ask(p, account, || live.tunnels(p.id())).or(device.as_ref().and_then(|d| d.used));
                 text = format!(
-                    "{text}\nSigned in{}{}\nConnection limit: {} {}s{}\n{}",
+                    "{text}\nSigned in{}{}\nConnection limit: {} {}s{}{}\n{}",
                     plan.as_ref().map_or(String::new(), |v| format!(" · {v}")),
                     device.as_ref().map_or(String::new(), |d| format!("\n{}", d.line)),
                     s.opt(p.id(), LIMIT_OPT).or(limit.value.map(|v| v.to_string())).unwrap_or_else(|| "unknown".into()),
                     limit.unit,
                     if limit.per_tunnel { ", one per tunnel" } else { "" },
+                    in_use.map_or(String::new(), |n| format!("; {n} in use now")),
                     table(&["SETTING", "VALUE", "CHOICES", "WHAT"], &rows),
                 );
                 data["settings"] = json!(opts.iter().map(|o| json!({ "key": o.key, "label": o.label, "value": value(&o.key),
@@ -177,6 +181,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 data["limit"] = json!({ "unit": limit.unit, "per_tunnel": limit.per_tunnel, "provider_says": limit.value, "set": s.opt(p.id(), LIMIT_OPT) });
                 data["device"] = json!(device.map(|d| json!({ "line": d.line, "url": d.url, "used": d.used })));
                 data["plan"] = json!(plan);
+                data["in_use"] = json!(in_use);
             }
             Reply::ok(text).with(data)
         }
