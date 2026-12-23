@@ -187,7 +187,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 return Reply::ok(format!("Not signed in to {}", p.name()));
             }
             ui.sign_out(p.id());
-            signed_out(ui, || !ui.store().current_accounts().contains_key(p.id()))
+            signed_out(ui, &[p.id().into()], || !ui.store().current_accounts().contains_key(p.id()))
         }
         ProviderCmd::Set { provider: id, key, value } => {
             let (p, account) = match signed_in(ui, id) {
@@ -335,12 +335,17 @@ mod tests {
         let w = world(base(), &[("nord", "{}"), ("airvpn", &account.to_string())]);
         let r = ask(&w, Cmd::Provider(ProviderCmd::Refresh { provider: "airvpn".into() }));
         assert_eq!((FAILED, "Couldn't reach AirVPN. Check the connection."), (r.code, r.text.as_str()));
-        let r = ask(&w, Cmd::Provider(ProviderCmd::SignOut { provider: "airvpn".into() }));
-        assert_eq!(
-            (OK, "Couldn't release this computer's device slot at AirVPN (unbraid). Remove it in your AirVPN account."),
-            (r.code, r.text.as_str())
-        );
-        assert!(!w.ui.store().current_accounts().contains_key("airvpn"));
+        let sign_out = |p: &str| {
+            let r = ask(&w, Cmd::Provider(ProviderCmd::SignOut { provider: p.into() }));
+            assert!(!w.ui.store().current_accounts().contains_key(p));
+            (r.code, r.text)
+        };
+        let kept = "Couldn't release this computer's device slot at AirVPN (unbraid) yet. unbraid will try again, or you can remove it in your AirVPN account.";
+        assert_eq!((OK, kept.to_string()), sign_out("airvpn"));
+        // Again with the notice still up: said again. Another provider's sign-out doesn't repeat it.
+        w.ui.store().account("airvpn", Some(&account.to_string()));
+        assert_eq!((OK, kept.to_string()), sign_out("airvpn"));
+        assert_eq!((OK, String::new()), sign_out("nord"));
     }
 
     /// A question's secret field isn't taken from the command line either.

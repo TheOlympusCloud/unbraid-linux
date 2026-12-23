@@ -723,6 +723,16 @@ impl Ui {
         });
     }
 
+    /// Takes the line `text` out of the notice.
+    fn unwarn(&self, text: &str) {
+        self.notice.send_if_modified(|n| {
+            let Some(old) = n.as_deref().filter(|n| n.lines().any(|l| l == text)) else { return false };
+            let left = old.lines().filter(|l| *l != text).collect::<Vec<_>>().join("\n");
+            *n = (!left.is_empty()).then_some(left);
+            true
+        });
+    }
+
     /// Signs out of `provider`: the account goes at once, and its device slot is released, now or later.
     pub fn sign_out(self: &Arc<Self>, provider: &str) {
         let (ui, provider) = (self.clone(), provider.to_string());
@@ -2394,7 +2404,9 @@ pub(crate) mod tests {
         w.ui.sign_out("mullvad");
         until("Mullvad's slot", || notice().is_some());
         assert_eq!(
-            Some("Couldn't release this computer's device slot at Mullvad. Remove it in your Mullvad account."),
+            Some(
+                "Couldn't release this computer's device slot at Mullvad yet. unbraid will try again, or you can remove it in your Mullvad account."
+            ),
             notice().as_deref()
         );
         assert_eq!(
@@ -2419,11 +2431,11 @@ pub(crate) mod tests {
         w.ui.import_draft.send_modify(Draft::shadowsocks);
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
         w.ui.sign_out_all();
-        until("signed out", || !*w.ui.signed_in.borrow() && notice().is_some_and(|n| n.contains("slot")));
+        until("signed out", || !*w.ui.signed_in.borrow() && notice().is_some_and(|n| n.contains("at AirVPN")));
         ctl::LOGS_OUT.store(true, Ordering::SeqCst);
         assert_eq!(
             Some(
-                "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at IVPN, AirVPN. Remove it in your IVPN, AirVPN accounts."
+                "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at IVPN yet. unbraid will try again, or you can remove it in your IVPN account.\nCouldn't release this computer's device slot at AirVPN yet. unbraid will try again, or you can remove it in your AirVPN account."
             ),
             notice().as_deref()
         );
