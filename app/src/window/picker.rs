@@ -119,7 +119,10 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_tab(|mine| page(|g| g.picks.tab(mine)));
     p.on_choose_provider(|id| page(|g| g.picks.provider(&id)));
     p.on_choose_protocol(|key| {
-        page(|g| g.picks.protocol = Some(key.to_string()).filter(|k| !k.is_empty()));
+        page(|g| {
+            let provider = g.last.as_ref().map(|v| v.provider_id.clone()).unwrap_or_default();
+            g.picks.protocol(&provider, &key);
+        });
     });
     p.on_search(|t| page(|g| g.picks.query = t.into()));
     p.on_choose(|key| {

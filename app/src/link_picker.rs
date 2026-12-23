@@ -395,7 +395,9 @@ fn fresh<'p>(
     };
     let l = match tried {
         Ok(l) => l,
-        Err(e @ (Error::Auth { .. } | Error::NoLongerOffered(_) | Error::BadAddress(_))) => return Err(e),
+        Err(e @ (Error::Auth { .. } | Error::NoLongerOffered(_) | Error::BadAddress(_) | Error::Unsupported(_))) => {
+            return Err(e);
+        }
         Err(e) => match cached.filter(|c| trusted(c, r, accounts, providers)) {
             Some(c) => c.clone(),
             None => {
@@ -1060,6 +1062,11 @@ mod tests {
         let out = pick_from(&setup(vec![r.clone()]), &gone, &cached(&r, &a()), &[]);
         assert!(out.links.is_empty());
         assert!(matches!(out.blocked["1"], Error::NoLongerOffered(_)));
+        // Nor one of the protocol the account can't use now.
+        let cant =
+            Fake { connect: Some(Box::new(|_| Err(Error::Unsupported("no key".into())))), ..Fake::new(vec![a()]) };
+        let out = pick_from(&setup(vec![r.clone()]), &cant, &cached(&r, &a()), &[]);
+        assert!(out.links.is_empty() && matches!(out.blocked["1"], Error::Unsupported(_)));
     }
 
     #[test]

@@ -413,7 +413,8 @@ pub fn place(r: &Route, live: &IndexMap<String, Server>) -> String {
         .map(|p| p.name.clone())
         .or_else(|| r.loc.city.clone())
         .or_else(|| live.get(&r.id).map(|s| s.city.clone()).filter(|c| !c.trim().is_empty()));
-    let tech = match nord.then(|| providers::nord::tech(&r.loc)).as_deref() {
+    let protocol = if nord { Some(providers::nord::tech(&r.loc)) } else { r.loc.protocol.clone() };
+    let tech = match protocol.as_deref() {
         Some("openvpn_udp") => Some("OpenVPN".to_string()),
         Some("openvpn_tcp") => Some("OpenVPN TCP".to_string()),
         _ => None,
@@ -1514,6 +1515,8 @@ mod tests {
             [("x".to_string(), Server { city: "Lyon".into(), ..Default::default() })].into_iter().collect();
         r.loc = Location::country("mullvad", 1, "FR", "France");
         assert_eq!("Mullvad · Lyon", place(&r, &live));
+        r.loc = Location { protocol: Some("openvpn_udp".into()), ..Location::country("airvpn", 1, "FR", "France") };
+        assert_eq!("AirVPN · Lyon · OpenVPN", place(&r, &live));
         r.ts_exit = Some("100.64.0.1".into());
         assert_eq!("Tailscale exit", place(&r, &live));
     }

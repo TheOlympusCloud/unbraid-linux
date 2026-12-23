@@ -425,6 +425,16 @@ pub fn ovpn_servers(p: &OvpnProfile) -> Vec<String> {
     servers
 }
 
+/// Whether all `p` connects to is `ip`, on `port` over `net` ("udp" or "tcp"), its handshake wrapped with `wrap`
+/// ("tls-auth", …), as the engine will: a default left unsaid counts, and nothing else can be dialled.
+pub fn reaches_only(p: &OvpnProfile, ip: &str, port: i32, net: &str, wrap: &str) -> bool {
+    let Ok(o) = build("check", p) else { return false };
+    o.get("server").and_then(Value::as_str) == Some(ip)
+        && o["server_port"] == port
+        && o["network"].as_str().is_some_and(|n| n.starts_with(net))
+        && o["tls"]["control_wrap"]["type"] == wrap.replace('-', "_")
+}
+
 /// The login to use: what was typed wins; otherwise the profile's inline `<auth-user-pass>` block (username line, password line).
 fn login(p: &OvpnProfile, inline: Option<&str>) -> (String, String) {
     let Some(inline) = inline.filter(|_| p.username.trim().is_empty() && p.password.is_empty()) else {

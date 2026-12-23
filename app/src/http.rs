@@ -69,7 +69,8 @@ pub fn explain(e: &(dyn std::error::Error + 'static), provider: &str) -> String 
             | Error::Fail(_)
             | Error::DeviceLeft(_)
             | Error::NoLongerOffered(_)
-            | Error::BadAddress(_),
+            | Error::BadAddress(_)
+            | Error::Unsupported(_),
         ) => own(),
         // A JSON error is input that couldn't be used, like any other.
         None if e.is::<serde_json::Error>() => own(),

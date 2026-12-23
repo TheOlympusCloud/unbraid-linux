@@ -6,7 +6,7 @@
 use super::Fetch;
 use crate::http;
 use crate::model::{Country, Location, Route, Server, Setup, eq_ignore_case};
-use crate::providers::{self, Provider, nord::OPEN_VPN_ONLY};
+use crate::providers::{self, Protocol, Provider, nord::OPEN_VPN_ONLY};
 use crate::vpn::TsNode;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
@@ -20,13 +20,6 @@ pub const NORD_GROUPS: [(Option<&str>, &str); 5] = [
     (Some("legacy_dedicated_ip"), "Dedicated IP"),
     (Some("legacy_double_vpn"), "Double VPN"),
     (Some("legacy_onion_over_vpn"), "Onion"),
-];
-
-/// Nord's protocols and what each is for; none = NordLynx.
-const NORD_PROTOCOLS: [(Option<&str>, &str, &str); 3] = [
-    (None, "NordLynx", "Fastest. Built on WireGuard"),
-    (Some("openvpn_udp"), "OpenVPN UDP", "Wider compatibility"),
-    (Some("openvpn_tcp"), "OpenVPN TCP", "For networks that block VPNs. Much slower than the others"),
 ];
 
 /// Most servers a manual list shows; NordVPN's comes from its recommendations, best 20 only.
@@ -79,9 +72,9 @@ pub fn picked(l: &Location) -> Location {
     Location { pinned: l.pinned.clone().filter(usable), ..l.clone() }
 }
 
-/// The Nord server type and protocol the picker opens on for `l`. It may name the standard servers and NordLynx as
-/// Nord's API does, which these lists say as none.
-pub fn nord_opening(l: Option<&Location>) -> (Option<String>, Option<String>) {
+/// The server type (NordVPN's) and protocol the picker opens on for `l`. It may name the standard servers and NordLynx
+/// as Nord's API does, which these lists say as none.
+pub fn opening(l: Option<&Location>) -> (Option<String>, Option<String>) {
     let other = |v: Option<&String>, default: &str| v.filter(|v| *v != default).cloned();
     (
         other(l.and_then(|l| l.group.as_ref()), "legacy_standard"),
@@ -89,18 +82,20 @@ pub fn nord_opening(l: Option<&Location>) -> (Option<String>, Option<String>) {
     )
 }
 
-/// The labels of Nord's `group` and `protocol`: one these lists lack is Other, kept until another is picked.
-pub fn nord_labels(group: Option<&str>, protocol: Option<&str>) -> (&'static str, &'static str) {
-    (
-        NORD_GROUPS.iter().find(|(k, _)| *k == group).map_or("Other", |(_, label)| label),
-        NORD_PROTOCOLS.iter().find(|(k, _, _)| *k == protocol).map_or("Other", |(_, label, _)| label),
-    )
+/// The label of Nord's server type `group`: one its list lacks is Other, kept until another is picked.
+pub fn group_label(group: Option<&str>) -> &'static str {
+    NORD_GROUPS.iter().find(|(k, _)| *k == group).map_or("Other", |(_, label)| label)
+}
+
+/// [`group_label`] for a provider's protocol.
+fn protocol_label(all: &[Protocol], protocol: Option<&str>) -> &'static str {
+    all.iter().find(|(k, _, _)| *k == protocol).map_or("Other", |(_, label, _)| label)
 }
 
 /// Whether the picker ticks `l` for the route's `current` place: whatever protocol is pending, the standard servers
 /// however they are named.
 fn ticked(current: Option<&Location>, l: &Location) -> bool {
-    let place = |l: &Location| Location { protocol: None, group: nord_opening(Some(l)).0, ..l.ident() };
+    let place = |l: &Location| Location { protocol: None, group: opening(Some(l)).0, ..l.ident() };
     current.is_some_and(|c| !stale(l) && place(c) == place(l))
 }
 
@@ -175,10 +170,10 @@ pub struct Picks {
     /// The provider chosen in its field; none shows the route's, else the first signed in.
     pub chosen: Option<String>,
     pub query: String,
-    /// Nord's server type and protocol, and the provider's blocking on the route (none = unchanged): they wait for the
-    /// next pick, and go with it.
+    /// Nord's server type, and the provider's protocol (with whose it is) and blocking on the route (none = unchanged):
+    /// they wait for the next pick, and go with it.
     pub group: Option<String>,
-    pub protocol: Option<String>,
+    pub protocol: Option<(String, Option<String>)>,
     pub blocking: Option<bool>,
     /// My servers is open, not Providers.
     pub mine: bool,
@@ -191,16 +186,14 @@ pub struct Picks {
 }
 
 impl Picks {
-    /// The picker opening for `target`: on the route's server type and protocol. A route that already uses a Tailscale
-    /// exit or a saved server opens on My servers, as does a setup with servers of its own and no provider signed in.
+    /// The picker opening for `target`: on the route's server type. A route that already uses a Tailscale exit or a
+    /// saved server opens on My servers, as does a setup with servers of its own and no provider signed in.
     pub fn open(s: &Setup, target: &str, accounts: &IndexMap<String, String>) -> Picks {
         let route = s.route(Some(target));
         let current = route.filter(|r| !r.imported()).map(|r| &r.loc);
         let none = shown(None, current, &signed(accounts)).is_none();
-        let (group, protocol) = nord_opening(current);
         Picks {
-            group,
-            protocol,
+            group: opening(current).0,
             mine: route.is_some_and(Route::imported) || none && (s.tailscale() || !s.servers.is_empty()),
             ..Picks::default()
         }
@@ -216,6 +209,11 @@ impl Picks {
     pub fn provider(&mut self, id: &str) {
         self.chosen = Some(id.into());
         self.all_open = false;
+    }
+
+    /// Another protocol of `provider`, from its field.
+    pub fn protocol(&mut self, provider: &str, key: &str) {
+        self.protocol = Some((provider.into(), Some(key.to_string()).filter(|k| !k.is_empty())));
     }
 
     /// Opens `sheet`, or closes what is open ([`Sheet::None`]); another country starts with its servers hidden.
@@ -429,11 +427,13 @@ pub fn view(i: &Inputs) -> PickerView {
     let group = p.group.clone().filter(|_| nord);
     // Double VPN and Onion only run over OpenVPN: UDP unless TCP was chosen.
     let openvpn_only = group.as_deref().is_some_and(|g| OPEN_VPN_ONLY.contains(&g));
-    let protocol = p
-        .protocol
-        .clone()
-        .filter(|x| nord && (!openvpn_only || x.starts_with("openvpn")))
-        .or_else(|| (nord && openvpn_only).then(|| "openvpn_udp".into()));
+    let protocols = provider.map_or(&[][..], |x| x.protocols());
+    // The route's, until another is chosen for this provider.
+    let opened = opening(current.filter(|c| c.provider == id && !protocols.is_empty())).1;
+    let chosen = p.protocol.as_ref().filter(|(of, _)| of == id).map_or(&opened, |(_, key)| key).clone();
+    let protocol = chosen
+        .filter(|x| !openvpn_only || x.starts_with("openvpn"))
+        .or_else(|| openvpn_only.then(|| "openvpn_udp".into()));
     // Specialty groups exist in a few countries only: list just those.
     let narrow = group.clone().filter(|g| g != "legacy_standard");
     let catalog = provider.and_then(|x| i.catalogs.get(x.id())).map_or(&[][..], Vec::as_slice);
@@ -445,7 +445,7 @@ pub fn view(i: &Inputs) -> PickerView {
     let query = p.query.trim();
     let hit = |t: &str| query.is_empty() || holds(t, query);
     let on = |l: &Location| ticked(current, l);
-    let (group_label, protocol_label) = nord_labels(group.as_deref(), protocol.as_deref());
+    let protocol_label = protocol_label(protocols, protocol.as_deref());
     let at = |l: Location| Location { group: group.clone(), protocol: protocol.clone(), ..l };
     let mut seen = HashSet::new();
     let own_favs: Vec<&Location> = s
@@ -647,7 +647,7 @@ pub fn view(i: &Inputs) -> PickerView {
     } else if countries.is_empty() {
         // While the saved lists are still being read there is nothing to say yet.
         if i.catalogs_read {
-            let (text, retry) = no_locations(!catalog.is_empty(), i.fetches.get(id), group_label);
+            let (text, retry) = no_locations(!catalog.is_empty(), i.fetches.get(id), group_label(group.as_deref()));
             rows.push(message(&text, if retry { "Retry" } else { "" }));
         }
     } else {
@@ -748,10 +748,10 @@ pub fn view(i: &Inputs) -> PickerView {
     let blocker = route.filter(|_| here.is_some()).zip(provider.and_then(|x| x.protection()));
     let blocking = blocker.as_ref().and_then(|(r, _)| blocking_to_apply(p.blocking, s.protects(r)));
     let blocks = |r: &Route| blocking.unwrap_or(s.protects(r)) && !custom;
-    let protocol_changed = nord && here.is_some_and(|c| nord_opening(Some(c)).1 != protocol);
+    let protocol_changed = here.is_some() && opened != protocol;
     let options = match () {
         _ if p.mine || !query.is_empty() || provider.is_none() => String::new(),
-        _ if nord => group_label.into(),
+        _ if nord => group_label(group.as_deref()).into(),
         _ if blocker.is_some() => {
             if blocker.as_ref().is_some_and(|(r, _)| blocks(r)) { "Protection on" } else { "Protection off" }.into()
         }
@@ -796,24 +796,24 @@ pub fn view(i: &Inputs) -> PickerView {
                 enabled: true,
             })
             .collect(),
-        protocol: if nord { protocol_label.into() } else { provider.map(|x| x.protocol()).unwrap_or_default() },
-        protocols: if nord {
-            NORD_PROTOCOLS
-                .iter()
-                .map(|(k, label, sub)| {
-                    let ok = k.is_some() || !openvpn_only;
-                    Choice {
-                        key: k.unwrap_or_default().into(),
-                        label: label.to_string(),
-                        sub: if ok { *sub } else { "Double VPN and Onion use OpenVPN" }.into(),
-                        on: *k == protocol.as_deref(),
-                        enabled: ok,
-                    }
-                })
-                .collect()
-        } else {
-            vec![]
+        protocol: match provider {
+            Some(x) if protocols.is_empty() => x.protocol(),
+            Some(_) => protocol_label.into(),
+            None => String::new(),
         },
+        protocols: protocols
+            .iter()
+            .map(|(k, label, sub)| {
+                let ok = k.is_some() || !openvpn_only;
+                Choice {
+                    key: k.unwrap_or_default().into(),
+                    label: label.to_string(),
+                    sub: if ok { *sub } else { "Double VPN and Onion use OpenVPN" }.into(),
+                    on: *k == protocol.as_deref(),
+                    enabled: ok,
+                }
+            })
+            .collect(),
         query: p.query.clone(),
         placeholder: if p.mine { "Server or device" } else { "Country or city" }.into(),
         rows,
@@ -876,6 +876,7 @@ pub fn view(i: &Inputs) -> PickerView {
 mod tests {
     use super::*;
     use crate::model::{City, Note, OwnServer, WgPeer};
+    use crate::providers::nord::Nord;
 
     const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 
@@ -1191,7 +1192,7 @@ mod tests {
             vec!["Netherlands", "Switzerland"],
             w.view("", &p).rows.iter().filter(|r| r.more).map(|r| r.title.as_str()).collect::<Vec<_>>()
         );
-        p.protocol = Some("openvpn_tcp".into());
+        p.protocol("nord", "openvpn_tcp");
         assert_eq!("OpenVPN TCP", w.view("", &p).protocol);
         // Another provider has neither: its protocol is said, not chosen.
         w.accounts.insert("mullvad".into(), "test".into());
@@ -1201,6 +1202,33 @@ mod tests {
         assert!(v.groups.is_empty() && v.narrow.is_none() && !p.all_open);
         assert_eq!(Some("mullvad".to_string()), v.refresh, "no countries listed: asked for again");
         assert_eq!(vec!["Loading locations…"], titles(&v.rows));
+    }
+
+    /// AirVPN's protocols are its own: a choice made for another provider never carries over, and comes back with it.
+    #[test]
+    fn a_protocol_belongs_to_its_provider() {
+        let mut w = World::new();
+        w.accounts.insert("airvpn".into(), "test".into());
+        w.catalogs.insert("airvpn".into(), w.catalogs["nord"].clone());
+        let at =
+            Location { protocol: Some("openvpn_tcp".into()), ..Location::country("airvpn", 1, "NL", "Netherlands") };
+        w.setup.routes.iter_mut().find(|r| r.id == "nl").unwrap().loc = at;
+        let mut p = w.open("nl");
+        let said = |v: &PickerView| (v.provider.clone(), v.protocol.clone(), v.pending.is_empty());
+        let as_said = |p: &str, protocol: &str, same: bool| (p.to_string(), protocol.to_string(), same);
+        let v = w.view("nl", &p);
+        assert_eq!(as_said("AirVPN", "OpenVPN TCP", true), said(&v));
+        assert_eq!(vec![false, false, true], v.protocols.iter().map(|c| c.on).collect::<Vec<_>>());
+        assert_eq!(Some("openvpn_tcp"), v.places["fastest"].protocol.as_deref());
+        p.protocol("airvpn", "");
+        assert_eq!(as_said("AirVPN", "WireGuard", false), said(&w.view("nl", &p)));
+        p.provider("nord");
+        let v = w.view("nl", &p);
+        assert_eq!((as_said("NordVPN", "NordLynx", true), None), (said(&v), v.places["fastest"].protocol.clone()));
+        p.protocol("nord", "openvpn_udp");
+        assert_eq!("OpenVPN UDP", w.view("nl", &p).protocol);
+        p.provider("airvpn");
+        assert_eq!(as_said("AirVPN", "OpenVPN TCP", true), said(&w.view("nl", &p)), "the route's own again");
     }
 
     /// The picker says it is loading, or why the list failed (with Retry), or that a server type narrowed it to nothing.
@@ -1249,7 +1277,8 @@ mod tests {
         let w = World::new();
         let mut p = w.open("nl");
         assert_eq!("", w.view("nl", &p).pending);
-        (p.protocol, p.blocking) = (Some("openvpn_tcp".into()), Some(false));
+        p.protocol("nord", "openvpn_tcp");
+        p.blocking = Some(false);
         let v = w.view("nl", &p);
         assert_eq!((both, "OpenVPN TCP"), (v.pending.as_str(), v.protocol.as_str()));
         let b = v.blocking.unwrap();
@@ -1272,12 +1301,13 @@ mod tests {
             ..Location::country("nord", 153, "NL", "Netherlands")
         };
         let api = nl(Some("legacy_standard"), Some("wireguard_udp"));
-        assert_eq!((None, None), nord_opening(Some(&api)));
-        assert_eq!(("Standard", "NordLynx"), nord_labels(None, None));
+        assert_eq!((None, None), opening(Some(&api)));
+        let labels = |group, protocol| (group_label(group), protocol_label(Nord.protocols(), protocol));
+        assert_eq!(("Standard", "NordLynx"), labels(None, None));
         let p2p = nl(Some("legacy_p2p"), Some("openvpn_tcp"));
-        assert_eq!((p2p.group.clone(), p2p.protocol.clone()), nord_opening(Some(&p2p)));
-        assert_eq!(("Other", "Other"), nord_labels(Some("legacy_obfuscated_servers"), Some("openvpn_xor_udp")));
-        assert_eq!((None, None), nord_opening(None));
+        assert_eq!((p2p.group.clone(), p2p.protocol.clone()), opening(Some(&p2p)));
+        assert_eq!(("Other", "Other"), labels(Some("legacy_obfuscated_servers"), Some("openvpn_xor_udp")));
+        assert_eq!((None, None), opening(None));
         // The place stays ticked however the standard servers are named.
         assert!(ticked(Some(&api), &nl(None, None)));
         assert!(!ticked(Some(&p2p), &nl(None, None)));

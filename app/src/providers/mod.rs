@@ -162,6 +162,10 @@ pub trait Provider: Send + Sync {
     fn protocol(&self) -> String {
         "WireGuard".into()
     }
+    /// The protocols a route can choose; none when there is just [`Provider::protocol`].
+    fn protocols(&self) -> &'static [Protocol] {
+        &[]
+    }
     /// Releases this computer's device or session; false when that couldn't be done and should be tried again.
     fn sign_out(&self, _account: &str) -> bool {
         true
@@ -287,6 +291,9 @@ pub const IMPORTS: &[ImportGuide] = &[
         note: "",
     },
 ];
+
+/// One of [`Provider::protocols`]: its key ([`Location::protocol`]; none = the default), its label and what it is for.
+pub type Protocol = (Option<&'static str>, &'static str, &'static str);
 
 /// Provider id → when it was last signed in to or given a new key (ms), in this process: that key may still be spreading
 /// ([`Provider::key_setup_ms`]).

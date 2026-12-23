@@ -328,7 +328,10 @@ fn wire(shot: &Shot, state: &Rc<RefCell<Picker>>) {
     on!(on_tab, |p, mine| p.picks.tab(mine));
     on!(on_search, |p, t| p.picks.query = t.to_string());
     on!(on_choose_provider, |p, id| p.picks.provider(&id));
-    on!(on_choose_protocol, |p, k| p.picks.protocol = Some(k.to_string()).filter(|k| !k.is_empty()));
+    on!(on_choose_protocol, |p, k| {
+        let provider = p.view.provider_id.clone();
+        p.picks.protocol(&provider, &k)
+    });
     on!(on_toggle_all, |p| p.picks.all_open = !p.picks.all_open);
     on!(on_open_country, |p, key| {
         let l = p.view.places[key.as_str()].clone();
@@ -499,7 +502,7 @@ fn the_fields_menus() {
 fn a_protocol_waits_for_a_location() {
     headless();
     let mut p = Picker::new("nl");
-    p.picks.protocol = Some("openvpn_tcp".into());
+    p.picks.protocol("nord", "openvpn_tcp");
     let (shot, state) = open(p, false, true);
     let note = "OpenVPN TCP: click a location to use it. Close keeps the route as it is.";
     assert_eq!(note, state.borrow().view.pending);

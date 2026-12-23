@@ -17,12 +17,12 @@ not to them.
 
 You bring the VPN. unbraid has no servers of its own and works with the accounts and servers you already have.
 
-You can sign in with NordVPN (NordLynx, OpenVPN, Double VPN and Onion over VPN), Mullvad, Private Internet Access,
-IVPN or ExpressVPN. For Proton VPN (Free included) and Surfshark you add your WireGuard key once, and for Windscribe and
-AirVPN you paste one WireGuard config from their website. After that you choose from the servers your plan includes.
-You can also import your own WireGuard or OpenVPN config, paste a Shadowsocks key, add a FortiGate SSL VPN gateway
-(the work VPN FortiClient and openfortivpn connect to), or join a Tailscale tailnet (a self-hosted Headscale works as
-well).
+You can sign in with NordVPN (NordLynx, OpenVPN, Double VPN and Onion over VPN), Mullvad, Private Internet Access, IVPN,
+AirVPN (WireGuard and OpenVPN, with an API key) or ExpressVPN. For Proton VPN (Free included) and Surfshark you add your
+WireGuard key once, and for Windscribe (or AirVPN without an API key) you paste one WireGuard config from their website.
+After that you choose from the servers your plan includes. You can also import your own WireGuard or OpenVPN config,
+paste a Shadowsocks key, add a FortiGate SSL VPN gateway (the work VPN FortiClient and openfortivpn connect to), or join
+a Tailscale tailnet (a self-hosted Headscale works as well).
 
 Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan.
 
