@@ -349,6 +349,10 @@ impl KeyProvider for AirVpn {
         BTreeMap::from([(ALTERNATIVE_ONLY, 2)])
     }
 
+    fn shared_hosts(&self) -> bool {
+        true
+    }
+
     /// Entry 1, then entry 3 ([`parse`] keeps both only when the status API lists both).
     fn addresses(&self, e: &Entry) -> Vec<String> {
         if e.ips.len() == 2 { e.ips.clone() } else { vec![] }

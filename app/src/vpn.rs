@@ -542,7 +542,7 @@ struct Session {
     retries: usize,
     /// The running setup's blocked routes, which `retry` tries again.
     retrying: IndexMap<String, Error>,
-    /// Pinned servers ("provider|host") their provider's list no longer has, while connected.
+    /// Pinned servers ([`link_picker::gone_key`]) their provider's list no longer has, while connected.
     gone: IndexMap<String, Error>,
     /// Providers that refused an account, with that account and why: their routes stay blocked until it changes.
     refusals: IndexMap<String, (Option<String>, Error)>,
@@ -1305,7 +1305,7 @@ impl Session {
         self.refusals.retain(|p, (account, _)| account.as_ref() == accounts.get(p));
         let mut out = IndexMap::new();
         for r in setup.active_routes().into_iter().filter(|r| !r.imported()) {
-            let gone = || r.loc.pinned.as_ref().and_then(|p| self.gone.get(&format!("{}|{}", r.loc.provider, p.host)));
+            let gone = || self.gone.get(&link_picker::gone_key(&r.loc)?);
             if let Some(e) = self.refusals.get(&r.loc.provider).map(|(_, e)| e).or_else(gone) {
                 out.insert(r.id.clone(), e.clone());
             }
@@ -1320,8 +1320,8 @@ impl Session {
             if matches!(e, Error::Auth { .. }) {
                 self.refusals.insert(p.clone(), (accounts.get(p).cloned(), e.clone()));
             }
-            if let (Error::NoLongerOffered(_), Some(pin)) = (e, &route.loc.pinned) {
-                self.gone.insert(format!("{p}|{}", pin.host), e.clone());
+            if let (Error::NoLongerOffered(_), Some(key)) = (e, link_picker::gone_key(&route.loc)) {
+                self.gone.insert(key, e.clone());
             }
         }
     }
@@ -2340,6 +2340,27 @@ mod tests {
     fn session_on(dir: &Path, engine: Engine) -> (Session, mpsc::UnboundedReceiver<Msg>) {
         let (me, inbox) = mpsc::unbounded_channel();
         (Session::new(Box::leak(Box::default()), test_store(dir), Box::leak(Box::new(engine)), me), inbox)
+    }
+
+    /// A pinned server found no longer offered stays refused while connected, but not another one of its host name.
+    #[tokio::test]
+    async fn a_server_no_longer_offered_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let pin = |name: &str| {
+            let sv = Server { name: name.into(), host: "us.vpn.airdns.org".into(), ..Server::default() };
+            Location { pinned: Some(sv), ..Location::of("airvpn") }
+        };
+        let setup = Setup {
+            routes: vec![Route::new("1", pin("Aladfar")), Route::new("2", pin("Aquila"))],
+            default_route: "1".into(),
+            apps: IndexMap::from([("mpv".to_string(), "2".to_string())]),
+            ..Setup::default()
+        };
+        let blocked = IndexMap::from([("2".to_string(), Error::NoLongerOffered("Aquila".into()))]);
+        let accounts = IndexMap::new();
+        s.note_refusals(&setup, &accounts, &Picked { links: IndexMap::new(), remember: IndexMap::new(), blocked });
+        assert_eq!(vec!["2"], s.refused_for(&setup, &accounts).keys().collect::<Vec<_>>());
     }
 
     /// As if `setup` had connected.

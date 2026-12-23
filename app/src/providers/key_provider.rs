@@ -97,6 +97,11 @@ pub trait KeyProvider: Provider {
     fn port_entry(&self) -> BTreeMap<i32, i32> {
         BTreeMap::new()
     }
+    /// One host name serves many servers (AirVPN's, one per country): a pinned server is found by host and name only,
+    /// never by an address another may have now.
+    fn shared_hosts(&self) -> bool {
+        false
+    }
     /// A server's entry addresses for a tunnel's `entries`; none unless the provider has an entry setting.
     fn addresses(&self, _e: &Entry) -> Vec<String> {
         vec![]
@@ -135,9 +140,11 @@ pub fn facts<P: KeyProvider + ?Sized>(p: &P, blob: &str) -> Option<String> {
 
 pub fn trusts<P: KeyProvider + ?Sized>(p: &P, link: &Link, blob: &str) -> bool {
     match link {
-        Link::Wg { server, peer, .. } => {
-            account(blob).is_ok_and(|a| peer.public_key == p.peer_key(server, &a) && p.trusts_key(&peer.public_key, &a))
-        }
+        Link::Wg { server, peer, .. } => account(blob).is_ok_and(|a| {
+            peer.private_key == a.private_key
+                && peer.public_key == p.peer_key(server, &a)
+                && p.trusts_key(&peer.public_key, &a)
+        }),
         _ => true,
     }
 }
@@ -209,9 +216,9 @@ pub fn servers<P: KeyProvider + ?Sized>(p: &P, loc: &Location, blob: &str, limit
     p.usable(&p.entries(&account(blob)?)?, loc)?.iter().take(limit).map(|e| catalog::server(e, None)).collect()
 }
 
-/// The current address and key of a pinned server, found by host name and name (AirVPN shares one host name per
-/// country), else by IP. The pinned values stand in only when the list can't be read; a server the list no longer has
-/// is an error rather than a stale endpoint.
+/// The current address and key of a pinned server, found by host name and name, else by IP (never by IP where servers
+/// share host names, [`KeyProvider::shared_hosts`]). The pinned values stand in only when the list can't be read; a server
+/// the list no longer has is an error rather than a stale endpoint.
 fn refreshed<P: KeyProvider + ?Sized>(
     p: &P,
     pinned: &Server,
@@ -229,8 +236,11 @@ fn refreshed<P: KeyProvider + ?Sized>(
     };
     let named: Vec<Entry> =
         all.iter().filter(|e| e.hostname == pinned.host && name(e) == pinned.name).cloned().collect();
-    let found: Vec<Entry> =
-        if named.is_empty() { all.into_iter().filter(|e| e.ips.contains(&pinned.ip)).collect() } else { named };
+    let found: Vec<Entry> = if named.is_empty() && !p.shared_hosts() {
+        all.into_iter().filter(|e| e.ips.contains(&pinned.ip)).collect()
+    } else {
+        named
+    };
     let Some(first) = found.first() else { return Err(Error::NoLongerOffered(pinned.name.clone())) };
     let live = unless_io(p.usable(&found, &Location::of(&loc.provider)))?
         .and_then(|u| u.into_iter().find(|e| e.hostname == first.hostname));
@@ -1386,6 +1396,7 @@ mod tests {
             let l =
                 link(&AirVpn, &by_country("airvpn", &place), &account(&blob).unwrap(), || Ok(entries.clone())).unwrap();
             assert!(AirVpn.trusts(&l, &blob));
+            let kept = l.clone();
             let Link::Wg { server, peer: p, ports, entries: at, port_entry } = l else { panic!("not WireGuard") };
             let old = Link::Wg {
                 server: Server { public_key: EVIL_KEY.into(), ..server.clone() },
@@ -1395,6 +1406,9 @@ mod tests {
                 port_entry,
             };
             assert!(!AirVpn.trusts(&old, &blob));
+            // Nor one with an earlier key of the account's own.
+            let renewed = Account { private_key: PSK.into(), ..account(&blob).unwrap() };
+            assert!(!AirVpn.trusts(&kept, &encode(&renewed).unwrap()));
             // A pinned server whose saved key is the catalogue's still connects with the account key.
             let pinned = Location {
                 pinned: Some(Server { public_key: EVIL_KEY.into(), ..server }),
