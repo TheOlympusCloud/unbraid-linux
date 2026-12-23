@@ -29,9 +29,11 @@ use stats::stats_page;
 use tailscale::{HTTPS_URL, tailscale_page};
 
 use crate::desktop_settings::Theme;
-use crate::model::{CarriesDefault, Filter, OWN, Route, Setup, own_dns};
+use crate::manual::clean_name;
+use crate::model::{CarriesDefault, Filter, OWN, Route, Setup, own_dns, take_graphemes};
 use crate::providers::{Device, Opt, Provider};
 use crate::taildrop::Sending;
+use crate::ui::importer::NAME;
 use crate::ui::status::Tone;
 use crate::vpn::{Phase, VpnState};
 use crate::{APP, VERSION_NAME};
@@ -498,7 +500,7 @@ pub fn valid(key: &str, a: &str) -> bool {
         "tsserver" => a.trim().is_empty() || HTTPS_URL.is_match(a.trim()),
         "subnets" => home_subnets(a).is_some(),
         k if k.starts_with("limit:") => a.is_empty() || a.parse::<i32>().is_ok_and(|n| (1..=999).contains(&n)),
-        k if k.starts_with("server:") => !a.trim().is_empty(),
+        k if k.starts_with("server:") => !clean_name(a, NAME).is_empty(),
         _ => true,
     }
 }
@@ -508,7 +510,7 @@ pub fn valid(key: &str, a: &str) -> bool {
 pub fn clean(key: &str, text: &str) -> String {
     match key {
         k if k.starts_with("limit:") => text.chars().filter(char::is_ascii_digit).take(3).collect(),
-        k if k.starts_with("server:") => text.chars().take(40).collect(),
+        k if k.starts_with("server:") => take_graphemes(text, NAME), // cleaned once saved: a space may be typed
         k if k.starts_with("filter:") => text.chars().take(600).collect(),
         _ => text.into(),
     }
@@ -630,6 +632,8 @@ pub(super) mod tests {
         assert!(valid("filter:nextdns", "abc123") && !valid("filter:nextdns", "abc 123"));
         assert!(!valid("server:s1", "  ") && valid("server:s1", "VPS"));
         assert_eq!(40, clean("server:s1", &"x".repeat(50)).len());
+        assert!(!valid("server:s1", "\u{202E} \u{200F}"), "nothing left to show");
+        assert_eq!("My ", clean("server:s1", "My "), "a name still being typed");
     }
 
     /// The page's own changes: Tailscale, LAN, the home tunnel, the device-name suffix and the filter's choices.

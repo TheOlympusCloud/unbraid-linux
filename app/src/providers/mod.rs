@@ -244,6 +244,8 @@ pub struct ImportGuide {
     pub open_vpn: bool,
     pub r#where: &'static str,
     pub url: &'static str,
+    /// What to know before importing the file; "" nothing.
+    pub note: &'static str,
 }
 
 pub const IMPORTS: &[ImportGuide] = &[
@@ -253,6 +255,7 @@ pub const IMPORTS: &[ImportGuide] = &[
         open_vpn: false,
         r#where: "Member Area → Manual configuration → WireGuard",
         url: "https://my.purevpn.com/",
+        note: "Import and connect within about 30 minutes of downloading: PureVPN files that aren't used soon stop working.",
     },
     ImportGuide {
         id: "cyberghost",
@@ -260,6 +263,7 @@ pub const IMPORTS: &[ImportGuide] = &[
         open_vpn: true,
         r#where: "My Devices → Configure new device → OpenVPN",
         url: "https://my.cyberghostvpn.com/",
+        note: "",
     },
 ];
 

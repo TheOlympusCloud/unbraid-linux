@@ -117,7 +117,7 @@ fn providers_dialogs(i: &Inputs) -> Vec<Dialog> {
         confirm: row(format!("Download the config from {}", g.name), "").act(Act::Url, g.url),
         other: row("Import file", "").act(Act::ImportFile, if g.open_vpn { "ovpn" } else { "wg" }).value(g.name),
         stays: true,
-        ..sheet(format!("guide:{}", g.id), g.name, g.r#where, vec![])
+        ..sheet(format!("guide:{}", g.id), g.name, format!("{}\n\n{}", g.r#where, g.note).trim_end(), vec![])
     }));
     for sv in &s.servers {
         let used = s.routes.iter().filter(|r| r.own.as_deref() == Some(&sv.id)).count();
