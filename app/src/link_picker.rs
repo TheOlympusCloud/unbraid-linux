@@ -312,7 +312,13 @@ fn fresh<'p>(
         {
             Some(c) => c.clone(),
             None => {
-                return Err(pinned.map_or(e, |pin| Error::Fail(format!("{}: {} is unreachable", r.name(), pin.name))));
+                return Err(match pinned {
+                    // A `Fail` is the provider's own answer, which says more.
+                    Some(pin) if !matches!(e, Error::Fail(_)) => {
+                        Error::Fail(format!("{}: {} is unreachable", r.name(), pin.name))
+                    }
+                    _ => e,
+                });
             }
         },
     };
@@ -546,6 +552,18 @@ mod tests {
             failed.blocked["1"]
         );
         assert_eq!(a(), *pick_from(&setup(vec![Route::new("1", l.clone())]), &p, &cached(&Route::new("1", l), &a()), &[]).links["1"].server());
+    }
+
+    /// What the provider says of a pinned server is kept; with a last good tunnel to it, that is used all the same.
+    #[test]
+    fn a_pinned_route_says_what_its_provider_said() {
+        let says = || Error::Fail("NordVPN sent details for a this computer can't use. Try again later.".into());
+        let p = Fake { connect: Some(Box::new(move |_| Err(says()))), ..Fake::new(vec![a()]) };
+        let r = Route::new("1", pinned("NL", &a()));
+        let s = setup(vec![r.clone()]);
+        let failed = pick_from(&s, &p, &none(), &[]);
+        assert_eq!(says().to_string(), crate::redact::message(&failed.blocked["1"], "fallback"));
+        assert_eq!(a(), *pick_from(&s, &p, &cached(&r, &a()), &[]).links["1"].server());
     }
 
     #[test]

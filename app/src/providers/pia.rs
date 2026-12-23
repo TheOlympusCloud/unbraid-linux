@@ -385,7 +385,7 @@ pub(crate) fn parse_add_key(body: &str) -> Result<AddKey> {
     // is harmless. A port the engine's 16-bit field can't hold, or a first resolver it can't read, would fail the whole
     // config after `connect` has returned: refused here, `connect` moves on to the next server.
     if !(1..=65535).contains(&server_port) || dns.first().is_some_and(|d| !addr::bare(d) && !ipv6(d)) {
-        return Err(Error::Io("PIA's reply has a server this computer can't use".into()));
+        return Err(addr::unexpected("PIA"));
     }
     let peer_ip = addr::assigned(&peer_ip).filter(|_| valid_wg_key(&server_key));
     let peer_ip = peer_ip.ok_or_else(|| addr::unexpected("PIA"))?.into();
