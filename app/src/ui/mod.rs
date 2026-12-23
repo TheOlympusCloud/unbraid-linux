@@ -881,8 +881,9 @@ impl Ui {
                 f.challenges.clear();
             });
             ui.import_draft.send_modify(Draft::clear);
-            ui.signed_in.send_replace(false);
             ui.tailscale_left(logged_out);
+            // Last, as the command line waits for it.
+            ui.signed_in.send_replace(false);
             // Released only now: a running tunnel would lose its key while still carrying traffic.
             ui.slots.ask();
         });
@@ -1924,7 +1925,7 @@ pub(crate) mod tests {
 
     /// The connection, as these tests have it: commands do nothing, work that needs the VPN off runs unless
     /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says and goes unless [`ctl::KEEPS_NODE`].
-    pub(super) mod ctl {
+    pub(crate) mod ctl {
         use std::sync::LazyLock;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::sync::watch;

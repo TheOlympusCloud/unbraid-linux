@@ -227,7 +227,8 @@ fn new_lines(ui: &Ui, before: &[String]) -> Vec<String> {
 pub(super) fn signed_out(ui: &Arc<Ui>, providers: &[String], out: impl Fn() -> bool) -> Reply {
     let before = notice(ui);
     let r = wait_for(ui, "Signing out", &out);
-    if !out() {
+    // Tailscale's line comes just before the end.
+    if !until(Duration::from_secs(1), &out) {
         return r;
     }
     if !until(WAIT, || ui.slots_tried()) {

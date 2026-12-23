@@ -311,7 +311,8 @@ mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
     use crate::providers::tests::offline;
-    use crate::ui::tests::{base, signing_out, world};
+    use crate::ui::tests::{base, ctl, signing_out, world};
+    use std::sync::atomic::Ordering;
 
     /// A secret field is never taken from the command line, where every user's `ps` reads it.
     #[test]
@@ -346,6 +347,25 @@ mod tests {
         w.ui.store().account("airvpn", Some(&account.to_string()));
         assert_eq!((OK, kept.to_string()), sign_out("airvpn"));
         assert_eq!((OK, String::new()), sign_out("nord"));
+    }
+
+    /// Signing out of everything keeps Tailscale's setting: it is done all the same, and names all that is left behind.
+    #[test]
+    fn signing_out_of_everything_ends_with_tailscale_on() {
+        let _turn = signing_out();
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = world(s, &[("nord", "{}"), ("mullvad", "not an account")]);
+        ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+        let r = ask(&w, Cmd::SignOutAll { yes: true });
+        ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+        let left = "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at Mullvad yet. unbraid will try again, or you can remove it in your Mullvad account.";
+        assert_eq!((OK, left), (r.code, r.text.as_str()));
+        assert!(w.setup().tailscale() && w.ui.store().current_accounts().is_empty());
+        w.ui.notice.send_replace(None);
+        w.ui.store().account("nord", Some("{}"));
+        let r = ask(&w, Cmd::SignOutAll { yes: true });
+        assert_eq!((OK, ""), (r.code, r.text.as_str()));
     }
 
     /// A question's secret field isn't taken from the command line either.
