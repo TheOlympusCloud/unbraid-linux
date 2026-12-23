@@ -53,7 +53,8 @@ use crate::vpn as ctl;
 #[cfg(test)]
 use tests::ctl;
 
-const TAILSCALE_LEFT: &str = "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.";
+pub(crate) const TAILSCALE_LEFT: &str =
+    "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.";
 
 /// Whether taking route `id` out of profile `d` removes it altogether: no other profile lists it.
 fn drop_removes(s: &Setup, d: &str, id: &str) -> bool {
@@ -726,7 +727,7 @@ impl Ui {
     }
 
     /// Takes the line `text` out of the notice.
-    fn unwarn(&self, text: &str) {
+    pub(crate) fn unwarn(&self, text: &str) {
         self.notice.send_if_modified(|n| {
             let Some(old) = n.as_deref().filter(|n| n.lines().any(|l| l == text)) else { return false };
             let left = old.lines().filter(|l| *l != text).collect::<Vec<_>>().join("\n");
@@ -866,7 +867,6 @@ impl Ui {
 
     /// Signs out of everything: back to the first-run screen. The work's handle, for who waits for its end.
     pub fn sign_out_all(self: &Arc<Self>) -> JoinHandle<()> {
-        self.unwarn(TAILSCALE_LEFT); // the last try's: said anew if this one fails too
         let tailscale = self.store.current().tailscale();
         let ui = self.clone();
         self.rt.spawn(async move {
@@ -2226,6 +2226,26 @@ pub(crate) mod tests {
         let s = w.setup();
         assert_eq!((0, DIRECT), (s.routes.len(), s.default_route.as_str()));
         until("signed out", || !*w.ui.signed_in.borrow());
+    }
+
+    /// Going back to the first run keeps the word of a tailnet this computer couldn't leave, said just now or before.
+    #[test]
+    fn the_first_run_still_names_the_tailnet_left_behind() {
+        let _turn = signing_out();
+        let mut s = Setup::fresh();
+        s.home.tailscale = true;
+        let w = world(s, &[]);
+        ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+        assert_eq!(None, w.ui.sign_out_tailscale());
+        until("Tailscale off", || !*w.ui.signed_in.borrow());
+        ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+        assert_eq!(Some(TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
+
+        let w = world(Setup::fresh(), &[("nord", "{}")]);
+        w.ui.warn(TAILSCALE_LEFT);
+        w.ui.sign_out("nord");
+        until("the last provider out", || !*w.ui.signed_in.borrow());
+        assert_eq!(Some(TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
     }
 
     /// Signing out of Tailscale takes its exit routes, unless one is a default: then nothing is stopped or logged out.
