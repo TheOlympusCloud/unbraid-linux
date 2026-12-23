@@ -12,6 +12,7 @@ mod stats;
 mod tailscale;
 
 pub use about::{PRIVACY, reflow};
+pub use behaviour::set_direct_ping;
 pub use dns::{save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
 pub use local::{PICK_HOME_CONFIG, home_subnets, remove_home_wg, set_lan, set_subnets};
 pub use provider::provider_opts;
@@ -59,6 +60,8 @@ pub enum Act {
     /// Lets the tailnet's DNS answer for names under `arg`, or stops.
     Suffix,
     Lan,
+    /// Ping goes out on the normal connection while Direct is the default.
+    DirectPing,
     /// Picks the home tunnel's config file.
     HomeConfig,
     /// Removes the home tunnel.
@@ -635,6 +638,7 @@ pub(super) mod tests {
         let s = Setup::default();
         assert!(set_tailscale(&s, true).home.tailscale);
         assert!(!set_lan(&s, false).prefs.lan);
+        assert!(!s.prefs.direct_ping && set_direct_ping(&s, true).prefs.direct_ping);
         assert_eq!(Some("hs.example".to_string()), allow_suffix(&s, "hs.example", true).home.ts_suffix_allowed);
         assert_eq!(
             None,

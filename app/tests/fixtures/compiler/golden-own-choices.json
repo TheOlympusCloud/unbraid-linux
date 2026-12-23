@@ -1,0 +1,420 @@
+{
+    "log": {
+        "level": "warn",
+        "timestamp": false
+    },
+    "dns": {
+        "servers": [
+            {
+                "type": "fakeip",
+                "tag": "fake",
+                "inet4_range": "198.18.0.0/18"
+            },
+            {
+                "type": "local",
+                "tag": "local"
+            },
+            {
+                "server": "103.86.96.100",
+                "type": "udp",
+                "tag": "dns-r-nl",
+                "detour": "r-nl"
+            },
+            {
+                "type": "openconnect",
+                "tag": "dns-oc-r-fg",
+                "accept_default_resolvers": true,
+                "endpoint": "r-fg"
+            }
+        ],
+        "rules": [
+            {
+                "server": "local",
+                "domain_suffix": [
+                    "local",
+                    "lan",
+                    "home.arpa",
+                    "fritz.box"
+                ]
+            },
+            {
+                "server": "local",
+                "preferred_by": [
+                    "local"
+                ]
+            },
+            {
+                "server": "fake",
+                "query_type": [
+                    "A",
+                    "AAAA"
+                ],
+                "rewrite_ttl": 1
+            },
+            {
+                "server": "dns-oc-r-fg",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ]
+            },
+            {
+                "action": "reject",
+                "process_path": [
+                    "/usr/bin/curl"
+                ]
+            },
+            {
+                "server": "dns-r-nl",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ]
+            }
+        ],
+        "cache_capacity": 4096,
+        "final": "local",
+        "optimistic": {
+            "enabled": true,
+            "timeout": "1h"
+        },
+        "strategy": "ipv4_only",
+        "timeout": "5s"
+    },
+    "inbounds": [
+        {
+            "type": "tun",
+            "tag": "tun",
+            "address": [
+                "172.19.0.1/30"
+            ],
+            "auto_route": true,
+            "mtu": 9000,
+            "stack": "gvisor",
+            "strict_route": true,
+            "udp_timeout": "30m"
+        },
+        {
+            "type": "mixed",
+            "tag": "probe",
+            "listen": "127.0.0.1",
+            "listen_port": 40000,
+            "users": [
+                {
+                    "password": "golden-pw",
+                    "username": "r-nl"
+                },
+                {
+                    "password": "golden-pw",
+                    "username": "r-fg"
+                }
+            ]
+        }
+    ],
+    "endpoints": [
+        {
+            "type": "wireguard",
+            "tag": "r-nl",
+            "address": [
+                "10.5.0.2/32"
+            ],
+            "mtu": 1280,
+            "peers": [
+                {
+                    "address": "185.1.1.1",
+                    "allowed_ips": [
+                        "0.0.0.0/0"
+                    ],
+                    "persistent_keepalive_interval": 25,
+                    "port": 51820,
+                    "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30="
+                }
+            ],
+            "private_key": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI="
+        },
+        {
+            "server": "https://vpn.example.com:10443/staff",
+            "type": "openconnect",
+            "tag": "r-fg",
+            "flavor": "fortinet",
+            "password": "fgpw",
+            "tls": {
+                "peer_fingerprint": [
+                    "cert-sha256:e46d4aff08ba6914e64daa85bc6112a422fa7ce16631bff0b592a28556f993db"
+                ]
+            },
+            "username": "ana"
+        }
+    ],
+    "outbounds": [
+        {
+            "type": "direct",
+            "tag": "direct"
+        }
+    ],
+    "route": {
+        "rules": [
+            {
+                "inbound": [
+                    "r-nl",
+                    "r-fg"
+                ],
+                "action": "reject"
+            },
+            {
+                "inbound": [
+                    "tun"
+                ],
+                "action": "hijack-dns",
+                "protocol": "dns"
+            },
+            {
+                "inbound": [
+                    "tun"
+                ],
+                "action": "hijack-dns",
+                "network": "udp",
+                "port": 53
+            },
+            {
+                "action": "reject",
+                "ip_cidr": [
+                    "198.18.64.0/18",
+                    "198.18.128.0/18",
+                    "198.18.192.0/18",
+                    "198.19.0.0/18",
+                    "198.19.64.0/18",
+                    "198.19.128.0/18",
+                    "198.19.192.0/18"
+                ],
+                "no_drop": true
+            },
+            {
+                "inbound": [
+                    "tun"
+                ],
+                "action": "resolve",
+                "server": "local",
+                "process_path": [
+                    "/usr/lib/unbraid/bin/unbraid"
+                ]
+            },
+            {
+                "inbound": [
+                    "tun"
+                ],
+                "outbound": "direct",
+                "process_path": [
+                    "/usr/lib/unbraid/bin/unbraid"
+                ]
+            },
+            {
+                "inbound": "probe",
+                "action": "resolve",
+                "server": "dns-r-nl",
+                "auth_user": [
+                    "r-nl"
+                ]
+            },
+            {
+                "inbound": "probe",
+                "outbound": "r-nl",
+                "auth_user": [
+                    "r-nl"
+                ]
+            },
+            {
+                "inbound": "probe",
+                "action": "resolve",
+                "server": "dns-oc-r-fg",
+                "auth_user": [
+                    "r-fg"
+                ]
+            },
+            {
+                "inbound": "probe",
+                "outbound": "r-fg",
+                "auth_user": [
+                    "r-fg"
+                ]
+            },
+            {
+                "outbound": "direct",
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ]
+            },
+            {
+                "action": "resolve",
+                "server": "dns-oc-r-fg",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ]
+            },
+            {
+                "outbound": "direct",
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ]
+            },
+            {
+                "outbound": "r-fg",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ]
+            },
+            {
+                "action": "reject",
+                "no_drop": true,
+                "process_path": [
+                    "/usr/bin/curl"
+                ]
+            },
+            {
+                "action": "resolve",
+                "server": "dns-r-nl",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ]
+            },
+            {
+                "outbound": "direct",
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ]
+            },
+            {
+                "outbound": "r-nl",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ]
+            },
+            {
+                "action": "reject",
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [
+                            {
+                                "user_id": [
+                                    1000
+                                ]
+                            },
+                            {
+                                "invert": true,
+                                "process_path_regex": [
+                                    "."
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "invert": true,
+                        "network": "icmp"
+                    }
+                ]
+            },
+            {
+                "action": "resolve",
+                "server": "local"
+            },
+            {
+                "outbound": "direct",
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ]
+            }
+        ],
+        "auto_detect_interface": true,
+        "default_domain_resolver": "local",
+        "final": "direct",
+        "find_process": true
+    }
+}

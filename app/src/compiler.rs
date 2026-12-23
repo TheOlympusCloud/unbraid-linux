@@ -561,9 +561,9 @@ pub fn compile(i: &Input) -> Result<String> {
     } else {
         // Refused before the default's sign-in exception and its lookup, so the name isn't asked there either; after the
         // LAN and home rules for addresses. A ping never has an app: it follows a VPN default, and with Direct as the
-        // default it is refused too.
+        // default it is refused too, unless the user lets it out.
         let unnamed = json!({"package_name_regex": ["."], "invert": true});
-        if unnamed_refused && s.default_route != DIRECT {
+        if unnamed_refused && (s.default_route != DIRECT || s.prefs.direct_ping) {
             let not_ping = json!({"network": "icmp", "invert": true});
             rules.push(json!({"type": "logical", "mode": "and", "rules": [unnamed, not_ping], "action": "reject"}));
         } else if unnamed_refused {
@@ -577,9 +577,10 @@ pub fn compile(i: &Input) -> Result<String> {
         rules.push(json!({"action": "resolve", "server": default_dns}));
         rules.extend(network.iter().cloned());
         // Ping has no owner the engine can look up, so it never matches an app's rule and lands here: with Direct as the
-        // default, an app kept on a VPN could ping out from the computer's own address. Refused, after the LAN and home
-        // rules (names resolved), so pinging the router or a home box still works.
-        if s.default_route == DIRECT && per_app.keys().any(|k| k != DIRECT) {
+        // default, an app kept on a VPN could ping out from the computer's own address. Refused, unless the user lets ping
+        // out on the normal connection, after the LAN and home rules (names resolved), so pinging the router or a home box
+        // still works.
+        if s.default_route == DIRECT && per_app.keys().any(|k| k != DIRECT) && !s.prefs.direct_ping {
             rules.push(json!({"network": "icmp", "action": "reject"}));
         }
     }
@@ -1711,7 +1712,10 @@ PersistentKeepalive = 25
             rs.iter().position(|r| r["network"] == "icmp").unwrap()
                 > rs.iter().position(|r| r.get("ip_cidr").is_some()).unwrap()
         );
-        assert!(icmp(&Setup { apps: pairs(&[("com.x", DIRECT)]), ..direct_default }).is_empty());
+        assert!(icmp(&Setup { apps: pairs(&[("com.x", DIRECT)]), ..direct_default.clone() }).is_empty());
+        // Let out on the user's own connection: nothing refuses a ping any more.
+        let out = Setup { prefs: Prefs { direct_ping: true, ..direct_default.prefs.clone() }, ..direct_default };
+        assert!(icmp(&out).is_empty());
     }
 
     /// A connection with no known app could be a VPN app's: refused when the default would send it elsewhere.
@@ -1733,6 +1737,10 @@ PersistentKeepalive = 25
         // Lookups and the app's own tests come first and are left alone.
         assert!(r.iter().position(|r| r["action"] == "hijack-dns").unwrap() < at);
         assert!(!c["dns"].to_string().contains("package_name_regex"));
+        // With ping let out on the user's own connection, only a ping isn't refused here.
+        let ping = Prefs { direct_ping: true, ..direct_default.prefs.clone() };
+        let c = compiled(&Setup { prefs: ping, ..direct_default.clone() });
+        assert_eq!((0, 1), (count(&c, &unknown), count(&c, &not_ping)));
         // A VPN as the default carries pings, but not what may belong to an app on another one.
         let c = compiled(&example());
         assert_eq!((0, 1), (count(&c, &unknown), count(&c, &not_ping)));
@@ -2993,6 +3001,20 @@ PersistentKeepalive = 25
                 &[("firefox", "nl"), ("/usr/bin/curl", "se"), ("spotify", DIRECT)],
             )),
         );
+    }
+
+    /// An app on a route that no longer exists, with ping let out on the normal connection.
+    #[test]
+    fn golden_own_choices() {
+        let s = Setup {
+            prefs: Prefs { direct_ping: true, ..Prefs::default() },
+            ..g_setup(
+                vec![g_nl(), g_fg()],
+                DIRECT,
+                &[("firefox", "nl"), ("steam", "fg"), ("/usr/bin/curl", "gone"), ("spotify", DIRECT)],
+            )
+        };
+        golden("own-choices", g(s));
     }
 
     #[test]

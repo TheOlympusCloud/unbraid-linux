@@ -68,7 +68,8 @@ an app was on is gone, the app is blocked rather than moved, and without its def
 While an app is on a VPN route other than the default, a connection of yours whose program the engine can't find (one
 that quit as soon as it had sent, for example) is refused rather than sent through the default route. Connections from
 containers, virtual machines and other users have no program of yours behind them and keep the default route. Ping never
-says which program sent it: with Direct as the default route and apps on a VPN it is refused too.
+says which program sent it: with Direct as the default route and apps on a VPN it is refused too, unless you turn on
+*Ping over your normal connection* (Settings, VPN behaviour).
 
 DNS is answered with fake addresses and looked up again on the exit the app really uses, so a site sees the country you
 picked for that app, and the lookups your router would have seen go through the engine too. A name under a domain one of
@@ -195,6 +196,7 @@ unbraid route destinations Work --set "corp.example.com 10.20.0.0/16" --vpn-dns 
 unbraid app set firefox Sweden                            # a route by id or name, default or direct
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid profile use Travel                                # what no profile holds yet is saved first, as Previous
+unbraid settings direct-ping on                           # ping over your normal connection
 unbraid tailscale send my-phone ~/photo.jpg
 unbraid dns set adguard && unbraid dns routes on
 unbraid dns set own --value "https://dns.example.com/dns-query, 9.9.9.9"  # up to three, asked in this order
