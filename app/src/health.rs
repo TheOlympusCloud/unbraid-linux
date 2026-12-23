@@ -22,9 +22,9 @@ pub fn movable(r: &Route) -> bool {
     !r.imported() && r.loc.pinned.is_none() && r.loc.group.as_deref() != Some(DEDICATED_IP)
 }
 
-/// Own servers shown as not answering after a round: those `marked` before or `dead` now, still `eligible`, but for the
-/// ones that `passed`.
-pub fn answering(
+/// Routes shown as failing after a round: those `marked` before or `dead` now, still `eligible`, but for the ones that
+/// `passed`.
+pub fn failing(
     marked: &IndexSet<String>,
     eligible: &IndexSet<String>,
     passed: &IndexSet<String>,
@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn marks_confirmed_failures_and_clears_passing_and_ineligible_routes() {
-        let got = answering(
+        let got = failing(
             &set(&["marked", "passed", "off"]),
             &set(&["marked", "passed", "dead"]),
             &set(&["passed"]),

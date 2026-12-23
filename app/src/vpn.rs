@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
 use crate::link_picker::{self, Picked};
-use crate::model::{Link, Route, Server, Setup};
+use crate::model::{Link, Location, Route, Server, Setup};
 use crate::net::NetMonitor;
 use crate::providers::{self, AUTO, PORT_OPT};
 use crate::store::Store;
@@ -79,9 +79,10 @@ pub struct VpnState {
     pub stuck: IndexMap<String, bool>,
     /// Routes whose tunnel keeps dropping ([`crate::health`]).
     pub dropping: IndexSet<String>,
-    /// Routes moved from server to server in vain: they don't work on this network ([`health::doesnt_work`]).
+    /// Routes moved from server to server in vain ([`health::doesnt_work`]) that still don't answer: they don't work on
+    /// this network.
     pub stalled: IndexSet<String>,
-    /// Own servers that stopped reaching the internet ([`health::answering`]).
+    /// Own servers that stopped reaching the internet ([`health::failing`]).
     pub not_answering: IndexSet<String>,
     /// Connecting again after a loss, with the engine refusing all but Direct apps until then ([`Session::lose`]).
     pub offline: bool,
@@ -429,6 +430,8 @@ struct Checks {
     holds: HashMap<String, i64>,
     /// Dead tunnels handled in a row on this network; survives restarts.
     moves: HashMap<String, Moves>,
+    /// Where each tunnel went ([`place`]) when `holds` and `moves` were counted.
+    places: HashMap<String, Option<Location>>,
     /// When checks last answered or failed.
     last: i64,
     /// How many times longer than usual a round waits: the computer's own network kept failing.
@@ -475,6 +478,11 @@ struct Round {
 
 /// Tunnel tag → its routes, or the servers they run on.
 type ByTag = IndexMap<String, Vec<String>>;
+
+/// Where route `id` of `s` goes, with its protocol and pinned server; none for an own server.
+fn place<'a>(s: &'a Setup, id: &str) -> Option<&'a Location> {
+    s.route(Some(id)).filter(|r| !r.imported()).map(|r| &r.loc)
+}
 
 /// The connection as its task owns it. Watchers and timers come and go with each connection; what they find comes back
 /// as messages.
@@ -833,6 +841,8 @@ impl Session {
                 v.applied = h;
             }
             v.refused = 0;
+            // Said of where a route went before, not of where it goes now.
+            v.stalled.retain(|id| was.as_ref().and_then(|w| place(w, id)) == place(setup, id));
         });
         self.rejected = None;
         self.links = links.clone();
@@ -1345,6 +1355,15 @@ impl Session {
             return None;
         }
         c.last = r.now;
+        let s = self.live.running()?;
+        // A tunnel, named after the route it is for, starts over once the user points that route elsewhere.
+        for t in r.by_tag.keys() {
+            let to = t.strip_prefix("r-").and_then(|id| place(&s, id)).cloned();
+            if c.places.insert(t.clone(), to.clone()).is_some_and(|was| was != to) {
+                c.moves.remove(t);
+                c.holds.remove(t);
+            }
+        }
         let failing = |c: &Checks| -> IndexSet<String> {
             c.streaks.keys().flat_map(|t| r.servers.get(t).into_iter().flatten().cloned()).collect()
         };
@@ -1385,7 +1404,6 @@ impl Session {
         }
         // The next connect, even a manual one, avoids them.
         *self.live.failing.write().unwrap() = failing(c);
-        let s = self.live.running()?;
         let dead_tags: Vec<&String> =
             r.checked.iter().filter(|t| c.streaks.get(*t).is_some_and(|s| health::dead(s, r.now, c.hold(t)))).collect();
         for t in &dead_tags {
@@ -1406,8 +1424,9 @@ impl Session {
             ids.retain(|id| s.route(Some(id)).is_some_and(|r| !r.imported()));
             ids
         };
-        let dropping = provided(on(&|t| health::dropping(c.history.get(t).map_or(&[][..], Vec::as_slice))));
-        let stalled = provided(on(&given_up));
+        let history = |t: &String| c.history.get(t).map_or(&[][..], Vec::as_slice);
+        let dropping = provided(on(&|t| health::dropping(history(t))));
+        let (in_vain, settled) = (provided(on(&given_up)), on(&|t| health::settled(history(t))));
         let dead = on(&|t| dead_tags.contains(&t));
         let passed = on(&|t| r.checked.contains(t) && !down.contains(t));
         // Own servers as they run and as saved now: one just removed or no longer checked isn't said to fail.
@@ -1417,7 +1436,8 @@ impl Session {
         let mut own = on(&|_| true);
         own.retain(|id| now.contains(id.as_str()) && checked(&s, id) && checked(&saved, id));
         self.live.state.send_if_modified(|v| {
-            let not_answering = health::answering(&v.not_answering, &own, &passed, &dead);
+            let stalled = health::failing(&v.stalled, &in_vain, &settled, &dead);
+            let not_answering = health::failing(&v.not_answering, &own, &passed, &dead);
             let same = (&v.dropping, &v.stalled, &v.not_answering) == (&dropping, &stalled, &not_answering);
             (v.dropping, v.stalled, v.not_answering) = (dropping, stalled, not_answering);
             !same
@@ -2673,7 +2693,8 @@ mod tests {
     }
 
     /// A route moved after each wait and still dead doesn't work on this network: it is said to, and no longer moved or
-    /// given another port, while the others go on. It stays so, however well it answers for a while.
+    /// given another port, while the others go on. That isn't said while it answers, but its moves stay spent until it
+    /// goes elsewhere.
     #[tokio::test]
     async fn a_route_that_never_works_is_given_up() {
         let dir = tempfile::tempdir().unwrap();
@@ -2710,11 +2731,55 @@ mod tests {
         let m = s.judge(&mut c, &r).unwrap(); // only to look whether its provider removed this computer
         assert_eq!((2, false, 1), (m.keep.len(), m.any_movable, m.providers.len()));
         assert_eq!(IndexSet::from(["nl".to_string()]), s.live.state().stalled);
-        for i in 0..4 {
-            let r = round(&s, &mut c, now + 60_000 * (i + 1), &["r-nl", "r-us"], true);
-            assert!(s.judge(&mut c, &r).is_none());
+        // Said until it has answered three times in a row, and then only once it is dead again: an engine start of another
+        // kind clears the history, not that.
+        let mut said = |s: &mut Session, c: &mut Checks, up: &[&str], regular| {
+            now += 31 * 60_000;
+            let r = round(s, c, now, up, regular);
+            let moves = s.judge(c, &r).is_some_and(|m| m.any_movable);
+            (s.live.state().stalled.contains("nl"), moves)
+        };
+        let both = ["r-nl", "r-us"];
+        assert_eq!([true, true, false, false], [(); 4].map(|_| said(&mut s, &mut c, &both, true).0));
+        c.history.clear();
+        assert_eq!((false, false), said(&mut s, &mut c, &both, true));
+        assert_eq!((true, false), said(&mut s, &mut c, &["r-us"], false));
+        // Pointed at another country, then to OpenVPN there, then at one of its servers: each starts over.
+        let mut setup = base();
+        let pin = Server { host: "de1.nordvpn.com".into(), ip: "194.0.0.9".into(), ..Server::default() };
+        let de = Location::country("nord", 81, "DE", "Germany");
+        let tcp = Location { protocol: Some("openvpn_tcp".into()), ..de.clone() };
+        for loc in [de, tcp.clone(), Location { pinned: Some(pin), ..tcp }] {
+            let pinned = loc.pinned.is_some();
+            c.moves.insert("r-nl".into(), Moves { count: 6, hold: i64::MAX });
+            c.holds.insert("r-nl".into(), i64::MAX);
+            setup.routes.iter_mut().find(|r| r.id == "nl").unwrap().loc = loc;
+            *s.live.running.write().unwrap() = Some(setup.clone());
+            assert_eq!((false, !pinned), said(&mut s, &mut c, &["r-us"], false));
+            assert_eq!(usize::from(!pinned), c.moves.get("r-nl").map_or(0, |m| m.count));
         }
-        assert_eq!(IndexSet::from(["nl".to_string()]), s.live.state().stalled);
+    }
+
+    /// A route given up on is no longer said to be as soon as it is pointed elsewhere, before any check. Neither route has
+    /// a tunnel here, so the config stays the same and no engine is asked.
+    #[tokio::test]
+    async fn a_new_place_takes_the_warning_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let mut setup = base();
+        let refused = |id: &str| (id.to_string(), Error::Auth { message: "Sign in".into(), url: None });
+        let picked = Picked {
+            links: IndexMap::new(),
+            remember: IndexMap::new(),
+            blocked: ["nl", "us"].iter().map(|id| refused(id)).collect(),
+        };
+        let blocked = picked.blocked.keys().cloned().collect();
+        s.last_good = Some(compile(&s.input(&setup, &picked.links, &blocked, None, false), &s.own).await.unwrap());
+        connected(&mut s, &setup);
+        s.live.state.send_modify(|v| v.stalled = IndexSet::from(["nl".to_string(), "us".to_string()]));
+        setup.routes[0].loc = Location::country("nord", 81, "DE", "Germany");
+        s.apply(&setup, &picked, &IndexMap::new()).await.unwrap();
+        assert_eq!(IndexSet::from(["us".to_string()]), s.live.state().stalled);
     }
 
     /// An own server meant to reach the internet is said not to answer once it is dead, until it answers, is no longer
