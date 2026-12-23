@@ -230,7 +230,10 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 Ok(x) => x,
                 Err(e) => return e,
             };
-            let n = countries(ui, p.id(), true).len();
+            let n = match countries(ui, p.id(), true) {
+                Ok(list) => list.len(),
+                Err(e) => return e,
+            };
             Reply::ok(format!("{n} countries")).with(json!({ "countries": n }))
         }
     }
@@ -307,7 +310,8 @@ fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String
 mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
-    use crate::ui::tests::base;
+    use crate::providers::tests::offline;
+    use crate::ui::tests::{base, signing_out, world};
 
     /// A secret field is never taken from the command line, where every user's `ps` reads it.
     #[test]
@@ -319,6 +323,24 @@ mod tests {
         std::fs::write(&f, "1234 5678\n").unwrap();
         let input = sign_in_input("mullvad", &[], &[format!("account={}", f.display())], None, &[]).unwrap();
         assert_eq!(vec![("account".to_string(), "1234 5678".to_string())], input);
+    }
+
+    /// What the window says of a list that couldn't be read, or a device slot that couldn't be released, is said here
+    /// too.
+    #[test]
+    fn what_failed_is_said_here_too() {
+        let (_held, _turn) = (offline(), signing_out());
+        let account = json!({ "privateKey": "k", "address": ["10.0.0.2/32"], "dns": ["10.0.0.1"], "port": 1637, "mtu": 1320,
+            "apiKey": "a".repeat(32), "device": "unbraid", "deviceId": "d-1", "ownDevice": true });
+        let w = world(base(), &[("nord", "{}"), ("airvpn", &account.to_string())]);
+        let r = ask(&w, Cmd::Provider(ProviderCmd::Refresh { provider: "airvpn".into() }));
+        assert_eq!((FAILED, "Couldn't reach AirVPN. Check the connection."), (r.code, r.text.as_str()));
+        let r = ask(&w, Cmd::Provider(ProviderCmd::SignOut { provider: "airvpn".into() }));
+        assert_eq!(
+            (OK, "Couldn't release this computer's device slot at AirVPN (unbraid). Remove it in your AirVPN account."),
+            (r.code, r.text.as_str())
+        );
+        assert!(!w.ui.store().current_accounts().contains_key("airvpn"));
     }
 
     /// A question's secret field isn't taken from the command line either.

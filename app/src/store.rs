@@ -724,6 +724,21 @@ mod tests {
         assert_eq!(Some(&123), store(dir.path()).catalog_dates.borrow().get("provider"));
     }
 
+    /// A list saved a day ago or more is read again, and so is one dated in the future (the clock was wrong).
+    #[test]
+    fn countries_are_fresh_for_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        assert!(!s.countries_fresh("nord"));
+        assert!(s.set_countries("nord", &[]) && s.countries_fresh("nord"));
+        let (file, now) = (dir.path().join("countries-nord.json"), std::time::SystemTime::now());
+        let hour = std::time::Duration::from_secs(3_600);
+        for at in [now - 25 * hour, now + hour] {
+            fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+            assert!(!s.countries_fresh("nord"));
+        }
+    }
+
     #[test]
     fn sealed_files_round_trip_and_no_temp_file_stays() {
         let dir = tempfile::tempdir().unwrap();

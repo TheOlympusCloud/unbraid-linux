@@ -149,6 +149,13 @@ impl Pending {
     }
 }
 
+/// A provider's server-list fetch under way, or why the last one failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fetch {
+    Loading,
+    Failed(String),
+}
+
 /// The window's model, one for as long as the window lives.
 pub struct Ui {
     store: Arc<Store>,
@@ -163,6 +170,8 @@ pub struct Ui {
     pub countries: watch::Sender<IndexMap<String, Vec<Country>>>,
     /// True once the saved catalogs are read: until then an empty one means not read yet, not missing.
     pub catalogs_read: watch::Sender<bool>,
+    /// Each provider's server-list fetch under way or failed; none once it worked.
+    pub fetches: watch::Sender<IndexMap<String, Fetch>>,
     /// Counts catalog refreshes, also ones that brought the same list (its saved copy is fresh again).
     pub refreshed: watch::Sender<i32>,
     pub apps: watch::Sender<Vec<AppInfo>>,
@@ -218,6 +227,11 @@ fn clear_clip_if(secret: &str) {
     if !secret.trim().is_empty() && desktop::clip_text().is_some_and(|c| c.trim() == secret.trim()) {
         desktop::clear_clip();
     }
+}
+
+/// A route's own blocking choice at `provider`: one equal to its page's is dropped, so the route follows the page again.
+fn own_blocking(s: &Setup, provider: &str, on: bool) -> Option<bool> {
+    Some(on).filter(|on| *on != (s.opt(provider, PROTECT).as_deref() == Some("on")))
 }
 
 fn provider_name(id: &str) -> String {
@@ -319,6 +333,7 @@ impl Ui {
             signed_in: watch::Sender::new(false),
             countries: watch::Sender::new(IndexMap::new()),
             catalogs_read: watch::Sender::new(false),
+            fetches: watch::Sender::default(),
             refreshed: watch::Sender::new(0),
             apps: watch::Sender::new(vec![]),
             disclosed: watch::Sender::new(disclosed),
@@ -863,17 +878,43 @@ impl Ui {
         });
     }
 
+    /// Reads `provider`'s countries again; none while signed out of it. [`Ui::fetches`] says how it goes.
     pub fn refresh_countries(self: &Arc<Self>, provider: &str) {
-        let (ui, id) = (self.clone(), provider.to_string());
+        let Some(p) = providers::get(provider) else { return };
+        // What a list depends on: the account, and the provider page's settings (Mullvad-owned only).
+        let id = p.id();
+        let wants = |ui: &Ui| (ui.store.current_accounts().get(id).cloned(), ui.store.current().opts.get(id).cloned());
+        let start = |f: &mut IndexMap<_, _>| f.insert(id.to_string(), Fetch::Loading) != Some(Fetch::Loading);
+        // One at a time: a Retry while one is under way starts no second.
+        if wants(self).0.is_none() || !self.fetches.send_if_modified(start) {
+            return;
+        }
+        let ui = self.clone();
         self.rt.spawn_blocking(move || {
-            let Some(p) = providers::get(&id) else { return };
-            let Some(account) = ui.store.current_accounts().get(&id).cloned() else { return };
-            if let Ok(c) = p.countries(&account) {
-                ui.countries.send_modify(|all| {
-                    all.insert(id.clone(), c.clone());
+            let mut again = true;
+            while again {
+                let asked = wants(&ui);
+                let got = asked.0.as_ref().map(|account| p.countries(account));
+                if let Some(Ok(c)) = &got {
+                    ui.countries.send_modify(|all| {
+                        all.insert(id.to_string(), c.clone());
+                    });
+                }
+                // Changed meanwhile (the change's own refresh found this one under way): that list is another.
+                ui.fetches.send_modify(|f| {
+                    again = wants(&ui) != asked;
+                    if again {
+                        return;
+                    }
+                    match &got {
+                        Some(Err(e)) => f.insert(id.to_string(), Fetch::Failed(http::explain_list(e, p.name()))),
+                        _ => f.shift_remove(id),
+                    };
                 });
                 // A fetched list is shown even when its cache can't be written; only a saved one counts as refreshed.
-                if ui.store.set_countries(&id, &c) {
+                if let (Some(Ok(c)), false) = (&got, again)
+                    && ui.store.set_countries(id, c)
+                {
                     ui.refreshed.send_modify(|n| *n += 1);
                 }
             }
@@ -1130,8 +1171,10 @@ impl Ui {
         });
     }
 
-    /// Points route `id` at a provider location, dropping any imported source it had.
-    pub fn set_location(&self, id: &str, loc: &Location) {
+    /// Points route `id` at a provider location, dropping any imported source it had. `blocking`, when set, is the
+    /// provider's own blocking chosen with it: one change, so a connection-limit question answered No leaves both as they
+    /// were.
+    pub fn set_location(&self, id: &str, loc: &Location, blocking: Option<bool>) {
         let (id, loc) = (id.to_string(), loc.clone());
         self.guarded(
             || {},
@@ -1144,7 +1187,10 @@ impl Ui {
                             return r.clone();
                         }
                         // A route's blocking choice belongs to its provider: another provider starts from its own page.
-                        let filter = r.filter.filter(|_| r.loc.provider == loc.provider && !r.imported());
+                        let filter = match blocking {
+                            Some(on) => own_blocking(s, &loc.provider, on),
+                            None => r.filter.filter(|_| r.loc.provider == loc.provider && !r.imported()),
+                        };
                         Route {
                             loc: loc.clone(),
                             wg: None,
@@ -1780,13 +1826,12 @@ impl Ui {
 
     // Settings apply at once and reach the disk on the store's writer, in the order they were made, as every edit does.
 
-    /// Route `id`'s own blocking choice; one equal to its provider page's is dropped, so the route follows the page again.
+    /// Route `id`'s own blocking choice ([`own_blocking`]).
     pub fn set_filter(&self, id: &str, on: bool) {
         self.store.edit(|s| {
             let mut n = s.clone();
             for r in n.routes.iter_mut().filter(|r| r.id == id) {
-                let page = s.opt(&r.loc.provider, PROTECT).as_deref() == Some("on");
-                r.filter = Some(on).filter(|o| *o != page);
+                r.filter = own_blocking(s, &r.loc.provider, on);
             }
             n
         });
@@ -1911,7 +1956,8 @@ pub(crate) mod tests {
 
     use crate::limits::LIMIT_OPT;
     use crate::model::Server;
-    use std::sync::atomic::Ordering;
+    use crate::providers::{airvpn, tests::offline};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     /// A window's model on a store, a runtime and a connection of its own (the command line's tests use it too).
@@ -2215,7 +2261,7 @@ pub(crate) mod tests {
         s.routes[1] = Route { forti: Some(FortiProfile::default()), own: Some("s1".into()), ..us() };
         let w = world(s, &[("nord", "{}")]);
         assert!(w.setup().routes[1].imported());
-        w.ui.set_location("us", &us().loc);
+        w.ui.set_location("us", &us().loc, None);
         assert_eq!(us(), w.setup().routes[1]);
     }
 
@@ -2275,6 +2321,50 @@ pub(crate) mod tests {
         assert_eq!(Err(profiles::NO_ROOM.to_string()), w.ui.save_and_switch("Mine"));
         assert!(w.ui.use_profile("P1", None), "without saving");
         assert_eq!(Some("P1".to_string()), w.setup().profile);
+    }
+
+    /// A location takes the blocking chosen with it along as one change: before the limit's answer neither applies.
+    #[test]
+    fn a_location_and_its_blocking_are_one_change() {
+        let mut s = base();
+        s.opts.insert("nord".into(), IndexMap::from([(LIMIT_OPT.to_string(), "1".to_string())]));
+        s.routes[1].loc.provider = "mullvad".into();
+        s.apps = apps(&[("firefox", "us")]);
+        let w = world(s.clone(), &[("nord", "{}")]);
+        w.ui.set_location("us", &us().loc, Some(false));
+        let ask = w.ui.limit_ask.borrow().clone().expect("asked");
+        assert_eq!(s.routes, w.setup().routes);
+        (ask.apply)();
+        assert_eq!((us().loc, Some(false)), (w.setup().routes[1].loc.clone(), w.setup().routes[1].filter));
+        w.ui.set_location("us", &us().loc, Some(true));
+        assert_eq!(None, w.setup().routes[1].filter, "as NordVPN's page has it: the route follows the page");
+    }
+
+    /// A server list that couldn't be read says why. One is read at a time, and again when a setting it depends on
+    /// changed meanwhile.
+    #[test]
+    fn a_failed_list_says_why() {
+        let _held = offline();
+        let account = r#"{"privateKey":"k","address":["10.0.0.2/32"],"dns":[],"port":1637,"mtu":1320,"publicKey":"PyLCXAQT8KkM4T+dUsOQfn+Ub3pGxfGlxkIApuig+hk="}"#;
+        let w = world(base(), &[("airvpn", account)]);
+        let fetch = || w.ui.fetches.borrow().get("airvpn").cloned();
+        w.ui.refresh_countries("airvpn");
+        assert!(fetch().is_some(), "from the moment it is asked for");
+        until("failed", || fetch() == Some(Fetch::Failed("Couldn't reach AirVPN. Check the connection.".into())));
+        let (reads, ui) = (Arc::new(AtomicUsize::new(0)), Arc::downgrade(&w.ui));
+        let n = reads.clone();
+        *airvpn::STATUS.write().unwrap() = Arc::new(move || {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                ui.upgrade().unwrap().set_opt("airvpn", "a setting", "on");
+            }
+            Ok(crate::providers::tests::fixture("providers/airvpn_status.json"))
+        });
+        w.ui.refresh_countries("airvpn");
+        until("read", || fetch().is_none());
+        assert_eq!(2, reads.load(Ordering::SeqCst));
+        assert!(!w.ui.countries.borrow()["airvpn"].is_empty());
+        w.ui.refresh_countries("mullvad");
+        assert!(w.ui.fetches.borrow().is_empty(), "nothing to read while signed out");
     }
 
     /// Signing out releases each provider's device slot once the VPN is down and says which it couldn't, after the

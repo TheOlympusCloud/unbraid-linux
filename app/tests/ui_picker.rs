@@ -183,7 +183,7 @@ struct Picker {
     accounts: IndexMap<String, String>,
     catalogs: IndexMap<String, Vec<Country>>,
     nodes: Vec<TsNode>,
-    servers: Option<Vec<Server>>,
+    servers: Option<Result<Vec<Server>, String>>,
     view: logic::PickerView,
     /// What the page asked of the rest of the app, in order.
     asked: Vec<String>,
@@ -270,9 +270,10 @@ fn show(shot: &Shot, p: &mut Picker) {
         accounts: &p.accounts,
         catalogs: &p.catalogs,
         catalogs_read: true,
+        fetches: &IndexMap::new(),
         nodes: &p.nodes,
         allowed: None,
-        servers: p.servers.as_deref(),
+        servers: p.servers.as_ref(),
     });
     let page = PickerPage::get(shot);
     page.set_overline(text(&v.overline));
@@ -290,6 +291,7 @@ fn show(shot: &Shot, p: &mut Picker) {
     page.set_placeholder(text(&v.placeholder));
     sync(&p.rows, v.rows.iter().map(row).collect());
     page.set_rows(ModelRc::from(p.rows.clone()));
+    page.set_pending(text(&v.pending));
     page.set_options(text(&v.options));
     page.set_country(text(&v.country));
     sync(&p.panel, v.panel.iter().map(row).collect());
@@ -326,10 +328,7 @@ fn wire(shot: &Shot, state: &Rc<RefCell<Picker>>) {
     on!(on_tab, |p, mine| p.picks.tab(mine));
     on!(on_search, |p, t| p.picks.query = t.to_string());
     on!(on_choose_provider, |p, id| p.picks.provider(&id));
-    on!(on_choose_protocol, |p, k| {
-        let to = p.picks.set_protocol(&p.setup, &p.target, Some(k.as_str()).filter(|k| !k.is_empty()));
-        p.asked.push(format!("protocol {k} {}", to.is_some()));
-    });
+    on!(on_choose_protocol, |p, k| p.picks.protocol = Some(k.to_string()).filter(|k| !k.is_empty()));
     on!(on_toggle_all, |p| p.picks.all_open = !p.picks.all_open);
     on!(on_open_country, |p, key| {
         let l = p.view.places[key.as_str()].clone();
@@ -345,7 +344,7 @@ fn wire(shot: &Shot, state: &Rc<RefCell<Picker>>) {
     on!(on_ts_exit, |p, ip, name| p.asked.push(format!("ts-exit {ip} {name}")));
     on!(on_use_server, |p, id| p.asked.push(format!("use-server {id}")));
     on!(on_retry, |p, id| p.asked.push(format!("retry {id}")));
-    on!(on_protection, |p, on| p.asked.push(format!("protection {on}")));
+    on!(on_protection, |p, on| p.picks.blocking = Some(on));
     on!(on_close, |p| p.asked.push("close".into()));
     on!(on_direct, |p| p.asked.push("direct".into()));
     on!(on_settings, |p| p.asked.push("settings".into()));
@@ -487,15 +486,29 @@ fn the_fields_menus() {
     assert_eq!([0x23, 0x2a, 0x2e], at(&px, 1280, 480, 350), "the menu's surface under the field");
     // OpenVPN TCP, the third: a new route only remembers it.
     click(window, 520.0, 341.0 + 2.5 * 48.0);
-    assert_eq!(
-        ("OpenVPN TCP".to_string(), vec!["protocol openvpn_tcp false".to_string()]),
-        (state.borrow().view.protocol.clone(), state.borrow().asked.clone())
-    );
+    assert_eq!(("OpenVPN TCP", ""), (&*state.borrow().view.protocol, &*state.borrow().view.pending));
     shoot(&shot, 1280, 800, Duration::from_secs(1));
     click(window, 280.0, 305.0);
     shoot(&shot, 1280, 800, Duration::from_secs(1));
     click(window, 200.0, 341.0 + 1.5 * 48.0);
     assert_eq!(Some("add-provider"), state.borrow().asked.last().map(String::as_str));
+}
+
+/// A protocol chosen for a route waits for a location: said over Route options, also while searching.
+#[test]
+fn a_protocol_waits_for_a_location() {
+    headless();
+    let mut p = Picker::new("nl");
+    p.picks.protocol = Some("openvpn_tcp".into());
+    let (shot, state) = open(p, false, true);
+    let note = "OpenVPN TCP: click a location to use it. Close keeps the route as it is.";
+    assert_eq!(note, state.borrow().view.pending);
+    let px = render(&shot, 1280, 800, &shots_dir().join("picker-pending.png"));
+    assert!(inked(&px, 1280, (150, 660, 740, 694), ACCENT) > 40, "the note, over Route options");
+    let window = shot.window();
+    click(window, 440.0, 369.0);
+    typed(window, "ham");
+    assert_eq!((note, ""), (&*state.borrow().view.pending, &*state.borrow().view.options));
 }
 
 /// My servers, for a route through a saved server: the tailnet's devices, online first, and the servers saved in
