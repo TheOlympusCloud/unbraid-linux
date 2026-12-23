@@ -16,7 +16,8 @@ pub fn units(n: i32, unit: &str) -> String {
 /// The account's line on a provider page: `n` is what unbraid uses now, `limit` none when unknown, `all` what the
 /// provider counts in use.
 pub fn line(name: &str, limit: Option<i32>, unit: &str, n: i32, all: Option<i32>) -> String {
-    match (limit, all) {
+    // The provider can count late: never fewer than unbraid itself uses.
+    match (limit, all.map(|all| all.max(n))) {
         (Some(limit), Some(all)) => format!(
             "{name} allows {}. {} in use, {}by {APP}.",
             units(limit, unit),
@@ -127,6 +128,11 @@ mod tests {
         assert_eq!(
             "Mullvad allows 5 devices. 3 are in use, 1 of them by unbraid.",
             line("Mullvad", Some(5), "device", 1, Some(3))
+        );
+        assert_eq!(
+            "Mullvad allows 5 devices. 2 are in use, by unbraid.",
+            line("Mullvad", Some(5), "device", 2, Some(1)),
+            "a count that lags behind"
         );
         assert_eq!(
             "unbraid is using 2 PIA connections. Check how many your plan allows: over the limit, routes can stop working without an error.",
