@@ -180,7 +180,7 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             change(ui, req, || {
                 let own = ui.own_route(&r);
                 match t {
-                    Target::Loc(l) => ui.set_location(&own, &l),
+                    Target::Loc(l) => ui.set_location(&own, &l, None),
                     Target::Own(v) => {
                         ui.use_server(&own, &v);
                     }

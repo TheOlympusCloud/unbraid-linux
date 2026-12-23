@@ -22,7 +22,7 @@ pub struct Glue {
     allowed: Option<(String, IndexSet<String>)>,
     narrowing: Option<String>,
     /// The servers of the place loaded, once loaded, and the one loading.
-    servers: Option<(Location, Vec<Server>)>,
+    servers: Option<(Location, Result<Vec<Server>, String>)>,
     loading: Option<Location>,
     rows: Rc<VecModel<PickRow>>,
     panel: Rc<VecModel<PickRow>>,
@@ -86,6 +86,7 @@ pub(super) fn opened(win: &Win, target: &str) {
     g.target = target.into();
     g.picks = Picks::open(&s, target, &accounts);
     g.last = None;
+    g.refreshed = None; // a list that failed is asked for again
 }
 
 /// The picker's own state changed: it shows it at once.
@@ -118,32 +119,27 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_tab(|mine| page(|g| g.picks.tab(mine)));
     p.on_choose_provider(|id| page(|g| g.picks.provider(&id)));
     p.on_choose_protocol(|key| {
-        with(|win| {
-            let s = win.ui.setup().borrow().clone();
-            let to = {
-                let mut g = win.picker.borrow_mut();
-                let target = g.target.clone();
-                g.picks.set_protocol(&s, &target, Some(key.as_str()).filter(|k| !k.is_empty()))
-            };
-            if let Some(l) = to {
-                let target = win.picker.borrow().target.clone();
-                win.ui.set_location(&target, &l);
-            }
-            win.refresh();
-        });
+        page(|g| g.picks.protocol = Some(key.to_string()).filter(|k| !k.is_empty()));
     });
     p.on_search(|t| page(|g| g.picks.query = t.into()));
     p.on_choose(|key| {
         with(|win| {
             let Some(l) = place(win, &key).map(|l| logic::picked(&l)) else { return };
-            let target = win.picker.borrow().target.clone();
+            let (target, pending) = {
+                let g = win.picker.borrow();
+                (g.target.clone(), g.picks.blocking)
+            };
             match target.as_str() {
                 "" => {
                     win.ui.add_route(&l);
                 }
                 "default" => win.ui.choose_default(&l),
                 t if t.starts_with("app:") => win.ui.add_route_for(&t["app:".len()..], &l),
-                t => win.ui.set_location(t, &l),
+                t => {
+                    let s = win.ui.setup().borrow().clone();
+                    let blocking = s.route(Some(t)).and_then(|r| logic::blocking_for(r, &l, pending, s.protects(r)));
+                    win.ui.set_location(t, &l, blocking);
+                }
             }
             win.close_picker();
         });
@@ -204,12 +200,7 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_open_options(|| page(|g| g.picks.show(Sheet::Options)));
     p.on_close_options(|| page(|g| g.picks.show(Sheet::None)));
     p.on_group(|key| page(|g| g.picks.group = Some(key.to_string()).filter(|k| !k.is_empty())));
-    p.on_protection(|on| {
-        with(|win| {
-            let target = win.picker.borrow().target.clone();
-            win.ui.set_filter(&target, on);
-        });
-    });
+    p.on_protection(|on| page(|g| g.picks.blocking = Some(on)));
 }
 
 pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
@@ -220,7 +211,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let v = {
         let allowed =
             g.allowed.as_ref().filter(|(group, _)| g.narrowing.as_deref() == Some(group.as_str())).map(|(_, a)| a);
-        let servers = g.servers.as_ref().filter(|(l, _)| g.loading.as_ref() == Some(l)).map(|(_, s)| s.as_slice());
+        let servers = g.servers.as_ref().filter(|(l, _)| g.loading.as_ref() == Some(l)).map(|(_, s)| s);
         logic::view(&logic::Inputs {
             setup,
             target: &g.target,
@@ -228,6 +219,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
             accounts: &accounts,
             catalogs: &catalogs,
             catalogs_read: *ui.catalogs_read.borrow(),
+            fetches: &ui.fetches.borrow(),
             nodes: &vpn.ts_exit_nodes,
             allowed,
             servers,
@@ -288,6 +280,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_placeholder(text(&v.placeholder));
     sync(&g.rows, v.rows.iter().map(row).collect());
     page.set_rows(ModelRc::from(g.rows.clone()));
+    page.set_pending(text(&v.pending));
     page.set_options(text(&v.options));
     page.set_country(text(&v.country));
     sync(&g.panel, v.panel.iter().map(row).collect());

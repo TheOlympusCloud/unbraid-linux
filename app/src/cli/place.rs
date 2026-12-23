@@ -8,8 +8,8 @@ use super::tailscale::find_node;
 use super::*;
 use crate::model::{Country, Location, OwnServer};
 use crate::providers::Provider;
-use crate::ui::Ui;
 use crate::ui::picker::{self, NORD_GROUPS};
+use crate::ui::{Fetch, Ui};
 use std::sync::Arc;
 
 /// Where a route exits: a provider's place, one of your own servers, or a Tailscale exit node.
@@ -64,16 +64,21 @@ pub(super) fn signed_in(ui: &Arc<Ui>, id: &str) -> Result<(&'static dyn Provider
     })
 }
 
-/// A provider's countries, as the picker reads them: the saved list, else read now.
-pub(super) fn countries(ui: &Arc<Ui>, id: &str, refresh: bool) -> Vec<Country> {
+/// A provider's countries, as the picker reads them: the saved list, else read now. Why that failed, as the picker says.
+pub(super) fn countries(ui: &Arc<Ui>, id: &str, refresh: bool) -> Result<Vec<Country>, Reply> {
     until(Duration::from_secs(10), || *ui.catalogs_read.borrow());
     let have = || ui.countries.borrow().get(id).cloned().unwrap_or_default();
     if refresh || have().is_empty() {
-        let n = *ui.refreshed.borrow();
         ui.refresh_countries(id);
-        until(WAIT, || *ui.refreshed.borrow() != n);
+        let fetch = || ui.fetches.borrow().get(id).cloned();
+        until(WAIT, || fetch() != Some(Fetch::Loading));
+        match fetch() {
+            Some(Fetch::Failed(why)) => return Err(Reply::fail(FAILED, why)),
+            Some(Fetch::Loading) => return Err(Reply::fail(FAILED, "The server list is taking long. Try again")),
+            None => {}
+        }
     }
-    have()
+    Ok(have())
 }
 
 pub(super) fn same(a: &str, b: &str) -> bool {
@@ -133,7 +138,7 @@ pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
     let protocol = p.protocol.as_deref().map(nord_protocol).transpose()?.flatten();
     let at = |l: Location| Location { group: group.clone(), protocol: protocol.clone(), ..l };
     let Some(cw) = &p.country else { return Ok(Target::Loc(at(Location::of(pr.id())))) };
-    let list = countries(ui, pr.id(), false);
+    let list = countries(ui, pr.id(), false)?;
     let Some(c) = list.iter().find(|c| same(&c.code, cw) || same(&c.name, cw)) else {
         return Err(Reply::fail(
             NOT_FOUND,
@@ -148,7 +153,7 @@ pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
         l = Location { city_id: Some(t.id), city: Some(t.name.clone()), region: t.key.clone(), ..l };
     }
     if let Some(name) = &p.server {
-        let list = picker::servers(&l, Some(&account));
+        let list = picker::servers(&l, Some(&account)).map_err(|why| Reply::fail(FAILED, why))?;
         let Some(v) = list.into_iter().find(|v| same(&v.name, name)) else {
             return Err(Reply::fail(
                 NOT_FOUND,
