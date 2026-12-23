@@ -378,14 +378,35 @@ mod tests {
         assert_eq!((OK, ""), (r.code, r.text.as_str()));
         // With only Tailscale left: said each time it fails, and no longer once it works.
         let tailscale = left.lines().next().unwrap();
-        for (works, said) in [(false, tailscale), (false, tailscale), (true, "")] {
-            w.ui.store().set_ts_node(Some(SignIn::Browser));
+        for (how, works, said) in [
+            (SignIn::Browser, false, tailscale),
+            (SignIn::Listed, false, tailscale),
+            (SignIn::Listed, true, ""),
+            (SignIn::Browser, false, tailscale),
+            (SignIn::Browser, true, ""),
+        ] {
+            w.ui.store().set_ts_node(Some(how));
             ctl::LOGS_OUT.store(works, Ordering::SeqCst);
             let r = ask(&w, Cmd::SignOutAll { yes: true });
             ctl::LOGS_OUT.store(true, Ordering::SeqCst);
             assert_eq!((OK, said), (r.code, r.text.as_str()));
         }
         assert_eq!(None, *w.ui.notice.borrow());
+    }
+
+    /// Without a sign-in left to end, with Tailscale off or still on, what the notice says of the last one stands.
+    #[test]
+    fn signing_out_of_everything_keeps_the_word_of_a_failed_log_out() {
+        let _turn = signing_out();
+        for tailscale in [false, true] {
+            let mut s = base();
+            s.home.tailscale = tailscale;
+            let w = world(s, &[("nord", "{}")]);
+            w.ui.notice.send_replace(Some(crate::ui::TAILSCALE_LEFT.into()));
+            let r = ask(&w, Cmd::SignOutAll { yes: true });
+            assert_eq!((OK, ""), (r.code, r.text.as_str()));
+            assert_eq!(Some(crate::ui::TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
+        }
     }
 
     /// A question's secret field isn't taken from the command line either.
