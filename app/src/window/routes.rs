@@ -174,8 +174,8 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| win.ui.set_destinations(&id, &t, vpn_dns));
     });
     page.on_remove_route(|id| {
-        // Refused while it is a default: the page offered another one instead, unless that changed meanwhile.
-        with(|win| win.ui.remove_route(&id));
+        let refused = with(|win| win.ui.remove_route(&id)).flatten();
+        refused.map(|r| question(&logic::choose_first(&r))).unwrap_or_default()
     });
     page.on_drop_route(|id| {
         with(|win| win.ui.drop_route(&id));

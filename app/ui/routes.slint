@@ -173,7 +173,8 @@ export global RoutesPage {
     pure callback vpn-dns-of(id: string) -> bool;
     pure callback valid-destinations(text: string) -> bool;
     callback set-destinations(id: string, text: string, vpn-dns: bool);
-    callback remove-route(id: string);
+    // The question shown instead when the route carries a default by now ("" title when it was removed).
+    callback remove-route(id: string) -> Question;
     // Takes route [id] out of the profile shown (not in use) only.
     callback drop-route(id: string);
     callback retry-switch(name: string);
@@ -1101,7 +1102,7 @@ export component RoutesScreen inherits Rectangle {
         } else if a.act == Act.assign-in-apps {
             RoutesPage.assign-in-apps();
         } else if a.act == Act.remove {
-            RoutesPage.remove-route(id);
+            root.question = RoutesPage.remove-route(id);
         } else if a.act == Act.drop {
             RoutesPage.drop-route(id);
         } else if a.act == Act.pause {
@@ -1372,8 +1373,10 @@ export component RoutesScreen inherits Rectangle {
         confirm: root.question.confirm;
         danger: root.question.danger;
         confirmed => {
-            root.run(root.asked-id, "", { act: root.question.act, ask: root.question });
+            // Closed first: the action may answer with another question.
+            let asked = root.question;
             root.question = { title: "" };
+            root.run(root.asked-id, "", { act: asked.act, ask: asked });
         }
         dismissed => {
             root.question = { title: "" };

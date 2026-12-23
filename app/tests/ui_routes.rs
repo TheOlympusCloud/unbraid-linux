@@ -432,6 +432,43 @@ fn route_menu_and_sheet() {
     assert_eq!(GROUND, at(&px, 1280, 600, 700), "Esc closed the sheet");
 }
 
+/// A route that became a default while its removal was being asked about: the page says why it stays, and leads to
+/// choosing another default where it is one.
+#[test]
+fn a_refused_removal_says_why() {
+    headless();
+    let dir = shots_dir();
+    let shot = routes_shot(&set_up(), None, &listed(), false, true);
+    let page = RoutesPage::get(&shot);
+    let done = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let d = done.clone();
+    page.on_remove_route(move |id| {
+        d.borrow_mut().push(format!("remove {id}"));
+        Question {
+            title: "Choose another default first".into(),
+            text: "United States carries the default route of Home. Choose another default route there first.".into(),
+            confirm: "Choose default".into(),
+            danger: false,
+            act: Act::ChooseDefault,
+            profile: "Home".into(),
+        }
+    });
+    let d = done.clone();
+    page.on_choose_default_of(move |profile| d.borrow_mut().push(format!("choose for {profile}")));
+    shoot(&shot, 1280, 800, Duration::from_secs(20));
+    click(&shot, 568.0, 518.0, PointerEventButton::Right);
+    click(&shot, 640.0, 659.0, PointerEventButton::Left);
+    render(&shot, 1280, 800, &dir.join("routes-remove-question.png"));
+    click(&shot, 852.0, 452.0, PointerEventButton::Left);
+    assert_eq!(["remove us"], done.borrow().as_slice());
+    let px = render(&shot, 1280, 800, &dir.join("routes-remove-refused.png"));
+    assert_eq!(SURFACE, at(&px, 1280, 640, 470), "the reason, in a prompt");
+    click(&shot, 830.0, 447.0, PointerEventButton::Left);
+    assert_eq!(["remove us", "choose for Home"], done.borrow().as_slice());
+    let px = shoot(&shot, 1280, 800, Duration::from_secs(1));
+    assert_eq!(GROUND, at(&px, 1280, 860, 320), "nothing more is asked");
+}
+
 /// The route menu's Domains and networks opens its prompt filled with what the route carries, checked as typed
 /// and saved with its DNS switch.
 #[test]
