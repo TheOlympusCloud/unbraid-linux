@@ -1,11 +1,11 @@
 //! `unbraid tailscale`: the tailnet, its exit nodes, home subnets and sending files.
 
 use super::place::same;
-use super::serve::{on_off, table, until, wait_for};
+use super::serve::{WAIT, on_off, table, until, wait_for};
 use super::*;
 use crate::taildrop;
 use crate::ts_login::{self, SignIn};
-use crate::ui::{Ui, settings as logic, tailscale_text};
+use crate::ui::{Ui, settings as logic, tailscale_refused, tailscale_text};
 use crate::vpn::{Phase, TsNode};
 use serde_json::json;
 use std::sync::Arc;
@@ -23,8 +23,8 @@ pub enum TailscaleCmd {
     Login,
     /// Skip VPN providers: Tailscale only
     Only,
-    /// Use a self-hosted control server (Headscale), and an auth key read from stdin or a file; unbraid erases the key once
-    /// it signed in
+    /// Use a self-hosted control server (Headscale), and an auth key read from stdin or a file. Another server signs this
+    /// computer out of the old one first, and its exit routes go; unbraid erases the key once it signed in
     Server {
         /// The control server's https:// address; "default" for Tailscale's own
         #[arg(long)]
@@ -38,6 +38,9 @@ pub enum TailscaleCmd {
         auth_key_file: Option<PathBuf>,
         #[arg(skip)]
         auth_key: Option<String>,
+        /// Change it also when routes go
+        #[arg(long)]
+        yes: bool,
     },
     /// Sign this computer out of its tailnet; Tailscale exit routes go
     SignOut,
@@ -162,22 +165,30 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             ui.use_tailscale_only();
             Reply::ok("")
         }
-        TailscaleCmd::Server { url, auth_key, .. } => {
-            let url = match url.as_deref() {
+        TailscaleCmd::Server { url, auth_key, yes, .. } => {
+            let url = match url.as_deref().map(str::trim) {
                 None => s.home.ts_control_url.clone(),
-                Some("default") | Some("") => None,
-                Some(u) if logic::valid("tsserver", u) => Some(u.trim().to_string()),
+                Some("default" | "") => None,
+                Some(u) if logic::valid("tsserver", u) => Some(u.to_string()),
                 Some(_) => return Reply::fail(USAGE, "Use a full https:// address"),
             };
-            if url == s.home.ts_control_url && auth_key.is_none() {
+            let moves = url != s.home.ts_control_url;
+            if !moves && auth_key.is_none() {
                 return Reply::ok("Nothing changed");
             }
-            ui.set_tailscale_server(url.clone(), auth_key.clone());
-            let (store, key) = (ui.store().clone(), auth_key.clone());
-            wait_for(ui, "Switching servers", move || {
-                let h = store.current().home;
-                h.ts_control_url == url && (key.is_none() || h.ts_auth_key == key)
-            })
+            if let Some(who) = tailscale_text(&s).filter(|_| moves && !yes && tailscale_refused(&s).is_none()) {
+                let old = logic::ts_server_name(s.home.ts_control_url.as_deref());
+                return Reply::fail(ASK, format!("This signs out of {old} first. {who} Again with --yes"));
+            }
+            match ui.set_tailscale_server(url, auth_key.clone()) {
+                Err(refused) => Reply::fail(FAILED, refused.text()),
+                Ok(work) => match ui.rt().block_on(async { tokio::time::timeout(WAIT, work).await }) {
+                    Ok(Ok(Ok(left))) => Reply::ok(left),
+                    Ok(Ok(Err(e))) => Reply::fail(FAILED, e),
+                    Ok(Err(_)) => Reply::fail(FAILED, "Couldn't switch servers"),
+                    Err(_) => Reply::fail(FAILED, "Switching servers is taking long; the window shows how it ends"),
+                },
+            }
         }
         TailscaleCmd::SignOut => {
             if let Some(refused) = ui.sign_out_tailscale() {
@@ -253,7 +264,8 @@ mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
     use crate::model::{Location, Route};
-    use crate::ui::tests::{base, signing_out};
+    use crate::ui::tests::{base, ctl, signing_out};
+    use std::sync::atomic::Ordering;
 
     /// Signing out answers with what went and whose choices went with it.
     #[test]
@@ -269,6 +281,64 @@ mod tests {
         let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
         assert!(r.text.starts_with(who), "{}", r.text);
         assert!(w.setup().route(Some("ts")).is_none() && w.setup().apps.is_empty());
+    }
+
+    fn server(url: Option<&str>, key: Option<&str>, yes: bool) -> Cmd {
+        Cmd::Tailscale(TailscaleCmd::Server {
+            url: url.map(str::to_string),
+            auth_key_stdin: false,
+            auth_key_file: None,
+            auth_key: key.map(str::to_string),
+            yes,
+        })
+    }
+
+    /// Another server takes the old one's exit routes only with --yes, once told who that affects, and never while one of
+    /// them is a default; the same server changes nothing, and a new key on it needs no --yes.
+    #[test]
+    fn changing_the_server_asks_before_routes_go() {
+        let _turn = signing_out();
+        let mut s = base();
+        s.home.tailscale = true;
+        s.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) });
+        s.apps.insert("firefox".into(), "ts".into());
+        let w = nord(s);
+        w.ui.store().set_ts_node(Some(SignIn::Browser));
+        let hs = "https://hs.example.com:8443/team";
+        let said = |cmd: Cmd| {
+            let r = ask(&w, cmd);
+            (r.code, r.text)
+        };
+        let before = w.setup();
+        assert_eq!((OK, "Nothing changed".into()), said(server(Some("default"), None, false)));
+        let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
+        assert_eq!(
+            (ASK, format!("This signs out of Tailscale first. {who} Again with --yes")),
+            said(server(Some(hs), None, false))
+        );
+        assert_eq!((USAGE, "Use a full https:// address".into()), said(server(Some("https://hs:99999"), None, true)));
+        assert_eq!(before, w.setup());
+        assert_eq!((OK, String::new()), said(server(None, Some("tskey-1"), false)));
+        assert_eq!((before.routes, Some("tskey-1".into())), (w.setup().routes, w.setup().home.ts_auth_key));
+
+        w.ui.set_default("ts");
+        let (code, text) = said(server(Some(hs), None, true));
+        assert!(code == FAILED && text.starts_with("Tailscale carries your default route"), "{text}");
+        w.ui.set_default("nl");
+        w.ui.store().set_ts_node(Some(SignIn::Key));
+        ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+        let left = said(server(Some(&format!(" {hs} ")), None, true));
+        ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+        assert_eq!((OK, crate::ui::TAILSCALE_LEFT.to_string()), left);
+        assert_eq!((Some(hs.into()), None), (w.setup().home.ts_control_url, w.setup().route(Some("ts")).cloned()));
+        assert_eq!((OK, "Nothing changed".into()), said(server(Some(hs), None, false)));
+        // Without exit routes nothing is asked.
+        assert_eq!((OK, String::new()), said(server(Some("default"), None, false)));
+        assert_eq!(None, w.setup().home.ts_control_url);
+        ctl::REFUSES.store(true, Ordering::SeqCst);
+        let stuck = said(server(Some(hs), Some("hskey-1"), false));
+        ctl::REFUSES.store(false, Ordering::SeqCst);
+        assert_eq!((FAILED, "Couldn't stop the VPN to switch servers. Try again.".into()), stuck);
     }
 
     /// How this computer is signed in, and where, in words and for scripts.

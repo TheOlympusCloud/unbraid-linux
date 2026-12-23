@@ -24,7 +24,7 @@ pub fn tailscale_sub(enabled: bool, connected: bool, state: Option<&str>) -> Str
 }
 
 /// The server a Tailscale sign-in goes to: Tailscale, or the own server's host.
-fn ts_server_name(control_url: Option<&str>) -> String {
+pub fn ts_server_name(control_url: Option<&str>) -> String {
     control_url.map_or("Tailscale".into(), |u| ts_login::control(u).map_or(u.into(), |c| c.host))
 }
 
