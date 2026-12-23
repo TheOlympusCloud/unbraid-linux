@@ -18,7 +18,9 @@ use unbraid::engine_api::daemon::started_service_client::StartedServiceClient;
 use unbraid::engine_api::desktop::StartServiceRequest;
 use unbraid::engine_api::desktop::desktop_service_client::DesktopServiceClient;
 use unbraid::linux_pass;
-use unbraid::model::{DIRECT, Filter, Link, Location, OWN, Prefs, Route, Server, Setup, SsProfile};
+use unbraid::model::{
+    BLOCK, DIRECT, Filter, FortiProfile, Link, Location, OWN, Prefs, Route, Server, Setup, SsProfile,
+};
 
 const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
 
@@ -110,6 +112,23 @@ fn echo() -> u16 {
     port
 }
 
+/// A DNS server that answers every question with 127.0.0.1: its port.
+fn resolver() -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut b = [0; 512];
+        while let Ok((n, from)) = socket.recv_from(&mut b) {
+            // The question again (its type and class end 4 bytes after the name's 0), answered with 127.0.0.1.
+            let end = 12 + b[12..n].iter().position(|x| *x == 0).unwrap() + 5;
+            let mut r = [&b[..2], &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0], &b[12..end]].concat();
+            r.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            let _ = socket.send_to(&r, from);
+        }
+    });
+    port
+}
+
 /// The engine, run as this user: without a TUN it needs no root, and it then looks up processes as the system service
 /// does, from the computer's own user namespace (a sandboxed one may not read other namespaces' processes).
 struct Daemon {
@@ -196,15 +215,22 @@ impl Exits {
 
     /// The Linux config for `default` and the programs in `apps`, as the app compiles it.
     fn config(&self, default: &str, apps: &[(&PathBuf, &str)]) -> Value {
-        let setup = Setup {
-            routes: self.routes.clone(),
-            default_route: default.into(),
-            apps: apps.iter().map(|(p, r)| (p.to_string_lossy().into_owned(), r.to_string())).collect(),
-            ..Setup::default()
-        };
-        let link = |r: &Route| Link::Ss {
-            server: Server { name: r.name(), host: "127.0.0.1".into(), ip: "127.0.0.1".into(), ..Server::default() },
-            profile: r.ss.clone().unwrap(),
+        self.compiled(Setup { default_route: default.into(), ..self.setup(apps) })
+    }
+
+    fn setup(&self, apps: &[(&PathBuf, &str)]) -> Setup {
+        let apps = apps.iter().map(|(p, r)| (p.to_string_lossy().into_owned(), r.to_string())).collect();
+        Setup { routes: self.routes.clone(), default_route: "a".into(), apps, ..Setup::default() }
+    }
+
+    fn compiled(&self, setup: Setup) -> Value {
+        let link = |r: &Route| {
+            let server =
+                Server { name: r.name(), host: "127.0.0.1".into(), ip: "127.0.0.1".into(), ..Server::default() };
+            match (&r.ss, &r.forti) {
+                (Some(profile), _) => Link::Ss { server, profile: profile.clone() },
+                (_, profile) => Link::Forti { server, profile: profile.clone().unwrap() },
+            }
         };
         let links = setup.active_routes().iter().map(|r| (r.id.clone(), link(r))).collect();
         let input = Input::new(setup, links, "app.unbraid", true, "tailscale", "cache.db");
@@ -220,10 +246,15 @@ fn copy_of_curl(to: &Path) -> PathBuf {
 
 /// The address the echo server on port `echo` sees `curl` come from, through the engine's inbound on `proxy`; "" when
 /// it is refused.
-fn seen(curl: &PathBuf, proxy: u16, echo: u16) -> String {
+fn seen(curl: &Path, proxy: u16, echo: u16) -> String {
+    seen_at(curl, proxy, "127.0.0.1", echo)
+}
+
+/// As [`seen`], but asking for `host`: a name reaches the engine as a stand-in address gives it, for it to look up.
+fn seen_at(curl: &Path, proxy: u16, host: &str, echo: u16) -> String {
     let out = Command::new(curl)
-        .args(["-s", "--max-time", "10", "--proxy", &format!("socks5://127.0.0.1:{proxy}")])
-        .arg(format!("http://127.0.0.1:{echo}/"))
+        .args(["-s", "--max-time", "10", "--proxy", &format!("socks5h://127.0.0.1:{proxy}")])
+        .arg(format!("http://{host}:{echo}/"))
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -332,18 +363,7 @@ async fn the_next_dns_server_answers_for_a_silent_one() {
     let tmp = tempfile::tempdir().unwrap();
     let (echo, proxy) = (echo(), port());
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let answers = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let ports = [&silent, &answers].map(|s| s.local_addr().unwrap().port());
-    std::thread::spawn(move || {
-        let mut b = [0; 512];
-        while let Ok((n, from)) = answers.recv_from(&mut b) {
-            // The question again (its type and class end 4 bytes after the name's 0), answered with 127.0.0.1.
-            let end = 12 + b[12..n].iter().position(|x| *x == 0).unwrap() + 5;
-            let mut r = [&b[..2], &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0], &b[12..end]].concat();
-            r.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
-            let _ = answers.send_to(&r, from);
-        }
-    });
+    let ports = [silent.local_addr().unwrap().port(), resolver()];
     let filter =
         Filter { id: Some(OWN.into()), value: "127.0.0.1, 127.0.0.2".into(), direct: true, ..Filter::default() };
     let setup = Setup { default_route: DIRECT.into(), prefs: Prefs { filter, ..Prefs::default() }, ..Setup::default() };
@@ -358,15 +378,7 @@ async fn the_next_dns_server_answers_for_a_silent_one() {
     config["inbounds"] = json!([{"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}]);
     let app = daemon(&bin, tmp.path(), "dns");
     start(&app, config.to_string()).await;
-    let get = |name: &str| {
-        let out = Command::new("/usr/bin/curl")
-            .args(["-s", "--max-time", "10", "--proxy", &format!("socks5h://127.0.0.1:{proxy}")])
-            .arg(format!("http://{name}:{echo}/"))
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
+    let get = |name: &str| seen_at(Path::new("/usr/bin/curl"), proxy, name, echo);
     assert_eq!("127.0.0.1", get("one.example.org"));
     // The silent one was asked first, and is left alone for the next name.
     let mut b = [0; 512];
@@ -375,4 +387,96 @@ async fn the_next_dns_server_answers_for_a_silent_one() {
     assert!(asked() > 0);
     assert_eq!("127.0.0.1", get("two.example.org"));
     assert_eq!(0, asked());
+}
+
+/// Websites and Block through the real engine: a website leaves by its own route for two programs on different ones, a
+/// blocked program and a blocked website get nothing, and a FortiGate's domains are carried by it, under a blocked
+/// website and against the same website on another route. The FortiGate's tunnel is exit B's here, as no gateway is.
+#[tokio::test]
+async fn websites_and_blocks_hold_in_the_real_engine() {
+    let Some(bin) = engine().filter(|_| Path::new("/usr/bin/curl").exists()) else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (echo, proxy, dns) = (echo(), port(), port());
+    let exits = Exits::start(&bin, tmp.path(), "exits-websites").await;
+    let [by_default, direct, blocked] = ["default", "direct", "blocked"].map(|n| copy_of_curl(&tmp.path().join(n)));
+    let forti = FortiProfile {
+        name: "Work".into(),
+        gateway: "vpn.example.com:10443".into(),
+        username: "ana".into(),
+        password: "secret".into(),
+        realm: String::new(),
+        trusted_cert: vec![],
+    };
+    let names = ["git.corp.example", "both.example"];
+    let mut setup = exits.setup(&[(&direct, DIRECT), (&blocked, BLOCK)]);
+    setup.routes.push(Route {
+        forti: Some(forti),
+        destinations: names.map(String::from).to_vec(),
+        ..Route::new("fg", Location::default())
+    });
+    setup.added = vec!["fg".into()];
+    let sites = [("site.example", "b"), ("corp.example", BLOCK), ("both.example", "a")];
+    setup.sites = sites.map(|(name, id)| (name.to_string(), id.to_string())).into();
+    let mut config = exits.compiled(setup);
+    // Exit B under the FortiGate's name, and every exit's DNS server one that answers here.
+    config["endpoints"] = json!([]);
+    let outbounds = config["outbounds"].as_array_mut().unwrap();
+    let mut tunnel = outbounds.iter().find(|o| o["tag"] == "r-b").unwrap().clone();
+    tunnel["tag"] = json!("r-fg");
+    outbounds.push(tunnel);
+    let answers = resolver();
+    for s in config["dns"]["servers"].as_array_mut().unwrap() {
+        let Some(exit) = s["detour"].as_str().or_else(|| s["endpoint"].as_str()).map(String::from) else { continue };
+        *s = json!({"type": "udp", "tag": s["tag"], "server": "127.0.0.1", "server_port": answers, "detour": exit});
+    }
+    let with = |inbound: Value| {
+        let mut c = config.clone();
+        c["inbounds"] = json!([inbound]);
+        c.to_string()
+    };
+    let app = daemon(&bin, tmp.path(), "websites");
+    start(&app, with(json!({"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}))).await;
+    let get = |curl: &PathBuf, host: &str| seen_at(curl, proxy, host, echo);
+    for (host, by_default_from, direct_from) in [
+        ("127.0.0.1", "127.0.0.2", "127.0.0.1"),
+        ("site.example", "127.0.0.3", "127.0.0.3"),
+        ("www.site.example", "127.0.0.3", "127.0.0.3"),
+        ("corp.example", "", ""),
+        ("git.corp.example", "127.0.0.3", "127.0.0.3"),
+        ("both.example", "127.0.0.3", "127.0.0.3"),
+    ] {
+        assert_eq!(
+            [by_default_from, direct_from, ""],
+            [&by_default, &direct, &blocked].map(|c| get(c, host)),
+            "{host}"
+        );
+    }
+
+    // The lookups, as they come in from the TUN: a stand-in address, an empty HTTPS answer, a refusal.
+    let app = daemon(&bin, tmp.path(), "websites-dns");
+    let lookups = json!({"type": "direct", "tag": "tun", "listen": "127.0.0.1", "listen_port": dns, "network": "udp",
+                         "override_address": "9.9.9.9", "override_port": 53});
+    start(&app, with(lookups)).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // The answer's code and how many records it holds, for `name`'s records of type `kind`.
+    let ask = |name: &str, kind: u8| {
+        let labels = name.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat());
+        let question = labels.chain([0, 0, kind, 0, 1]);
+        let query: Vec<u8> = [7, kind, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0].into_iter().chain(question).collect();
+        socket.send_to(&query, ("127.0.0.1", dns)).unwrap();
+        let mut b = [0; 512];
+        let n = socket.recv(&mut b).unwrap_or_else(|e| panic!("no answer for {name}: {e}"));
+        assert!(n > 12 && b[..2] == query[..2]);
+        (b[3] & 15, b[7])
+    };
+    let (a, https, noerror, refused) = (1, 65, 0, 5);
+    for name in ["site.example", "www.site.example", "git.corp.example", "both.example"] {
+        assert_eq!([(noerror, 1), (noerror, 0)], [a, https].map(|kind| ask(name, kind)), "{name}");
+    }
+    assert_eq!([(refused, 0); 2], [a, https].map(|kind| ask("www.corp.example", kind)));
+    assert_eq!((noerror, 1), ask("example.org", https), "any other name is asked as before");
 }
