@@ -843,7 +843,7 @@ component BandPower inherits Rectangle {
         viewbox-width: 100;
         viewbox-height: 100;
         commands: Shapes.cookie-turns[root.spin];
-        fill: Ink.good;
+        fill: RoutesPage.lost ? Ink.bad : Ink.good;
     }
     if root.phase != Phase.connecting: Icon {
         icon: Icons.power;

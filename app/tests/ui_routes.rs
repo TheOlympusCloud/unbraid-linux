@@ -477,7 +477,8 @@ fn own_server_check_and_a_lost_connection() {
     };
     assert_eq!(0, red("routes-lost.png", 1280, 0..248));
     shot.set_lost(logic::lost(&lost).unwrap().into());
-    assert!(red("routes-lost.png", 1280, 248..1280) > 500, "the title, its line and why, in red");
+    assert!(red("routes-lost.png", 1280, 248..1130) > 500, "the title, its line and why, in red");
+    assert!(red("routes-lost.png", 1280, 1130..1230) > 500, "the button, in red");
     assert!(red("routes-lost.png", 1280, 0..248) > 500, "the sidebar's button and label, in red");
     shot.set_wide(false);
     assert!(red("routes-lost-rail.png", 900, 0..72) > 500, "the rail's button, in red");
