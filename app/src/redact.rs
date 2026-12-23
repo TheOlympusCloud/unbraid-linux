@@ -35,7 +35,13 @@ pub fn message(e: &(dyn std::error::Error + 'static), fallback: &str) -> String 
         if m.trim().is_empty() { fallback.into() } else { m }
     };
     match e.downcast_ref::<Error>() {
-        Some(Error::Auth { .. } | Error::Fail(_) | Error::NoLongerOffered(_)) => own(),
+        Some(
+            Error::Auth { .. }
+            | Error::Fail(_)
+            | Error::DeviceLeft(_)
+            | Error::NoLongerOffered(_)
+            | Error::BadAddress(_),
+        ) => own(),
         None if e.is::<serde_json::Error>() => fallback.into(),
         Some(Error::Invalid(_) | Error::State(_)) => own(),
         Some(Error::Challenge(_) | Error::Status { .. } | Error::Io(_)) => {
@@ -52,7 +58,9 @@ pub fn log(e: &(dyn std::error::Error + 'static)) -> String {
         Some(Error::Auth { .. }) => "Auth",
         Some(Error::Challenge(_)) => "Challenge",
         Some(Error::NoLongerOffered(_)) => "NoLongerOffered",
+        Some(Error::BadAddress(_)) => "BadAddress",
         Some(Error::Fail(_)) => "Fail",
+        Some(Error::DeviceLeft(_)) => "DeviceLeft",
         Some(Error::Status { .. }) => "Status",
         Some(Error::Io(_)) => "Io",
         Some(Error::Invalid(_)) => "Invalid",

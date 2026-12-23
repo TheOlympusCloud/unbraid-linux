@@ -118,9 +118,9 @@ pub async fn direct(network: Option<&str>) -> bool {
     if network.is_none() {
         return false;
     }
-    tokio::task::spawn_blocking(|| match crate::http::get("https://www.google.com/generate_204", &[], None, None) {
+    tokio::task::spawn_blocking(|| match crate::http::get("https://www.google.com/generate_204", &[]) {
         Ok(_) => true,
-        // A redirect off HTTPS isn't followed, but it is an answer.
+        // A redirect isn't followed, but it is an answer.
         Err(Error::Status { code }) => (200..=399).contains(&code),
         Err(_) => false,
     })

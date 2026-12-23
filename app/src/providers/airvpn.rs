@@ -10,8 +10,9 @@
 //! `GET /api/generator/?protocols=wireguard_1_udp_1637&servers=<name>&device=<name>` returns that device's .conf. The
 //! generator falls back to the Default device for an unknown name, so the name is always one from the list and the
 //! config's address must be the device's own. API errors come back as HTTP 200 with `{"error": …}`.
-//! Servers: AirVPN's own status API `GET airvpn.org/api/status/` (no login; the gluetun updater reads it): healthy
-//! servers' `ip_v4_in1` is the WireGuard entry and `ip_v4_in3` the alternative one, hostname `<cc>.vpn.airdns.org`.
+//! Servers: AirVPN's own status API `GET airvpn.org/api/status/` (no login; the gluetun updater reads it): the servers
+//! that take connections (`ok`, or `warning` with a named problem; not `error`); `ip_v4_in1` is the WireGuard entry and
+//! `ip_v4_in3` the alternative one, hostname `<cc>.vpn.airdns.org`.
 //! Fallback: gluetun's catalogue, for addresses only: the key is always the account's own, never the catalogue's.
 //! WireGuard answers at entries 1 and 3 on ports 1637 and 47107; entry 3 also takes 51820, left out so every port works
 //! at either entry (entries 2 and 4 have no WireGuard). DNS 10.128.0.1 (the in-tunnel DNS in AirVPN's configs; a pasted
@@ -21,12 +22,11 @@
 use super::key_provider::{self, Account, KeyProvider};
 use super::surfshark::Source;
 use super::{AUTO, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Provider, encode, is_io, plans};
-use crate::APP;
 use crate::catalog::{self, Entry};
 use crate::error::{Challenge, Error, Result};
-use crate::http;
 use crate::manual::require;
 use crate::model::{Country, Link, Location, Server, eq_ignore_case};
+use crate::{APP, addr, http};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
@@ -50,6 +50,7 @@ struct Node {
     health: String,
     #[serde(rename = "currentload")]
     load: Option<i32>,
+    warning: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -97,6 +98,7 @@ struct UserInfo {
 const API: &str = "https://airvpn.org/api/";
 const DEVICES: &str = "https://airvpn.org/devices/";
 const KEYS: &str = "https://airvpn.org/apisettings/";
+const KEY_REFUSED: &str = "AirVPN didn't accept that API key. Check it in the Client Area under API";
 const DNS_LISTS: &str = "https://airvpn.org/dns/";
 const DEVICE: &str = "device";
 const PORTS: [i32; 2] = [1637, 47107];
@@ -117,7 +119,7 @@ pub(crate) type Pause = Arc<dyn Fn(u64) + Send + Sync>;
 pub(crate) static CATALOGUE: LazyLock<RwLock<Source<Vec<Entry>>>> =
     LazyLock::new(|| RwLock::new(Arc::new(|| catalog::fetch("airvpn", "wireguard"))));
 pub(crate) static STATUS: LazyLock<RwLock<Source<String>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(|| http::get(&format!("{API}status/"), &[], None, None))));
+    LazyLock::new(|| RwLock::new(Arc::new(|| http::get(&format!("{API}status/"), &[]))));
 pub(crate) static PAUSE: LazyLock<RwLock<Pause>> =
     LazyLock::new(|| RwLock::new(Arc::new(|ms| std::thread::sleep(std::time::Duration::from_millis(ms)))));
 pub(crate) static API_CALL: LazyLock<RwLock<Api>> = LazyLock::new(|| {
@@ -127,7 +129,7 @@ pub(crate) static API_CALL: LazyLock<RwLock<Api>> = LazyLock::new(|| {
         } else {
             format!("?{}", query.iter().map(|(k, v)| http::enc(k) + "=" + &http::enc(v)).collect::<Vec<_>>().join("&"))
         };
-        http::get(&format!("{API}{service}/{query}"), &[("API-KEY", key)], None, None)
+        http::get(&format!("{API}{service}/{query}"), &[("API-KEY", key)])
     }))
 });
 
@@ -272,6 +274,17 @@ impl Provider for AirVpn {
         release().unwrap_or(false)
     }
 
+    fn device_name(&self, blob: &str) -> Option<String> {
+        key_provider::account(blob).ok()?.device.filter(|n| !n.trim().is_empty())
+    }
+
+    /// Only a device the app made is removed; a pasted config doesn't say which device it uses.
+    fn other_device(&self, old: &str, current: &str) -> bool {
+        let id = |blob: &str| key_provider::account(blob).ok()?.device_id;
+        key_provider::account(old).is_ok_and(|o| o.own_device)
+            && matches!((id(old), id(current)), (Some(o), Some(c)) if o != c)
+    }
+
     fn sign_in(&self, input: &IndexMap<String, String>) -> Result<String> {
         let text = input.get("key").map_or("", |k| k.trim());
         if API_KEY.is_match(text) {
@@ -362,7 +375,7 @@ impl KeyProvider for AirVpn {
 /// A device of unbraid's own; when AirVPN won't add one, the device `wanted` (the user's answer, none before asking) or
 /// the only one. The config comes from the generator, kept with the API key that made it.
 fn from_api(key: &str, wanted: Option<&str>) -> Result<String> {
-    let all = devices(key)?;
+    let all = http::signing_in(KEY_REFUSED, Some(KEYS), || devices(key))?;
     if wanted.is_none()
         && let Some(made) = own(key, &all)?
     {
@@ -409,7 +422,7 @@ fn own(key: &str, before: &[DeviceInfo]) -> Result<Option<String>> {
         Ok(None) => return Ok(None),
         Err(e @ Error::Auth { .. }) => return Err(e),
         Err(e) if is_io(&e) => {
-            return Err(Error::Fail("AirVPN didn't answer while adding a device. If a new device appeared in the Client Area, remove it, then try again".into()));
+            return Err(Error::DeviceLeft("AirVPN didn't answer while adding a device. If a new device appeared in the Client Area, remove it, then try again".into()));
         }
         Err(e) => return Err(e),
     };
@@ -446,7 +459,7 @@ fn own(key: &str, before: &[DeviceInfo]) -> Result<Option<String>> {
     match finish() {
         Ok(made) => Ok(Some(made)),
         Err(e) if remove(key, &id).unwrap_or(false) => Err(e),
-        Err(_) => Err(Error::Fail(format!(
+        Err(_) => Err(Error::DeviceLeft(format!(
             "Signing in didn't finish, and {APP} couldn't remove the device it added, {name}. Remove it in the AirVPN Client Area, then try again"
         ))),
     }
@@ -529,10 +542,7 @@ fn reply(body: &str) -> Result<Devices> {
 fn failed(body: &str) -> Result<()> {
     let Some(error) = serde_json::from_str::<Devices>(body).ok().and_then(|d| d.error) else { return Ok(()) };
     if error.to_lowercase().contains("authoriz") {
-        return Err(Error::Auth {
-            message: "AirVPN didn't accept that API key. Check it in the Client Area under API".into(),
-            url: Some(KEYS.into()),
-        });
+        return Err(Error::Auth { message: KEY_REFUSED.into(), url: Some(KEYS.into()) });
     }
     Err(Error::Fail("AirVPN couldn't answer right now. Try again later".into()))
 }
@@ -541,7 +551,13 @@ pub(crate) fn parse(body: &str, server_key: &str) -> Result<Vec<Entry>> {
     let s: Status = http::parsed("AirVPN", || serde_json::from_str(body))?;
     Ok(s.servers
         .into_iter()
-        .filter(|n| n.health == "ok" && n.ip.contains('.') && !n.country.trim().is_empty() && !n.code.trim().is_empty())
+        // `error` refuses connections; `warning` works, with a problem it names: kept, picked after the healthy ones.
+        .filter(|n| {
+            (n.health == "ok" || n.health == "warning")
+                && addr::server(&n.ip)
+                && !n.country.trim().is_empty()
+                && !n.code.trim().is_empty()
+        })
         .map(|n| Entry {
             vpn: "wireguard".into(),
             hostname: format!("{}.vpn.airdns.org", n.code),
@@ -550,8 +566,10 @@ pub(crate) fn parse(body: &str, server_key: &str) -> Result<Vec<Entry>> {
             region: Some(n.continent),
             server_name: Some(n.name),
             wgpubkey: Some(server_key.into()),
-            ips: std::iter::once(n.ip).chain(Some(n.ip3).filter(|ip| ip.contains('.'))).collect(),
+            ips: std::iter::once(n.ip).chain(Some(n.ip3).filter(|ip| addr::server(ip))).collect(),
             load: n.load.map_or(-1, |l| l.clamp(0, 100)),
+            warning: (n.health == "warning")
+                .then(|| Some(n.warning.trim()).filter(|w| !w.is_empty()).unwrap_or("Warning").into()),
             ..Entry::default()
         })
         .collect())

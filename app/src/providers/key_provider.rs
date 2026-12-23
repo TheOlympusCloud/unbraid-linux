@@ -8,10 +8,9 @@
 use super::{Provider, encode, is_io, unless_io};
 use crate::catalog::{self, Entry};
 use crate::error::{Error, Result};
-use crate::http;
 use crate::manual::{invalid, require};
 use crate::model::{Country, Link, Location, Server, WgPeer};
-use crate::wg_conf;
+use crate::{addr, http, wg_conf};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -255,6 +254,7 @@ pub(crate) fn link<P: KeyProvider + ?Sized>(
             None => return Err(Error::Io(format!("No {} server for {}", p.name(), loc.label()))),
         },
     };
+    addr::usable(&sv)?;
     let ports = p.ports();
     let ports = if ports.is_empty() {
         vec![]
@@ -702,7 +702,7 @@ mod tests {
         }
 
         #[test]
-        fn airvpn_live_list_uses_healthy_ipv4_entries() {
+        fn airvpn_live_list_uses_working_ipv4_entries() {
             let nodes = nodes();
             assert!(!nodes.is_empty());
             assert!(nodes.iter().all(|e| e.vpn == "wireguard"
@@ -715,9 +715,55 @@ mod tests {
             assert!(cs.iter().all(|c| iso(&c.code)));
             assert!(nodes.iter().filter_map(|e| e.city.as_ref()).all(|c| !c.contains(',')));
             let body = r#"{"servers":[{"public_name":"A","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.4","health":"warning"},
-                {"public_name":"B","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.5","health":"ok"}]}"#;
-            let healthy = airvpn::parse(body, SERVER_KEY).unwrap();
-            assert_eq!(vec![vec!["1.2.3.5".to_string()]], healthy.into_iter().map(|e| e.ips).collect::<Vec<_>>());
+                {"public_name":"B","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.5","health":"ok"},
+                {"public_name":"C","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.6","health":"error"}]}"#;
+            // A warning without a reason still counts as one; a server in error refuses connections and is left out.
+            let working = airvpn::parse(body, SERVER_KEY).unwrap();
+            assert_eq!(
+                vec![("1.2.3.4", Some("Warning")), ("1.2.3.5", None)],
+                working.iter().map(|e| (e.ips[0].as_str(), e.warning.as_deref())).collect::<Vec<_>>()
+            );
+            // The server list shows the reason and marks it.
+            let notes: Vec<_> = working.iter().map(|e| catalog::server(e, None).unwrap().note).collect();
+            assert_eq!(
+                vec![("Warning", true), ("", false)],
+                notes.iter().map(|n| (n.text.as_str(), n.problem)).collect::<Vec<_>>()
+            );
+        }
+
+        /// AirVPN servers with a warning stay, picked after healthy ones; a pinned one still connects.
+        #[test]
+        fn airvpn_warning_servers_stay() {
+            let a = signed(&AirVpn, &air_conf());
+            let mut status: serde_json::Value = serde_json::from_str(&fixture("providers/airvpn_status.json")).unwrap();
+            let mut dutch: Vec<&mut serde_json::Value> = status["servers"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .filter(|s| s["country_name"] == "Netherlands")
+                .collect();
+            assert!(dutch.len() >= 3);
+            dutch[0]["health"] = serde_json::json!("warning");
+            dutch[0]["warning"] = serde_json::json!("Low packet loss");
+            dutch[0]["currentload"] = serde_json::json!(0);
+            dutch[1]["health"] = serde_json::json!("error");
+            let (warned, failed) = (dutch[0]["public_name"].clone(), dutch[1]["public_name"].clone());
+            let warned = warned.as_str().unwrap();
+            let entries = airvpn::parse(&status.to_string(), a.public_key.as_deref().unwrap()).unwrap();
+            assert!(entries.iter().all(|e| e.server_name.as_deref() != failed.as_str()));
+            for e in &entries {
+                let own = e.server_name.as_deref() == Some(warned);
+                assert_eq!(own.then_some("Low packet loss"), e.warning.as_deref());
+            }
+            // Least loaded, but it has a warning: an automatic pick takes a healthy one first.
+            let nl = by_country("airvpn", "Netherlands");
+            for _ in 0..5 {
+                assert_ne!(warned, link(&AirVpn, &nl, &a, || Ok(entries.clone())).unwrap().server().name);
+            }
+            let only: Vec<Entry> = entries.iter().filter(|e| e.warning.is_some()).cloned().collect();
+            let pinned = link(&AirVpn, &nl, &a, || Ok(only.clone())).unwrap().server().clone();
+            let l = link(&AirVpn, &pinned_to("airvpn", pinned), &a, || Ok(entries.clone())).unwrap();
+            assert_eq!(warned, l.server().name);
         }
 
         #[test]
@@ -1122,7 +1168,7 @@ mod tests {
             let air = fake_air(&["Default"]);
             air.lock().unwrap().lose_add = true;
             match air_sign_in(None) {
-                Err(Error::Fail(m)) => assert!(m.contains("Client Area"), "{m}"),
+                Err(Error::DeviceLeft(m)) => assert!(m.contains("Client Area"), "{m}"),
                 other => panic!("{other:?}"),
             }
             assert_eq!(vec!["Default", "New device"], air.lock().unwrap().names());
@@ -1150,7 +1196,7 @@ mod tests {
                 if q.contains(&("action", "delete")) { Ok(r#"{"error":"Try later"}"#.into()) } else { real(s, k, q) }
             });
             match air_sign_in(None) {
-                Err(Error::Fail(m)) => assert!(m.contains("unbraid") && m.contains("Client Area"), "{m}"),
+                Err(Error::DeviceLeft(m)) => assert!(m.contains("unbraid") && m.contains("Client Area"), "{m}"),
                 other => panic!("{other:?}"),
             }
             assert_eq!(vec!["Default", "unbraid"], stuck.lock().unwrap().names());
