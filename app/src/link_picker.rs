@@ -1029,6 +1029,48 @@ mod tests {
         assert!(crate::compiler::shared(&s, &ported(&s, &r.links, &step), &blocked).is_ok());
     }
 
+    /// A route blocked for a clash takes its ports off its provider's list, which can put another tunnel on a port where
+    /// it clashes too.
+    #[test]
+    fn a_blocked_clash_can_cause_the_next() {
+        fn peer(sv: &Server) -> WgPeer {
+            let Link::Wg { peer, .. } = link(sv) else { unreachable!() };
+            peer
+        }
+        let own = |id: &str, sv: &Server| {
+            let w = WgPeer { address: strs(&["10.9.0.2/32"]), ..peer(sv) };
+            Route { wg: Some(w), ..Route::new(id, Location::default()) }
+        };
+        let connect = |l: &Location| {
+            let server = l.pinned.clone().unwrap();
+            let ports = if server == a() { vec![51820] } else { vec![443] };
+            Ok(Link::Wg { peer: peer(&server), server, ports, entries: vec![] })
+        };
+        let p = Fake { connect: Some(Box::new(connect)), ..Fake::new(vec![a(), b()]) };
+        // Of the ports [51820, 443], "a" is on the second; without b's it is back on 51820, where "own a" already is.
+        let s = setup(vec![
+            own("own a", &a()),
+            own("own b", &b()),
+            Route::new("a", pinned("NL", &a())),
+            Route::new("b", pinned("DE", &b())),
+        ]);
+        let r = pick(
+            &s,
+            &none(),
+            None,
+            &none(),
+            &acc(),
+            &none(),
+            &IndexSet::new(),
+            &none(),
+            false,
+            &steps(&[(KA, 1)]),
+            &|id| (id == "fake").then_some(&p as &dyn Provider),
+        );
+        assert_eq!(["own a", "own b"], r.links.keys().collect::<Vec<_>>()[..]);
+        assert!(["a", "b"].iter().all(|id| r.blocked[*id].to_string() == CLASH));
+    }
+
     /// Provider tunnels take their page's MTU (1280 by default, 1280 to 1420); imports keep theirs, at most 1280.
     #[test]
     fn mtu_follows_the_provider_page() {

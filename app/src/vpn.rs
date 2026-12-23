@@ -2408,6 +2408,15 @@ mod tests {
         assert!(s.resume.is_none() && s.live.running().is_some());
         s.handle(Cmd::Stop(2)).await;
         assert_eq!((Phase::On, Some(NOT_STOPPED)), (s.phase(), s.live.state().error.as_deref()));
+        // Nor while it keeps apps offline: they still are.
+        s.hold = Some(Hold { why: "Connection lost.".into(), state: Held::Offline });
+        for cmd in [Cmd::Pause(3, 15), Cmd::Stop(4)] {
+            let lost = VpnState { phase: Phase::Connecting, offline: true, ..VpnState::default() };
+            s.live.state.send_replace(lost.clone());
+            s.handle(cmd).await;
+            assert_eq!(VpnState { error: Some(NOT_STOPPED.into()), ..lost }, s.live.state());
+            assert!(s.resume.is_none() && s.hold.is_some());
+        }
         s.teardown(Some("Connection lost".into())).await;
         assert_eq!((Phase::Off, Some("Connection lost")), (s.phase(), s.live.state().error.as_deref()));
         assert!(s.live.running().is_none());
@@ -3255,6 +3264,16 @@ mod tests {
         });
         let v = until(live, "another user's", |v| v.phase == Phase::Off).await;
         assert_eq!(Some("The unbraid engine stopped."), v.error.as_deref());
+        // So is one that a waiting connection finds when its next try is due.
+        let engine = locked(&me, |s| {
+            s.hold = Some(Hold { why: "Connection lost.".into(), state: Held::Broken });
+            s.live.state.send_modify(|v| v.phase = Phase::Connecting);
+            s.engine
+        });
+        let engine = engine.await.unwrap();
+        me.send(Msg::Reconnect).unwrap();
+        let v = until(live, "still another user's", |v| v.phase == Phase::Off).await;
+        assert_eq!((Some("Connection lost."), Some(false)), (v.error.as_deref(), engine.ours().await.ok()));
     }
 
     /// [`until`], from code that isn't async.
