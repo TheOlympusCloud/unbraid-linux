@@ -5,9 +5,12 @@
 use crate::error::{Error, Result};
 use crate::keyring::Ask;
 use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
+use crate::providers::{expressvpn, ivpn, key_provider, mullvad, nord, pia, windscribe};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use indexmap::{IndexMap, IndexSet};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -23,6 +26,48 @@ pub type KeySource = Box<dyn Fn(Ask) -> Result<[u8; 32]> + Send + Sync>;
 pub const SETUP: &str = "setup.bin";
 const ACCOUNTS: &str = "accounts.bin";
 const TS_USED: &str = "tailscale.used";
+
+/// In a saved tunnel's record: the [`fingerprint`] of the account that selected it.
+const OWNER: &str = "cacheOwner";
+
+/// A saved tunnel's owner tag: SHA-256 over the provider and the account blob that selected the tunnel, so a record
+/// proves which account it came from without a second copy of that account.
+fn fingerprint(provider: &str, blob: &str) -> String {
+    let text = format!("unbraid.link-cache.1\n{provider}\n{blob}");
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether a record without an [`OWNER`] tag, as older versions wrote them, proves that `blob`'s account selected it:
+/// only where that account's own key or login is inside the tunnel. Anything else (an AirVPN OpenVPN profile, a NordVPN
+/// one signed in by token alone, an account that can't be read) is no account's until a new pick tags it.
+fn owns(provider: &str, blob: &str, link: &Link) -> bool {
+    let (peer, profile) = match link {
+        Link::Wg { peer, .. } => (Some(peer), None),
+        Link::Ovpn { profile, .. } => (None, Some(profile)),
+        _ => (None, None),
+    };
+    let key = |k: &str| !k.trim().is_empty() && peer.is_some_and(|p| p.private_key == k);
+    let login = |user: &str, pass: &str| {
+        !user.trim().is_empty()
+            && !pass.trim().is_empty()
+            && profile.is_some_and(|p| p.username == user && p.password == pass)
+    };
+    let preshared = |k: Option<&str>| peer.is_some_and(|p| p.preshared_key.as_deref() == k);
+    match provider {
+        "nord" => nord::account(blob).is_ok_and(|a| key(&a.key) || login(&a.user, &a.pass)),
+        "expressvpn" => expressvpn::account(blob).is_ok_and(|a| login(&a.username, &a.password)),
+        "pia" => pia::account(blob).is_ok_and(|a| key(&a.private_key)),
+        "mullvad" => mullvad::account(blob).is_ok_and(|a| key(&a.private_key)),
+        "ivpn" => ivpn::account(blob).is_ok_and(|a| key(&a.private_key)),
+        "windscribe" => windscribe::account(blob).is_ok_and(|a| {
+            key(&a.private_key) && preshared(Some(&a.preshared_key)) && peer.is_some_and(|p| p.address == a.address)
+        }),
+        "proton" | "proton-free" | "airvpn" | "surfshark" => {
+            key_provider::account(blob).is_ok_and(|a| key(&a.private_key) && preshared(a.preshared_key.as_deref()))
+        }
+        _ => false,
+    }
+}
 
 /// Why the saved settings can't be opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,25 +497,50 @@ impl Store {
         }
     }
 
-    /// Last tunnel that worked per "provider|location", used when a provider's API is unreachable. Holds keys, so sealed.
-    pub fn last_links(&self) -> IndexMap<String, Link> {
-        self.unseal("links.bin").ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    /// Last tunnel that worked per "provider|location", used when a provider's API is unreachable: only those selected by
+    /// the account in `accounts`, the sign-ins a pick is made with. Holds keys, so sealed.
+    pub fn last_links(&self, accounts: &IndexMap<String, String>) -> IndexMap<String, Link> {
+        let read = |(k, record)| Some((k, serde_json::from_value(record).ok()?));
+        self.link_records(accounts).into_iter().filter_map(read).collect()
     }
 
-    /// Merges `add`, keeping only providers still signed in (a sign-out may have raced a connect). Only a cache: never fails.
-    pub fn remember_links(&self, add: &IndexMap<String, Link>) {
+    /// The records [`Store::last_links`] reads, as written. Each is judged on its own, so one that is damaged or another
+    /// account's leaves the rest readable.
+    fn link_records(&self, accounts: &IndexMap<String, String>) -> IndexMap<String, Value> {
+        let all = self.unseal("links.bin").ok().flatten().and_then(|t| serde_json::from_str(&t).ok());
+        let mut all: IndexMap<String, Value> = all.unwrap_or_default();
+        all.retain(|k, record| {
+            let provider = k.split('|').next().unwrap_or(k);
+            let Some(blob) = accounts.get(provider) else { return false };
+            match record.get(OWNER) {
+                Some(tag) => *tag == fingerprint(provider, blob),
+                None => serde_json::from_value(record.clone()).is_ok_and(|l| owns(provider, blob, &l)),
+            }
+        });
+        all
+    }
+
+    /// Merges `add`, each tunnel tagged with the account that selected it: `selecting` is the sign-ins the pick was made
+    /// with, and a tunnel is kept only while its provider still has that same account, so a pick that arrives after a
+    /// new sign-in is never saved as the new account's. Those another account selected go. Only a cache: never fails.
+    pub fn remember_links(&self, add: &IndexMap<String, Link>, selecting: &IndexMap<String, String>) {
         if self.locked() {
             return;
         }
         let _g = self.sync.lock().unwrap();
-        self.remember_links_locked(add);
+        self.remember_links_locked(add, selecting);
     }
 
-    fn remember_links_locked(&self, add: &IndexMap<String, Link>) {
-        let live: Vec<String> = self.accounts.borrow().keys().cloned().collect();
-        let mut all = self.last_links();
-        all.extend(add.iter().map(|(k, v)| (k.clone(), v.clone())));
-        all.retain(|k, _| live.iter().any(|p| p == k.split('|').next().unwrap_or(k)));
+    fn remember_links_locked(&self, add: &IndexMap<String, Link>, selecting: &IndexMap<String, String>) {
+        let live = self.current_accounts();
+        let mut all = self.link_records(&live);
+        for (k, link) in add {
+            let provider = k.split('|').next().unwrap_or(k);
+            let Some(blob) = selecting.get(provider).filter(|b| live.get(provider) == Some(*b)) else { continue };
+            let Ok(mut record) = serde_json::to_value(link) else { continue };
+            record[OWNER] = fingerprint(provider, blob).into();
+            all.insert(k.clone(), record);
+        }
         let ok = serde_json::to_string(&all).is_ok_and(|t| self.seal("links.bin", &t));
         if !ok {
             crate::log::w("Unbraid", "store: last servers not saved");
@@ -498,7 +568,7 @@ impl Store {
         });
         let ok = self.save_accounts();
         if blob.is_none() {
-            self.remember_links_locked(&IndexMap::new());
+            self.remember_links_locked(&IndexMap::new(), &IndexMap::new());
         }
         ok
     }
@@ -685,7 +755,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Location, Profile, Route};
+    use crate::model::{Location, OvpnProfile, Profile, Route, Server, WgPeer};
     use std::os::unix::fs::PermissionsExt;
 
     fn key() -> [u8; 32] {
@@ -706,7 +776,124 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path());
         fs::create_dir(dir.path().join("links.bin")).unwrap();
-        assert!(s.last_links().is_empty());
+        assert!(s.last_links(&s.current_accounts()).is_empty());
+    }
+
+    const A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const B: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+
+    fn wg(key: &str, preshared: Option<&str>) -> Link {
+        let server =
+            Server { name: "s".into(), host: "s.example".into(), ip: "198.51.100.7".into(), ..Server::default() };
+        let all = vec!["0.0.0.0/0".to_string()];
+        let peer = WgPeer::new("s", key, vec!["10.64.0.1/32".into()], "p", "198.51.100.7:51820", all);
+        let peer = WgPeer { preshared_key: preshared.map(String::from), ..peer };
+        Link::Wg { server, peer, ports: vec![], entries: vec![] }
+    }
+
+    fn ovpn(username: &str, password: &str) -> Link {
+        let profile = OvpnProfile {
+            name: "o".into(),
+            config: "client".into(),
+            username: username.into(),
+            password: password.into(),
+        };
+        Link::Ovpn { server: Server { name: "o".into(), ..Server::default() }, profile }
+    }
+
+    /// The keys of the saved tunnels the accounts signed in now can use, read afresh from the disk.
+    fn usable(dir: &Path) -> Vec<String> {
+        let s = store(dir);
+        s.last_links(&s.current_accounts()).into_keys().collect()
+    }
+
+    fn one(k: &str, v: &str) -> IndexMap<String, String> {
+        IndexMap::from([(k.to_string(), v.to_string())])
+    }
+
+    /// A saved tunnel is read only by the account that selected it, and a pick that ends after another account signed in
+    /// is never saved as that account's. The record keeps its own fields, so an older version still reads it, and never
+    /// holds the account.
+    #[test]
+    fn a_saved_tunnel_is_only_its_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let nl = IndexMap::from([("nord|NL".to_string(), wg(A, None))]);
+        assert!(s.account("nord", Some("blob-a")));
+        s.remember_links(&nl, &one("nord", "blob-a"));
+        assert_eq!(vec!["nord|NL"], usable(dir.path()));
+        let text = s.unseal("links.bin").unwrap().unwrap();
+        assert_eq!(nl, serde_json::from_str::<IndexMap<String, Link>>(&text).unwrap());
+        assert_eq!(64, serde_json::from_str::<Value>(&text).unwrap()["nord|NL"][OWNER].as_str().unwrap().len());
+        assert!(!text.contains("blob-a"));
+        // Another account of the same provider.
+        assert!(s.account("nord", Some("blob-b")));
+        assert!(usable(dir.path()).is_empty());
+        s.remember_links(&IndexMap::from([("nord|DE".to_string(), wg(B, None))]), &one("nord", "blob-b"));
+        assert_eq!(vec!["nord|DE"], usable(dir.path()));
+        s.remember_links(&nl, &one("nord", "blob-a")); // picked under the sign-in before
+        s.remember_links(&nl, &IndexMap::new());
+        assert_eq!(vec!["nord|DE"], usable(dir.path()));
+        assert!(s.account("nord", None));
+        assert_eq!(Some("{}".into()), s.unseal("links.bin").unwrap());
+    }
+
+    /// Records from older versions carry no tag: one is kept only where the account's own key or login is in it. A tag
+    /// that isn't this account's, malformed or not, is never read as if there were none.
+    #[test]
+    fn an_older_cache_is_kept_only_where_it_proves_its_account() {
+        let nord = |key: &str, user: &str| format!(r#"{{"token":"t","key":"{key}","user":"{user}","pass":"{user}"}}"#);
+        let mullvad =
+            |k: &str| format!(r#"{{"account":"1","privateKey":"{k}","ipv4Address":"10.64.0.1/32","deviceId":"d"}}"#);
+        let ivpn =
+            |k: &str| format!(r#"{{"accountId":"i","sessionToken":"t","privateKey":"{k}","ipAddress":"10.64.0.1"}}"#);
+        let pia = |k: &str| {
+            format!(r#"{{"username":"p","password":"p","token":"t","tokenTime":0,"privateKey":"{k}","publicKey":"q"}}"#)
+        };
+        let wind =
+            |k: &str, psk: &str| format!(r#"{{"privateKey":"{k}","address":["10.64.0.1/32"],"presharedKey":"{psk}"}}"#);
+        let express = |u: &str| format!(r#"{{"username":"{u}","password":"{u}"}}"#);
+        let own = |k: &str, psk: Option<&str>| {
+            let mut a = key_provider::Account::new(k, vec!["10.64.0.1/32".into()], vec![], 51820, 1420);
+            a.preshared_key = psk.map(String::from);
+            serde_json::to_string(&a).unwrap()
+        };
+        let cases = [
+            ("nord", wg(A, None), nord(A, ""), vec![nord(B, ""), "blob".into()]),
+            ("nord", ovpn("svc", "svc"), nord(A, "svc"), vec![nord(A, "other"), nord(A, "")]),
+            ("expressvpn", ovpn("ev", "ev"), express("ev"), vec![express("other")]),
+            ("mullvad", wg(A, None), mullvad(A), vec![mullvad(B)]),
+            ("ivpn", wg(A, None), ivpn(A), vec![ivpn(B)]),
+            ("pia", wg(A, None), pia(A), vec![pia(B)]),
+            ("windscribe", wg(A, Some("psk")), wind(A, "psk"), vec![wind(B, "psk"), wind(A, "other")]),
+            ("airvpn", wg(A, Some("psk")), own(A, Some("psk")), vec![own(B, Some("psk")), own(A, None)]),
+            ("proton", wg(A, None), own(A, None), vec![own(B, None)]),
+            ("surfshark", wg(A, None), own(A, None), vec![own(B, None)]),
+        ];
+        for (provider, link, mine, others) in cases {
+            assert!(owns(provider, &mine, &link), "{provider}");
+            for other in others {
+                assert!(!owns(provider, &other, &link), "{provider}: {other}");
+            }
+        }
+        assert!(!owns("airvpn", &own(A, None), &ovpn("", "")));
+        // As the store reads them.
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        assert!(s.account("mullvad", Some(&mullvad(A))));
+        let write = |tag: Option<&str>| {
+            let mut record = serde_json::to_value(wg(A, None)).unwrap();
+            if let Some(t) = tag {
+                record[OWNER] = t.into();
+            }
+            let all = serde_json::json!({"mullvad|se": record, "mullvad|no": {"type": "?"}, "nord|NL": wg(A, None)});
+            assert!(s.seal("links.bin", &all.to_string()));
+            usable(dir.path())
+        };
+        assert_eq!(vec!["mullvad|se"], write(None));
+        assert_eq!(vec!["mullvad|se"], write(Some(&fingerprint("mullvad", &mullvad(A)))));
+        assert!(write(Some(&fingerprint("mullvad", &mullvad(B)))).is_empty());
+        assert!(write(Some("not-a-fingerprint")).is_empty());
     }
 
     #[test]
@@ -789,7 +976,7 @@ mod tests {
         assert_eq!(vec!["a", "b"], keys(&store(dir.path())));
         // The link cache never fails.
         writable(dir.path(), false);
-        s.remember_links(&IndexMap::new());
+        s.remember_links(&IndexMap::new(), &IndexMap::new());
         writable(dir.path(), true);
     }
 
@@ -868,7 +1055,7 @@ mod tests {
         s.edit(|s| Setup { default_route: "z".into(), ..s.clone() });
         s.flush();
         assert!(!s.account("other", Some("b")) && !s.save_again());
-        s.remember_links(&IndexMap::new());
+        s.remember_links(&IndexMap::new(), &IndexMap::new());
         s.sign_out_all();
         assert_eq!(shown, s.current());
         assert!(accounts(&s).is_empty() && !*s.unsaved.borrow());
@@ -1182,7 +1369,10 @@ mod tests {
         assert_eq!(Some(&"us".to_string()), setup.profiles[0].apps.get("firefox"));
         assert_eq!(VERSION, setup.version);
         assert_eq!(Some(&r#"{"token":"t","key":"k"}"#.to_string()), s.current_accounts().get("nord"));
-        match s.last_links().get("nord|nl") {
+        // Saved without its account, so only the one whose key is in it gets it.
+        assert!(s.last_links(&s.current_accounts()).is_empty());
+        let its = IndexMap::from([("nord".to_string(), r#"{"token":"t","key":"priv"}"#.to_string())]);
+        match s.last_links(&its).get("nord|nl") {
             Some(Link::Wg { server, peer, ports, .. }) => {
                 assert_eq!("nl1", server.name);
                 assert_eq!("1.2.3.4:51820", peer.endpoint);

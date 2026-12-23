@@ -874,7 +874,7 @@ impl Session {
                     applied.as_ref(),
                     &applied_accounts,
                     &accounts,
-                    &store.last_links(),
+                    &store.last_links(&accounts),
                     &avoid,
                     &refused,
                     false,
@@ -897,8 +897,8 @@ impl Session {
             return;
         }
         self.note_refusals(&p.setup, &p.accounts, &picked);
-        let (store, remember) = (self.store.clone(), picked.remember.clone());
-        blocking(move || store.remember_links(&remember)).await;
+        let (store, remember, accounts) = (self.store.clone(), picked.remember.clone(), p.accounts.clone());
+        blocking(move || store.remember_links(&remember, &accounts)).await;
         self.install(&p.setup, &picked, &p.accounts).await;
     }
 
@@ -986,7 +986,7 @@ impl Session {
                 applied.as_ref(),
                 &applied_accounts,
                 &a,
-                &store.last_links(),
+                &store.last_links(&a),
                 &avoid,
                 &refused,
                 offline,
@@ -994,7 +994,7 @@ impl Session {
             );
             // Only a fallback cache: failing to write it never stops a connection.
             if !offline {
-                store.remember_links(&r.remember);
+                store.remember_links(&r.remember, &a);
             }
             r
         })
