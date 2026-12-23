@@ -14,6 +14,7 @@ use crate::{addr, http, wg_conf};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -90,6 +91,11 @@ pub trait KeyProvider: Provider {
     /// Every port its servers take, best first; the account's own port is always tried first.
     fn ports(&self) -> Vec<i32> {
         vec![]
+    }
+    /// Ports its servers take on one entry address only, with that entry's number ([`Link::Wg`]); where a server's entry
+    /// isn't known, another port is used.
+    fn port_entry(&self) -> BTreeMap<i32, i32> {
+        BTreeMap::new()
     }
     /// A server's entry addresses for a tunnel's `entries`; none unless the provider has an entry setting.
     fn addresses(&self, _e: &Entry) -> Vec<String> {
@@ -274,7 +280,8 @@ pub(crate) fn link<P: KeyProvider + ?Sized>(
             vec!["0.0.0.0/0".into()],
         )
     };
-    Ok(Link::Wg { entries: e.map(|e| p.addresses(&e)).unwrap_or_default(), server: sv, peer, ports })
+    let entries = e.map(|e| p.addresses(&e)).unwrap_or_default();
+    Ok(Link::Wg { server: sv, peer, ports, entries, port_entry: p.port_entry() })
 }
 
 #[cfg(test)]
@@ -1303,7 +1310,8 @@ mod tests {
             assert_eq!("No active plan", plans::line(None, now));
         }
 
-        /// Both ports, the account's first; both entries from AirVPN's list, none from the catalogue's.
+        /// Every port, the account's first; both entries from AirVPN's list, none from the catalogue's; 51820 on the
+        /// second entry only.
         #[test]
         fn airvpn_tunnels_carry_ports_and_entries() {
             let _held = offline();
@@ -1315,8 +1323,8 @@ mod tests {
                 || Ok(entries.clone()),
             )
             .unwrap();
-            let Link::Wg { server, ports, entries: at, .. } = &l else { panic!("not WireGuard") };
-            assert_eq!(&vec![1637, 47107], ports);
+            let Link::Wg { server, ports, entries: at, port_entry, .. } = &l else { panic!("not WireGuard") };
+            assert_eq!((&vec![1637, 47107, 51820], &BTreeMap::from([(51820, 2)])), (ports, port_entry));
             let e = entries.iter().find(|e| e.ipv4() == Some(server.ip.as_str())).unwrap();
             assert_eq!(&e.ips, at);
             assert!(at.len() == 2 && at[0] == server.ip && at[1] != server.ip);
@@ -1328,13 +1336,14 @@ mod tests {
             )
             .unwrap();
             let Link::Wg { ports, .. } = &other else { panic!("not WireGuard") };
-            assert_eq!(&vec![47107, 1637], ports);
+            assert_eq!(&vec![47107, 1637, 51820], ports);
             *airvpn::CATALOGUE.write().unwrap() =
                 Arc::new(|| catalog::parse(&fixture("catalog/catalog_airvpn.json"), "wireguard"));
             let unlisted =
                 AirVpn.connect(&Location::of("airvpn"), &signed(&AirVpn, &conf("10.164.20.6/32", 1637))).unwrap();
-            let Link::Wg { entries: none, .. } = &unlisted else { panic!("not WireGuard") };
+            let Link::Wg { ports, entries: none, port_entry, .. } = &unlisted else { panic!("not WireGuard") };
             assert!(none.is_empty());
+            assert_eq!((&vec![1637, 47107, 51820], &BTreeMap::from([(51820, 2)])), (ports, port_entry));
         }
 
         #[test]
@@ -1358,12 +1367,13 @@ mod tests {
             assert!(!Surfshark.trusts(&good, &blob));
             *surfshark::SNAPSHOT.write().unwrap() = Snapshot::memory(Some(&live_body()));
             assert!(Surfshark.trusts(&good, &blob));
-            let Link::Wg { server, peer: p, ports, entries } = good else { panic!("not WireGuard") };
+            let Link::Wg { server, peer: p, ports, entries, port_entry } = good else { panic!("not WireGuard") };
             let swapped = Link::Wg {
                 server: Server { public_key: EVIL_KEY.into(), ..server },
                 peer: WgPeer { public_key: EVIL_KEY.into(), ..p },
                 ports,
                 entries,
+                port_entry,
             };
             assert!(!Surfshark.trusts(&swapped, &blob));
         }
@@ -1376,12 +1386,13 @@ mod tests {
             let l =
                 link(&AirVpn, &by_country("airvpn", &place), &account(&blob).unwrap(), || Ok(entries.clone())).unwrap();
             assert!(AirVpn.trusts(&l, &blob));
-            let Link::Wg { server, peer: p, ports, entries: at } = l else { panic!("not WireGuard") };
+            let Link::Wg { server, peer: p, ports, entries: at, port_entry } = l else { panic!("not WireGuard") };
             let old = Link::Wg {
                 server: Server { public_key: EVIL_KEY.into(), ..server.clone() },
                 peer: WgPeer { public_key: EVIL_KEY.into(), ..p },
                 ports,
                 entries: at,
+                port_entry,
             };
             assert!(!AirVpn.trusts(&old, &blob));
             // A pinned server whose saved key is the catalogue's still connects with the account key.

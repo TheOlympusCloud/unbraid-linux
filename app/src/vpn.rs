@@ -2687,6 +2687,7 @@ mod tests {
             ),
             ports,
             entries: vec![],
+            port_entry: Default::default(),
         };
         s.links = IndexMap::from([
             ("se".into(), wg("185.65.134.1", vec![51820, 53, 443])),

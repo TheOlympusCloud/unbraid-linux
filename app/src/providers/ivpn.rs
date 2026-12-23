@@ -643,7 +643,7 @@ pub(crate) fn link(l: Option<&ServerList>, loc: &Location, a: &Account) -> Resul
             vec!["0.0.0.0/0".into()],
         )
     };
-    Ok(Link::Wg { server: sv, peer, ports, entries: vec![] })
+    Ok(Link::Wg { server: sv, peer, ports, entries: vec![], port_entry: Default::default() })
 }
 
 fn server(g: &Gateway, h: &Host) -> Server {

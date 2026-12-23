@@ -205,6 +205,7 @@ impl Provider for Pia {
                         server,
                         ports: vec![],
                         entries: vec![],
+                        port_entry: Default::default(),
                     });
                 }
                 Err(e @ Error::Auth { .. }) => return Err(e),

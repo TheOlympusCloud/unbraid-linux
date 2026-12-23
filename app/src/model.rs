@@ -4,7 +4,9 @@
 
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -43,7 +45,8 @@ pub struct Location {
     pub region: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// NordVPN only: none = NordLynx, else openvpn_udp / openvpn_tcp.
+    /// One of its provider's [`crate::providers::Provider::protocols`] (NordVPN, AirVPN): none = the default, else
+    /// openvpn_udp / openvpn_tcp, or AirVPN's [`crate::providers::AUTO_PROTOCOL`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1211,6 +1214,7 @@ pub struct Country {
 pub enum Link {
     /// `ports`: the server's other ports, best first, for a network that blocks the one in the peer's endpoint.
     /// `entries`: the server's entry addresses in the order its provider page numbers them; empty = only the endpoint's.
+    /// `port_entry`: ports the server takes on one of its `entries` only, with that entry's number.
     #[serde(rename = "app.unbraid.data.WgLink", rename_all = "camelCase")]
     Wg {
         server: Server,
@@ -1219,6 +1223,8 @@ pub enum Link {
         ports: Vec<i32>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         entries: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "number_keys")]
+        port_entry: BTreeMap<i32, i32>,
     },
     #[serde(rename = "app.unbraid.data.OvpnLink")]
     Ovpn { server: Server, profile: OvpnProfile },
@@ -1230,6 +1236,12 @@ pub enum Link {
     /// Goes out through the built-in Tailscale client's exit node.
     #[serde(rename = "app.unbraid.data.TsLink")]
     Ts { server: Server },
+}
+
+/// A map with numbers as keys: JSON writes them as text, and serde hands a tagged enum's keys on as they are written.
+fn number_keys<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<i32, i32>, D::Error> {
+    let number = |(k, v): (String, i32)| Ok((k.parse().map_err(D::Error::custom)?, v));
+    BTreeMap::<String, i32>::deserialize(d)?.into_iter().map(number).collect()
 }
 
 impl Link {

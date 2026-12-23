@@ -1066,7 +1066,7 @@ PersistentKeepalive = 25
     }
 
     pub(crate) fn wg_link(server: Server, peer: WgPeer) -> Link {
-        Link::Wg { server, peer, ports: vec![], entries: vec![] }
+        Link::Wg { server, peer, ports: vec![], entries: vec![], port_entry: Default::default() }
     }
 
     pub(crate) fn strs(v: &[&str]) -> Vec<String> {
@@ -2757,7 +2757,7 @@ PersistentKeepalive = 25
             dns: strs(dns),
             ..WgPeer::new(name, KEY, strs(&["10.5.0.2/32"]), PUB, &format!("{ip}:51820"), strs(&["0.0.0.0/0"]))
         };
-        Link::Wg { server: g_server(name, ip), peer, ports, entries: strs(entries) }
+        Link::Wg { server: g_server(name, ip), peer, ports, entries: strs(entries), port_entry: Default::default() }
     }
 
     fn g_loc(provider: &str, code: &str, country: &str) -> Location {

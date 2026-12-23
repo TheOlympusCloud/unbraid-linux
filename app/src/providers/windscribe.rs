@@ -310,7 +310,7 @@ pub(crate) fn link(rows: Option<&[Row]>, loc: &Location, a: &Account, rnd: &mut 
             vec!["0.0.0.0/0".into()],
         )
     };
-    Ok(Link::Wg { server: sv, peer, ports: vec![], entries: vec![] })
+    Ok(Link::Wg { server: sv, peer, ports: vec![], entries: vec![], port_entry: Default::default() })
 }
 
 fn server(r: &Row) -> Server {
