@@ -61,6 +61,8 @@ pub enum Act {
     Lan,
     /// Picks the home tunnel's config file.
     HomeConfig,
+    /// Removes the home tunnel.
+    RemoveHome,
     /// Picks another default route: of saved profile `arg`, or of the setup in use with "".
     ChooseDefault,
     /// A provider setting, `arg` its key: a switch flips, a choice sets `value`.
@@ -122,7 +124,7 @@ pub enum End {
     Mark,
     /// Key caps: `value`.
     Keys,
-    /// A Remove button (`value` its text) beside the row's own click.
+    /// A Remove button beside the row's own click: it opens dialog `value`.
     Remove,
     /// The Advanced settings' arrow, turned while open.
     Expand,

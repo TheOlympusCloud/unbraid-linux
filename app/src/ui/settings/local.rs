@@ -18,7 +18,7 @@ pub(super) fn local_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     };
     let wg = match &h.wg {
         Some(w) => {
-            row("Home WireGuard tunnel", format!("{} · {}", w.name, w.endpoint)).end(End::Remove).value("Remove")
+            row("Home WireGuard tunnel", format!("{} · {}", w.name, w.endpoint)).end(End::Remove).value("wgremove")
         }
         None => row("Home WireGuard tunnel", "Not set up · import your router's .conf").end(End::Chevron),
     };
@@ -60,7 +60,13 @@ pub(super) fn local_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
                 .end(End::Chevron),
         ],
     ));
-    let dialogs = vec![Dialog {
+    let remove = prompt(
+        "wgremove",
+        "Remove the home tunnel?",
+        format!("{APP} forgets this tunnel's config and key. To use it again you need your router's .conf file."),
+        row("Remove", "").act(Act::RemoveHome, "").danger(),
+    );
+    let subnets = Dialog {
         inputs: vec![input("", "192.168.178.0/24, corp.example.com", subnets)],
         hint: "Separate several with commas.".into(),
         error: "Private ranges only, in CIDR notation, e.g. 192.168.178.0/24".into(),
@@ -70,8 +76,8 @@ pub(super) fn local_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             "Every app reaches these through your tailnet. A domain covers the names under it.",
             row("Save", "").act(Act::Subnets, ""),
         )
-    }];
-    (groups, dialogs)
+    };
+    (groups, vec![subnets, remove])
 }
 
 static OCTET: &str = r"(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)";
@@ -114,6 +120,24 @@ pub fn set_subnets(s: &Setup, text: &str) -> Option<Setup> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Home;
+    use crate::ui::settings::tests::World;
+
+    /// The home tunnel's Remove button opens a question; only its yes removes the tunnel.
+    #[test]
+    fn removing_the_home_tunnel_asks_first() {
+        let mut w = World::new().at(&["local"]);
+        w.setup.home = Home { wg: w.setup.routes[3].wg.clone(), ..Home::default() };
+        let v = w.view();
+        let row = &v.groups[1].rows[1];
+        assert_eq!((End::Remove, Act::HomeConfig), (row.end, row.act), "a click still picks another config");
+        let ask = v.dialogs.iter().find(|d| d.key == row.value).expect("its question");
+        assert_eq!(
+            ("Remove the home tunnel?", Act::RemoveHome, true),
+            (ask.title.as_str(), ask.confirm.act, ask.confirm.danger)
+        );
+        assert_eq!(None, remove_home_wg(&w.setup).home.wg);
+    }
 
     /// Home subnets: private ranges in CIDR notation only, saved as each range's start, once; domains beside them.
     #[test]

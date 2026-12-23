@@ -11,7 +11,7 @@ import { ImporterPage } from "importer.slint";
 
 // What a row, or a dialog's button, does when clicked; the row's [arg] says what it acts on.
 export enum SettingsAct {
-    none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, home-config, choose-default, opt, filter, filter-routes,
+    none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, send-files, cancel-send, subnets,
     delete-stats, limit, sign-out, rename-server, remove-server
@@ -27,7 +27,7 @@ export enum SettingsGlyph { none, vpn-key, hub, home, tunnel, shield, layers, st
 export enum SettingsTone { good, warn, bad, idle }
 
 // One row. [checked]: a switch's state or the choice picked; [cta] the accent's title, [danger] the bad ink's; [value] a
-// route mark's code, key caps, the Remove button's text or a choice's value; [hue] a route mark's colour; [wordmark]:
+// route mark's code, key caps, the Remove button's dialog or a choice's value; [hue] a route mark's colour; [wordmark]:
 // the title follows the logo.
 export struct SettingsRow {
     act: SettingsAct,
@@ -202,6 +202,8 @@ export global SettingsPage {
             self.set-lan(!r.checked);
         } else if r.act == SettingsAct.home-config {
             self.pick-home-config();
+        } else if r.act == SettingsAct.remove-home {
+            self.remove-home-wg();
         } else if r.act == SettingsAct.choose-default {
             self.choose-default(r.arg);
         } else if r.act == SettingsAct.opt {
@@ -437,7 +439,7 @@ component Item inherits GroupRow {
         keys: root.item.value;
     }
     if root.item.end == SettingsEnd.remove: Secondary {
-        text: root.item.value;
+        text: "Remove";
         color: Ink.bad;
         clicked => {
             root.remove();
@@ -512,7 +514,7 @@ component Group inherits VerticalLayout {
                 root.run(r);
             }
             remove => {
-                SettingsPage.remove-home-wg();
+                root.run({ act: SettingsAct.dialog, arg: r.value });
             }
         }
     }
