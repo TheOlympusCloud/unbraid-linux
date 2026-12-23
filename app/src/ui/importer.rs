@@ -3,9 +3,9 @@
 
 use crate::error::Error;
 use crate::fortinet;
-use crate::manual::{ovpn_weakness, parse_ovpn, parse_ss, ss_weakness};
+use crate::manual::{clean_name, ovpn_weakness, parse_ovpn, parse_ss, ss_weakness};
 use crate::model::OwnServer;
-use crate::wg_conf;
+use crate::{redact, wg_conf};
 use std::io::Read;
 use std::path::Path;
 
@@ -22,16 +22,19 @@ pub fn read_capped(path: &Path) -> Option<String> {
     (bytes.len() <= CAP).then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// What a server from `path` is called at first: the file's name without its extension, 40 characters at most.
+/// A server's name as typed, or taken from a file's name, is at most this many characters. A Shadowsocks link's own
+/// name may be longer ([`crate::manual`]).
+pub const NAME: usize = 40;
+
+/// What a server from `path` is called at first: the file's name without its extension.
 pub fn file_name(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let short: String = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem).chars().take(40).collect();
-    if short.trim().is_empty() { "Imported".into() } else { short }
+    let short = clean_name(name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem), NAME);
+    if short.is_empty() { "Imported".into() } else { short }
 }
 
 fn message(e: Error) -> String {
-    let m = e.to_string();
-    if m.trim().is_empty() { "Couldn't read that config".into() } else { m }
+    redact::message(&e, "Couldn't read that config")
 }
 
 /// Import prompts waiting for input. In memory only, since they hold passwords and keys.
@@ -120,7 +123,7 @@ impl Draft {
 
     /// The name typed, or `fallback` when it was left empty.
     fn named(&self, fallback: &str) -> String {
-        let n: String = self.name.trim().chars().take(40).collect();
+        let n = clean_name(&self.name, NAME);
         if n.is_empty() { fallback.into() } else { n }
     }
 
@@ -144,8 +147,11 @@ impl Draft {
             parse_ovpn(&text, &self.named(&name), self.user.trim(), &self.pass)
                 .and_then(|p| Ok(self.accepted(ovpn_weakness(&p)?).then(|| server(None, Some(p), None))))
         } else if let Some(link) = self.link.clone() {
-            parse_ss(link.trim(), &self.named(""))
-                .map(|p| self.accepted(ss_weakness(&p)).then(|| server(None, None, Some(p))))
+            // Read under the link's own name, which is shortened to fit; the one typed replaces it.
+            parse_ss(link.trim(), "").map(|mut p| {
+                p.name = self.named(&p.name);
+                self.accepted(ss_weakness(&p)).then(|| server(None, None, Some(p)))
+            })
         } else if let Some(f) = self.forti.clone() {
             let host = fortinet::gateway(&f.gateway).map(|(h, _)| h).unwrap_or_default();
             fortinet::typed(&self.named(&host), &f.gateway, &self.user, &self.pass, &f.realm, &f.certs)
@@ -316,6 +322,7 @@ mod tests {
             )
         );
         assert_eq!(40, file_name(Path::new(&format!("{}.conf", "x".repeat(60)))).len());
+        assert_eq!("ab", file_name(Path::new("\u{202E}a\nb\u{200F} .conf")));
     }
 
     /// A WireGuard file opens the name prompt, prefixed from a provider's guide; one that only reaches some addresses
@@ -363,6 +370,12 @@ mod tests {
         assert!(p.warning.starts_with("Weak security: ") && p.warning.contains("aes-256-cfb"), "{}", p.warning);
         let s = d.import().expect("imported anyway");
         assert_eq!("Outline", s.name());
+        // A long name in the link is shortened, and the one typed replaces it.
+        let long = format!("{link}{}", "x".repeat(200));
+        d.edited("", "", "", &long, "", "");
+        assert_eq!(128, d.import().or_else(|| d.import()).expect("shortened").name().len());
+        d.edited(" Work\u{202E} ", "", "", &long, "", "");
+        assert_eq!("Work", d.import().or_else(|| d.import()).expect("typed").name());
         d.edited("", "", "", &format!("{link} "), "", "");
         assert_eq!(None, d.warning);
         d.edited("", "", "", "ss://nonsense", "", "");

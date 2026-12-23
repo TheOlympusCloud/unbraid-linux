@@ -23,6 +23,7 @@ pub mod welcome;
 
 use crate::error::{Challenge, Error};
 use crate::exit_check::{self, ExitReport};
+use crate::manual::clean_name;
 use crate::model::{
     CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, PREVIOUS,
     Prefs, Profile, Route, Setup, SsProfile, WgPeer,
@@ -1351,7 +1352,7 @@ impl Ui {
 
     /// Renames a saved server and every route using it.
     pub fn rename_server(&self, id: &str, name: &str) {
-        let n: String = name.trim().chars().take(40).collect();
+        let n = clean_name(name, importer::NAME);
         if n.is_empty() {
             return;
         }
@@ -1480,7 +1481,7 @@ impl Ui {
         if let Some(own) = self.store.current().route(Some(id)).and_then(|r| r.own.clone()) {
             return self.rename_server(&own, name);
         }
-        let n: String = name.trim().chars().take(40).collect();
+        let n = clean_name(name, importer::NAME);
         if n.is_empty() {
             return;
         }

@@ -170,7 +170,7 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
             Err(e) => e,
             Ok(_) if !logic::valid("server:", name) => Reply::fail(USAGE, "The name is empty"),
             Ok(v) => {
-                ui.rename_server(&v.id, &logic::clean("server:", name));
+                ui.rename_server(&v.id, name);
                 Reply::ok("")
             }
         },

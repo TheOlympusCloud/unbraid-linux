@@ -5,7 +5,7 @@ use super::serve::{as_shown, change, table};
 use super::*;
 use crate::model::{CarriesDefault, DIRECT, Route, Setup};
 use crate::ui::routes::{missing_apps_text, remove_text};
-use crate::ui::{Ui, picker};
+use crate::ui::{Ui, picker, settings as logic};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -213,7 +213,7 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             Ok(r) if !r.imported() => {
                 Reply::fail(FAILED, "Only a route on one of your own servers or a Tailscale exit can be renamed")
             }
-            Ok(_) if name.trim().is_empty() => Reply::fail(USAGE, "The name is empty"),
+            Ok(_) if !logic::valid("server:", name) => Reply::fail(USAGE, "The name is empty"),
             Ok(r) => {
                 ui.rename_route(&r.id, name);
                 Reply::ok("")
