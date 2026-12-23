@@ -533,7 +533,7 @@ mod tests {
         let fortigate = Route { forti: Some(forti()), ..own.clone() };
         for (r, checked) in [
             (wg(&["0.0.0.0/0"]), true),
-            (wg(&["10.0.0.0/8", "::/0"]), true),
+            (wg(&["0.0.0.0/1", "128.0.0.0/1"]), true),
             (wg(&["192.168.178.0/24"]), false),
             (ovpn("client\n  Redirect-Gateway def1\nremote h 1194"), true),
             (ovpn("client\n# redirect-gateway\nremote h 1194"), false),

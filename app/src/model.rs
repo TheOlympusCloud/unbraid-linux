@@ -309,7 +309,7 @@ impl Route {
     pub fn checks_internet(&self) -> bool {
         self.own_server()
             && self.check_internet.unwrap_or_else(|| match (&self.wg, &self.ovpn) {
-                (Some(w), _) => w.allowed_ips.iter().any(|a| a == "0.0.0.0/0" || a == "::/0"),
+                (Some(w), _) => crate::wg_conf::require_full_tunnel(w).is_ok(),
                 (None, Some(o)) => {
                     let redirects = |l: &str| l.trim().to_lowercase().starts_with("redirect-gateway");
                     o.config.lines().any(redirects)
