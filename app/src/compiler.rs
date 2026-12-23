@@ -308,7 +308,7 @@ pub fn compile(i: &Input) -> Result<String> {
         carried.push(Carried { domains, cidrs: vec![], dns: dns.into(), out, site: Some(id.into()) });
     }
     // One the network or the tailnet answers first must only stay out of a block above it. It has no exit here: nothing
-    // gets past their answer to be refused.
+    // gets past their answer to be refused. Listed with the others, it also keeps a block below it a rule of its own.
     let answered = s.sites.iter().filter(|(name, id)| {
         let blocked = |(dot, _)| s.sites.get(&name[dot + 1..]).is_some_and(|id| id == BLOCK);
         *id != BLOCK

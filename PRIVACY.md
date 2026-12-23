@@ -54,8 +54,8 @@ connects to, and why.
     resolver, through that network, for every app and whatever the filter: no other resolver knows it. Those domains are
     systemd-resolved's for each network, or else the `search` line of `/etc/resolv.conf`, which without one is the
     domain of the computer's own name. A domain of one label never counts, so no network can take a whole top-level
-    domain such as `com`. A name you blocked is not looked up there. Neither is one you gave a route of its own, except
-    under `local`, `lan`, `home.arpa` and `fritz.box` while *Local network bypasses the VPN* is on.
+    domain such as `com`. A name you blocked is not looked up there. Neither is one you gave a VPN route, except under
+    `local`, `lan`, `home.arpa` and `fritz.box` while *Local network bypasses the VPN* is on.
 - **Speed tests**, only when you start one, after you agree to M-Lab's terms. The test uses M-Lab's Locate service
   (`locate.measurementlab.net`) and the M-Lab server it names, through the exit being tested. M-Lab publishes every
   result with the address it came from, which is that exit's: see

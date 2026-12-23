@@ -76,11 +76,11 @@ Block it is refused whatever that says.
 DNS is answered with fake addresses and looked up again on the exit the app really uses, so a site sees the country you
 picked for that app, and the lookups your router would have seen go through the engine too. A name under a domain one of
 your networks gives, such as a work VPN's own domain, is the exception: no exit knows it, so it is looked up on that
-network, through it, unless you gave that name a route (Domains and networks through a route, and Websites and Block,
-below). Linux can't leave single apps out of a tunnel, so Direct apps pass through the engine and leave directly.
-Traffic to a network the computer has a route of its own for, such as your local network or a work VPN's networks, goes
-there as the system routes it, around the engine. Only the default route and the routes your apps, websites, domains and
-networks use are connected.
+network, through it, unless you gave that name a VPN route or blocked it (Domains and networks through a route, and
+Websites and Block, below). Linux can't leave single apps out of a tunnel, so Direct apps pass through the engine and
+leave directly. Traffic to a network the computer has a route of its own for, such as your local network or a work VPN's
+networks, goes there as the system routes it, around the engine. Only the default route and the routes your apps,
+websites, domains and networks use are connected.
 
 While connected, unbraid checks about once a minute that each route still carries traffic. A provider's route that
 stopped is moved to another server of its location, and with the port on Automatic to another port; when that doesn't
@@ -282,9 +282,12 @@ unbraid website remove example.com
 
 Websites and the routes' own domains are one list: the more specific name wins, and a name in both stays with Domains
 and networks. A name your tailnet or your local network answers keeps its answer, unless the website is on Block. A
-website opened at an address on your local network goes there. A name that many websites share, such as `co.uk`, can't
-be added. A service that uses other names too needs each one added, and a browser that uses its own secure DNS keeps its
-app's route, since unbraid knows a website by the name that is looked up.
+website opened at an address on your local network goes there. One on Direct whose name one of your networks gives stays
+with that network, so a work site still loads over the work VPN beside unbraid. If the computer has no route of its own
+for the site's address, as for most public addresses, even with a work VPN that takes all traffic, the connection
+follows the route of the app that opens it. A name that many websites share, such as `co.uk`, can't be added. A service
+that uses other names too needs each one added, and a browser that uses its own secure DNS keeps its app's route, since
+unbraid knows a website by the name that is looked up.
 
 `unbraid app set <app> block` refuses all an app sends, through your home networks and tailnet too. Devices on a network
 your computer reaches directly stay reachable, as that traffic goes around the engine. Lookups made through
