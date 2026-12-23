@@ -11,6 +11,7 @@ use slint::platform::WindowEvent;
 use slint::{ComponentHandle, ModelRc, Rgb8Pixel, SharedString, VecModel};
 use unbraid::model::{Location, Prefs, Route, Server, Setup, WgPeer};
 use unbraid::ndt7::{self, Ping};
+use unbraid::providers::Quality;
 use unbraid::speed_test::{self, All, Leg, Phase as Stage, Run};
 use unbraid::stats::{self, Bytes, Live, Test};
 use unbraid::ui::stats::{self as logic, Data, Inputs, Period, SpeedInputs};
@@ -23,7 +24,7 @@ slint::slint! {
     import { Motion } from "../ui/motion.slint";
     import { Charts } from "../ui/charts.slint";
     export { StatsPage, Ink, Motion, Charts }
-    export { NumPart, Part, Legend, Share, SpeedBar, AppBar, ExitBar, HubView, UsageView, LiveRow, LiveView, Named, Segment, Lane, Pill, FlowRow, FlowsView, Fact, JournalView, TunnelRow, TunnelsView, ServerRow, TunnelView, Member, HistoryRow, HistoryView, OffView, ChartPart, ChartSeries, DaySpan, MonthMark } from "../ui/stats.slint";
+    export { NumPart, Part, Legend, Share, SpeedBar, AppBar, ExitBar, HubView, UsageView, LiveRow, LiveView, Named, Segment, Lane, Pill, FlowRow, FlowsView, Fact, JournalView, TunnelRow, TunnelsView, ServerRow, TunnelView, Member, HistoryRow, HistoryView, OffView, QualityView, ChartPart, ChartSeries, DaySpan, MonthMark } from "../ui/stats.slint";
     export { Choice, SpeedCard, Gauge, GoButton, ServerCard, LegBar, LegResult, LegPick, Decision, Together, SpeedView } from "../ui/stats.slint";
 
     // The window as it will be: the sidebar, then the page.
@@ -397,6 +398,15 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         best: s(&t.best),
         sub: s(&t.sub),
         servers: list(t.servers.iter().map(|x| ServerRow { name: s(&x.name), pct: s(&x.pct), frac: x.frac }).collect()),
+        quality: QualityView {
+            ask: s(&t.quality.ask),
+            offer: s(&t.quality.offer),
+            note: s(&t.quality.note),
+            label: s(&t.quality.label),
+            delay: list(t.quality.delay.clone()),
+            loss: list(t.quality.loss.clone()),
+            line: s(&t.quality.line),
+        },
     });
     page.set_speed(speed_view(&v.speed));
     page.set_mlab_consent(true);
@@ -525,6 +535,7 @@ fn stats_view(s: &Setup, data: &Data, period: Period, section: &str) -> logic::S
         vpn: VpnState::default(),
         tags: IndexMap::new(),
         live: Live::default(),
+        asked: None,
     }
     .view(period, section, None)
 }
@@ -536,6 +547,7 @@ struct World {
     vpn: VpnState,
     tags: IndexMap<String, String>,
     live: Live,
+    asked: Option<logic::Asked>,
 }
 
 impl World {
@@ -565,6 +577,7 @@ impl World {
             has_data: true,
             flows_exit: None,
             flows_all: false,
+            asked: self.asked.as_ref(),
             journal_day,
             speed,
         })
@@ -666,7 +679,7 @@ fn connected() -> World {
     };
     let live = Live { down_now: live.down.values().map(|s| s[59] as i64).sum(), ..live };
     let tags = ["nl", "us", "it"].iter().map(|r| (r.to_string(), r.to_string())).collect();
-    World { setup, data, vpn, tags, live }
+    World { setup, data, vpn, tags, live, asked: None }
 }
 
 fn shot_of(v: &logic::StatsView, light: bool, wide: bool) -> Shot {
@@ -777,6 +790,28 @@ fn sections() {
             assert_eq!(3, v.history.rows[0].members.len(), "the combined run lists its exits");
         }
     }
+}
+
+/// A route through AirVPN offers to ask how its main server did, and then shows it.
+#[test]
+fn a_servers_measurements() {
+    headless();
+    let mut w = connected();
+    w.setup.routes.iter_mut().find(|r| r.id == "nl").expect("a route").loc.provider = "airvpn".into();
+    w.data.servers = vec![("Chara".into(), 820_000_000), ("Aladfar".into(), 310_000_000)];
+    let id = stats::id_of(w.setup.route(Some("nl")).expect("a route"));
+    let section = format!("tunnel:{id}");
+    let mut shown = |answer: Option<Option<Quality>>, asked: bool, file: &str| {
+        w.asked = asked.then(|| logic::Asked { id: id.clone(), server: "Chara".into(), answer });
+        let shot = shot_of(&w.view(Period::Week, &section, None), false, true);
+        render(&shot, 1280, 800, &shots_dir().join(file))
+    };
+    shown(None, false, "stats-server-ask.png");
+    let wave = |base: f32, k: f32| (0..168).map(|i| base + (i as f32 / k).sin().abs() * base).collect::<Vec<f32>>();
+    let q = Quality { delay: wave(2.0, 9.0), loss: wave(0.2, 23.0), days: 7 };
+    let px = shown(Some(Some(q)), true, "stats-server-measured.png");
+    let bad = px.iter().filter(|p| [p.r, p.g, p.b] == [0xFF, 0x8A, 0x80]).count();
+    assert!(bad > 100, "the packet loss is drawn: {bad} pixels of its colour");
 }
 
 /// Every calendar level is told apart, and a day with no time connected is outlined instead.

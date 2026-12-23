@@ -41,6 +41,8 @@ pub enum ProviderCmd {
     Set { provider: String, key: String, value: String },
     /// Read a provider's countries and servers again
     Refresh { provider: String },
+    /// How a provider measured one of its servers lately: delay and packet loss (AirVPN). It learns the server's name
+    Server { provider: String, server: String },
 }
 
 /// A sign-in's fields as typed: a secret one only from a file or stdin, a QR code's picture by its full path (the
@@ -241,6 +243,17 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
             };
             Reply::ok(format!("{n} countries")).with(json!({ "countries": n }))
         }
+        ProviderCmd::Server { provider: id, server } => {
+            let Some(p) = find_provider(id) else { return no_provider(id) };
+            if !p.reports_quality() {
+                return Reply::fail(FAILED, format!("{} doesn't publish how its servers did", p.name()));
+            }
+            let Some(q) = p.quality(server) else {
+                return Reply::fail(FAILED, format!("{} didn't say how {server} did. Try again later.", p.name()));
+            };
+            Reply::ok(format!("{server}, last {} days: {}", q.days, q.line())).with(json!({ "provider": p.id(),
+                "server": server, "days": q.days, "delay_ms": q.delay, "loss_percent": q.loss, "line": q.line() }))
+        }
     }
 }
 
@@ -352,6 +365,27 @@ mod tests {
         w.ui.store().account("airvpn", Some(&account.to_string()));
         assert_eq!((OK, kept.to_string()), sign_out("airvpn"));
         assert_eq!((OK, String::new()), sign_out("nord"));
+    }
+
+    /// How a server did, for a provider that says so; a gap in its samples is null in the JSON.
+    #[test]
+    fn a_servers_measurements() {
+        let _held = offline();
+        let w = world(base(), &[]);
+        let server =
+            |p: &str, s: &str| ask(&w, Cmd::Provider(ProviderCmd::Server { provider: p.into(), server: s.into() }));
+        let said = |r: Reply| (r.code, r.text);
+        assert_eq!((FAILED, "NordVPN doesn't publish how its servers did".into()), said(server("nord", "nl1")));
+        assert_eq!(
+            (FAILED, "AirVPN didn't say how Chara did. Try again later.".into()),
+            said(server("airvpn", "Chara"))
+        );
+        *crate::providers::airvpn::HISTORY.write().unwrap() = Arc::new(|_| {
+            Ok(r#"{"panels":{"rtt":{"series":{"rtt":[[1,2],[2,null]]}},"ploss":{"series":{"ploss":[[1,0]]}}}}"#.into())
+        });
+        let r = server("AirVPN", "Chara");
+        assert_eq!((json!([2.0, null]), json!([0.0])), (r.data["delay_ms"].clone(), r.data["loss_percent"].clone()));
+        assert_eq!((OK, "Chara, last 7 days: Delay 2 ms on average (2 to 2), packet loss 0%".into()), said(r));
     }
 
     /// Signing out of everything keeps Tailscale's setting: it is done all the same, and names all that is left behind.

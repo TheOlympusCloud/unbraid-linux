@@ -23,15 +23,18 @@
 //! entry (tls-auth), TCP 443 on the alternative one (tls-crypt, which hides even the OpenVPN start).
 //!
 //! The device unbraid made can be given a new key now and then ([`Provider::rotate`]).
+//!
+//! How a server did in the last week is public (`GET /api/server/?name=…`, no login): delay and packet loss by the hour.
 
 use super::key_provider::{self, Account, KeyProvider};
 use super::mullvad::wg_keys;
 use super::surfshark::Source;
 use super::{
-    AUTO, AUTO_PROTOCOL, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Protocol, Provider, ROTATE_CHOICES,
+    AUTO, AUTO_PROTOCOL, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Protocol, Provider, Quality, ROTATE_CHOICES,
     ROTATE_OPT, encode, is_io, plans,
 };
 use crate::catalog::{self, Entry};
+use crate::clock::elapsed_realtime;
 use crate::error::{Challenge, Error, Result};
 use crate::manual::{parse_ovpn, reaches_only, require};
 use crate::model::{Country, Link, Location, Server, eq_ignore_case};
@@ -41,8 +44,9 @@ use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -119,6 +123,8 @@ const DEVICE: &str = "device";
 const PORTS: [i32; 3] = [1637, 47107, 51820];
 /// How long (ms) a renewal may wait for its new key before the old one still listed means it was lost.
 const LOST: i64 = 3_600_000;
+/// How long (ms) a server's history is kept.
+const KEPT: i64 = 600_000;
 /// Taken at entry 3 only: the page's Alternative entry, its second.
 const ALTERNATIVE_ONLY: i32 = 51820;
 static API_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[0-9a-fA-F]{64}$").unwrap());
@@ -147,8 +153,21 @@ fn device_field() -> Field {
     Field { secret: false, hint: "As listed in the Client Area".into(), ..Field::new(DEVICE, "Device name") }
 }
 
+/// The history's two series, oldest first; a sample that is missing or no number is a gap, not zero.
+pub(crate) fn parse_quality(body: &str) -> Option<Quality> {
+    let h: Value = serde_json::from_str(body).ok()?;
+    let values = |panel: &str| -> Vec<f32> {
+        let samples = h["panels"][panel]["series"][panel].as_array().into_iter().flatten();
+        samples.map(|s| s[1].as_f64().filter(|v| *v >= 0.0).map_or(f32::NAN, |v| v as f32)).collect()
+    };
+    let q = Quality { delay: values("rtt"), loss: values("ploss"), days: 7 };
+    (h["error"].is_null() && !(q.delay.is_empty() && q.loss.is_empty())).then_some(q)
+}
+
 /// An AirVPN API call: the service, the API key and the query.
 pub(crate) type Api = Arc<dyn Fn(&str, &str, &[(&str, &str)]) -> Result<String> + Send + Sync>;
+/// AirVPN's history of a server, by its name.
+pub(crate) type History = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 /// A wait of so many milliseconds.
 pub(crate) type Pause = Arc<dyn Fn(u64) + Send + Sync>;
 
@@ -168,6 +187,15 @@ pub(crate) static API_CALL: LazyLock<RwLock<Api>> = LazyLock::new(|| {
         http::get(&format!("{API}{service}/{query}"), &[("API-KEY", key)])
     }))
 });
+
+/// Public, without a login: hourly samples over a week.
+pub(crate) static HISTORY: LazyLock<RwLock<History>> = LazyLock::new(|| {
+    RwLock::new(Arc::new(|name| {
+        http::get(&format!("{API}server/?name={name}&range=week&window=3600&panels=ploss,rtt&format=json"), &[])
+    }))
+});
+/// What AirVPN said of each server asked about, and when; not asked again for [`KEPT`].
+pub(crate) static QUALITIES: LazyLock<Mutex<HashMap<String, (i64, Quality)>>> = LazyLock::new(Mutex::default);
 
 fn api(service: &str, key: &str, query: &[(&str, &str)]) -> Result<String> {
     let f = API_CALL.read().unwrap_or_else(PoisonError::into_inner).clone();
@@ -322,6 +350,28 @@ impl Provider for AirVpn {
 
     fn in_use(&self, blob: &str) -> Option<i32> {
         user_info(blob)?.sessions.map(|s| s.len() as i32)
+    }
+
+    fn reports_quality(&self) -> bool {
+        true
+    }
+
+    fn quality(&self, name: &str) -> Option<Quality> {
+        // The name goes into the address as it is.
+        if !(2..=31).contains(&name.len())
+            || !name.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !name.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        let kept = || QUALITIES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, q)) = kept().get(name).filter(|(at, _)| elapsed_realtime() - at < KEPT) {
+            return Some(q.clone());
+        }
+        let ask = HISTORY.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let q = parse_quality(&ask(name).ok()?)?;
+        kept().insert(name.into(), (elapsed_realtime(), q.clone()));
+        Some(q)
     }
 
     /// With an API key: the device was deleted, or renewed (a new key), in the Client Area; not while unbraid renews it.

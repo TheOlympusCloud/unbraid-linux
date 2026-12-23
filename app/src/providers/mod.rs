@@ -242,11 +242,52 @@ pub trait Provider: Send + Sync {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// Whether it publishes how its servers did ([`Provider::quality`]).
+    fn reports_quality(&self) -> bool {
+        false
+    }
+    /// How the server called `name` did, as the provider measured it; none when it doesn't say. The provider learns that
+    /// name, so it is asked only when the user wants to know.
+    fn quality(&self, _name: &str) -> Option<Quality> {
+        None
+    }
     fn limit(&self, _account: &str) -> Limit {
         Limit { unit: "connection".into(), per_tunnel: true, value: None }
     }
     fn key_setup_ms(&self) -> u64 {
         0
+    }
+}
+
+/// A server's delay (ms) and packet loss (%) as its provider measured them over the last `days`, oldest first; NaN where
+/// it has no sample.
+#[derive(Clone, Debug, Default)]
+pub struct Quality {
+    pub delay: Vec<f32>,
+    pub loss: Vec<f32>,
+    pub days: i32,
+}
+
+impl Quality {
+    /// One plain line: "Delay 2.1 ms on average (1.8 to 4), packet loss 0% (at most 0.2%)".
+    pub fn line(&self) -> String {
+        // The average, the least and the most of the samples there are.
+        let of = |v: &[f32]| {
+            let known: Vec<f64> = v.iter().filter(|x| !x.is_nan()).map(|x| f64::from(*x)).collect();
+            let (min, max) = (known.iter().copied().reduce(f64::min)?, known.iter().copied().reduce(f64::max)?);
+            Some((known.iter().sum::<f64>() / known.len() as f64, min, max))
+        };
+        let fmt = |v: f64| {
+            if v >= 10.0 { format!("{v:.0}") } else { format!("{v:.1}").trim_end_matches(".0").to_string() }
+        };
+        let delay = of(&self.delay)
+            .map(|(avg, min, max)| format!("Delay {} ms on average ({} to {})", fmt(avg), fmt(min), fmt(max)));
+        let loss = of(&self.loss).map(|(avg, _, max)| {
+            let most = if max > 0.0 { format!(" (at most {}%)", fmt(max)) } else { String::new() };
+            format!("{} loss {}%{most}", if delay.is_some() { "packet" } else { "Packet" }, fmt(avg))
+        });
+        let said: Vec<String> = delay.into_iter().chain(loss).collect();
+        if said.is_empty() { "No measurements in this period".into() } else { said.join(", ") }
     }
 }
 
@@ -425,6 +466,8 @@ pub(crate) mod tests {
         *airvpn::STATUS.write().unwrap() = Arc::new(down::<String>);
         *airvpn::CATALOGUE.write().unwrap() = Arc::new(down::<Vec<Entry>>);
         *airvpn::API_CALL.write().unwrap() = Arc::new(|_, _, _| down());
+        *airvpn::HISTORY.write().unwrap() = Arc::new(|_| down());
+        airvpn::QUALITIES.lock().unwrap().clear();
         *airvpn::PAUSE.write().unwrap() = Arc::new(|_| panic!("no waiting in tests"));
         *windscribe::NODE_HOSTS.write().unwrap() = Arc::new(|| None);
         held
@@ -513,6 +556,16 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    /// A server's measurements in words: whole numbers from 10 up, and nothing said of what wasn't measured.
+    #[test]
+    fn measurements_in_one_line() {
+        let line = |delay: &[f32], loss: &[f32]| Quality { delay: delay.into(), loss: loss.into(), days: 7 }.line();
+        assert_eq!("Delay 32 ms on average (9.5 to 54), packet loss 0%", line(&[9.5, 54.2], &[0.0, 0.0]));
+        assert_eq!("Packet loss 1.5% (at most 3%)", line(&[f32::NAN], &[0.0, 3.0]));
+        assert_eq!("Delay 2.1 ms on average (2.1 to 2.1)", line(&[2.1], &[]));
+        assert_eq!("No measurements in this period", line(&[f32::NAN], &[]));
     }
 
     /// Fixes across providers: load shown only where it is real, pinned servers refreshed, NordVPN's groups, imports refused.

@@ -5,6 +5,7 @@
 //! while statistics are off.
 
 use crate::model::{DIRECT, Route, Setup};
+use crate::providers::Quality;
 use crate::speed_test::{self, ALL, All, Leg, Phase as Stage, Run};
 use crate::stats::{self, Bytes, Exit, Live, Test};
 use crate::vpn::{Phase, TsNode, VpnState};
@@ -346,9 +347,21 @@ pub struct Inputs<'a> {
     /// App flows: the exit its list is filtered to, and whether the whole list is open.
     pub flows_exit: Option<&'a str>,
     pub flows_all: bool,
+    /// What was asked of a route's provider from its page.
+    pub asked: Option<&'a Asked>,
     /// The Journal's day, as an epoch day; none for the last day with data.
     pub journal_day: Option<i64>,
     pub speed: SpeedInputs<'a>,
+}
+
+/// A question to a route's provider about a server ([`crate::providers::Provider::quality`]), asked from its page.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    /// The route, by its stats id.
+    pub id: String,
+    pub server: String,
+    /// What it said, if anything; none until the answer is in.
+    pub answer: Option<Option<Quality>>,
 }
 
 /// What the speed test reads besides the page's inputs: the tests under way and the window's choices for them.
@@ -824,6 +837,26 @@ pub struct TunnelView {
     pub best: String,
     pub sub: String,
     pub servers: Vec<ServerRow>,
+    pub quality: QualityView,
+}
+
+/// How the server that carried most of a route's data did, as its provider measured it. Everything is empty when that
+/// provider publishes nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QualityView {
+    /// Whom the button asks (a provider's id), about which server.
+    pub provider: String,
+    pub server: String,
+    /// The button and what asking does; empty once asked.
+    pub ask: String,
+    pub offer: String,
+    /// While the answer is awaited, or when there is none.
+    pub note: String,
+    /// The answer: its title, the samples, and both in words.
+    pub label: String,
+    pub delay: Vec<f32>,
+    pub loss: Vec<f32>,
+    pub line: String,
 }
 
 /// One of a combined run's exits, under its History row.
@@ -1394,6 +1427,39 @@ fn tunnel(i: &Inputs, v: &Loaded) -> TunnelView {
                 frac: *b as f32 / total.max(1) as f32,
             })
             .collect(),
+        quality: quality(i, id, servers),
+    }
+}
+
+/// What a provider can be asked about, or said of, the server that carried most of route `id`'s data. The history's id
+/// holds a digest of what carried it, so only a route that still goes the same way has a provider here.
+fn quality(i: &Inputs, id: &str, servers: &[(String, i64)]) -> QualityView {
+    let mut routes = i.setup.routes.iter().chain(i.running.map_or(&[][..], |s| &s.routes[..]));
+    let provider = routes.find(|r| stats::id_of(r) == id).filter(|r| !r.imported());
+    let provider = provider.and_then(|r| providers::get(&r.loc.provider)).filter(|p| p.reports_quality());
+    let (Some(p), Some((server, _))) = (provider, servers.first()) else { return QualityView::default() };
+    let v = QualityView { provider: p.id().into(), server: server.clone(), ..QualityView::default() };
+    let name = p.name();
+    match i.asked.filter(|a| a.id == id && a.server == *server).map(|a| &a.answer) {
+        None => QualityView {
+            ask: format!("Ask {name} about {server}"),
+            offer: format!(
+                "{name} publishes how each of its servers did. Asking sends the name {server} to {name}, from this computer's own connection."
+            ),
+            ..v
+        },
+        Some(None) => QualityView { note: format!("Asking {name} about {server}…"), ..v },
+        Some(Some(None)) => QualityView { note: format!("{name} didn't say how {server} did. Try again later."), ..v },
+        Some(Some(Some(q))) => {
+            let known = |v: &[f32]| v.iter().copied().filter(|x| !x.is_nan()).collect();
+            QualityView {
+                label: format!("{server} as {name} measured it · last {} days", q.days),
+                delay: known(&q.delay),
+                loss: known(&q.loss),
+                line: q.line(),
+                ..v
+            }
+        }
     }
 }
 
@@ -2181,6 +2247,7 @@ mod tests {
                 has_data: true,
                 flows_exit,
                 flows_all: false,
+                asked: None,
                 journal_day: None,
                 speed,
             })
@@ -2338,6 +2405,7 @@ mod tests {
             has_data: true,
             flows_exit: None,
             flows_all: false,
+            asked: None,
             journal_day: None,
             speed: SpeedInputs::default(),
         }
@@ -2355,6 +2423,49 @@ mod tests {
         // A missing upload is a dash.
         assert_eq!("↓300 ↑—", v.tunnels.rows[1].test);
         assert_eq!("↓ download · ↑ 90.0 Mbps upload · Netherlands", v.tunnels.sub);
+    }
+
+    /// A route's page offers to ask its provider about the server that carried most of its data, where that provider
+    /// publishes such measurements, and then shows what it said of that server.
+    #[test]
+    fn a_provider_is_asked_about_the_routes_main_server() {
+        let mut f = fixture();
+        f.data.servers = vec![("Chara".into(), 700), ("Aladfar".into(), 300)];
+        f.setup.routes[0].loc.protocol = Some("auto".into());
+        let quality = |f: &Fixture, id: &str, asked: Option<&Asked>| {
+            view(&Inputs { section: &format!("tunnel:{id}"), asked, ..inputs(f) }).tunnel.quality
+        };
+        assert_eq!(QualityView::default(), quality(&f, &id(&f.setup, "nl"), None), "NordVPN publishes nothing");
+        assert_eq!(QualityView::default(), quality(&f, &id(&f.setup, "lab"), None), "an own server has no provider");
+        f.setup.routes[0].loc.provider = "airvpn".into();
+        let nl = id(&f.setup, "nl");
+        let v = quality(&f, &nl, None);
+        assert_eq!(("airvpn", "Chara", "Ask AirVPN about Chara"), (&*v.provider, &*v.server, &*v.ask));
+        assert_eq!(
+            "AirVPN publishes how each of its servers did. Asking sends the name Chara to AirVPN, from this computer's own connection.",
+            v.offer
+        );
+        // A history of before, whose route now goes another way, and one without data: no one to ask, or about nothing.
+        assert_eq!(QualityView::default(), quality(&f, "nl@0011223344", None));
+        let servers = std::mem::take(&mut f.data.servers);
+        assert_eq!(QualityView::default(), quality(&f, &nl, None));
+        f.data.servers = servers;
+
+        let mut asked = Asked { id: nl.clone(), server: "Chara".into(), answer: None };
+        let v = quality(&f, &nl, Some(&asked));
+        assert_eq!(("", "", "Asking AirVPN about Chara…"), (&*v.ask, &*v.offer, &*v.note));
+        asked.answer = Some(None);
+        let v = quality(&f, &nl, Some(&asked));
+        assert_eq!(("", "AirVPN didn't say how Chara did. Try again later."), (&*v.ask, &*v.note));
+        let q = Quality { delay: vec![2.0, f32::NAN, 4.0], loss: vec![0.0], days: 7 };
+        asked.answer = Some(Some(q));
+        let v = quality(&f, &nl, Some(&asked));
+        assert_eq!(("", "", "Chara as AirVPN measured it · last 7 days"), (&*v.ask, &*v.note, &*v.label));
+        assert_eq!((vec![2.0, 4.0], vec![0.0]), (v.delay, v.loss), "a gap isn't zero");
+        assert_eq!("Delay 3 ms on average (2 to 4), packet loss 0%", v.line);
+        // Another server carries most now, or another route is open: a new question.
+        f.data.servers.reverse();
+        assert_eq!("Ask AirVPN about Aladfar", quality(&f, &nl, Some(&asked)).ask);
     }
 
     #[test]

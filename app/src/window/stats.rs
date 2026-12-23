@@ -3,14 +3,14 @@
 use super::{
     AppBar, AppWindow, ChartPart, ChartSeries, DaySpan, Decision, ExitBar, Fact, FlowRow, FlowsView, Gauge, GoButton,
     HistoryRow, HistoryView, HubView, Ink, JournalView, Lane, LegBar, LegPick, LegResult, Legend, LiveRow, LiveView,
-    Member, MonthMark, Named, NumPart, OffView, Part, Pill, Segment, ServerCard, ServerRow, Share, SpeedBar, SpeedCard,
-    SpeedChoice, SpeedView, StatsPage, Together, TunnelRow, TunnelView, TunnelsView, UsageView, Win, list, post, text,
-    with,
+    Member, MonthMark, Named, NumPart, OffView, Part, Pill, QualityView, Segment, ServerCard, ServerRow, Share,
+    SpeedBar, SpeedCard, SpeedChoice, SpeedView, StatsPage, Together, TunnelRow, TunnelView, TunnelsView, UsageView,
+    Win, list, post, text, with,
 };
 use crate::model::Setup;
 use crate::ui::stats::{self as logic, Data, Period, SpeedInputs};
 use crate::vpn::{self, VpnState};
-use crate::{app, desktop, speed_test, stats};
+use crate::{app, desktop, providers, speed_test, stats};
 use indexmap::{IndexMap, IndexSet};
 use slint::{Global, ModelRc, SharedString};
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ pub struct Glue {
     section: String,
     flows_exit: Option<String>,
     flows_all: bool,
+    asked: Option<logic::Asked>,
     journal_day: Option<i64>,
     /// The speed test's exit, routes the person unticked for a combined run, and exits it leaves out.
     chosen: Option<String>,
@@ -433,6 +434,15 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             servers: list(
                 t.servers.iter().map(|x| ServerRow { name: text(&x.name), pct: text(&x.pct), frac: x.frac }).collect(),
             ),
+            quality: QualityView {
+                ask: text(&t.quality.ask),
+                offer: text(&t.quality.offer),
+                note: text(&t.quality.note),
+                label: text(&t.quality.label),
+                delay: list(t.quality.delay.clone()),
+                loss: list(t.quality.loss.clone()),
+                line: text(&t.quality.line),
+            },
         });
     }
     if changed(&|o| o.speed == v.speed) {
@@ -519,6 +529,12 @@ pub(super) fn wire(w: &AppWindow) {
         })
     });
     p.on_toggle_all_flows(|| page(|g| g.flows_all = !g.flows_all));
+    p.on_ask_quality(|| {
+        with(|win| {
+            ask_quality(win);
+            win.refresh();
+        });
+    });
     p.on_pick_day(|day| page(|g| g.journal_day = Some(i64::from(day))));
     p.on_turn_on(|| {
         with(|win| win.ui.set_stats(true));
@@ -569,6 +585,22 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_cancel_test(|| rt(speed_test::cancel));
     p.on_privacy(|| desktop::open("https://www.measurementlab.net/privacy/"));
+}
+
+/// Asks the provider of the route on screen how its server did.
+fn ask_quality(win: &Win) {
+    let mut g = win.stats.borrow_mut();
+    let Some(t) = g.last.as_ref().map(|v| &v.tunnel) else { return };
+    let (provider, server, id) = (t.quality.provider.clone(), t.quality.server.clone(), t.id.clone());
+    g.asked = Some(logic::Asked { id: id.clone(), server: server.clone(), answer: None });
+    app::runtime().spawn_blocking(move || {
+        let answer = providers::get(&provider).and_then(|p| p.quality(&server));
+        post(move |win| {
+            if let Some(a) = win.stats.borrow_mut().asked.as_mut().filter(|a| a.id == id && a.server == server) {
+                a.answer = Some(answer);
+            }
+        });
+    });
 }
 
 /// Stats again: back to the hub.
@@ -623,6 +655,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         has_data: stats::size() > 0,
         flows_exit: g.flows_exit.as_deref(),
         flows_all: g.flows_all,
+        asked: g.asked.as_ref(),
         journal_day: g.journal_day,
         speed: SpeedInputs {
             run: run.as_ref(),
