@@ -38,8 +38,6 @@ pub struct Glue {
     /// Why the home tunnel's config couldn't be imported; why the last file picked couldn't be.
     wg_error: Option<String>,
     import_error: Option<String>,
-    /// The Tailscale node check last ran for this page and Tailscale setting.
-    checked: Option<(Vec<String>, bool)>,
     /// Every 5 s while a provider's new key is being set up.
     tick: Option<slint::Timer>,
     prompt: Option<PromptView>,
@@ -368,12 +366,6 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let now = chrono::Utc::now().timestamp_millis();
     let stack = logic::shown(&win.settings.borrow().stack, &accounts);
     let mut g = win.settings.borrow_mut();
-    // A node left behind can be signed out of: checked again when the page or Tailscale changes.
-    let checked = (stack.clone(), setup.home.tailscale);
-    if g.checked.as_ref() != Some(&checked) {
-        g.checked = Some(checked);
-        ui.check_tailscale();
-    }
     if g.login_for.as_ref() != Some(&stack) || g.login.is_none() {
         let a = Autostart::user();
         g.login = Some((a.enabled(), a.connects(), a.minimised()));
@@ -412,7 +404,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         opts: &g.opts,
         device: g.device.as_ref(),
         plan: g.plan.as_deref(),
-        ts_stored: *ui.ts_stored.borrow(),
+        ts_node: *app::store().ts_node.borrow(),
         sending: sending.as_ref(),
         login: g.login.unwrap_or_default(),
         theme: *ds::theme().borrow(),

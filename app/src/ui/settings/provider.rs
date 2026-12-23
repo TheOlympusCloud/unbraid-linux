@@ -291,7 +291,7 @@ mod tests {
             opts: &[],
             device: Some(&device),
             plan: Some("Paid until 22 Nov 2026"),
-            ts_stored: false,
+            ts_node: None,
             sending: None,
             login: w.login,
             theme: Theme::System,

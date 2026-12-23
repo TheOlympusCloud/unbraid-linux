@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::compiler::official_ts;
+use crate::ts_login::{self, SignIn};
 use crate::ui::stats::bytes_text;
 
 /// The Tailscale row while Tailscale is off.
@@ -19,6 +20,21 @@ pub fn tailscale_sub(enabled: bool, connected: bool, state: Option<&str>) -> Str
         Some("Running") => "Connected".into(),
         Some("Stopped") => "Stopped".into(),
         _ => IDLE.into(),
+    }
+}
+
+/// The server a Tailscale sign-in goes to: Tailscale, or the own server's host.
+fn ts_server_name(control_url: Option<&str>) -> String {
+    control_url.map_or("Tailscale".into(), |u| ts_login::control(u).map_or(u.into(), |c| c.host))
+}
+
+/// How the node on this computer signed in, and where.
+pub fn ts_signed_in(how: SignIn, control_url: Option<&str>) -> (&'static str, String) {
+    let server = ts_server_name(control_url);
+    match how {
+        SignIn::Key => ("Signed in with an auth key", format!("{server} · the key was erased after sign-in")),
+        SignIn::Browser => ("Signed in with your browser", server),
+        _ => ("Signed in", server),
     }
 }
 
@@ -93,7 +109,7 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         ));
     }
     // Whatever the sign-in's state, and also with Tailscale off while its node is still kept on the computer.
-    if s.tailscale() || i.ts_stored {
+    if s.tailscale() || i.ts_node.is_some() {
         groups.push(group(
             "",
             vec![

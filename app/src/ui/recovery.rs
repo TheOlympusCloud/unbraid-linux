@@ -65,8 +65,8 @@ impl Ui {
                 return Ok(false);
             }
             // The Tailscale sign-in first: if it stays, so does everything else.
-            let node = store.ts_stored();
-            if node && let Err(e) = ctl::forget_tailscale().await {
+            let node = store.ts_node.borrow().is_some();
+            if node && let Err(e) = ctl::forget_tailscale(&store).await {
                 return Err(if engine::missing(&e) {
                     NO_ENGINE.as_str()
                 } else {
@@ -142,7 +142,7 @@ mod tests {
     fn starting_fresh_takes_the_tailscale_sign_in_first() {
         let _turn = signing_out();
         let mut w = world(base(), &[("nord", "blob")]);
-        w.ui.store.set_ts_stored(true);
+        w.ui.store.set_ts_node(Some(SignIn::Key));
         w.broken();
         let ui = w.ui.clone();
         let accounts = ui.store.dir().join("accounts.bin");

@@ -4,6 +4,7 @@ use super::place::same;
 use super::serve::{on_off, table, until, wait_for};
 use super::*;
 use crate::taildrop;
+use crate::ts_login::{self, SignIn};
 use crate::ui::{Ui, settings as logic, tailscale_text};
 use crate::vpn::{Phase, TsNode};
 use serde_json::json;
@@ -22,7 +23,8 @@ pub enum TailscaleCmd {
     Login,
     /// Skip VPN providers: Tailscale only
     Only,
-    /// Use a self-hosted control server (Headscale), and an auth key read from stdin or a file
+    /// Use a self-hosted control server (Headscale), and an auth key read from stdin or a file; unbraid erases the key once
+    /// it signed in
     Server {
         /// The control server's https:// address; "default" for Tailscale's own
         #[arg(long)]
@@ -99,12 +101,18 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
     match c {
         TailscaleCmd::Status => {
             let h = &s.home;
+            let node = *ui.store().ts_node.borrow();
+            let signed_in = ts_login::signed_in(node).filter(|_| s.tailscale());
             let text = format!(
-                "{}\n{}{}{}",
+                "{}\n{}{}{}{}",
                 logic::tailscale_sub(h.tailscale, v.phase == Phase::On, v.ts_state.as_deref()),
                 h.ts_control_url
                     .as_deref()
                     .map_or_else(|| "Tailscale's control server".into(), |u| format!("Control server: {u}")),
+                signed_in.map_or(String::new(), |how| {
+                    let (how, server) = logic::ts_signed_in(how, h.ts_control_url.as_deref());
+                    format!("\n{how}: {server}")
+                }),
                 v.ts_login_url.as_deref().map_or(String::new(), |u| format!("\nSign in: {u}")),
                 if h.subnets.is_empty() && h.domains.is_empty() {
                     String::new()
@@ -115,7 +123,8 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             Reply::ok(text).with(json!({
                 "on": h.tailscale, "state": v.ts_state, "login_url": v.ts_login_url, "control_url": h.ts_control_url,
                 "auth_key_set": h.ts_auth_key.is_some(), "subnets": h.subnets, "domains": h.domains, "dns_suffix": v.ts_suffix,
-                "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": *ui.ts_stored.borrow(),
+                "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": node.is_some(),
+                "signed_in": signed_in.map(|how| match how { SignIn::Key => "key", SignIn::Browser => "browser", _ => "unknown" }),
             }))
         }
         TailscaleCmd::On | TailscaleCmd::Off => {
@@ -135,6 +144,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 use crate::ts_login::Verdict;
                 // The window's own check: a link to another host is asked about, a bad one refused.
                 let c = crate::ts_login::check(&u, s.home.ts_control_url.as_deref());
+                ui.live().ts_try.send_replace(Some(SignIn::Browser));
                 match (c.verdict, c.url) {
                     (Verdict::Open, Some(url)) => Reply::ok(url.clone()).with(json!({ "url": url })),
                     (Verdict::Ask, Some(url)) => {
@@ -259,5 +269,30 @@ mod tests {
         let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
         assert!(r.text.starts_with(who), "{}", r.text);
         assert!(w.setup().route(Some("ts")).is_none() && w.setup().apps.is_empty());
+    }
+
+    /// How this computer is signed in, and where, in words and for scripts.
+    #[test]
+    fn status_says_how_it_signed_in() {
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = nord(s);
+        for (node, line, id) in [
+            (None, "", json!(null)),
+            (Some(SignIn::Asks), "", json!(null)),
+            (Some(SignIn::Unknown), "\nSigned in: Tailscale", json!("unknown")),
+            (Some(SignIn::Browser), "\nSigned in with your browser: Tailscale", json!("browser")),
+            (
+                Some(SignIn::Key),
+                "\nSigned in with an auth key: Tailscale · the key was erased after sign-in",
+                json!("key"),
+            ),
+        ] {
+            w.ui.store().set_ts_node(node);
+            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Status));
+            assert_eq!(format!("Connects with unbraid\nTailscale's control server{line}"), r.text);
+            let data = r.data;
+            assert_eq!((&id, &json!(node.is_some())), (&data["signed_in"], &data["node_kept"]));
+        }
     }
 }

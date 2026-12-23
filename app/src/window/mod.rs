@@ -489,7 +489,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(ui.catalogs_read.subscribe());
     follow(ui.fetches.subscribe());
     follow(ui.refreshed.subscribe());
-    follow(ui.ts_stored.subscribe());
+    follow(app::store().ts_node.subscribe());
     follow(ds::theme().subscribe());
     follow(ds::close_to_tray().subscribe());
     follow(ds::remember_window().subscribe());

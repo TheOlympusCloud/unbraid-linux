@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::keyring::Ask;
 use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
 use crate::providers::{expressvpn, ivpn, key_provider, mullvad, nord, pia, windscribe};
+use crate::ts_login::SignIn;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use indexmap::{IndexMap, IndexSet};
@@ -25,7 +26,7 @@ pub type KeySource = Box<dyn Fn(Ask) -> Result<[u8; 32]> + Send + Sync>;
 
 pub const SETUP: &str = "setup.bin";
 const ACCOUNTS: &str = "accounts.bin";
-const TS_USED: &str = "tailscale.used";
+const TS_NODE: &str = "tailscale.used";
 
 /// In a saved tunnel's record: the [`fingerprint`] of the account that selected it.
 const OWNER: &str = "cacheOwner";
@@ -118,6 +119,9 @@ pub struct Store {
     accounts: watch::Sender<IndexMap<String, String>>,
     /// When each gluetun catalogue last read was published (epoch seconds); kept across restarts.
     pub catalog_dates: watch::Sender<IndexMap<String, i64>>,
+    /// The Tailscale node kept for this user, by how it signed in; none without one. On Linux its state lives in the
+    /// engine's own root-only folder, so the app only notes that it started one, until the engine forgets it.
+    pub ts_node: watch::Sender<Option<SignIn>>,
     /// What the Kotlin store's @Synchronized methods held: one writer of files at a time.
     sync: Mutex<()>,
     // Its own lock, not the one saves hold: a tap's edit never waits for a write under way. Changes still apply one at a time.
@@ -168,6 +172,7 @@ impl Store {
                 setup: watch::Sender::new(Setup::default()),
                 accounts: watch::Sender::new(IndexMap::new()),
                 catalog_dates: watch::Sender::new(IndexMap::new()),
+                ts_node: watch::Sender::new(None),
                 sync: Mutex::new(()),
                 changing: Mutex::new(()),
                 reserved: Mutex::default(),
@@ -182,6 +187,7 @@ impl Store {
             .and_then(|t| serde_json::from_str::<IndexMap<String, i64>>(&t).ok())
             .unwrap_or_default();
         store.catalog_dates.send_replace(dates);
+        store.ts_node.send_replace(store.read(TS_NODE).map(|t| SignIn::of(&t)));
         store
     }
 
@@ -602,18 +608,15 @@ impl Store {
         }
     }
 
-    /// A Tailscale node may be kept for this user: on Linux its state lives in the engine's own root-only folder, so the
-    /// app only notes that it started one, until the engine forgets it.
-    pub fn ts_stored(&self) -> bool {
-        self.dir.join(TS_USED).exists()
-    }
-
-    pub fn set_ts_stored(&self, v: bool) {
-        if v {
-            self.write(TS_USED, "1");
-        } else {
-            let _ = fs::remove_file(self.dir.join(TS_USED));
+    /// Notes `node` as [`Store::ts_node`].
+    pub fn set_ts_node(&self, node: Option<SignIn>) {
+        match node {
+            None => self.remove(&[TS_NODE]),
+            Some(n) => {
+                self.write(TS_NODE, n.id());
+            }
         }
+        self.ts_node.send_replace(node);
     }
 
     /// Which block of the fake-IP pool the engine's last domain table used ([`crate::compiler::fake_ranges`]).
@@ -702,7 +705,7 @@ impl Store {
             s
         });
         self.set_ts_suffix(None);
-        self.remove(&["expiry", "cache.db", TS_USED]); // expiry: left by older versions
+        self.remove(&["expiry", "cache.db"]); // expiry: left by older versions
         self.remove_copies();
     }
 
@@ -1399,15 +1402,22 @@ mod tests {
         assert!(!dir.path().join("setup.bin.bad").exists());
     }
 
-    /// Linux keeps the Tailscale node in the engine: the store only remembers one may be there, until a full sign-out.
+    /// Linux keeps the Tailscale node in the engine: the store only remembers that one is there and how it signed in,
+    /// until the engine has forgotten it. An older version's note says no more than that there is one.
     #[test]
-    fn tailscale_node_is_noted_until_sign_out() {
+    fn the_tailscale_node_is_noted_with_its_sign_in() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path());
-        assert!(!s.ts_stored());
-        s.set_ts_stored(true);
-        assert!(store(dir.path()).ts_stored());
+        let noted = || *store(dir.path()).ts_node.borrow();
+        assert_eq!(None, noted());
+        for how in [SignIn::Asks, SignIn::Key, SignIn::Browser, SignIn::Unknown] {
+            s.set_ts_node(Some(how));
+            assert_eq!((Some(how), Some(how)), (*s.ts_node.borrow(), noted()));
+        }
+        assert_eq!("1", fs::read_to_string(dir.path().join(TS_NODE)).unwrap()); // as older versions wrote it
         s.sign_out_all();
-        assert!(!store(dir.path()).ts_stored());
+        assert!(noted().is_some());
+        s.set_ts_node(None);
+        assert_eq!((None, None), (*s.ts_node.borrow(), noted()));
     }
 }

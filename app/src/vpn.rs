@@ -16,7 +16,8 @@ use crate::model::{Link, Location, Route, Server, Setup};
 use crate::net::NetMonitor;
 use crate::providers::{self, AUTO, PORT_OPT};
 use crate::store::Store;
-use crate::{APP, app, apps, clock, desktop, linux_pass, log, redact, speed_test, stats, taildrop, ts_login};
+use crate::ts_login::{self, SignIn};
+use crate::{APP, app, apps, clock, desktop, linux_pass, log, redact, speed_test, stats, taildrop};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::{IndexMap, IndexSet};
@@ -131,6 +132,8 @@ pub struct Live {
     pub asked: watch::Sender<Option<Ask>>,
     /// One line on what runs, for the tray and the command line.
     pub summary: watch::Sender<String>,
+    /// The Tailscale sign-in under way: the way last chosen, by key or in the browser, until the node runs.
+    pub ts_try: watch::Sender<Option<SignIn>>,
 }
 
 static LIVE: LazyLock<Live> = LazyLock::new(Live::default);
@@ -270,14 +273,14 @@ pub async fn tailscale_logout() -> bool {
 
 /// Deletes the Tailscale node the engine keeps for this user (its state is the engine's, in its root-only folder);
 /// only while stopped ([`while_stopped`]). An engine that never ran for this user has none to delete.
-pub async fn forget_tailscale() -> std::result::Result<(), tonic::Status> {
+pub async fn forget_tailscale(store: &Store) -> std::result::Result<(), tonic::Status> {
     if let Err(e) = engine::get().forget().await
         && e.code() != tonic::Code::Unknown
     {
         log::w(TAG, &format!("tailscale: node not deleted: {}", redact::log(&e)));
         return Err(e);
     }
-    app::store().set_ts_stored(false);
+    store.set_ts_node(None);
     Ok(())
 }
 
@@ -810,8 +813,8 @@ impl Session {
             json = compile(&input, &self.own).await?;
             engine(self.engine.check(&json).await, "The connection engine rejected this setup.")?;
             // A node is kept in the engine from now on: Settings offers to sign it out even once Tailscale is off.
-            if setup.tailscale() && !self.store.ts_stored() {
-                self.store.set_ts_stored(true);
+            if setup.tailscale() && self.store.ts_node.borrow().is_none() {
+                self.store.set_ts_node(Some(SignIn::Asks));
             }
             self.launch(json.clone(), input.fake_block).await?;
             self.live.set_probe(Some(next));
@@ -1570,8 +1573,17 @@ impl Session {
         let running = ep.backend_state == "Running";
         let suffix = compiler::ts_suffix(Some(&ep.magic_dns_suffix));
         let stored = self.store.ts_suffix();
+        // How this computer signed in is noted before the window hears the status, and before the key goes: one the engine
+        // ran with says it was that.
+        let ran = self.last_input.as_ref().and_then(|i| i.setup.home.ts_auth_key.clone());
+        let (noted, trying) = (*self.store.ts_node.borrow(), *self.live.ts_try.borrow());
+        let node = noted.map(|was| ts_login::sign_in(&ep.backend_state, was, trying, ran.is_some()));
+        if node != noted {
+            let store = self.store.clone();
+            blocking(move || store.set_ts_node(node)).await;
+        }
         let (url, backend, reported) = (
-            Some(ep.auth_url.clone()).filter(|u| !u.is_empty()),
+            Some(ep.auth_url.clone()).filter(|u| !u.is_empty() && !running),
             ep.backend_state.clone(),
             if running { suffix.clone() } else { stored.clone() },
         );
@@ -1596,6 +1608,23 @@ impl Session {
         if running && suffix != stored {
             let store = self.store.clone();
             blocking(move || store.set_ts_suffix(suffix.as_deref())).await;
+            reload = true;
+        }
+        // Signed in: the key did its work. Only the one the engine ran with goes, never a newer one saved meanwhile; the
+        // same reload takes it out of the engine's config.
+        if running {
+            self.live.ts_try.send_if_modified(|t| t.take().is_some());
+        }
+        if running && ran.is_some() {
+            let store = self.store.clone();
+            blocking(move || {
+                store.update(|s| {
+                    let mut s = s.clone();
+                    s.home.ts_auth_key = s.home.ts_auth_key.filter(|k| ran.as_ref() != Some(k));
+                    s
+                })
+            })
+            .await;
             reload = true;
         }
         if reload {
@@ -1998,7 +2027,11 @@ fn engine<T, E: std::error::Error + 'static>(r: std::result::Result<T, E>, failu
     r.map_err(|e| {
         log::e(TAG, &format!("engine: {}", redact::log(&e)));
         let missing = (&e as &dyn std::error::Error).downcast_ref::<tonic::Status>().is_some_and(engine::missing);
-        Error::Fail(if missing { engine::MISSING.into() } else { failure.into() })
+        Error::Fail(match () {
+            _ if missing => engine::MISSING.into(),
+            _ if ts_login::unreadable(&e.to_string()) => ts_login::UNREADABLE.into(),
+            _ => failure.into(),
+        })
     })
 }
 
@@ -2218,7 +2251,7 @@ pub mod profiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DIRECT, FortiProfile, Location, Profile, SsProfile, WgPeer};
+    use crate::model::{DIRECT, FortiProfile, Home, Location, Profile, SsProfile, WgPeer};
     use std::path::{Path, PathBuf};
 
     fn base() -> Setup {
@@ -2985,6 +3018,58 @@ mod tests {
         assert_eq!((None, Some("tail1234.ts.net")), (v.ts_login_url.as_deref(), v.ts_suffix.as_deref()));
         assert!(!s.ts_login_pending);
         assert_eq!(Some("tail1234.ts.net".into()), s.store.ts_suffix());
+    }
+
+    /// Once signed in, how is noted and the key the engine ran with is erased, never a newer one saved meanwhile. A link
+    /// that still comes with it isn't shown.
+    #[tokio::test]
+    async fn the_key_goes_once_it_signed_in() {
+        let status = |state: &str| TailscaleEndpointStatus {
+            backend_state: state.into(),
+            auth_url: "https://login.tailscale.com/a/1a2b3c".into(),
+            ..TailscaleEndpointStatus::default()
+        };
+        // The key the engine runs with, the one saved now, the way tried, then how it signed in and the key left.
+        for (ran, saved, trying, how, left) in [
+            (Some("k1"), Some("k1"), Some(SignIn::Key), SignIn::Key, None),
+            (Some("k1"), Some("k1"), None, SignIn::Key, None),
+            (Some("k1"), Some("k2"), None, SignIn::Key, Some("k2")),
+            (None, None, Some(SignIn::Browser), SignIn::Browser, None),
+            (None, Some("k2"), None, SignIn::Browser, Some("k2")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = session(dir.path());
+            let with = |key: Option<&str>| {
+                let home = Home { tailscale: true, ts_auth_key: key.map(str::to_string), ..Home::default() };
+                Setup { home, ..Setup::default() }
+            };
+            s.last_input = Some(s.input(&with(ran), &IndexMap::new(), &IndexSet::new(), None, false));
+            s.store.update(|_| with(saved));
+            s.live.ts_try.send_replace(trying);
+            let key = |s: &Session| s.store.current().home.ts_auth_key;
+            // No node noted: nothing to say of one.
+            s.tailscale(&status("Starting")).await;
+            assert_eq!(None, *s.store.ts_node.borrow());
+            s.store.set_ts_node(Some(SignIn::Unknown));
+            s.tailscale(&status("NeedsLogin")).await;
+            assert_eq!(Some(SignIn::Asks), *s.store.ts_node.borrow());
+            assert_eq!((saved, trying), (key(&s).as_deref(), *s.live.ts_try.borrow()));
+            assert!(s.live.state().ts_login_url.is_some());
+            s.tailscale(&status("Running")).await;
+            assert_eq!((Some(how), None), (*s.store.ts_node.borrow(), *s.live.ts_try.borrow()));
+            assert_eq!((left, None), (key(&s).as_deref(), s.live.state().ts_login_url));
+        }
+    }
+
+    /// The engine's refusal of a Tailscale sign-in it can't open is told from any other.
+    #[test]
+    fn an_unreadable_tailscale_sign_in_says_so() {
+        let said = |e: &str| match engine::<(), _>(Err(tonic::Status::unknown(e)), "It couldn't start.") {
+            Err(Error::Fail(text)) => text,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(ts_login::UNREADABLE, said("start: endpoint/tailscale[ts]: tsnet: NewLocalBackend: bad profiles"));
+        assert_eq!("It couldn't start.", said("start: inbound/tun[tun]: no permission"));
     }
 
     /// Work that needs the VPN off runs only while it is.
