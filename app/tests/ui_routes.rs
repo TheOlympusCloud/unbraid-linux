@@ -200,6 +200,7 @@ fn show_sheet(shot: &Shot, s: &Setup, editing: &str, empty: bool, name: &str) {
         keeps_default: text(&p.keeps_default),
         keeps_exceptions: list(p.keeps_exceptions.iter().map(|e| text(e)).collect()),
         save: text(&p.save),
+        delete_text: text(&p.delete_text),
     });
 }
 

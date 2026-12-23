@@ -50,7 +50,7 @@ pub enum RouteCmd {
     Protection { route: String, setting: Protection },
     /// Remove a route: its apps follow the default
     Remove { route: String },
-    /// Take a route out of the profile given with --profile (it stays for the others)
+    /// Take a route out of the profile given with --profile (it stays while another one lists it)
     Drop { route: String },
 }
 
@@ -293,7 +293,8 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             }
             Ok(r) => change(ui, req, || {
                 ui.drop_route(&r.id);
-                Reply::ok("")
+                let gone = ui.store().current().route(Some(&r.id)).is_none();
+                Reply::ok(if gone { "No other profile lists this route, so it is removed." } else { "" })
             }),
         },
     }
@@ -388,6 +389,25 @@ mod tests {
         assert!(r.text.starts_with("1 app chose it") && r.text.contains("It also goes from Home."), "{}", r.text);
         assert!(w.setup().apps.is_empty() && w.setup().profiles[1].apps.is_empty());
         assert_eq!("us", w.setup().default_route);
+    }
+
+    /// Taken out of the last profile that lists it, a route goes, and the answer says so.
+    #[test]
+    fn a_route_leaving_its_last_profile_goes() {
+        let s = base()
+            .save_as("Home")
+            .add("Trip", true)
+            .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["us".into()], ..p })
+            .editing(None, |p| Profile { added: vec![], ..p });
+        let w = nord(s);
+        let drop = Request {
+            cmd: Cmd::Route(RouteCmd::Drop { route: "us".into() }),
+            profile: Some("Trip".into()),
+            over_limit: None,
+        };
+        let r = answer(&w.ui, drop);
+        assert_eq!((OK, "No other profile lists this route, so it is removed."), (r.code, r.text.as_str()));
+        assert_eq!(1, w.setup().routes.len());
     }
 
     /// A default or an app's route that no longer exists is said, and another default can be chosen.

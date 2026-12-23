@@ -26,6 +26,21 @@ pub fn keep_name(s: &Setup, raw: &str, target: &str) -> Result<String, String> {
         .ok_or_else(|| "You already have a profile with this name, or it can't be used as one.".into())
 }
 
+/// The names of the routes that go with profile `name` when it is deleted: no other profile, nor the setup in use, lists
+/// them.
+pub fn goes_with(s: &Setup, name: &str) -> Vec<String> {
+    let left = s.forget(name);
+    s.routes.iter().filter(|r| left.route(Some(&r.id)).is_none()).map(Route::name).collect()
+}
+
+/// Asked before deleting profile `name`: what happens to its routes.
+fn delete_text(s: &Setup, name: &str) -> String {
+    match goes_with(s, name).as_slice() {
+        [] => "Your routes stay as they are now.".into(),
+        gone => format!("Routes no other profile lists are removed with it: {}.", gone.join(", ")),
+    }
+}
+
 /// Route `id` in words: its name, Direct, or that it no longer exists.
 fn default_name(s: &Setup, id: &str) -> String {
     match s.route(Some(id)) {
@@ -141,6 +156,8 @@ pub struct ProfileSheetView {
     pub keeps_default: String,
     pub keeps_exceptions: Vec<String>,
     pub save: String,
+    /// Asked before deleting it: which routes go with it; "" for a new one.
+    pub delete_text: String,
 }
 
 /// The profile sheet as it stands: for profile `editing` (none = new; `empty` = a new one starts empty), with `typed`.
@@ -205,6 +222,7 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
         keeps_default: if !shown.ready() { "Not set".into() } else { default_name(s, &shown.default_route) },
         keeps_exceptions,
         save: if editing.is_none() { "Save profile" } else { "Save" }.into(),
+        delete_text: editing.map(|e| delete_text(s, e)).unwrap_or_default(),
     }
 }
 
@@ -245,6 +263,19 @@ mod tests {
         assert_eq!("Direct · no apps elsewhere", summary(&s, &Profile::new("Trip", DIRECT)));
         assert_eq!("Default route no longer exists · no apps elsewhere", summary(&s, &Profile::new("Old", "gone")));
         assert_eq!("Empty · no default route yet", summary(&s, &Profile::new("New", "")));
+    }
+
+    /// Deleting a profile says which routes go with it: those only it lists.
+    #[test]
+    fn deleting_says_which_routes_go() {
+        let s = base().save_as("Home").add("Trip", true);
+        let text = |s: &Setup| sheet(s, Some("Trip"), false, "Trip").delete_text;
+        assert_eq!("Your routes stay as they are now.", text(&s));
+        let de = Route::new("de", Location::country("nord", 81, "DE", "Germany"));
+        let s = Setup { routes: s.routes.iter().cloned().chain([de]).collect(), ..s }
+            .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["de".into()], ..p });
+        assert_eq!("Routes no other profile lists are removed with it: Germany.", text(&s));
+        assert_eq!("", sheet(&s, None, true, "New").delete_text);
     }
 
     /// What a setup no profile holds is saved as before a switch: the name typed, or Previous when left blank.

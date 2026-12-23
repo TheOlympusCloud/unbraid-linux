@@ -4,6 +4,7 @@ use super::serve::{keep_view, no_profile, settle, table};
 use super::*;
 use crate::model::{DIRECT, PREVIOUS, Route};
 use crate::ui::Ui;
+use crate::ui::profiles::goes_with;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -37,7 +38,7 @@ pub enum ProfileCmd {
     },
     /// Rename a profile
     Rename { name: String, new_name: String },
-    /// Forget a profile (its routes stay for the others)
+    /// Forget a profile, with the routes no other profile lists
     Remove { name: String },
     /// Move a profile up (negative) or down the list
     Move {
@@ -133,8 +134,13 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
         },
         ProfileCmd::Remove { name } if !exists(name) => no_profile(name),
         ProfileCmd::Remove { name } => {
+            let gone = goes_with(&s, name);
             ui.forget_profile(name);
-            Reply::ok("")
+            Reply::ok(if gone.is_empty() {
+                String::new()
+            } else {
+                format!("Routes no other profile lists were removed with it: {}.", gone.join(", "))
+            })
         }
         ProfileCmd::Move { name, .. } if !exists(name) => no_profile(name),
         ProfileCmd::Move { name, by } => {
@@ -209,7 +215,13 @@ mod tests {
         let p = |cmd| ask(&w, Cmd::Profile(ProfileArgs { name: None, cmd: Some(cmd) }));
         assert_eq!(OK, p(ProfileCmd::Rename { name: "Away".into(), new_name: "Trip".into() }).code);
         assert_eq!(FAILED, p(ProfileCmd::Rename { name: "Trip".into(), new_name: "Home".into() }).code, "taken");
-        assert_eq!(OK, p(ProfileCmd::Remove { name: "Trip".into() }).code);
+        w.ui.store().edit(|s| s.editing(Some("Trip"), |p| Profile { default_route: "us".into(), ..p }));
+        w.ui.store().edit(|s| s.editing(None, |p| Profile { added: vec![], ..p }));
+        let r = p(ProfileCmd::Remove { name: "Trip".into() });
+        assert_eq!(
+            (OK, "Routes no other profile lists were removed with it: United States."),
+            (r.code, r.text.as_str())
+        );
         assert_eq!(NOT_FOUND, p(ProfileCmd::Remove { name: "Trip".into() }).code);
         let list = p(ProfileCmd::List);
         assert_eq!(1, list.data.as_array().unwrap().len());
