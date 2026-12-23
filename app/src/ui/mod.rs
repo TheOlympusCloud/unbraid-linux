@@ -894,13 +894,18 @@ impl Ui {
             let mut again = true;
             while again {
                 let asked = wants(&ui);
-                let got = asked.0.as_ref().map(|account| p.countries(account));
+                // An empty reply is no list: it never takes the place of one read before.
+                let some = |c: Vec<Country>| {
+                    let none = || Error::Fail(format!("{} lists no servers right now. Try again later", p.name()));
+                    if c.is_empty() { Err(none()) } else { Ok(c) }
+                };
+                let got = asked.0.as_ref().map(|account| p.countries(account).and_then(some));
                 if let Some(Ok(c)) = &got {
                     ui.countries.send_modify(|all| {
                         all.insert(id.to_string(), c.clone());
                     });
                 }
-                // Changed meanwhile (the change's own refresh found this one under way): that list is another.
+                // The account or a setting changed while this list was read: read it again.
                 ui.fetches.send_modify(|f| {
                     again = wants(&ui) != asked;
                     if again {
@@ -2362,7 +2367,16 @@ pub(crate) mod tests {
         w.ui.refresh_countries("airvpn");
         until("read", || fetch().is_none());
         assert_eq!(2, reads.load(Ordering::SeqCst));
-        assert!(!w.ui.countries.borrow()["airvpn"].is_empty());
+        let list = || w.ui.countries.borrow()["airvpn"].clone();
+        let read = list();
+        assert!(!read.is_empty());
+        // An empty reply is no list: it is said, and the one read before stays.
+        *airvpn::STATUS.write().unwrap() = Arc::new(|| Ok(r#"{"servers":[]}"#.into()));
+        *airvpn::CATALOGUE.write().unwrap() = Arc::new(|| Ok(vec![]));
+        w.ui.refresh_countries("airvpn");
+        until("empty", || fetch() == Some(Fetch::Failed("AirVPN lists no servers right now. Try again later".into())));
+        assert_eq!(read, list());
+        w.ui.fetches.send_modify(IndexMap::clear);
         w.ui.refresh_countries("mullvad");
         assert!(w.ui.fetches.borrow().is_empty(), "nothing to read while signed out");
     }
