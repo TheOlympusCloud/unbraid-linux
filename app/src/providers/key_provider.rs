@@ -1503,7 +1503,7 @@ mod tests {
             makes_profiles(Arc::new(|e, _| {
                 format!("{} 443\n<connection>\nremote 203.0.113.99 443\n</connection>", e.ips[1])
             }));
-            refused("", AirVpn.connect(&over("openvpn_tcp"), &blob));
+            refused("<connection> blocks aren't supported", AirVpn.connect(&over("openvpn_tcp"), &blob));
 
             *airvpn::API_CALL.write().unwrap() = real.clone();
             let devices = real.clone();

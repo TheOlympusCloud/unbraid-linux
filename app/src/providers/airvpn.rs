@@ -1,6 +1,6 @@
-//! AirVPN over WireGuard, or OpenVPN with an API key. AirVPN issues the key per *device* (Client Area → Devices), together with a device-specific
-//! tunnel address and a preshared key; one device's key, address and preshared key serve every server, and every
-//! server shares one [Peer] key (kept in the account and used for every server).
+//! AirVPN over WireGuard, or OpenVPN with an API key. AirVPN issues the key per *device* (Client Area → Devices),
+//! together with a device-specific tunnel address and a preshared key; one device's key, address and preshared key
+//! serve every server, and every server shares one [Peer] key (kept in the account and used for every server).
 //!
 //! Sign-in takes either an API key or a whole generated .conf (bare keys are refused). With an API key (Client Area → API,
 //! sent as the `API-KEY` header) unbraid makes a device of its own, like other providers' device slots:

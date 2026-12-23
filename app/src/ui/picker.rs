@@ -186,8 +186,8 @@ pub struct Picks {
 }
 
 impl Picks {
-    /// The picker opening for `target`: on the route's server type. A route that already uses a Tailscale
-    /// exit or a saved server opens on My servers, as does a setup with servers of its own and no provider signed in.
+    /// The picker opening for `target`: on the route's server type. A route that already uses a Tailscale exit or a
+    /// saved server opens on My servers, as does a setup with servers of its own and no provider signed in.
     pub fn open(s: &Setup, target: &str, accounts: &IndexMap<String, String>) -> Picks {
         let route = s.route(Some(target));
         let current = route.filter(|r| !r.imported()).map(|r| &r.loc);
