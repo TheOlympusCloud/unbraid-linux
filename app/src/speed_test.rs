@@ -689,7 +689,8 @@ impl Combined {
         for e in self.legs.iter().filter(|e| !active.contains(e)) {
             let r = self.setup.route(Some(e)).expect("a combined run's legs are routes");
             let more: IndexSet<String> = up.iter().chain([e]).cloned().collect();
-            let over = limits::over(&testing(&up), &testing(&more), limit);
+            let others = |p: &str| live().counts.others(p, accounts.get(p));
+            let over = limits::over(&testing(&up), &testing(&more), others, limit);
             let ts = testing(&up).ts_exit();
             if r.ts_exit.is_some() && ts.is_some() && ts != r.ts_exit {
                 leg(mine, e, |l| {

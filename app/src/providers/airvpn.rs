@@ -30,6 +30,7 @@ use crate::{APP, addr, http};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
@@ -94,6 +95,9 @@ struct User {
 #[serde(default)]
 struct UserInfo {
     user: Option<User>,
+    /// The account's open connections, every app's.
+    sessions: Option<Vec<IgnoredAny>>,
+    error: Option<String>,
 }
 
 const API: &str = "https://airvpn.org/api/";
@@ -248,10 +252,12 @@ impl Provider for AirVpn {
     }
 
     fn plan(&self, blob: &str) -> Option<String> {
-        let key = key_provider::account(blob).ok()?.api_key?;
-        let body = api("userinfo", &key, &[]).ok()?;
-        let u = http::parsed("AirVPN", || serde_json::from_str::<UserInfo>(&body)).ok()?.user?;
+        let u = user_info(blob)?.user?;
         Some(plans::line(Some(u.expires).filter(|e| u.premium && *e > 0), chrono::Utc::now().timestamp()))
+    }
+
+    fn in_use(&self, blob: &str) -> Option<i32> {
+        user_info(blob)?.sessions.map(|s| s.len() as i32)
     }
 
     /// With an API key: the device was deleted, or renewed (a new key), in the Client Area.
@@ -384,6 +390,12 @@ impl KeyProvider for AirVpn {
     fn peer_key(&self, sv: &Server, a: &Account) -> String {
         a.public_key.clone().unwrap_or_else(|| sv.public_key.clone())
     }
+}
+
+/// What AirVPN says of the account; none without an API key, or when it refuses or fails.
+fn user_info(blob: &str) -> Option<UserInfo> {
+    let body = api("userinfo", &key_provider::account(blob).ok()?.api_key?, &[]).ok()?;
+    http::parsed("AirVPN", || serde_json::from_str::<UserInfo>(&body)).ok().filter(|u| u.error.is_none())
 }
 
 /// A device of unbraid's own; when AirVPN won't add one, the device `wanted` (the user's answer, none before asking) or

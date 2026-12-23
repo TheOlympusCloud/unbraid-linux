@@ -243,6 +243,7 @@ impl World {
             opts: &self.opts,
             device: None,
             plan: None,
+            in_use: None,
             ts_stored: false,
             sending: self.sending.as_ref(),
             login: self.login,

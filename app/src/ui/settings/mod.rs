@@ -371,6 +371,8 @@ pub struct Inputs<'a> {
     /// empty until read.
     pub opts: &'a [Opt],
     pub device: Option<&'a Device>,
+    /// What the open provider page's provider counts in use now, every app's.
+    pub in_use: Option<i32>,
     pub plan: Option<&'a str>,
     /// A Tailscale node is still kept on this computer, even with Tailscale off.
     pub ts_stored: bool,
@@ -595,6 +597,7 @@ pub(super) mod tests {
                 tags: &tags,
                 opts: &self.opts,
                 device: None,
+                in_use: None,
                 plan: None,
                 ts_stored: false,
                 sending: self.sending.as_ref(),

@@ -362,7 +362,30 @@ impl Ui {
         ui.opened();
         ui.follow_exits();
         ui.follow_releases();
+        ui.follow_counts();
         ui
+    }
+
+    /// What each provider counts in use, asked when the app opens and at each sign-in, for the warning before a change.
+    fn follow_counts(&self) {
+        let (mut accounts, live) = (self.store.accounts(), self.live);
+        self.rt.spawn(async move {
+            loop {
+                let all = accounts.borrow_and_update().clone();
+                live.counts.forget_except(&all);
+                let ask = move || {
+                    for (id, account) in &all {
+                        if let Some(p) = providers::get(id) {
+                            live.counts.ask(p, account, || live.tunnels(id));
+                        }
+                    }
+                };
+                let _ = tokio::task::spawn_blocking(ask).await;
+                if accounts.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Takes up the saved settings, once they are open: at start, or after [`Ui::try_again`] and [`Ui::start_fresh`].
@@ -1265,9 +1288,9 @@ impl Ui {
     fn guarded(&self, after: impl Fn() + Send + Sync + 'static, f: impl Fn(&Setup) -> Setup + Send + Sync + 'static) {
         let old = self.store.current();
         let accounts = self.store.current_accounts();
-        let Some(o) =
-            limits::over(&old, &f(&old), |p| accounts.get(p).and_then(|a| providers::get(p).map(|pr| pr.limit(a))))
-        else {
+        let others = |p: &str| self.live.counts.others(p, accounts.get(p));
+        let limit = |p: &str| accounts.get(p).and_then(|a| providers::get(p).map(|pr| pr.limit(a)));
+        let Some(o) = limits::over(&old, &f(&old), others, limit) else {
             self.store.edit(&f);
             after();
             return;
@@ -1314,7 +1337,7 @@ impl Ui {
             };
             (name, Box::new(share) as Box<dyn Fn() + Send + Sync>)
         });
-        let text = limits::warning(&name, o.limit, &o.unit, o.n as i32);
+        let text = limits::warning(&name, o.limit, &o.unit, o.n, o.others);
         self.limit_ask.send_replace(Some(Arc::new(LimitAsk { text, apply: Box::new(apply), share })));
     }
 

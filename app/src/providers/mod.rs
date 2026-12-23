@@ -204,6 +204,10 @@ pub trait Provider: Send + Sync {
     fn plan(&self, _account: &str) -> Option<String> {
         None
     }
+    /// Connections (or devices) the account has in use now, every app's; none when the provider doesn't say.
+    fn in_use(&self, _account: &str) -> Option<i32> {
+        None
+    }
     fn limit(&self, _account: &str) -> Limit {
         Limit { unit: "connection".into(), per_tunnel: true, value: None }
     }

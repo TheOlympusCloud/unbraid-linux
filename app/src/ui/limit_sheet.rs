@@ -21,7 +21,7 @@ mod tests {
     /// The warning as written, and the offer only with a server to share.
     #[test]
     fn question_and_offer() {
-        let text = crate::limits::warning("NordVPN", 10, "connection", 11);
+        let text = crate::limits::warning("NordVPN", 10, "connection", 11, 0);
         assert_eq!(
             LimitSheetView { text: text.clone(), share: "Use nl1256 for both routes".into() },
             view(&text, Some("nl1256"))

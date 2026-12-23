@@ -1014,6 +1014,7 @@ mod tests {
             ready_after: usize,
             generated: Option<String>,
             lists: usize,
+            sessions: usize,
         }
 
         impl Air {
@@ -1078,7 +1079,10 @@ mod tests {
                             "[Interface]\nAddress = {ip}/32\nPrivateKey = {PRIV}\nMTU = 1320\nDNS = 10.128.0.1\n\n[Peer]\nPublicKey = {ACCOUNT_KEY}\nPresharedKey = {PSK}\nEndpoint = 198.51.100.9:1637\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 15"
                         )
                     })),
-                    "userinfo" => Ok(r#"{"user":{"login":"x","premium":true,"expiration_unix":1795348998},"result":"ok"}"#.into()),
+                    "userinfo" => Ok(format!(
+                        r#"{{"user":{{"login":"x","premium":true,"expiration_unix":1795348998}},"sessions":[{}],"result":"ok"}}"#,
+                        vec!["{}"; self.sessions].join(",")
+                    )),
                     other => panic!("service {other}"),
                 }
             }
@@ -1307,6 +1311,37 @@ mod tests {
             assert!(!AirVpn.revoked(&pasted));
             assert!(AirVpn.sign_out(&pasted));
             assert_eq!(None, AirVpn.plan(&pasted));
+        }
+
+        /// The page counts every app's open AirVPN connections, from the account's sessions; unknown when AirVPN can't be
+        /// asked.
+        #[test]
+        fn airvpn_counts_every_apps_connections() {
+            let _held = offline();
+            let air = fake_air(&["Default"]);
+            let blob = air_sign_in(None).unwrap();
+            assert_eq!(Some(0), AirVpn.in_use(&blob));
+            air.lock().unwrap().sessions = 3;
+            assert_eq!(Some(3), AirVpn.in_use(&blob));
+            let api = |answer: fn() -> Result<String>| {
+                *airvpn::API_CALL.write().unwrap() = Arc::new(move |_, _, _| answer());
+            };
+            // AirVPN answers a refused key as HTTP 200 with an error: not known, never 0 in use; no plan line either.
+            api(|| {
+                Ok(r#"{"error":"Not authorized","user":{"login":"x","premium":true,"expiration_unix":1795348998},"sessions":[]}"#.into())
+            });
+            assert_eq!((None, None), (AirVpn.in_use(&blob), AirVpn.plan(&blob)));
+            api(|| Ok(r#"{"user":{"login":"x"},"result":"ok"}"#.into()));
+            assert_eq!(None, AirVpn.in_use(&blob));
+            api(|| Err(Error::Io("offline".into())));
+            assert_eq!(None, AirVpn.in_use(&blob));
+            // The device's own line needs no request, nor does a pasted config (it has no API key).
+            api(|| panic!("asked"));
+            assert_eq!(
+                "Its own device, unbraid, removed when you sign out. See all your devices in the AirVPN Client Area",
+                AirVpn.device(&blob).unwrap().line
+            );
+            assert_eq!(None, AirVpn.in_use(&signed(&AirVpn, &conf("10.164.20.6/32", 1637))));
         }
 
         #[test]

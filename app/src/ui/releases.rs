@@ -230,7 +230,10 @@ mod tests {
         let _held = offline();
         let asked = Arc::new(Mutex::new(vec![]));
         let log = asked.clone();
-        *airvpn::API_CALL.write().unwrap() = Arc::new(move |_, _, q| {
+        *airvpn::API_CALL.write().unwrap() = Arc::new(move |service, _, q| {
+            if service != "devices" {
+                return Err(Error::Io("down".into()));
+            }
             held(&log).push(q.iter().find(|(k, _)| *k == "id").map(|(_, v)| v.to_string()));
             Ok(r#"{"devices":[]}"#.into())
         });
