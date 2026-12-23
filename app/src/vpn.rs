@@ -2063,20 +2063,28 @@ fn stuck(setup: &Setup, blocked: &IndexMap<String, Error>) -> IndexMap<String, b
 /// Said while apps are on a route that no longer exists.
 pub const MISSING_APPS: &str = "Apps on a route that no longer exists are blocked. Choose a route for them in unbraid.";
 
-/// What Routes says of blocked apps: which routes' and why, and those whose route no longer exists.
+/// Said while websites are.
+pub const MISSING_SITES: &str =
+    "Websites on a route that no longer exists are blocked. Choose a route for them in unbraid, or remove them.";
+
+/// What Routes says of blocked apps and websites: which routes' and why, and those whose route no longer exists.
 fn blocked_text(setup: &Setup, blocked: &IndexMap<String, Error>) -> Option<String> {
     let routes = blocked.first().map(|(_, e)| {
         let names: Vec<String> =
             blocked.keys().map(|id| setup.route(Some(id)).map_or_else(|| id.clone(), |r| r.name())).collect();
-        format!("Apps on {} are blocked: {}", names.join(", "), redact::message(e, "no connection"))
+        let sites = crate::sites::applied(setup, None).values().any(|id| blocked.contains_key(*id));
+        let who = if sites { "Apps and websites" } else { "Apps" };
+        format!("{who} on {} are blocked: {}", names.join(", "), redact::message(e, "no connection"))
     });
     let missing = (!setup.apps_on_missing().is_empty()).then(|| MISSING_APPS.to_string());
-    let said: Vec<String> = routes.into_iter().chain(missing).collect();
+    let sites = (!setup.sites_on_missing().is_empty()).then(|| MISSING_SITES.to_string());
+    let said: Vec<String> = routes.into_iter().chain(missing).chain(sites).collect();
     (!said.is_empty()).then(|| said.join(" "))
 }
 
-/// One line on what runs: each active route's code with "default" or its number of apps.
+/// One line on what runs: each active route's code with "default" or its number of apps and websites.
 fn summary(setup: &Setup) -> String {
+    let sites = crate::sites::applied(setup, None);
     let line = setup
         .active_routes()
         .iter()
@@ -2084,7 +2092,8 @@ fn summary(setup: &Setup) -> String {
             if r.id == setup.default_route {
                 format!("{} default", r.code())
             } else {
-                format!("{} {}", r.code(), setup.apps.values().filter(|v| **v == r.id).count())
+                let on = setup.apps.values().map(String::as_str).chain(sites.values().copied());
+                format!("{} {}", r.code(), on.filter(|v| *v == r.id).count())
             }
         })
         .collect::<Vec<_>>()
@@ -2445,6 +2454,8 @@ mod tests {
         assert_eq!("NL default  ·  US 2", summary(&s));
         s.testing.insert("it".into()); // up only for a speed test
         assert_eq!("NL default  ·  US 2  ·  IT 0", summary(&s));
+        s.sites.insert("example.com".into(), "it".into());
+        assert_eq!("NL default  ·  US 2  ·  IT 1", summary(&s));
         assert_eq!(
             "Only selected apps",
             summary(&Setup { default_route: DIRECT.into(), apps: IndexMap::new(), ..base() })
@@ -2465,12 +2476,23 @@ mod tests {
             Some("Apps on United States are blocked: Couldn't reach the server. Check the connection.".into()),
             blocked_text(&base(), &io)
         );
+        let mut site = base();
+        site.sites.insert("example.com".into(), "us".into());
+        assert_eq!(
+            Some(
+                "Apps and websites on United States are blocked: Couldn't reach the server. Check the connection."
+                    .into()
+            ),
+            blocked_text(&site, &io)
+        );
         assert_eq!(None, blocked_text(&base(), &IndexMap::new()));
         // Apps on a route that no longer exists are blocked too, whatever else is.
         let mut gone = base();
         gone.apps.insert("steam".into(), "gone".into());
         assert_eq!(Some(MISSING_APPS.to_string()), blocked_text(&gone, &IndexMap::new()));
         assert!(blocked_text(&gone, &io).unwrap().ends_with(&format!(" {MISSING_APPS}")));
+        gone.sites.insert("example.com".into(), "gone".into());
+        assert_eq!(Some(format!("{MISSING_APPS} {MISSING_SITES}")), blocked_text(&gone, &IndexMap::new()));
         // Providers with blocked routes, and whether one refused its account; an imported route has no provider.
         let mut s = base();
         s.routes.push(Route {

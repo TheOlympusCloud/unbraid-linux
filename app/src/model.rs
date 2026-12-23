@@ -9,6 +9,8 @@ use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const DIRECT: &str = "direct";
+/// An app or website that gets nothing at all, chosen as a route is: never a route's id, nor a default.
+pub const BLOCK: &str = "block";
 pub const MAX_PROFILES: usize = 20;
 /// The profile the tray and the command line save a setup in no profile as before switching, as they can't ask (an older
 /// one is replaced).
@@ -522,6 +524,9 @@ pub struct Profile {
     pub default_route: String,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub apps: IndexMap<String, String>,
+    /// Websites with a route of their own, whichever app opens them ([`crate::sites`]).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub sites: IndexMap<String, String>,
     /// Routes added to this profile, which it lists even while no app uses them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
@@ -529,7 +534,13 @@ pub struct Profile {
 
 impl Profile {
     pub fn new(name: &str, default_route: &str) -> Self {
-        Profile { name: name.into(), default_route: default_route.into(), apps: IndexMap::new(), added: vec![] }
+        Profile {
+            name: name.into(),
+            default_route: default_route.into(),
+            apps: IndexMap::new(),
+            sites: IndexMap::new(),
+            added: vec![],
+        }
     }
     pub fn with_apps(name: &str, default_route: &str, apps: &[(&str, &str)]) -> Self {
         Profile {
@@ -549,11 +560,11 @@ impl Profile {
         };
         self
     }
-    /// The routes this profile lists: its default, those its apps use, and those added to it.
+    /// The routes this profile lists: its default, those its apps and websites use, and those added to it.
     pub fn own(&self) -> IndexSet<String> {
         let mut s = IndexSet::new();
         s.insert(self.default_route.clone());
-        s.extend(self.apps.values().cloned());
+        s.extend(self.apps.values().chain(self.sites.values()).cloned());
         s.extend(self.added.iter().cloned());
         s
     }
@@ -608,6 +619,9 @@ pub struct Setup {
     pub default_route: String,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub apps: IndexMap<String, String>,
+    /// The profile in use's websites, whether or not their rule applies now ([`crate::sites::applied`]).
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub sites: IndexMap<String, String>,
     /// Starred countries, cities or pinned servers, shown first in the picker.
     pub favorites: Vec<Location>,
     #[serde(skip_serializing_if = "is_default")]
@@ -649,6 +663,7 @@ impl Default for Setup {
             routes: vec![Route::new("nl", Location::country("nord", 153, "NL", "Netherlands"))],
             default_route: "nl".into(),
             apps: IndexMap::new(),
+            sites: IndexMap::new(),
             favorites: vec![
                 Location::country("nord", 228, "US", "United States"),
                 Location::country("nord", 106, "IT", "Italy"),
@@ -711,6 +726,7 @@ impl Setup {
                     Profile {
                         default_route: self.default_route.clone(),
                         apps: self.apps.clone(),
+                        sites: self.sites.clone(),
                         added: self.added.clone(),
                         ..p.clone()
                     }
@@ -727,6 +743,7 @@ impl Setup {
             name: self.profile.clone().unwrap_or_default(),
             default_route: self.default_route.clone(),
             apps: self.apps.clone(),
+            sites: self.sites.clone(),
             added: self.added.clone(),
         }
     }
@@ -742,6 +759,7 @@ impl Setup {
                 profile: Some(p.name.clone()),
                 default_route: p.default_route.clone(),
                 apps: p.apps.clone(),
+                sites: p.sites.clone(),
                 added: p.added.clone(),
                 ..self.clone()
             },
@@ -752,11 +770,12 @@ impl Setup {
     /// No profile is in use and none holds the setup in use: switching to another would lose it, unless
     /// [`Setup::use_keeping`] keeps it.
     pub fn loose(&self) -> bool {
-        self.profile.is_none()
-            && !self
-                .profiles
-                .iter()
-                .any(|p| p.default_route == self.default_route && p.apps == self.apps && p.added == self.added)
+        self.profile.is_none() && !self.profiles.iter().any(|p| self.runs(p))
+    }
+
+    /// Whether profile `p` holds what the setup in use does.
+    fn runs(&self, p: &Profile) -> bool {
+        Profile { name: p.name.clone(), ..self.live() } == *p
     }
 
     /// Switches to profile `name` as [`Setup::use_profile`], a [`Setup::loose`] setup in use saved as profile `keep_as`
@@ -795,12 +814,7 @@ impl Setup {
             self.added.clone()
         };
         let mut profiles = self.saved();
-        profiles.push(Profile {
-            name: name.into(),
-            default_route: self.default_route.clone(),
-            apps: self.apps.clone(),
-            added: keep.clone(),
-        });
+        profiles.push(Profile { name: name.into(), added: keep.clone(), ..self.live() });
         Setup { profiles, profile: Some(name.into()), added: keep, ..self.clone() }
     }
 
@@ -821,6 +835,7 @@ impl Setup {
             Some(p) => Setup {
                 default_route: p.default_route.clone(),
                 apps: p.apps.clone(),
+                sites: p.sites.clone(),
                 added: p.added.clone(),
                 ..self.clone()
             },
@@ -863,7 +878,13 @@ impl Setup {
             || !self.profiles.iter().any(|p| Some(p.name.as_str()) == name);
         if in_use {
             let p = f(self.live());
-            return Setup { default_route: p.default_route, apps: p.apps, added: p.added, ..self.clone() };
+            return Setup {
+                default_route: p.default_route,
+                apps: p.apps,
+                sites: p.sites,
+                added: p.added,
+                ..self.clone()
+            };
         }
         Setup {
             profiles: self
@@ -919,18 +940,18 @@ impl Setup {
     /// Back to what `ran` (the setup the engine still runs after refusing a switch) uses: its profile when still saved,
     /// its default and exceptions as far as their routes still exist. The refused profile keeps what it had.
     pub fn back(&self, ran: &Setup) -> Setup {
-        let ok = |id: &str| id == DIRECT || self.route(Some(id)).is_some();
+        let ok = |id: &str| !self.missing(id);
+        let kept = |on: &IndexMap<String, String>| {
+            on.iter().filter(|(_, v)| *v == BLOCK || ok(v)).map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
         // Its profile again only if still as it ran: one edited meanwhile keeps those edits, the routes run unprofiled.
-        let same = self
-            .profiles
-            .iter()
-            .find(|p| Some(&p.name) == ran.profile.as_ref())
-            .filter(|p| p.default_route == ran.default_route && p.apps == ran.apps && p.added == ran.added);
+        let same = self.profiles.iter().find(|p| Some(&p.name) == ran.profile.as_ref()).filter(|p| ran.runs(p));
         Setup {
             profiles: self.saved(),
             profile: same.map(|p| p.name.clone()),
             default_route: if ok(&ran.default_route) { ran.default_route.clone() } else { self.default_route.clone() },
-            apps: ran.apps.iter().filter(|(_, v)| ok(v)).map(|(k, v)| (k.clone(), v.clone())).collect(),
+            apps: kept(&ran.apps),
+            sites: kept(&ran.sites),
             added: ran.added.iter().filter(|a| ok(a)).cloned().collect(),
             ..self.clone()
         }
@@ -957,24 +978,24 @@ impl Setup {
         ok.then(|| n.to_string())
     }
 
-    /// After routes `gone` were removed: apps on them follow their default, here and in every saved profile, and the lists
-    /// drop them. A default is never changed here: removing one is refused first ([`Setup::refuses_removing`]). Only
-    /// `gone` is mended: a route missing since the settings were read stays named, for [`Setup::default_missing`] and
-    /// [`Setup::apps_on_missing`] to report.
+    /// After routes `gone` were removed: apps on them follow their default and websites their app, here and in every
+    /// saved profile, and the lists drop them. A default is never changed here: removing one is refused first
+    /// ([`Setup::refuses_removing`]). Only `gone` is mended: a route missing since the settings were read stays named,
+    /// for [`Setup::default_missing`] and [`Setup::apps_on_missing`] to report.
     pub fn tidy(mut self, gone: &IndexSet<String>) -> Setup {
         if gone.is_empty() {
             return self;
         }
-        let mend = |apps: &mut IndexMap<String, String>, added: &mut Vec<String>| {
-            apps.retain(|_, r| !gone.contains(r));
+        let mend = |on: [&mut IndexMap<String, String>; 2], added: &mut Vec<String>| {
+            on.into_iter().for_each(|m| m.retain(|_, r| !gone.contains(r)));
             added.retain(|r| !gone.contains(r));
         };
-        mend(&mut self.apps, &mut self.added);
-        self.profiles.iter_mut().for_each(|p| mend(&mut p.apps, &mut p.added));
+        mend([&mut self.apps, &mut self.sites], &mut self.added);
+        self.profiles.iter_mut().for_each(|p| mend([&mut p.apps, &mut p.sites], &mut p.added));
         self
     }
 
-    /// Whether `id` names a route the setup doesn't have.
+    /// Whether `id` names a route the setup doesn't have, [`BLOCK`] included: no default can be that.
     fn missing(&self, id: &str) -> bool {
         id != DIRECT && self.route(Some(id)).is_none()
     }
@@ -985,11 +1006,12 @@ impl Setup {
         self.missing(&self.default_route)
     }
 
-    /// Route `id` in words: its name, Direct, or that it no longer exists.
+    /// Route `id` in words: its name, Direct, Block, or that it no longer exists.
     pub fn route_name(&self, id: &str) -> String {
         match self.route(Some(id)) {
             Some(r) => r.name(),
             None if id == DIRECT => "Direct".into(),
+            None if id == BLOCK => "Block".into(),
             None => "A route that no longer exists".into(),
         }
     }
@@ -1001,7 +1023,16 @@ impl Setup {
 
     /// Apps whose chosen route no longer exists: blocked until they get another route or follow the default.
     pub fn apps_on_missing(&self) -> Vec<&str> {
-        self.apps.iter().filter(|(_, r)| self.missing(r)).map(|(pkg, _)| pkg.as_str()).collect()
+        self.on_missing(&self.apps)
+    }
+
+    /// Websites whose route no longer exists: blocked until they get another or are removed.
+    pub fn sites_on_missing(&self) -> Vec<&str> {
+        self.on_missing(&self.sites)
+    }
+
+    fn on_missing<'a>(&self, on: &'a IndexMap<String, String>) -> Vec<&'a str> {
+        on.iter().filter(|(_, r)| *r != BLOCK && self.missing(r)).map(|(k, _)| k.as_str()).collect()
     }
 
     /// Saved profiles, not in use, whose default names no route: they need another default before they can be used.
@@ -1051,6 +1082,7 @@ impl Setup {
             && self.routes == new.routes
             && self.default_route == new.default_route
             && self.apps.is_empty()
+            && self.sites.is_empty()
             && self.profiles.is_empty()
             && self.added.is_empty()
     }
@@ -1061,6 +1093,7 @@ impl Setup {
         let same = self.routes == old.routes
             && self.default_route == old.default_route
             && self.apps == old.apps
+            && self.sites == old.sites
             && self.profiles == old.profiles
             && self.added == old.added
             && self.profile == old.profile
@@ -1094,15 +1127,16 @@ impl Setup {
         self.apps.get(pkg).cloned().unwrap_or_else(|| self.default_route.clone())
     }
 
-    /// Routes that carry traffic right now: the default plus any with apps, any the profile in use lists that carries
-    /// domains or networks (and those up for a speed test).
+    /// Routes that carry traffic right now: the default plus any with apps or websites, any the profile in use lists
+    /// that carries domains or networks (and those up for a speed test). A website keeps its route connected also while
+    /// something else answers its name ([`crate::sites::Answered`]), so that no setting drops a tunnel.
     pub fn active_routes(&self) -> Vec<&Route> {
         self.routes
             .iter()
             .filter(|r| {
                 r.id == self.default_route
                     || self.testing.contains(&r.id)
-                    || self.apps.values().any(|v| *v == r.id)
+                    || self.apps.values().chain(self.sites.values()).any(|v| *v == r.id)
                     || (!r.destinations.is_empty() && self.added.contains(&r.id))
             })
             .collect()
@@ -1118,10 +1152,12 @@ impl Setup {
         self.home.tailscale || self.ts_exit().is_some()
     }
 
-    /// Nothing goes through a VPN (Direct default, no app on a route, no home tunnel): running protects nothing.
+    /// Nothing goes through a VPN or is blocked (Direct default, no app or website on anything else, no home tunnel):
+    /// running protects nothing.
     pub fn direct_only(&self) -> bool {
         self.default_route == DIRECT
             && self.apps.values().all(|v| v == DIRECT)
+            && crate::sites::applied(self, None).values().all(|v| *v == DIRECT)
             && self.home.wg.is_none()
             && !self.home.tailscale
     }
@@ -1467,7 +1503,7 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
     fn profile(name: &str, default_route: &str, a: &[(&str, &str)], added: &[&str]) -> Profile {
-        Profile { name: name.into(), default_route: default_route.into(), apps: apps(a), added: strs(added) }
+        Profile { apps: apps(a), added: strs(added), ..Profile::new(name, default_route) }
     }
     fn base() -> Setup {
         Setup {
@@ -1655,11 +1691,11 @@ mod tests {
         assert_eq!("it", copied.default_route);
         assert_eq!(live.apps, copied.apps);
         assert_eq!(
-            Profile { name: "Home".into(), default_route: "it".into(), apps: live.apps.clone(), added: strs(&["it"]) },
+            Profile { apps: live.apps.clone(), added: strs(&["it"]), ..Profile::new("Home", "it") },
             copied.profiles[0]
         );
         assert_eq!(
-            Profile { name: "Copy".into(), default_route: "it".into(), apps: live.apps.clone(), added: strs(&["it"]) },
+            Profile { apps: live.apps.clone(), added: strs(&["it"]), ..Profile::new("Copy", "it") },
             copied.profiles[1]
         );
         let empty = live.add("Empty", true);
@@ -1667,7 +1703,7 @@ mod tests {
         assert_eq!("it", empty.default_route);
         assert_eq!(live.apps, empty.apps);
         assert_eq!(
-            Profile { name: "Home".into(), default_route: "it".into(), apps: live.apps.clone(), added: strs(&["it"]) },
+            Profile { apps: live.apps.clone(), added: strs(&["it"]), ..Profile::new("Home", "it") },
             empty.profiles[0]
         );
         assert_eq!(Profile::new("Empty", ""), empty.profiles[1]);
@@ -1712,7 +1748,7 @@ mod tests {
         assert_eq!("it", switched.default_route);
         assert_eq!(apps(&[("rai", "nl")]), switched.apps);
         assert_eq!(
-            Profile { name: "Home".into(), default_route: "us".into(), apps: s.apps.clone(), added: strs(&["it"]) },
+            Profile { apps: s.apps.clone(), added: strs(&["it"]), ..Profile::new("Home", "us") },
             switched.profiles[0]
         );
     }
@@ -1728,12 +1764,7 @@ mod tests {
             assert_eq!(apps(&[("rai", DIRECT)]), edited.apps);
             assert_eq!(s.profiles, edited.profiles);
             assert_eq!(
-                Profile {
-                    name: "Home".into(),
-                    default_route: "it".into(),
-                    apps: edited.apps.clone(),
-                    added: strs(&["it"])
-                },
+                Profile { apps: edited.apps.clone(), added: strs(&["it"]), ..Profile::new("Home", "it") },
                 edited.saved()[0]
             );
         }
@@ -2088,5 +2119,57 @@ mod tests {
         let link: Link = serde_json::from_str(r#"{"type":"app.unbraid.data.TsLink","server":{"name":"n","host":"h","ip":"1.2.3.4","publicKey":"","load":0}}"#).unwrap();
         assert_eq!("n", link.server().name);
         assert_eq!(1_239_587_473, stable_id("se-got")); // Java's "se-got".hashCode() is -907896175
+    }
+
+    /// A profile carries its websites through every switch, copy and removal, as it does its apps, and one saved before
+    /// there were any opens without.
+    #[test]
+    fn profiles_carry_their_websites() {
+        let route = |id: &str| Route::new(id, Location::of("nord"));
+        let sites = |v: &[(&str, &str)]| -> IndexMap<String, String> {
+            v.iter().map(|(k, r)| (k.to_string(), r.to_string())).collect()
+        };
+        let live = sites(&[("example.com", "it"), ("bank.example", DIRECT), ("ads.example", BLOCK)]);
+        let set = |name: &'static str, id: Option<&'static str>| {
+            move |mut p: Profile| {
+                match id {
+                    Some(id) => p.sites.insert(name.into(), id.into()),
+                    None => p.sites.shift_remove(name),
+                };
+                p
+            }
+        };
+        let first = Setup {
+            routes: ["nl", "it", "us"].map(route).to_vec(),
+            sites: live.clone(),
+            version: VERSION,
+            ..Setup::default()
+        };
+        let s = first.save_as("Home").add("Trip", false).editing(Some("Trip"), set("example.com", None));
+        let s = s.editing(Some("Trip"), set("rai.it", Some("us")));
+        assert_eq!(live, s.sites, "a profile not in use is edited alone");
+        let trip = s.use_profile("Trip");
+        let on_trip = sites(&[("bank.example", DIRECT), ("ads.example", BLOCK), ("rai.it", "us")]);
+        assert_eq!((&on_trip, &live), (&trip.sites, &trip.view_as(Some("Home")).sites));
+        assert_eq!(live, trip.use_profile("Home").sites);
+        assert_eq!((live.clone(), Some("Home".to_string())), (trip.back(&s).sites, trip.back(&s).profile));
+        assert!(Setup { profile: None, ..trip.editing(None, set("a.example", Some("us"))) }.loose());
+
+        // Its route is listed and connected with no app on it; removed, its websites go with their app again.
+        assert_eq!(vec!["nl", "us"], trip.active_routes().iter().map(|r| r.id.as_str()).collect::<Vec<_>>());
+        assert!(!trip.hidden_routes(None).contains("us"));
+        let gone = IndexSet::from(["us".to_string(), "it".to_string()]);
+        let tidy = Setup { routes: vec![route("nl")], ..trip.clone() }.tidy(&gone);
+        assert_eq!(vec![DIRECT, BLOCK], tidy.sites.values().collect::<Vec<_>>());
+        assert!(tidy.profiles.iter().all(|p| p.sites.values().all(|id| !gone.contains(id))));
+
+        let direct = |v: &[(&str, &str)]| Setup { default_route: DIRECT.into(), sites: sites(v), ..Setup::default() };
+        assert!(direct(&[("a.com", DIRECT), ("printer.lan", "nl")]).direct_only(), "neither leaves Direct");
+        assert!(!direct(&[("a.com", "nl")]).direct_only() && !direct(&[("a.com", BLOCK)]).direct_only());
+        assert!(!Setup { pristine: true, sites: sites(&[("a.com", "nl")]), ..Setup::default() }.untouched());
+
+        let saved = serde_json::to_string(&trip).unwrap();
+        assert_eq!(trip, serde_json::from_str(&saved).unwrap());
+        assert!(!serde_json::to_string(&Setup::fresh()).unwrap().contains("sites"));
     }
 }

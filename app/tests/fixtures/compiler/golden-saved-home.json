@@ -50,6 +50,17 @@
                 "server": "fake"
             },
             {
+                "action": "predefined",
+                "domain_suffix": [
+                    "nas.home.example"
+                ],
+                "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "rcode": "NOERROR"
+            },
+            {
                 "domain_suffix": [
                     "nas.home.example"
                 ],

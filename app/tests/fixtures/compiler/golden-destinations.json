@@ -88,16 +88,49 @@
                 "rewrite_ttl": 1
             },
             {
+                "action": "predefined",
+                "domain_suffix": [
+                    "nas.home.example"
+                ],
+                "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "rcode": "NOERROR"
+            },
+            {
                 "domain_suffix": [
                     "nas.home.example"
                 ],
                 "server": "dns-tailnet"
             },
             {
+                "action": "predefined",
+                "domain_suffix": [
+                    "corp.example.com"
+                ],
+                "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "rcode": "NOERROR"
+            },
+            {
                 "domain_suffix": [
                     "corp.example.com"
                 ],
                 "server": "dns-oc-r-fg"
+            },
+            {
+                "action": "predefined",
+                "domain_suffix": [
+                    "git.example.org"
+                ],
+                "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "rcode": "NOERROR"
             },
             {
                 "domain_suffix": [

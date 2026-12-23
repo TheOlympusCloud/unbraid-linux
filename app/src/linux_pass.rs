@@ -14,7 +14,7 @@
 //! - Every connection is matched to its process, so statistics can name the app.
 //! - A name under a domain one of the computer's networks gives (a work VPN's, through systemd-resolved or
 //!   resolv.conf) gets its real address from that network, asked through it: the engine's `local` server knows them.
-//!   A domain the user sends through a route stays on that route.
+//!   A domain or website the user gave a VPN route, or blocked, keeps it.
 
 use crate::apps::Matchers;
 use indexmap::IndexSet;
@@ -48,22 +48,39 @@ pub fn config(json: &str, apps: impl Fn(&str) -> Matchers, own: Option<&str>, us
     // that doesn't know it.
     let fake = dns_rules.iter().rposition(|r| r["server"] == "fake").unwrap_or(dns_rules.len());
     // Except the domains the user sends through a route (the rules after the fake addresses that name some): a real
-    // address from the network would carry no name, so the connection would miss its route.
-    let routed: IndexSet<&str> = dns_rules[fake..]
-        .iter()
-        .filter_map(|r| r["domain_suffix"].as_array())
-        .flatten()
-        .filter_map(Value::as_str)
+    // address from the network would carry no name, so the connection would miss its route. Websites on Direct stay with
+    // the network: the engine would dial them over the default connection, which doesn't reach a work VPN's networks.
+    let connections = c["route"]["rules"].as_array().expect("a rule list");
+    let is_direct = |d: &Value| connections.iter().any(|r| r["outbound"] == "direct" && r["domain_suffix"] == *d);
+    let named =
+        dns_rules[fake..].iter().filter(|r| r.get("query_type").is_none()).filter_map(|r| r.get("domain_suffix"));
+    let (direct, routed): (Vec<&Value>, Vec<&Value>) = named.partition(|d| is_direct(d));
+    let names = |d| Value::as_array(d).expect("a domain list").iter().filter_map(Value::as_str);
+    let routed: IndexSet<&str> = routed.into_iter().flat_map(names).collect();
+    let below = |d: &str, any: &IndexSet<&str>| d.match_indices('.').any(|(i, _)| any.contains(&d[i + 1..]));
+    // The most specific names come first, as in the rules they are from: those on Direct below a routed one, without the
+    // routed ones below them again. The last rule is for every other name.
+    let direct = direct.into_iter().map(|d| names(d).filter(|d| below(d, &routed)).collect::<IndexSet<_>>());
+    let mut network: Vec<Value> = direct
+        .filter(|only| !only.is_empty())
+        .map(|only| {
+            let but: Vec<&&str> = routed.iter().filter(|d| below(d, &only)).collect();
+            let mut rules = vec![json!({"preferred_by": ["local"]}), json!({"domain_suffix": only})];
+            if !but.is_empty() {
+                rules.push(json!({"domain_suffix": but, "invert": true}));
+            }
+            json!({"type": "logical", "mode": "and", "server": "local", "rules": rules})
+        })
         .collect();
-    let network = if routed.is_empty() {
+    network.push(if routed.is_empty() {
         json!({"preferred_by": ["local"], "server": "local"})
     } else {
         json!({"type": "logical", "mode": "and", "server": "local", "rules": [
             {"preferred_by": ["local"]},
             {"domain_suffix": routed, "invert": true},
         ]})
-    };
-    dns_rules.insert(fake, network);
+    });
+    dns_rules.splice(fake..fake, network);
     c["dns"]["rules"] = Value::Array(dns_rules);
     for i in c["inbounds"].as_array_mut().into_iter().flatten() {
         if let Some(i) = i.as_object_mut() {
@@ -351,6 +368,61 @@ mod tests {
                 {"domain_suffix": ["corp.example.com"], "invert": true},
             ]}),
             dns[fake - 1]
+        );
+    }
+
+    /// A website on Direct stays with a network that gives its name (a work VPN's): dialed by the engine, it would leave
+    /// over the default connection, which doesn't reach that network. One on a route, or blocked, still keeps its own.
+    #[test]
+    fn direct_websites_stay_with_their_network() {
+        let local = |rules: Value| json!({"type": "logical", "mode": "and", "server": "local", "rules": rules});
+        let lookups = |sites: &[(&str, &str)], filter: bool| {
+            let mut s = Setup { sites: pairs(sites), ..setup() };
+            if filter {
+                s.default_route = DIRECT.into();
+                s.prefs.filter.id = Some("quad9".into());
+                s.prefs.filter.direct = true;
+            }
+            let c = linux(&s, Some(OWN));
+            assert_eq!(filter, c["dns"]["rules"].to_string().contains("dns-filter"));
+            let dns = c["dns"]["rules"].as_array().unwrap();
+            let network: Vec<Value> = dns.iter().filter(|r| r.to_string().contains("preferred_by")).cloned().collect();
+            let fake = dns.iter().position(|r| r["server"] == "fake").unwrap();
+            assert_eq!(network, dns[fake - network.len()..fake], "right ahead of the fake addresses");
+            network
+        };
+        let any = json!({"preferred_by": ["local"]});
+        for filter in [false, true] {
+            assert_eq!(
+                vec![json!({"preferred_by": ["local"], "server": "local"})],
+                lookups(&[("corp.example", DIRECT)], filter)
+            );
+            // A name on a route under it, or beside it, keeps its route.
+            assert_eq!(
+                vec![local(json!([any, {"domain_suffix": ["git.corp.example", "shop.example"], "invert": true}]))],
+                lookups(&[("corp.example", DIRECT), ("git.corp.example", "us"), ("shop.example", "us")], filter)
+            );
+        }
+        // Under one on a route it is Direct's again, and so on down.
+        assert_eq!(
+            vec![
+                local(json!([any, {"domain_suffix": ["ci.git.corp.example"]}])),
+                local(json!([
+                    any,
+                    {"domain_suffix": ["corp.example"]},
+                    {"domain_suffix": ["git.corp.example"], "invert": true},
+                ])),
+                local(json!([any, {"domain_suffix": ["git.corp.example", "example"], "invert": true}])),
+            ],
+            lookups(
+                &[
+                    ("example", "us"),
+                    ("corp.example", DIRECT),
+                    ("git.corp.example", "us"),
+                    ("ci.git.corp.example", DIRECT)
+                ],
+                false
+            )
         );
     }
 
