@@ -1041,6 +1041,7 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use std::path::Path;
+    use std::time::Duration;
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!("{}/tests/fixtures/manual/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -1594,25 +1595,41 @@ mod tests {
         rejects("decode", parse_ss("ss://!!!notbase64!!!", ""));
     }
 
+    /// Eight times the text costs about eight times the work, not the 64 of a scan that starts over at each BEGIN. In the
+    /// CPU time of this thread alone, the least of three runs, so other work on the computer doesn't count.
     #[test]
     fn pem_scan_is_linear() {
-        let quick = |what: &str, blocks: &str, sections: usize| {
-            let started = std::time::Instant::now();
-            assert_eq!(sections, pem_sections(blocks).len(), "{what}");
-            assert!(started.elapsed().as_millis() < 500, "{what} took {:?}", started.elapsed());
+        let cpu = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: `t` is a timespec of ours, written before it is read.
+            assert_eq!(0, unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) });
+            Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
         };
-        // 250 KB of BEGIN lines that never close, then one real certificate.
-        let noise = "-----BEGIN CERTIFICATE-----\n".repeat(250 * 1024 / 28);
+        let linear = |what: &str, scan: &dyn Fn(&str), text: &dyn Fn(usize) -> String| {
+            let cost = |n: usize| {
+                let text = text(n);
+                let once = |_| {
+                    let started = cpu();
+                    scan(&text);
+                    cpu() - started
+                };
+                (0..3).map(once).min().unwrap()
+            };
+            let (small, large) = (cost(1_150), cost(9_200));
+            assert!(large < small * 16, "{what}: {small:?}, then {large:?} for eight times the text");
+        };
+        let sections = |n: usize| move |t: &str| assert_eq!(n, pem_sections(t).len());
+        // BEGIN lines that never close (250 KB of them), then one real certificate.
+        let noise = |n: usize| "-----BEGIN CERTIFICATE-----\n".repeat(n);
         let real = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
-        quick("one that closes", &format!("{noise}{real}"), 1);
-        let started = std::time::Instant::now();
-        let ovpn = format!("client\ndev tun\nremote h 1\n<ca>\n{noise}</ca>\n");
-        rejects("The <ca> block is empty or malformed", parse_ovpn(&ovpn, "x", "u", "p"));
-        assert!(started.elapsed().as_millis() < 500, "parse took {:?}", started.elapsed());
-        // Many different labels, and many closed pairs, stay fast too.
-        let labels: String = (1..=2000).map(|i| format!("-----BEGIN L{i}-----\n")).collect();
-        quick("labels", &(labels.clone() + &labels.replace("BEGIN", "END")), 1);
-        quick("pairs", &"-----BEGIN A-----\nx\n-----END A-----\n".repeat(2000), 2000);
+        linear("one that closes", &sections(1), &|n| noise(n) + real);
+        let refused = |t: &str| rejects("The <ca> block is empty or malformed", parse_ovpn(t, "x", "u", "p"));
+        linear("parse", &refused, &|n| format!("client\ndev tun\nremote h 1\n<ca>\n{}</ca>\n", noise(n)));
+        // Many different labels, and many closed pairs.
+        let labels = |n: usize, mark: &str| (1..=n).map(|i| format!("-----{mark} L{i}-----\n")).collect::<String>();
+        linear("labels", &sections(1), &|n| labels(n, "BEGIN") + &labels(n, "END"));
+        let pairs = |t: &str| assert!(pem_sections(t).len() >= 1_150);
+        linear("pairs", &pairs, &|n| "-----BEGIN A-----\nx\n-----END A-----\n".repeat(n));
     }
 
     #[test]
