@@ -706,7 +706,7 @@ impl Session {
         // Anything edited while connecting is picked up here: only the applied setup is skipped. Setup edits and
         // sign-ins and sign-outs both change what the engine must run.
         replace(&mut self.health, watch_health(self.me.clone(), self.live, self.net.clone(), self.store.clone()));
-        replace(&mut self.watch, watch_edits(self.store.clone(), self.me.clone()));
+        replace(&mut self.watch, watch_edits(self.store.clone(), self.me.clone(), self.live));
         replace(&mut self.pool, watch_pool(self.me.clone(), self.engine));
         if again && waits(&picked) {
             self.reload(Reload::default()).await;
@@ -1806,11 +1806,20 @@ async fn reachable(tags: &IndexSet<String>) -> HashMap<String, bool> {
     checks.join_all().await.into_iter().collect()
 }
 
-/// Edits to the setup and sign-ins and sign-outs, once they stop for 400 ms.
-async fn watch_edits(store: Arc<Store>, me: Inbox) {
+/// Edits to the setup and sign-ins and sign-outs, once they stop for 400 ms; one that moves an app off Direct at once,
+/// since until it is applied that app is on its real address.
+async fn watch_edits(store: Arc<Store>, me: Inbox, live: &'static Live) {
     let (mut setup, mut accounts) = (store.setup(), store.accounts());
+    let urgent = |s: &watch::Receiver<Setup>| {
+        let s = s.borrow();
+        let routes = s.active_routes().into_iter().map(|r| r.id.clone()).collect();
+        link_picker::leaves_direct(live.running.read().unwrap().as_ref(), &s, &routes)
+    };
     loop {
-        while tokio::time::timeout(Duration::from_millis(400), changed(&mut setup, &mut accounts)).await.is_ok() {}
+        while !urgent(&setup)
+            && tokio::time::timeout(Duration::from_millis(400), changed(&mut setup, &mut accounts)).await.is_ok()
+        {
+        }
         let edit = (setup.borrow_and_update().clone(), accounts.borrow_and_update().clone());
         if me.send(Msg::Edited(Box::new(edit))).is_err() {
             return;
@@ -2396,6 +2405,35 @@ mod tests {
         s.on(Msg::Rotate(s.starts)).await;
         assert_eq!((Some(5), 5), (s.last_block, s.store.fake_block()));
         assert_eq!((Some(Held::Missing), false), (s.hold.as_ref().map(|h| h.state), s.restarting));
+    }
+
+    /// An edit that moves an app off Direct is told at once, since the app is on its real address until it is applied;
+    /// any other waits until edits stop.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_moved_off_direct_doesnt_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let direct = Setup { apps: [("bank".to_string(), DIRECT.to_string())].into_iter().collect(), ..base() };
+        store.update(|_| direct.clone());
+        let live: &'static Live = Box::leak(Box::default());
+        *live.running.write().unwrap() = Some(direct.clone());
+        let (me, mut inbox) = mpsc::unbounded_channel();
+        let watcher = tokio::spawn(watch_edits(store.clone(), me, live));
+        let mut told = async |edit: Setup| {
+            let start = tokio::time::Instant::now();
+            store.update(|_| edit.clone());
+            let Some(Msg::Edited(e)) = inbox.recv().await else { panic!("not an edit") };
+            assert_eq!(edit, e.0);
+            start.elapsed() >= Duration::from_millis(400)
+        };
+        assert!(told(direct.clone()).await);
+        assert!(told(Setup { default_route: "us".into(), ..direct.clone() }).await);
+        let moved = Setup { apps: [("bank".to_string(), "us".to_string())].into_iter().collect(), ..direct };
+        assert!(!told(moved.clone()).await);
+        // Applied: the next edit waits again.
+        *live.running.write().unwrap() = Some(moved.clone());
+        assert!(told(Setup { default_route: "it".into(), ..moved }).await);
+        watcher.abort();
     }
 
     /// An edit the engine refuses leaves what runs, says why and marks that setup refused; the same edit isn't tried
