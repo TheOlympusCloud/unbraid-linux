@@ -385,6 +385,17 @@ mod tests {
         assert_eq!(None, *w.ui.notice.borrow());
     }
 
+    /// With Tailscale off no log-out is tried again: what the notice says of the last one stands.
+    #[test]
+    fn signing_out_of_everything_keeps_the_word_of_a_failed_log_out() {
+        let _turn = signing_out();
+        let w = world(base(), &[("nord", "{}")]);
+        w.ui.notice.send_replace(Some(crate::ui::TAILSCALE_LEFT.into()));
+        let r = ask(&w, Cmd::SignOutAll { yes: true });
+        assert_eq!((OK, ""), (r.code, r.text.as_str()));
+        assert_eq!(Some(crate::ui::TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
+    }
+
     /// A question's secret field isn't taken from the command line either.
     #[test]
     fn a_secret_answer_stays_off_the_command_line() {
