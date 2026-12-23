@@ -3314,10 +3314,10 @@ mod tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
-    /// The published state once `f` holds of it, within half a minute.
+    /// The published state once `f` holds of it, within a minute: the third try after a loss waits half of one.
     async fn until(live: &Live, what: &str, f: impl FnMut(&VpnState) -> bool) -> VpnState {
         let mut state = live.state.subscribe();
-        match tokio::time::timeout(Duration::from_secs(30), state.wait_for(f)).await {
+        match tokio::time::timeout(Duration::from_secs(60), state.wait_for(f)).await {
             Ok(v) => v.unwrap().clone(),
             Err(_) => panic!("{what}: {:?}", live.state()),
         }
