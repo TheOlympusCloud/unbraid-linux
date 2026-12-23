@@ -2067,12 +2067,14 @@ pub const MISSING_APPS: &str = "Apps on a route that no longer exists are blocke
 pub const MISSING_SITES: &str =
     "Websites on a route that no longer exists are blocked. Choose a route for them in unbraid, or remove them.";
 
-/// What Routes says of blocked apps: which routes' and why, and those (and websites) whose route no longer exists.
+/// What Routes says of blocked apps and websites: which routes' and why, and those whose route no longer exists.
 fn blocked_text(setup: &Setup, blocked: &IndexMap<String, Error>) -> Option<String> {
     let routes = blocked.first().map(|(_, e)| {
         let names: Vec<String> =
             blocked.keys().map(|id| setup.route(Some(id)).map_or_else(|| id.clone(), |r| r.name())).collect();
-        format!("Apps on {} are blocked: {}", names.join(", "), redact::message(e, "no connection"))
+        let sites = crate::sites::applied(setup, None).values().any(|id| blocked.contains_key(*id));
+        let who = if sites { "Apps and websites" } else { "Apps" };
+        format!("{who} on {} are blocked: {}", names.join(", "), redact::message(e, "no connection"))
     });
     let missing = (!setup.apps_on_missing().is_empty()).then(|| MISSING_APPS.to_string());
     let sites = (!setup.sites_on_missing().is_empty()).then(|| MISSING_SITES.to_string());
@@ -2473,6 +2475,15 @@ mod tests {
         assert_eq!(
             Some("Apps on United States are blocked: Couldn't reach the server. Check the connection.".into()),
             blocked_text(&base(), &io)
+        );
+        let mut site = base();
+        site.sites.insert("example.com".into(), "us".into());
+        assert_eq!(
+            Some(
+                "Apps and websites on United States are blocked: Couldn't reach the server. Check the connection."
+                    .into()
+            ),
+            blocked_text(&site, &io)
         );
         assert_eq!(None, blocked_text(&base(), &IndexMap::new()));
         // Apps on a route that no longer exists are blocked too, whatever else is.
