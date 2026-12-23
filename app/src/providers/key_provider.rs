@@ -715,7 +715,7 @@ mod tests {
             assert!(cs.iter().all(|c| iso(&c.code)));
             assert!(nodes.iter().filter_map(|e| e.city.as_ref()).all(|c| !c.contains(',')));
             let body = r#"{"servers":[{"public_name":"A","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.4","health":"warning"},
-                {"public_name":"B","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.5","health":"ok"},
+                {"public_name":"B","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.5","health":"ok","warning":null},
                 {"public_name":"C","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.6","health":"error"}]}"#;
             // A warning without a reason still counts as one; a server in error refuses connections and is left out.
             let working = airvpn::parse(body, SERVER_KEY).unwrap();
