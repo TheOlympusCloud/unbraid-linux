@@ -804,6 +804,20 @@ mod tests {
             assert_eq!(goes, Compiled::of(&s, reported, &[]).go("mail", name), "{name}");
             assert!(s.active_routes().iter().any(|r| r.id == "it"));
         }
+        // Under a blocked website they still answer it, and a block under it again still holds.
+        for (parent, name, home, lan, goes) in [
+            ("fritz.box", "nas.fritz.box", Home::default(), lan(true), "direct"),
+            ("corp.example", "box.corp.example", headscale.clone(), lan(false), "home-ts"),
+        ] {
+            let ads = format!("ads.{name}");
+            for to in ["it", DIRECT] {
+                let sites = [(parent, BLOCK), (name, to), (ads.as_str(), BLOCK)];
+                let s = Setup { home: home.clone(), prefs: lan.clone(), ..base(&[], &sites) };
+                let c = Compiled::of(&s, hs, &[]);
+                assert!(why(&s, name, hs).is_some());
+                assert_eq!([goes, "none", "none"], [name, &ads, parent].map(|n| c.go("mail", n)), "{name} on {to}");
+            }
+        }
         let above = Setup { home: headscale, ..base(&[], &[("example", "it")]) };
         let c = Compiled::of(&above, hs, &[]);
         assert_eq!(["home-ts", "r-it"], ["box.corp.example", "www.example"].map(|n| c.go("mail", n)));

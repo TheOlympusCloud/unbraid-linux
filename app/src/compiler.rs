@@ -297,8 +297,9 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     // The websites, by route: each is looked up at its own exit (on Direct, by the filter when any Direct app asks it).
     let mut sites: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for (name, id) in crate::sites::applied(s, i.ts_suffix.as_deref()) {
-        sites.entry(id).or_default().push(name.into());
+    let applied = crate::sites::applied(s, i.ts_suffix.as_deref());
+    for (name, id) in &applied {
+        sites.entry(id).or_default().push(name.to_string());
     }
     for (id, mut domains) in sites {
         domains.sort();
@@ -306,6 +307,17 @@ pub fn compile(i: &Input) -> Result<String> {
         let out = (!refused(id)).then(|| tag(id));
         carried.push(Carried { domains, cidrs: vec![], dns: dns.into(), out, site: Some(id.into()) });
     }
+    // One the network or the tailnet answers first must only stay out of a block above it. It has no exit here: nothing
+    // gets past their answer to be refused.
+    let answered = s.sites.iter().filter(|(name, id)| {
+        let blocked = |(dot, _)| s.sites.get(&name[dot + 1..]).is_some_and(|id| id == BLOCK);
+        *id != BLOCK
+            && !applied.contains_key(name.as_str())
+            && name.match_indices('.').any(blocked)
+            && !carried.iter().any(|c| c.domains.contains(name))
+    });
+    let domains: Vec<String> = answered.map(|(name, _)| name.clone()).collect();
+    carried.push(Carried { domains, cidrs: vec![], dns: Value::Null, out: None, site: None });
     // Destination rules that beat any app rule. Repeated after every resolve, because fake-IP connections only get a
     // real address there.
     let mut network = vec![];
@@ -382,7 +394,7 @@ pub fn compile(i: &Input) -> Result<String> {
         dns_rules.push(json!({"package_name": barred, "action": "reject"}));
     }
     for (domains, _) in by_domain.iter().filter(|(_, c)| c.blocked()) {
-        // A name under one keeps the route it has of its own.
+        // A name under one keeps what was chosen for it.
         let own = |d: &&String| d.match_indices('.').any(|(i, _)| domains.iter().any(|b| *b == d[i + 1..]));
         let kept: Vec<&String> =
             by_domain.iter().filter(|(_, c)| !c.blocked()).flat_map(|(list, _)| list).filter(own).collect();
