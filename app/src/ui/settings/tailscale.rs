@@ -3,8 +3,6 @@
 use super::*;
 use crate::compiler::official_ts;
 use crate::ui::stats::bytes_text;
-use regex::Regex;
-use std::sync::LazyLock;
 
 /// The Tailscale row while Tailscale is off.
 const IDLE: &str = "Reach your tailnet from every app";
@@ -165,9 +163,6 @@ fn files_group(i: &Inputs) -> Group {
         ..group("Send files", rows)
     }
 }
-
-pub(super) static HTTPS_URL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^https://[A-Za-z0-9.-]+(:\d{1,5})?(/.*)?$").unwrap());
 
 /// Reaching the tailnet, on or off.
 pub fn set_tailscale(s: &Setup, on: bool) -> Setup {
