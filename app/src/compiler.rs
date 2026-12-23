@@ -191,7 +191,9 @@ pub fn compile(i: &Input) -> Result<String> {
     // Direct apps that pass through unbraid for the filter: still straight out, but not left out of the VPN.
     let through: HashSet<&String> = direct.iter().copied().filter(|k| s.prefs.filter.through(k)).collect();
     let home_wg = s.home.wg.as_ref();
-    let ts = s.tailscale();
+    // Only a route that runs chooses the exit: a blocked one never moves another's apps to its own node.
+    let ts_exit = active.iter().find_map(|r| r.ts_exit.as_ref());
+    let ts = s.home.tailscale || ts_exit.is_some();
     // An exit keeps the endpoint running, but only the home toggle grants every app tailnet access.
     let home_ts = s.home.tailscale;
     let is_ovpn = |id: &str| matches!(i.links.get(id), Some(Link::Ovpn { .. }));
@@ -460,7 +462,7 @@ pub fn compile(i: &Input) -> Result<String> {
             require!(u.starts_with("https://"), "Headscale needs an https:// address. Change it in Settings.");
             e.insert("control_url".into(), json!(u));
         }
-        if let Some(x) = s.ts_exit() {
+        if let Some(x) = ts_exit {
             e.insert("exit_node".into(), json!(x));
             e.insert("exit_node_allow_lan_access".into(), json!(s.prefs.lan));
         }
@@ -517,7 +519,7 @@ pub fn compile(i: &Input) -> Result<String> {
     // exit too (the engine's own control traffic never needs the rule).
     let mut ts_login: Vec<(&str, Value)> = vec![];
     if ts && i.ts_login_pending {
-        if s.ts_exit().is_some() && official_ts(&s.home) {
+        if ts_exit.is_some() && official_ts(&s.home) {
             ts_login.push(("domain_suffix", json!(["tailscale.com", "tailscale.io"])));
         }
         if let Some(u) = &s.home.ts_control_url {
@@ -1517,6 +1519,24 @@ PersistentKeepalive = 25
             assert!(rules(&c).iter().any(|r| r["outbound"] == "r-it"));
             assert_eq!("r-nl", c["route"]["final"]);
         }
+    }
+
+    /// Only a Tailscale route that runs chooses the exit: a blocked one listed first, on another node, changes nothing, and
+    /// none that runs leaves Tailscale without an exit, or off.
+    #[test]
+    fn a_blocked_tailscale_route_leaves_the_others_exit() {
+        let two = plus(
+            Setup { home: Home::default(), ..example() },
+            vec![ts_route("t1", "100.64.0.1", 3), ts_route("t2", "100.64.0.2", 4)],
+            &[("com.t1", "t1"), ("com.t2", "t2")],
+        );
+        let c = with_blocked(&two, true, &["t1"]);
+        let endpoint = |c: &Value| c["endpoints"].as_array().unwrap().iter().find(|e| e["tag"] == TS_TAG).cloned();
+        assert_eq!("100.64.0.2", endpoint(&c).unwrap()["exit_node"]);
+        assert_eq!("reject", single(rules(&c), |r| r["package_name"] == json!(["com.t1"]))["action"]);
+        assert_eq!(None, endpoint(&with_blocked(&two, true, &["t1", "t2"])));
+        let home = Setup { home: Home { tailscale: true, ..Home::default() }, ..two };
+        assert!(endpoint(&with_blocked(&home, true, &["t1", "t2"])).unwrap().get("exit_node").is_none());
     }
 
     /// A blocked default refuses everything not sent elsewhere, after the home and LAN rules, and never resolves it locally.
