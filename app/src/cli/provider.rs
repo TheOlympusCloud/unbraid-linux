@@ -366,6 +366,15 @@ mod tests {
         w.ui.store().account("nord", Some("{}"));
         let r = ask(&w, Cmd::SignOutAll { yes: true });
         assert_eq!((OK, ""), (r.code, r.text.as_str()));
+        // With only Tailscale left: said each time it fails, and no longer once it works.
+        let tailscale = left.lines().next().unwrap();
+        for (works, said) in [(false, tailscale), (false, tailscale), (true, "")] {
+            ctl::LOGS_OUT.store(works, Ordering::SeqCst);
+            let r = ask(&w, Cmd::SignOutAll { yes: true });
+            ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+            assert_eq!((OK, said), (r.code, r.text.as_str()));
+        }
+        assert_eq!(None, *w.ui.notice.borrow());
     }
 
     /// A question's secret field isn't taken from the command line either.

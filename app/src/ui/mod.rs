@@ -45,13 +45,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 // What the connection is asked. Tests answer it themselves, so they never start the app's own connection.
 #[cfg(not(test))]
 use crate::vpn as ctl;
 #[cfg(test)]
 use tests::ctl;
+
+const TAILSCALE_LEFT: &str = "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.";
 
 /// Whether taking route `id` out of profile `d` removes it altogether: no other profile lists it.
 fn drop_removes(s: &Setup, d: &str, id: &str) -> bool {
@@ -771,7 +773,7 @@ impl Ui {
 
     fn tailscale_left(&self, logged_out: Option<bool>) {
         if logged_out == Some(false) {
-            self.warn("Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.");
+            self.warn(TAILSCALE_LEFT);
         }
     }
 
@@ -862,8 +864,9 @@ impl Ui {
         None
     }
 
-    /// Signs out of everything: back to the first-run screen.
-    pub fn sign_out_all(self: &Arc<Self>) {
+    /// Signs out of everything: back to the first-run screen. The work's handle, for who waits for its end.
+    pub fn sign_out_all(self: &Arc<Self>) -> JoinHandle<()> {
+        self.unwarn(TAILSCALE_LEFT); // the last try's: said anew if this one fails too
         let tailscale = self.store.current().tailscale();
         let ui = self.clone();
         self.rt.spawn(async move {
@@ -881,12 +884,11 @@ impl Ui {
                 f.challenges.clear();
             });
             ui.import_draft.send_modify(Draft::clear);
-            ui.tailscale_left(logged_out);
-            // Last, as the command line waits for it.
             ui.signed_in.send_replace(false);
+            ui.tailscale_left(logged_out);
             // Released only now: a running tunnel would lose its key while still carrying traffic.
             ui.slots.ask();
-        });
+        })
     }
 
     /// Reads `provider`'s countries again; none while signed out of it. [`Ui::fetches`] says how it goes.
@@ -1943,6 +1945,7 @@ pub(crate) mod tests {
         }
 
         pub async fn tailscale_logout() -> bool {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await; // the real one asks the control server
             LOGS_OUT.load(Ordering::SeqCst)
         }
 
