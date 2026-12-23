@@ -14,6 +14,10 @@ pub fn waiting(e: &Error) -> bool {
     matches!(e, Error::Fail(m) if m == WAITING)
 }
 
+/// Automatic's port steps on this network: how many ports a server ([`server_key`]), or a route that left a dead one
+/// ([`route_step_key`]), has moved past.
+pub type Steps = IndexMap<String, usize>;
+
 /// `blocked`: routes that got no tunnel, with why; their apps are blocked until one is found
 /// ([`crate::compiler::Input::blocked`]).
 #[derive(Clone, Debug)]
@@ -23,12 +27,36 @@ pub struct Picked {
     pub blocked: IndexMap<String, Error>,
 }
 
-/// Fallback-cache key: a pinned route is its own entry, so it can never inherit another server's tunnel.
+/// The server `l` of route `r` runs on, by its provider and address.
 pub fn server_key(r: &Route, l: &Link) -> String {
     format!("{}|{}", r.loc.provider, server_id(l.server()))
 }
 
-/// The fallback cache's key for `r`: its provider, its place and its pinned server. The place is written as the earlier
+/// Route `r`'s own count of Automatic's port steps, carried when a dead route moves to another server ([`step_of`]).
+/// Tied to where it goes: a route the user moves to another provider or place starts over.
+pub fn route_step_key(r: &Route) -> String {
+    let l = &r.loc;
+    let place = (&l.country_code, l.country_id, l.city_id, &l.region, &l.group);
+    format!("route|{}|{}|{place:?}", r.id, l.provider)
+}
+
+/// The port step tunnel `l` of route `r` takes: its server's, or the step the route brought from a dead server when it
+/// is `alone` on this one. Routes sharing a server always take the server's step, so they never get two ports.
+pub fn step_of(step: &Steps, r: &Route, l: &Link, alone: bool) -> usize {
+    let of = |key: &str| step.get(key).copied().unwrap_or(0);
+    let server = of(&server_key(r, l));
+    if alone { server.max(of(&route_step_key(r))) } else { server }
+}
+
+/// Whether route `id`'s tunnel is the only one of `links` on its server ([`server_key`]).
+pub fn alone(setup: &Setup, links: &IndexMap<String, Link>, id: &str) -> bool {
+    let key = |id: &str| Some(server_key(setup.route(Some(id))?, links.get(id)?));
+    let mine = key(id);
+    mine.is_none() || links.keys().filter(|o| key(o) == mine).count() <= 1
+}
+
+/// The fallback cache's key for `r`: its provider, its place and its pinned server (a pinned route is its own entry, so
+/// it can never inherit another server's tunnel). The place is written as the earlier
 /// app wrote it, so the tunnels it saved are found again.
 pub fn cache_key(r: &Route) -> String {
     let l = &r.loc;
@@ -68,7 +96,8 @@ fn before_last(s: &str, c: char) -> &str {
 ///
 /// `avoid`: servers ("provider|ip") to stay away from, ones that just stopped answering. `refused`: routes whose provider
 /// refused the account it still has, blocked as they are and never given a cached tunnel. `offline`: no provider calls;
-/// a route without a tunnel it can keep is blocked, for a policy to install before them.
+/// a route without a tunnel it can keep is blocked, for a policy to install before them. `step`: the port steps the
+/// tunnels are installed with ([`ported`]).
 #[allow(clippy::too_many_arguments)]
 pub fn pick<'p>(
     setup: &Setup,
@@ -80,6 +109,7 @@ pub fn pick<'p>(
     avoid: &IndexSet<String>,
     refused: &IndexMap<String, Error>,
     offline: bool,
+    step: &Steps,
     providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
 ) -> Picked {
     let mut used = avoid.clone();
@@ -182,10 +212,18 @@ pub fn pick<'p>(
             out.shift_remove(&r.id);
         }
     }
-    // A tunnel that would clash with another one's identity is blocked, never started beside it.
-    for id in clashes(setup, &out) {
-        out.shift_remove(&id);
-        blocked.insert(id, Error::Fail(CLASH.into()));
+    // A tunnel that would clash with another one's identity is blocked, never started beside it. Checked on the ports and
+    // entries it will be installed with, as [`crate::compiler::shared`] checks them: two tunnels can meet only there. Each
+    // one blocked can change the provider's port list, so until none is left.
+    loop {
+        let clashing = clashes(setup, &ported(setup, &out, step));
+        if clashing.is_empty() {
+            break;
+        }
+        for id in clashing {
+            out.shift_remove(&id);
+            blocked.insert(id, Error::Fail(CLASH.into()));
+        }
     }
     let remember = setup
         .active_routes()
@@ -197,29 +235,34 @@ pub fn pick<'p>(
 }
 
 /// `links` with each provider WireGuard tunnel on the entry address, port and MTU its provider page asks for: a fixed
-/// port, or with Automatic the `step`-th of the server's ports (a step per provider moves on when its tunnels stop
-/// answering). Imported configs keep their own MTU, at most [`MTU_MIN`].
-pub fn ported(setup: &Setup, links: &IndexMap<String, Link>, step: &IndexMap<String, usize>) -> IndexMap<String, Link> {
+/// port, or with Automatic the `step`-th of the server's ports: a step per server ([`step_of`]), so routes on one server
+/// move on together when they stop answering, and the provider's other servers keep their ports. Imported configs keep
+/// their own MTU, at most [`MTU_MIN`].
+pub fn ported(setup: &Setup, links: &IndexMap<String, Link>, step: &Steps) -> IndexMap<String, Link> {
     let provider = |id: &str| setup.route(Some(id)).filter(|r| !r.imported()).map(|r| r.loc.provider.clone());
-    // One list per provider, so a tunnel saved without one (offline) still takes the same port as its provider's others.
-    let mut lists: IndexMap<Option<String>, Vec<i32>> = IndexMap::new();
+    // One list per provider, every tunnel's ports in route order, so a tunnel saved without one (offline) still takes the
+    // same port as its provider's others, and no route's order hides a port another tunnel knows.
+    let mut lists: IndexMap<Option<String>, IndexSet<i32>> = IndexMap::new();
     for (id, l) in links {
-        let list = lists.entry(provider(id)).or_default();
-        if let Link::Wg { ports, .. } = l
-            && list.is_empty()
-        {
-            list.clone_from(ports);
+        if let Link::Wg { ports, .. } = l {
+            lists.entry(provider(id)).or_default().extend(ports);
         }
     }
-    links.iter().map(|(id, l)| (id.clone(), ported_one(setup, provider(id).as_deref(), l, &lists, step))).collect()
+    links
+        .iter()
+        .map(|(id, l)| {
+            let n = setup.route(Some(id)).map_or(0, |r| step_of(step, r, l, alone(setup, links, id)));
+            (id.clone(), ported_one(setup, provider(id).as_deref(), l, &lists, n))
+        })
+        .collect()
 }
 
 fn ported_one(
     setup: &Setup,
     p: Option<&str>,
     l: &Link,
-    lists: &IndexMap<Option<String>, Vec<i32>>,
-    step: &IndexMap<String, usize>,
+    lists: &IndexMap<Option<String>, IndexSet<i32>>,
+    step: usize,
 ) -> Link {
     let Link::Wg { server, peer, ports, entries } = l else { return l.clone() };
     let Some(p) = p else {
@@ -238,12 +281,7 @@ fn ported_one(
         .opt(p, PORT_OPT)
         .and_then(|v| v.parse::<i32>().ok())
         .filter(|n| (1..=65535).contains(n))
-        .or_else(|| {
-            lists
-                .get(&Some(p.to_string()))
-                .filter(|l| !l.is_empty())
-                .map(|l| l[step.get(p).copied().unwrap_or(0) % l.len()])
-        })
+        .or_else(|| lists.get(&Some(p.to_string())).filter(|l| !l.is_empty()).map(|l| l[step % l.len()]))
         .map_or_else(|| own_port.to_string(), |n| n.to_string());
     let endpoint = format!("{}:{port}", entry.map_or(own_host, String::as_str));
     Link::Wg {
@@ -393,6 +431,13 @@ mod tests {
         server("bb", Some("10.0.0.9"))
     }
 
+    /// Server [`a`] in the port steps.
+    const KA: &str = "fake|10.0.0.1";
+
+    fn steps(step: &[(&str, usize)]) -> Steps {
+        step.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
     type Connect = Box<dyn Fn(&Location) -> Result<Link> + Send + Sync>;
 
     /// `best` is what connect() returns for an unpinned location; a pinned one returns its own server. `connect` replaces
@@ -486,9 +531,19 @@ mod tests {
 
     /// Nothing kept or applied, signed in to the fake provider, avoiding `avoid`.
     fn pick_from(s: &Setup, p: &dyn Provider, last: &IndexMap<String, Link>, avoid: &[String]) -> Picked {
-        pick(s, &none(), None, &none(), &acc(), last, &avoid.iter().cloned().collect(), &none(), false, &|id| {
-            (id == p.id()).then_some(p)
-        })
+        pick(
+            s,
+            &none(),
+            None,
+            &none(),
+            &acc(),
+            last,
+            &avoid.iter().cloned().collect(),
+            &none(),
+            false,
+            &none(),
+            &|id| (id == p.id()).then_some(p),
+        )
     }
 
     fn name(p: &Picked, id: &str) -> String {
@@ -563,7 +618,7 @@ mod tests {
         let s = setup(vec![Route::new("1", loc("NL"))]);
         let keep = IndexMap::from([("1".to_string(), link(&b()))]);
         let run = |p: &Fake| {
-            pick(&s, &keep, Some(&s), &acc(), &acc(), &none(), &IndexSet::new(), &none(), false, &|_| {
+            pick(&s, &keep, Some(&s), &acc(), &acc(), &none(), &IndexSet::new(), &none(), false, &none(), &|_| {
                 Some(p as &dyn Provider)
             })
             .links["1"]
@@ -639,6 +694,7 @@ mod tests {
             &IndexSet::new(),
             &IndexMap::from([("1".to_string(), refusal)]),
             false,
+            &none(),
             &|_| Some(&p as &dyn Provider),
         );
         assert!(out.links.is_empty());
@@ -660,14 +716,16 @@ mod tests {
             &IndexSet::new(),
             &none(),
             true,
+            &none(),
             &|_| Some(&p as &dyn Provider),
         );
         assert_eq!(a(), *out.links["1"].server());
         assert!(waiting(&out.blocked["2"]));
         // A signed-out provider's route is refused at once, offline too: it never waits for a server.
-        let signed_out = pick(&s, &none(), None, &none(), &none(), &none(), &IndexSet::new(), &none(), true, &|_| {
-            Some(&p as &dyn Provider)
-        });
+        let signed_out =
+            pick(&s, &none(), None, &none(), &none(), &none(), &IndexSet::new(), &none(), true, &none(), &|_| {
+                Some(&p as &dyn Provider)
+            });
         assert!(signed_out.blocked.values().all(|e| matches!(e, Error::Auth { .. })));
     }
 
@@ -689,6 +747,7 @@ mod tests {
             &IndexSet::new(),
             &none(),
             false,
+            &none(),
             &|_| Some(&refusing as &dyn Provider),
         );
         assert!(out.links.is_empty() && out.remember.is_empty());
@@ -734,7 +793,8 @@ mod tests {
             Route { wg: Some(peer.clone()), ..Route::new("1", Location::default()) },
             Route { wg: Some(WgPeer { mtu: 1200, ..peer }), ..Route::new("2", Location::default()) },
         ]);
-        let out = pick(&s, &none(), None, &none(), &none(), &none(), &IndexSet::new(), &none(), false, &|_| None);
+        let out =
+            pick(&s, &none(), None, &none(), &none(), &none(), &IndexSet::new(), &none(), false, &none(), &|_| None);
         assert_eq!(vec!["1"], out.links.keys().collect::<Vec<_>>());
         assert!(matches!(out.blocked["2"], Error::Fail(_)));
     }
@@ -819,7 +879,7 @@ mod tests {
                 Location { provider: "other".into(), country_code: Some("DE".into()), ..Location::default() },
             ),
         ]);
-        let r = pick(&s, &none(), None, &none(), &acc(), &none(), &IndexSet::new(), &none(), false, &|id| {
+        let r = pick(&s, &none(), None, &none(), &acc(), &none(), &IndexSet::new(), &none(), false, &none(), &|id| {
             Some(if id == "fake" { &fake as &dyn Provider } else { &other })
         });
         assert_eq!(a(), *r.links["1"].server());
@@ -845,17 +905,16 @@ mod tests {
             ("2".to_string(), Link::Wg { server: a(), peer, ports: vec![], entries: vec![] }),
         ]);
         let at = |s: &Setup, step: &[(&str, usize)]| -> IndexMap<String, String> {
-            let step = step.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-            ported(s, &links, &step).iter().map(|(id, l)| (id.clone(), endpoint(l))).collect()
+            ported(s, &links, &steps(step)).iter().map(|(id, l)| (id.clone(), endpoint(l))).collect()
         };
         assert_eq!(pairs(&[("1", "198.51.100.1:1637"), ("2", "198.51.100.1:1637")]), at(&s, &[]));
         let alt = Setup { opts: opts("fake", "entry", "2"), ..s.clone() };
         assert_eq!(pairs(&[("1", "198.51.100.3:1637"), ("2", "198.51.100.1:1637")]), at(&alt, &[]));
-        assert_eq!("198.51.100.3:47107", at(&alt, &[("fake", 1)])["1"]);
+        assert_eq!("198.51.100.3:47107", at(&alt, &[(KA, 1)])["1"]);
         assert_eq!("198.51.100.1:1637", at(&Setup { opts: opts("fake", "entry", "9"), ..s }, &[])["1"]);
     }
 
-    /// A fixed port wins; Automatic walks the server's ports one step at a time, per provider; imports keep theirs.
+    /// A fixed port wins; Automatic walks the server's ports one step at a time, per tunnel; imports keep theirs.
     #[test]
     fn ports_follow_the_provider_page() {
         let peer = WgPeer::new("x", "k", strs(&["10.0.0.2/32"]), "p", "198.51.100.1:2049", strs(&["0.0.0.0/0"]));
@@ -868,17 +927,13 @@ mod tests {
             ("1".to_string(), l.clone()),
             ("2".to_string(), Link::Wg { server: a(), peer: peer.clone(), ports: vec![1, 2], entries: vec![] }),
         ]);
-        let steps = |step: &[(&str, usize)]| step.iter().map(|(k, v)| (k.to_string(), *v)).collect::<IndexMap<_, _>>();
         let port = |s: &Setup, step: &[(&str, usize)], id: &str| endpoint(&ported(s, &links, &steps(step))[id]);
         assert_eq!("198.51.100.1:2049", port(&s, &[], "1"));
-        assert_eq!("198.51.100.1:443", port(&s, &[("fake", 1)], "1"));
-        assert_eq!("198.51.100.1:2049", port(&s, &[("fake", 3)], "1"));
-        assert_eq!("198.51.100.1:53", port(&s, &[("other", 1), ("fake", 2)], "1"));
-        assert_eq!("198.51.100.1:2049", port(&s, &[("fake", 1)], "2"));
-        assert_eq!(
-            "198.51.100.1:80",
-            port(&Setup { opts: opts("fake", "port", "80"), ..s.clone() }, &[("fake", 1)], "1")
-        );
+        assert_eq!("198.51.100.1:443", port(&s, &[(KA, 1)], "1"));
+        assert_eq!("198.51.100.1:2049", port(&s, &[(KA, 3)], "1"));
+        assert_eq!("198.51.100.1:53", port(&s, &[("other", 1), (KA, 2)], "1"));
+        assert_eq!("198.51.100.1:2049", port(&s, &[(KA, 1)], "2"));
+        assert_eq!("198.51.100.1:80", port(&Setup { opts: opts("fake", "port", "80"), ..s.clone() }, &[(KA, 1)], "1"));
         assert_eq!("198.51.100.1:2049", port(&Setup { opts: opts("fake", "port", "99999"), ..s.clone() }, &[], "1"));
         // A tunnel saved without a list (offline) still takes its provider's step, so two on one server never differ.
         let offline = IndexMap::from([
@@ -888,8 +943,90 @@ mod tests {
         let s3 = setup(vec![Route::new("1", loc("NL")), Route::new("3", loc("DE"))]);
         assert_eq!(
             IndexSet::from(["198.51.100.1:443".to_string()]),
-            ported(&s3, &offline, &steps(&[("fake", 1)])).values().map(endpoint).collect::<IndexSet<_>>()
+            ported(&s3, &offline, &steps(&[(KA, 1)])).values().map(endpoint).collect::<IndexSet<_>>()
         );
+    }
+
+    /// A provider's Automatic port list is every one of its tunnels' ports, whichever route comes first.
+    #[test]
+    fn provider_ports_are_every_tunnels() {
+        let s = setup(vec![Route::new("1", loc("NL")), Route::new("2", loc("DE"))]);
+        let links = IndexMap::from([
+            ("1".to_string(), listed("198.51.100.1", vec![1637, 47107])),
+            ("2".to_string(), listed("198.51.100.9", vec![1637, 47107, 51820])),
+        ]);
+        let at = ported(&s, &links, &steps(&[("fake|198.51.100.1", 2)]));
+        assert_eq!(("198.51.100.1:51820", "198.51.100.9:1637"), (&*endpoint(&at["1"]), &*endpoint(&at["2"])));
+    }
+
+    /// A tunnel to the server at `ip`, on the first of `ports`.
+    fn listed(ip: &str, ports: Vec<i32>) -> Link {
+        let peer = WgPeer::new(
+            "x",
+            "k",
+            strs(&["10.0.0.2/32"]),
+            "p",
+            &format!("{ip}:{}", ports.first().unwrap_or(&51820)),
+            strs(&["0.0.0.0/0"]),
+        );
+        Link::Wg { server: server("s", Some(ip)), peer, ports, entries: vec![] }
+    }
+
+    /// Automatic steps per tunnel: routes on one server move on together, the provider's other servers keep their port.
+    #[test]
+    fn port_steps_are_per_tunnel() {
+        let s = setup(vec![Route::new("1", loc("NL")), Route::new("2", loc("DE")), Route::new("3", loc("FR"))]);
+        let links = IndexMap::from([
+            ("1".to_string(), listed("203.0.113.1", vec![2049, 443])),
+            ("2".to_string(), listed("203.0.113.1", vec![2049, 443])),
+            ("3".to_string(), listed("203.0.113.9", vec![2049, 443])),
+        ]);
+        let at = |step: &Steps| ported(&s, &links, step).values().map(endpoint).collect::<Vec<_>>();
+        let of = |key: String| Steps::from([(key, 1)]);
+        assert_eq!(
+            ["203.0.113.1:443", "203.0.113.1:443", "203.0.113.9:2049"],
+            at(&of(server_key(&s.routes[0], &links["1"])))[..]
+        );
+        // A dead route moved to another server carries its step there, and a lower count of that server never undoes it.
+        let mut carried = of(route_step_key(&s.routes[2]));
+        assert_eq!(["203.0.113.1:2049", "203.0.113.1:2049", "203.0.113.9:443"], at(&carried)[..]);
+        carried.insert("fake|203.0.113.9".into(), 0);
+        assert_eq!(1, step_of(&carried, &s.routes[2], &links["3"], alone(&s, &links, "3")));
+        // On a server another route uses, the server's step wins: two routes on one server never get two ports.
+        let shared = at(&of(route_step_key(&s.routes[0])));
+        assert_eq!(["203.0.113.1:2049", "203.0.113.1:2049"], shared[..2]);
+        // A route moved elsewhere by the user starts over.
+        assert_ne!(route_step_key(&s.routes[2]), route_step_key(&Route::new("3", loc("DE"))));
+    }
+
+    /// Two tunnels that meet only on a stepped port clash there: the later one is blocked, the VPN still starts.
+    #[test]
+    fn a_clash_after_a_port_step_blocks_only_that_route() {
+        let Link::Wg { server: sv, peer, .. } = link(&a()) else { unreachable!() };
+        let imported = WgPeer {
+            name: "imp".into(),
+            address: strs(&["10.9.0.2/32"]),
+            endpoint: format!("{}:443", a().ip),
+            ..peer.clone()
+        };
+        let answer = Link::Wg { server: sv, peer, ports: vec![51820, 443], entries: vec![] };
+        let p = Fake { connect: Some(Box::new(move |_| Ok(answer.clone()))), ..Fake::new(vec![a()]) };
+        let s = setup(vec![
+            Route::new("1", loc("NL")),
+            Route { wg: Some(imported), ..Route::new("2", Location::default()) },
+        ]);
+        let run = |step: &Steps| {
+            pick(&s, &none(), None, &none(), &acc(), &none(), &IndexSet::new(), &none(), false, step, &|id| {
+                (id == "fake").then_some(&p as &dyn Provider)
+            })
+        };
+        assert!(run(&none()).blocked.is_empty());
+        let step = steps(&[(KA, 1)]);
+        let r = run(&step);
+        assert_eq!(vec!["1"], r.links.keys().collect::<Vec<_>>());
+        assert_eq!(CLASH, r.blocked["2"].to_string());
+        let blocked = r.blocked.keys().cloned().collect();
+        assert!(crate::compiler::shared(&s, &ported(&s, &r.links, &step), &blocked).is_ok());
     }
 
     /// Provider tunnels take their page's MTU (1280 by default, 1280 to 1420); imports keep theirs, at most 1280.

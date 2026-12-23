@@ -274,6 +274,9 @@ pub struct Route {
     /// routes.
     #[serde(default, skip_serializing_if = "is_default")]
     pub vpn_dns: bool,
+    /// The user's choice of whether this own server is checked for internet access ([`Route::checks_internet`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_internet: Option<bool>,
 }
 
 impl Route {
@@ -292,7 +295,27 @@ impl Route {
             own: None,
             destinations: vec![],
             vpn_dns: false,
+            check_internet: None,
         }
+    }
+
+    /// Whether this route's server is one of the user's own, which may only reach a private network by design.
+    pub fn own_server(&self) -> bool {
+        self.imported() && self.ts_exit.is_none()
+    }
+
+    /// Whether the health checks look for the internet through this own server: as chosen, else as its config says. One
+    /// that takes all traffic does; a FortiGate profile doesn't say, and many gateways only reach the work network.
+    pub fn checks_internet(&self) -> bool {
+        self.own_server()
+            && self.check_internet.unwrap_or_else(|| match (&self.wg, &self.ovpn) {
+                (Some(w), _) => w.allowed_ips.iter().any(|a| a == "0.0.0.0/0" || a == "::/0"),
+                (None, Some(o)) => {
+                    let redirects = |l: &str| l.trim().to_lowercase().starts_with("redirect-gateway");
+                    o.config.lines().any(redirects)
+                }
+                (None, None) => self.ss.is_some(),
+            })
     }
 
     pub fn name(&self) -> String {

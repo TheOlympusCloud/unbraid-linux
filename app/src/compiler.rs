@@ -198,6 +198,9 @@ pub fn compile(i: &Input) -> Result<String> {
     let home_ts = s.home.tailscale;
     let is_ovpn = |id: &str| matches!(i.links.get(id), Some(Link::Ovpn { .. }));
     let is_forti = |id: &str| matches!(i.links.get(id), Some(Link::Forti { .. }));
+    // A Shadowsocks plugin (obfs-local, v2ray-plugin) carries TCP only: the engine sends UDP straight to the server, past
+    // the plugin, where a server behind one often doesn't answer. Such routes look names up over TCP and carry no UDP.
+    let tcp_only = |id: &str| matches!(i.links.get(id), Some(Link::Ss { profile, .. }) if profile.plugin.is_some());
     // OpenVPN routes use the DNS their server pushes, except NordVPN's own routes: those keep Nord's (Threat Protection)
     // resolvers through the tunnel.
     let pushed_dns = |r: &Route| is_ovpn(&r.id) && (r.imported() || r.loc.provider != "nord");
@@ -225,7 +228,7 @@ pub fn compile(i: &Input) -> Result<String> {
     // A server that pushes no DNS at all is answered by Quad9 through the same tunnel (an engine patch).
     let ovpn_server = |tag: &str, t: &str| json!({"type": "openvpn", "tag": tag, "endpoint": t, "accept_default_resolvers": true, "fallback_server": "9.9.9.9"});
     let forti_server = |tag: &str, t: &str| json!({"type": "openconnect", "tag": tag, "endpoint": t, "accept_default_resolvers": true});
-    let tunnel_server = |r: &Route, tag: &str, t: &str| json!({"type": "udp", "tag": tag, "server": dns_server(s, r, i.links.get(&r.id)), "detour": t});
+    let tunnel_server = |r: &Route, tag: &str, t: &str| json!({"type": if tcp_only(&r.id) { "tcp" } else { "udp" }, "tag": tag, "server": dns_server(s, r, i.links.get(&r.id)), "detour": t});
     // The filter gives way for a route's domains when the user keeps them on that VPN's own DNS, the one the route would
     // ask without a filter.
     let keeps_dns = |r: &Route| filter_routes && r.vpn_dns && r.destinations.iter().any(|d| ipv4(d).is_none());
@@ -330,11 +333,11 @@ pub fn compile(i: &Input) -> Result<String> {
         if filter.iter().any(by_name) && boots.insert(boot.clone()) {
             servers.push(if ovpn_boot(&r.id) { ovpn_server(&boot, &t) } else { tunnel_server(r, &boot, &t) });
         }
-        servers.extend(filter_dns(&filter, &own_tag, &t, &boot));
+        servers.extend(filter_dns(&filter, &own_tag, &t, &boot, tcp_only(&r.id)));
     }
     // Direct traffic the filter applies to goes to it straight, not through a tunnel.
     if direct_filtered || !through.is_empty() {
-        servers.extend(filter_dns(&filter, "dns-filter", "direct", "local"));
+        servers.extend(filter_dns(&filter, "dns-filter", "direct", "local", false));
     }
     for t in active.iter().filter(|r| ovpn_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
         servers.push(ovpn_server(&format!("dns-ovpn-{t}"), &t));
@@ -472,7 +475,11 @@ pub fn compile(i: &Input) -> Result<String> {
     let mut outbounds = vec![json!({"type": "direct", "tag": "direct"})];
     for r in &owners {
         if let Some(Link::Ss { profile, .. }) = i.links.get(&r.id) {
-            outbounds.push(Value::Object(manual::ss_outbound(&tag(&r.id), profile)));
+            let mut o = manual::ss_outbound(&tag(&r.id), profile);
+            if tcp_only(&r.id) {
+                o.insert("network".into(), json!("tcp"));
+            }
+            outbounds.push(Value::Object(o));
         }
     }
 
@@ -731,22 +738,25 @@ pub fn home_cidrs(p: &WgPeer) -> Vec<String> {
 }
 
 /// The engine's DNS server `tag` for the filter: its one resolver, or several asked in their order (an engine patch).
-fn filter_dns(filter: &[Dns], tag: &str, detour: &str, boot: &str) -> Vec<Value> {
+/// `tcp`: the tunnel to it carries nothing else.
+fn filter_dns(filter: &[Dns], tag: &str, detour: &str, boot: &str, tcp: bool) -> Vec<Value> {
     if let [d] = filter {
-        return vec![filter_server(d, tag, detour, boot)];
+        return vec![filter_server(d, tag, detour, boot, tcp)];
     }
     let tags: Vec<String> = (1..=filter.len()).map(|n| format!("{n}-{tag}")).collect();
-    let mut out: Vec<Value> = filter.iter().zip(&tags).map(|(d, t)| filter_server(d, t, detour, boot)).collect();
+    let mut out: Vec<Value> = filter.iter().zip(&tags).map(|(d, t)| filter_server(d, t, detour, boot, tcp)).collect();
     out.push(json!({"type": "failover", "tag": tag, "servers": tags}));
     out
 }
 
 /// A DNS server in the engine for resolver `d`: over HTTPS or TLS by its address and TLS name, or plain; `boot` looks up a name.
-fn filter_server(d: &Dns, tag: &str, detour: &str, boot: &str) -> Value {
+fn filter_server(d: &Dns, tag: &str, detour: &str, boot: &str, tcp: bool) -> Value {
     let kind = if d.path.is_some() {
         "https"
     } else if d.tls.is_some() {
         "tls"
+    } else if tcp {
+        "tcp"
     } else {
         "udp"
     };
@@ -912,6 +922,13 @@ pub fn probe_dns(config: &str) -> Option<IndexMap<String, String>> {
         .filter(|r| r["inbound"] == PROBE && r["action"] == "resolve")
         .map(|r| Some((r["auth_user"][0].as_str()?.to_string(), r["server"].as_str()?.to_string())))
         .collect()
+}
+
+/// Tunnel tags that carry TCP only, read back from a compiled `config`: health checks send no UDP through them.
+pub fn tcp_only(config: &str) -> IndexSet<String> {
+    let c: Value = serde_json::from_str(config).unwrap_or_default();
+    let outbounds = c["outbounds"].as_array().into_iter().flatten();
+    outbounds.filter(|o| o["network"] == "tcp").filter_map(|o| Some(o["tag"].as_str()?.into())).collect()
 }
 
 /// Same key = same physical exit with the same credentials, whichever route asked for it.
@@ -1583,6 +1600,73 @@ PersistentKeepalive = 25
         assert_eq!("reject", single(rules(&c), |r| r["package_name_regex"] == json!(["."]))["action"]);
         // A default that no longer exists is refused like the rest, instead of nothing starting.
         assert_eq!(Some(&refuse), rules(&off(Setup { default_route: "gone".into(), ..example() })).last());
+    }
+
+    fn ss_plain() -> SsProfile {
+        SsProfile {
+            name: "s".into(),
+            server: "h.example".into(),
+            port: 8388,
+            method: "aes-256-gcm".into(),
+            password: "pw".into(),
+            plugin: None,
+            plugin_opts: None,
+        }
+    }
+
+    /// Two Shadowsocks routes: "s", the default, on `p`, and "t", an app's, without a plugin.
+    fn ss_compiled(p: &SsProfile, filter: Filter) -> Value {
+        let ss = |id: &str, p: &SsProfile| Route { ss: Some(p.clone()), ..Route::new(id, Location::default()) };
+        let t = SsProfile { server: "t.example".into(), ..ss_plain() };
+        let s = Setup {
+            routes: vec![ss("s", p), ss("t", &t)],
+            default_route: "s".into(),
+            apps: pairs(&[("com.t", "t")]),
+            prefs: Prefs { lan: false, filter, ..Prefs::default() },
+            ..Setup::default()
+        };
+        let links =
+            [("s", p.clone()), ("t", t)].map(|(id, profile)| (id.to_string(), Link::Ss { server: sv(id), profile }));
+        json(&Input { links: links.into_iter().collect(), ..input(&s) })
+    }
+
+    /// A plugin carries TCP only, so lookups go over TCP through the route and no UDP is handed to the server past it.
+    #[test]
+    fn a_shadowsocks_route_with_a_plugin_resolves_over_tcp() {
+        for (plugin, options) in
+            [("obfs-local", "obfs=http;obfs-host=a.example"), ("v2ray-plugin", "tls;host=a.example")]
+        {
+            let p = SsProfile { plugin: Some(plugin.into()), plugin_opts: Some(options.into()), ..ss_plain() };
+            let c = ss_compiled(&p, Filter::default());
+            assert_eq!(
+                &json!({"type": "tcp", "tag": "dns-r-s", "server": "9.9.9.9", "detour": "r-s"}),
+                dns_server(&c, "dns-r-s")
+            );
+            let out = |tag: &str| single(c["outbounds"].as_array().unwrap(), |o| o["tag"] == tag).clone();
+            assert_eq!((json!("tcp"), json!(plugin)), (out("r-s")["network"].clone(), out("r-s")["plugin"].clone()));
+            // The route beside it, without a plugin, is as it always was.
+            assert_eq!((None, "udp"), (out("r-t").get("network"), dns_server(&c, "dns-r-t")["type"].as_str().unwrap()));
+            assert_eq!(IndexSet::from(["r-s".to_string()]), tcp_only(&c.to_string()));
+            // A filter by address is asked over TCP too; one by name is looked up over TCP first.
+            let own = |v: &str| Filter { id: Some(OWN.into()), value: v.into(), routes: true, ..Filter::default() };
+            let c = ss_compiled(&p, own("1.1.1.1"));
+            assert_eq!(
+                ("tcp", "udp"),
+                (
+                    dns_server(&c, "dns-r-s")["type"].as_str().unwrap(),
+                    dns_server(&c, "dns-r-t")["type"].as_str().unwrap()
+                )
+            );
+            let c = ss_compiled(&p, own("tls://dns.example.org"));
+            assert_eq!(
+                ("tls", "tcp"),
+                (
+                    dns_server(&c, "dns-r-s")["type"].as_str().unwrap(),
+                    dns_server(&c, "boot-r-s")["type"].as_str().unwrap()
+                )
+            );
+        }
+        assert!(tcp_only(&ss_compiled(&ss_plain(), Filter::default()).to_string()).is_empty());
     }
 
     /// A blocked default refuses everything not sent elsewhere, after the home and LAN rules, and never resolves it locally.
@@ -2747,6 +2831,7 @@ PersistentKeepalive = 25
             .iter()
             .map(|(id, m)| (id.to_string(), Error::Auth { message: m.to_string(), url: None }))
             .collect();
+        let step = g.step.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         let picked = crate::link_picker::pick(
             &g.setup,
             &kept,
@@ -2757,9 +2842,9 @@ PersistentKeepalive = 25
             &IndexSet::new(),
             &refused,
             false,
+            &step,
             &|_| None,
         );
-        let step = g.step.iter().map(|(k, v)| (k.to_string(), *v)).collect();
         let links = crate::link_picker::ported(&g.setup, &picked.links, &step);
         let i = Input {
             ts_suffix: g.ts_suffix.map(String::from),
@@ -2793,7 +2878,7 @@ PersistentKeepalive = 25
             "nl",
             &[("firefox", "se"), ("org.mozilla.Thunderbird", "ch"), ("/usr/bin/curl", "se")],
         );
-        golden("wireguard-providers", Golden { step: &[("mullvad", 1)], fake_block: 2, ..g(s) });
+        golden("wireguard-providers", Golden { step: &[("mullvad|185.2.2.2", 1)], fake_block: 2, ..g(s) });
     }
 
     #[test]
@@ -3141,7 +3226,7 @@ PersistentKeepalive = 25
     fn golden_testing_route() {
         let s =
             Setup { testing: IndexSet::from(["ch".to_string()]), ..g_setup(vec![g_nl(), g_se(), g_ch()], "nl", &[]) };
-        golden("testing-route", Golden { step: &[("airvpn", 1)], ..g(s) });
+        golden("testing-route", Golden { step: &[("airvpn|185.3.3.3", 1)], ..g(s) });
     }
 
     #[test]

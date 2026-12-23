@@ -3,11 +3,36 @@
 //! server, a server taken down) otherwise stays up but silent, and its apps just time out.
 
 use crate::error::Error;
+use crate::model::Route;
 use crate::probe;
+use crate::providers::nord::DEDICATED_IP;
 use crate::vpn::live;
 use indexmap::IndexSet;
 use std::time::Duration;
+use tokio::sync::RwLock;
 use tokio::task::JoinSet;
+
+/// Routes whose tunnel is checked: a provider's, and an own server meant to reach the internet.
+pub fn eligible(r: &Route) -> bool {
+    !r.imported() || r.checks_internet()
+}
+
+/// Routes that get another server when theirs is dead; a pinned one or a Dedicated IP keeps it.
+pub fn movable(r: &Route) -> bool {
+    !r.imported() && r.loc.pinned.is_none() && r.loc.group.as_deref() != Some(DEDICATED_IP)
+}
+
+/// Own servers shown as not answering after a round: those `marked` before or `dead` now, still `eligible`, but for the
+/// ones that `passed`.
+pub fn answering(
+    marked: &IndexSet<String>,
+    eligible: &IndexSet<String>,
+    passed: &IndexSet<String>,
+    dead: &IndexSet<String>,
+) -> IndexSet<String> {
+    let still = marked.iter().filter(|id| !passed.contains(*id));
+    still.chain(dead).filter(|id| eligible.contains(*id)).cloned().collect()
+}
 
 const SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
@@ -23,19 +48,39 @@ pub const COOLDOWN: i64 = 120_000;
 pub const GRACE: i64 = 30_000;
 /// The computer's awake time falling this far behind real time means it slept in between.
 pub const SLEPT: i64 = 6_000;
+/// After a sleep, results older than this no longer count (ms): the computer may have slept all night.
+pub const KEPT: i64 = 3_600_000;
 
 /// Some networks and providers block STUN, so HTTPS is tried too, from 3 s on; the first answer wins and stops the
-/// others. Never takes much longer than [`BUDGET`].
+/// others. Never takes much longer than [`BUDGET`]. A tunnel that carries TCP only (a Shadowsocks plugin) gets HTTPS
+/// alone: the engine would send STUN straight to its server, past the plugin.
 pub async fn reachable(tag: &str) -> bool {
+    let (stun, web) = (tag.to_string(), tag.to_string());
+    let binding = move |server| {
+        let t = stun.clone();
+        async move { binding(server, &t).await }
+    };
+    first_answer(!tcp_only(tag), binding, async move { https(&web).await }).await
+}
+
+fn tcp_only(tag: &str) -> bool {
+    live().tcp_only.read().unwrap().contains(tag)
+}
+
+async fn first_answer<S, H>(udp: bool, stun: impl Fn(&'static str) -> S, https: H) -> bool
+where
+    S: Future<Output = bool> + Send + 'static,
+    H: Future<Output = bool> + Send + 'static,
+{
     let mut checks = JoinSet::new();
-    for stun in SERVERS {
-        let t = tag.to_string();
-        checks.spawn(async move { binding(stun, &t).await });
+    for server in SERVERS.into_iter().filter(|_| udp) {
+        checks.spawn(stun(server));
     }
-    let t = tag.to_string();
     checks.spawn(async move {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        https(&t).await
+        if udp {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        https.await
     });
     let first = async {
         while let Some(answered) = checks.join_next().await {
@@ -76,8 +121,7 @@ pub fn record(history: &[bool], ok: bool) -> Vec<bool> {
 /// since. One that stays down is moved to another server instead; this catches the ones that come and go, like two
 /// tunnels taking turns on an account with one connection.
 pub fn dropping(history: &[bool]) -> bool {
-    history.iter().filter(|ok| !**ok).count() >= 3
-        && !(history.len() >= 3 && history[history.len() - 3..].iter().all(|ok| *ok))
+    history.iter().filter(|ok| !**ok).count() >= 3 && !settled(history)
 }
 
 /// A tunnel's run of failed checks: how many, since when and the latest (elapsed-realtime ms). None = all well.
@@ -113,6 +157,58 @@ pub fn dead(s: &Streak, now: i64, hold: i64) -> bool {
     s.fails >= 4 && now - s.since >= RECOVER && now >= hold
 }
 
+/// After a dead tunnel was moved and its new server doesn't work either, the waits before the next move: 2, 5, 15, 30 min.
+pub const BACKOFF: [i64; 4] = [COOLDOWN, 5 * 60_000, 15 * 60_000, 30 * 60_000];
+
+/// A route's dead tunnels handled in a row on this network, and when it may be handled again (elapsed-realtime ms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Moves {
+    pub count: usize,
+    pub hold: i64,
+}
+
+/// A dead tunnel handled at `now`. Each move waits the next of [`BACKOFF`] before another; the move after the last wait
+/// is judged as soon as it is dead again; dead after that too, it is never moved again on this network
+/// ([`doesnt_work`]), but still handled every [`COOLDOWN`] while dead, which only checks whether its provider removed
+/// this computer.
+pub fn moved(m: Moves, now: i64) -> Moves {
+    let wait = match BACKOFF.get(m.count) {
+        Some(w) => *w,
+        None if m.count == BACKOFF.len() => 0,
+        None => COOLDOWN,
+    };
+    Moves { count: m.count + 1, hold: now + wait }
+}
+
+/// A dead tunnel handled at `now`: its run of moves and when it may be handled again. Only one the app `acts` on (moves
+/// it, or tries another port: each restarts every tunnel) spends the move budget; any other (an own server, a pinned
+/// one on a set port) is judged again after [`COOLDOWN`], so its warning keeps coming back while it fails.
+pub fn handle(m: Option<Moves>, now: i64, acts: bool) -> (Option<Moves>, i64) {
+    if acts {
+        let next = moved(m.unwrap_or_default(), now);
+        (Some(next), next.hold)
+    } else {
+        (m, now + COOLDOWN)
+    }
+}
+
+/// Moved after every wait and still dead: it doesn't work on this network, so it stays where it is.
+pub fn doesnt_work(m: &Moves) -> bool {
+    m.count > BACKOFF.len() + 1
+}
+
+/// Answered its last three regular checks: the moves before no longer count.
+pub fn settled(history: &[bool]) -> bool {
+    history.len() >= 3 && history[history.len() - 3..].iter().all(|ok| *ok)
+}
+
+/// Whether `history` ends a route's run of moves `m`. One it gave up on ([`doesnt_work`]) stays given up until the
+/// network changes or the user reconnects, however well it answers meanwhile: otherwise short recoveries would restart
+/// the moves.
+pub fn ends(m: Option<&Moves>, history: &[bool]) -> bool {
+    settled(history) && !m.is_some_and(doesnt_work)
+}
+
 /// One HTTPS request over `network` itself, past every tunnel: the engine sends the app's own traffic out directly.
 pub async fn direct(network: Option<&str>) -> bool {
     if network.is_none() {
@@ -128,7 +224,22 @@ pub async fn direct(network: Option<&str>) -> bool {
     .unwrap_or(false)
 }
 
+/// Held by each STUN check until the engine reports on it, which it does once it holds the running tunnel: a restart
+/// ends such a check, while one the engine took but hadn't started could still start on the new engine.
+static OPENING: RwLock<()> = RwLock::const_new(());
+
+/// Runs `mark` (some tunnels are TCP-only from now on), then waits, up to 2 s, until every STUN check asked for before
+/// it is under way. The next ones see the mark, so none reaches a tunnel that a restart turns TCP-only.
+pub async fn no_more_udp(mark: impl FnOnce()) {
+    mark();
+    let _ = tokio::time::timeout(Duration::from_secs(2), OPENING.write()).await;
+}
+
 async fn binding(stun: &str, tag: &str) -> bool {
+    let opening = OPENING.read().await;
+    if tcp_only(tag) {
+        return false;
+    }
     // The STUN server's name is looked up through the tunnel's own DNS server, never the computer's network (an engine
     // patch reads "<dns server>|<host:port>"); a tunnel whose DNS server isn't known relies on HTTPS.
     let Some(dns) = live().tunnel_dns.read().unwrap().get(tag).cloned() else { return false };
@@ -136,7 +247,9 @@ async fn binding(stun: &str, tag: &str) -> bool {
     // The first answer with our outside address is enough: the NAT-type phases after it aren't needed.
     let first = async {
         let mut progress = crate::engine::get().stun(&server, tag).await.ok()?;
+        let mut opening = Some(opening);
         while let Some(p) = progress.message().await.ok()? {
+            opening.take();
             if !p.external_addr.is_empty() || !p.error.is_empty() || p.is_final {
                 return Some(p.error.is_empty());
             }
@@ -245,5 +358,249 @@ mod tests {
         assert_eq!(Some(hold), due(&s, hold));
         assert!(dead(&next(&s, false, hold), hold, hold));
         assert_eq!(Some(hold), due(&next(&Streak::default(), false, 0), hold)); // quick re-checks wait too
+    }
+
+    const MIN: i64 = 60_000;
+
+    /// A route whose new servers never work: moved at once, then after waits of 2, 5, 15 and 30 minutes, then left alone
+    /// as not working on this network.
+    #[test]
+    fn a_route_that_never_works_backs_off_then_stops() {
+        let (mut m, mut s, mut moved_at) = (Moves::default(), Streak::default(), vec![]);
+        // Checked every 10 s: dead after a minute of failures, once its hold has passed.
+        for now in (0..6 * 60 * MIN).step_by(10_000) {
+            s = next(&s, false, now);
+            if dead(&s, now, m.hold) {
+                m = moved(m, now);
+                if !doesnt_work(&m) {
+                    moved_at.push(now);
+                }
+                s = Streak::default(); // the engine restart starts its checks again
+            }
+        }
+        assert!(m.count >= 6 && doesnt_work(&m));
+        assert!(m.hold < 7 * 60 * MIN); // still handled now and then, to check for a removed device
+        // The first move after a minute of failures, then never sooner than each wait after the one before.
+        assert_eq!(5, moved_at.len());
+        for (at, wait) in moved_at.windows(2).zip([2, 5, 15, 30]) {
+            assert!(at[1] - at[0] >= wait * MIN, "{moved_at:?}");
+        }
+        assert!(*moved_at.last().unwrap() < 60 * MIN);
+        // Not before: four moves in, it still gets its fifth.
+        assert!(!doesnt_work(&Moves { count: 5, hold: 0 }));
+    }
+
+    /// Three regular answers in a row end a run of moves; on and off doesn't.
+    #[test]
+    fn settled_after_three_answers() {
+        assert!(!settled(&[true, true]));
+        assert!(!settled(&[false, true, true, false, true, true]));
+        assert!(settled(&[false, false, true, true, true]));
+    }
+
+    /// Given up on, a route that answers three regular checks on the same network stays given up: failing again, it gets
+    /// no new run of moves. A route still being moved ends its run the same way.
+    #[test]
+    fn given_up_stays_until_the_network_changes() {
+        #[derive(Default)]
+        struct Route {
+            clock: i64,
+            m: Option<Moves>,
+            hold: i64,
+            s: Streak,
+            history: Vec<bool>,
+            moves: i32,
+        }
+        impl Route {
+            // As the connection does: checked every 10 s, regular checks counted in the history once a minute.
+            fn check(&mut self, ok: bool) {
+                self.s = next(&self.s, ok, self.clock);
+                if self.clock % MIN == 0 {
+                    self.history = record(&self.history, ok);
+                    if ends(self.m.as_ref(), &self.history) {
+                        (self.m, self.hold) = (None, 0);
+                    }
+                }
+                if dead(&self.s, self.clock, self.hold) {
+                    let m = moved(self.m.unwrap_or_default(), self.clock);
+                    (self.m, self.hold) = (Some(m), m.hold);
+                    self.moves += i32::from(!doesnt_work(&m));
+                    self.s = Streak::default();
+                }
+                self.clock += 10_000;
+            }
+            fn given_up(&self) -> bool {
+                self.m.as_ref().is_some_and(doesnt_work)
+            }
+        }
+        let mut r = Route::default();
+        while !r.given_up() {
+            r.check(false);
+        }
+        assert_eq!(5, r.moves);
+        (0..4 * 6).for_each(|_| r.check(true)); // four minutes of answers
+        assert!(settled(&r.history) && r.given_up());
+        (0..6 * 60 * 6).for_each(|_| r.check(false)); // then six hours of failures
+        assert_eq!((5, true), (r.moves, r.given_up()));
+        // Still being moved: three answers end the run, so a later failure starts from the first wait again.
+        assert!(ends(Some(&Moves { count: 3, hold: 0 }), &[true, true, true]));
+        assert!(ends(None, &[true, true, true]));
+        assert!(!ends(Some(&Moves { count: 3, hold: 0 }), &[true, false, true]));
+    }
+
+    /// Given up on and still failing, on the same network: never moved again, but its provider is still asked whether it
+    /// removed this computer, at most once every [`COOLDOWN`] while it stays dead.
+    #[test]
+    fn given_up_is_still_checked_for_a_removed_device() {
+        let (mut m, mut s, mut moves, mut asked) = (Moves::default(), Streak::default(), 0, vec![]);
+        for now in (0..6 * 60 * MIN).step_by(10_000) {
+            s = next(&s, false, now);
+            if dead(&s, now, m.hold) {
+                m = moved(m, now);
+                if doesnt_work(&m) {
+                    asked.push(now);
+                } else {
+                    moves += 1;
+                    s = Streak::default(); // only a real move restarts the engine and its checks
+                }
+            }
+        }
+        assert_eq!(5, moves);
+        assert!(asked.len() > 100);
+        assert!(asked.windows(2).all(|w| (COOLDOWN..=COOLDOWN + 10_000).contains(&(w[1] - w[0]))));
+    }
+
+    /// An own server that keeps failing spends no move budget (nothing moves it): after an unrelated engine restart,
+    /// which clears its warning, its failures bring the warning back on the same network.
+    #[test]
+    fn an_own_server_keeps_its_warning() {
+        let (mut clock, mut m, mut hold, mut s) = (0, None, 0, Streak::default());
+        let mut warned = |s: &mut Streak, rounds: i32| {
+            let mut any = false;
+            for _ in 0..rounds {
+                *s = next(s, false, clock);
+                if dead(s, clock, hold) {
+                    (m, hold) = handle(m, clock, false);
+                    any = true;
+                }
+                clock += 10_000;
+            }
+            any && m.is_none()
+        };
+        assert!(warned(&mut s, 2 * 60 * 6)); // two hours of failures
+        // An engine restart (another route's move, a sleep) clears the warning and the checks, not the hold.
+        s = Streak::default();
+        assert!(warned(&mut s, 5 * 6));
+        // A route the app does move spends the budget.
+        assert_eq!(Some(Moves { count: 1, hold: 1_000 + COOLDOWN }), handle(None, 1_000, true).0);
+    }
+
+    /// Provider routes are checked, and moved unless pinned or on a Dedicated IP. Own servers are never moved, and are
+    /// checked when their config takes all traffic or the user asks for it; a FortiGate gateway, whose config doesn't
+    /// say, only when asked; a Tailscale exit never.
+    #[test]
+    fn route_eligibility_and_movement() {
+        use crate::compiler::tests::{forti, strs};
+        use crate::model::{Location, OvpnProfile, Server, SsProfile, WgPeer};
+        let of = |loc: Location| Route::new("r", loc);
+        let verdict = |r: &Route| (eligible(r), movable(r));
+        assert_eq!((true, true), verdict(&of(Location::of("nord"))));
+        assert_eq!((true, false), verdict(&of(Location { pinned: Some(Server::default()), ..Location::of("nord") })));
+        assert_eq!((true, false), verdict(&of(Location { group: Some(DEDICATED_IP.into()), ..Location::of("nord") })));
+        let own = of(Location::default());
+        let wg = |allowed: &[&str]| Route {
+            wg: Some(WgPeer::new("w", "k", vec![], "p", "h.example:51820", strs(allowed))),
+            ..own.clone()
+        };
+        let ovpn = |config: &str| Route {
+            ovpn: Some(OvpnProfile {
+                name: "o".into(),
+                config: config.into(),
+                username: String::new(),
+                password: String::new(),
+            }),
+            ..own.clone()
+        };
+        let ss = SsProfile {
+            name: "s".into(),
+            server: "h".into(),
+            port: 1,
+            method: "m".into(),
+            password: "p".into(),
+            plugin: None,
+            plugin_opts: None,
+        };
+        let fortigate = Route { forti: Some(forti()), ..own.clone() };
+        for (r, checked) in [
+            (wg(&["0.0.0.0/0"]), true),
+            (wg(&["10.0.0.0/8", "::/0"]), true),
+            (wg(&["192.168.178.0/24"]), false),
+            (ovpn("client\n  Redirect-Gateway def1\nremote h 1194"), true),
+            (ovpn("client\n# redirect-gateway\nremote h 1194"), false),
+            (Route { ss: Some(ss), ..own.clone() }, true),
+            (fortigate, false),
+        ] {
+            assert_eq!((checked, false), verdict(&r), "{}", r.source());
+            for choice in [true, false] {
+                assert_eq!((choice, false), verdict(&Route { check_internet: Some(choice), ..r.clone() }));
+            }
+        }
+        assert_eq!(
+            (false, false),
+            verdict(&Route { ts_exit: Some("100.64.0.5".into()), check_internet: Some(true), ..own })
+        );
+    }
+
+    #[test]
+    fn marks_confirmed_failures_and_clears_passing_and_ineligible_routes() {
+        let got = answering(
+            &set(&["marked", "passed", "off"]),
+            &set(&["marked", "passed", "dead"]),
+            &set(&["passed"]),
+            &set(&["dead", "gone"]),
+        );
+        assert_eq!(set(&["marked", "dead"]), got);
+    }
+
+    /// A tunnel that carries TCP only is checked over HTTPS alone, at once: no STUN query goes to its server past the
+    /// plugin.
+    #[tokio::test(start_paused = true)]
+    async fn a_tcp_only_tunnel_gets_no_stun() {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static ASKED: AtomicI32 = AtomicI32::new(0);
+        let stun = |ok: bool| {
+            move |_| async move {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                ok
+            }
+        };
+        let start = tokio::time::Instant::now();
+        assert!(first_answer(false, stun(true), async { true }).await);
+        assert!(!first_answer(false, stun(true), async { false }).await);
+        assert_eq!((0, 0), (ASKED.load(Ordering::SeqCst), start.elapsed().as_secs()));
+        assert!(first_answer(true, stun(true), async { false }).await);
+        assert_eq!(0, start.elapsed().as_secs());
+        // STUN blocked: HTTPS answers from 3 s on.
+        assert!(first_answer(true, stun(false), async { true }).await);
+        assert_eq!((4, 3), (ASKED.load(Ordering::SeqCst), start.elapsed().as_secs()));
+    }
+
+    /// A restart that turns a tunnel TCP-only waits for the STUN checks asked for before it, but not forever for one the
+    /// engine never reports on.
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_waits_for_queued_stun_checks() {
+        let waited = async |silent_for: u64| {
+            let check = OPENING.read().await;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(silent_for)).await;
+                drop(check);
+            });
+            let (start, mut marked) = (tokio::time::Instant::now(), false);
+            no_more_udp(|| marked = true).await;
+            assert!(marked);
+            start.elapsed().as_millis()
+        };
+        assert_eq!(300, waited(300).await);
+        assert_eq!(2_000, waited(60_000).await);
     }
 }

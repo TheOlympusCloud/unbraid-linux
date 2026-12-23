@@ -15,7 +15,7 @@
                 "tag": "local"
             },
             {
-                "type": "udp",
+                "type": "tcp",
                 "tag": "dns-r-ss",
                 "server": "9.9.9.9",
                 "detour": "r-ss"
@@ -159,6 +159,7 @@
             "tag": "r-ss",
             "server": "203.0.113.5",
             "server_port": 8388,
+            "network": "tcp",
             "method": "chacha20-ietf-poly1305",
             "password": "sspw",
             "plugin": "v2ray-plugin",
