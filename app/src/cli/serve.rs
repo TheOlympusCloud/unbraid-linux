@@ -16,8 +16,8 @@ static TURN: Mutex<()> = Mutex::new(());
 /// How long a request waits for what runs off its thread: a sign-in, a catalogue, a sign-out.
 pub(super) const WAIT: Duration = Duration::from_secs(60);
 
-/// Does `req` on `ui`, the window's model, and answers it. Only route and app changes see the profile `--profile`
-/// names, as the window does while it shows one, and only for the length of the change itself.
+/// Does `req` on `ui`, the window's model, and answers it. Only route, app and website changes see the profile
+/// `--profile` names, as the window does while it shows one, and only for the length of the change itself.
 pub fn answer(ui: &Arc<Ui>, req: Request) -> Reply {
     // As the window's thread does for the speed test: what the model starts with tokio::spawn runs on the app's runtime.
     let _inside = ui.rt().enter();
@@ -135,6 +135,7 @@ fn run(ui: &Arc<Ui>, req: &Request) -> Reply {
         Cmd::Profile(ProfileArgs { cmd: Some(c), .. }) => profile::profile(ui, c, req),
         Cmd::Route(c) => route::route(ui, c, req),
         Cmd::App(c) => app::app(ui, c, req),
+        Cmd::Website(c) => website::website(ui, c, req),
         Cmd::Locations(a) => locations::locations(ui, a),
         Cmd::Favorite(c) => favorite::favorite(ui, c),
         Cmd::Provider(c) => provider::provider(ui, c),

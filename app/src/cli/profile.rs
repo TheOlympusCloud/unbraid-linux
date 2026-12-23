@@ -67,7 +67,7 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
                 .iter()
                 .map(|p| {
                     json!({ "name": p.name, "in_use": s.profile.as_deref() == Some(p.name.as_str()), "ready": p.ready(),
-                        "default_route": p.default_route, "apps": p.apps })
+                        "default_route": p.default_route, "apps": p.apps, "websites": p.sites })
                 })
                 .collect();
             let text = if rows.is_empty() {
