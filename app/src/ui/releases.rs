@@ -19,7 +19,8 @@ pub(super) struct Slots {
 
 #[derive(Default)]
 struct Told {
-    /// Releases the notice names: dismissing it stops trying them, as the user knows to remove those slots by hand.
+    /// Releases the notice was told of: dismissing their lines stops trying them, as the user knows to remove those
+    /// slots by hand.
     failed: Vec<PendingRelease>,
     unreadable: bool,
     /// Providers whose old device may still be listed.
@@ -55,7 +56,11 @@ fn unreleased(r: &PendingRelease, again: bool) -> String {
     let name = provider_name(&r.provider);
     let device = providers::get(&r.provider).and_then(|p| p.device_name(&r.blob));
     let device = device.map(|n| format!(" ({n})")).unwrap_or_default();
-    let then = if again { " yet. unbraid will try again, or you can remove it" } else { ". Remove it" };
+    let then = if again {
+        " yet. unbraid keeps trying until you dismiss this notice, or you can remove it"
+    } else {
+        ". Remove it"
+    };
     format!("Couldn't release this computer's device slot at {name}{device}{then} in your {name} account.")
 }
 
@@ -151,18 +156,19 @@ impl Ui {
         self.slots.list.pending().iter().all(|r| r.tries > 0)
     }
 
-    /// Clears the notice. The releases it named are no longer tried, and their accounts erased.
+    /// Clears the notice. The releases it named are no longer tried, and their accounts erased; one whose line another
+    /// message replaced is still tried.
     pub fn dismiss_notice(self: &Arc<Self>) {
-        self.notice.send_replace(None);
+        let old = self.notice.send_replace(None).unwrap_or_default();
         let ui = self.clone();
         self.rt.spawn_blocking(move || {
-            let (failed, unreadable) = {
-                let mut told = held(&ui.slots.told);
-                (std::mem::take(&mut told.failed), std::mem::take(&mut told.unreadable))
-            };
-            failed.iter().for_each(|r| ui.slots.list.released(r));
-            if unreadable {
+            let named = |line: &str| old.lines().any(|l| l == line);
+            let mut failed = held(&ui.slots.told).failed.clone();
+            failed.retain(|r| named(&unreleased(r, true)));
+            failed.iter().for_each(|r| ui.settled(r));
+            if named(UNREADABLE) {
                 ui.slots.list.forget_unreadable();
+                held(&ui.slots.told).unreadable = false;
             }
         });
     }
@@ -172,8 +178,9 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::providers::{airvpn, tests::offline};
-    use crate::ui::tests::{until, world};
+    use crate::ui::tests::{World, base, ctl, signing_out, until, world};
     use serde_json::json;
+    use std::sync::atomic::Ordering;
 
     fn air(id: Option<&str>, own: bool) -> String {
         json!({ "privateKey": "k", "address": ["10.0.0.2/32"], "dns": ["10.0.0.1"], "port": 1637, "mtu": 1320, "ownDevice": own,
@@ -187,6 +194,15 @@ mod tests {
 
     fn ivpn(token: &str) -> String {
         json!({ "accountId": "i-1", "sessionToken": token, "privateKey": "k", "ipAddress": "172.16.0.2" }).to_string()
+    }
+
+    /// Dismisses the notice, which another message has replaced since.
+    fn dismiss_another(w: &World) {
+        let said = w.ui.notice.borrow().clone().unwrap_or_default();
+        assert!(!said.is_empty() && !said.contains("device slot"), "{said}");
+        w.ui.dismiss_notice();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(None, *w.ui.notice.borrow());
     }
 
     #[test]
@@ -263,7 +279,7 @@ mod tests {
         w.restart();
         let lines = || w.ui.notice.borrow().iter().flat_map(|n| n.lines()).map(String::from).collect::<Vec<_>>();
         until("told", || lines().len() == 2);
-        let mullvad = "Couldn't release this computer's device slot at Mullvad yet. unbraid will try again, or you can remove it in your Mullvad account.";
+        let mullvad = "Couldn't release this computer's device slot at Mullvad yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your Mullvad account.";
         assert!(lines()[0].contains("AirVPN (unbraid)") && lines()[1] == mullvad, "{:?}", lines());
 
         let day = 1_440 * 60_000;
@@ -305,7 +321,7 @@ mod tests {
         until("told", || w.ui.slots_tried() && w.ui.notice.borrow().is_some());
         assert_eq!(
             Some(
-                "Couldn't release this computer's device slot at AirVPN (unbraid) yet. unbraid will try again, or you can remove it in your AirVPN account."
+                "Couldn't release this computer's device slot at AirVPN (unbraid) yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your AirVPN account."
             ),
             w.ui.notice.borrow().as_deref()
         );
@@ -319,5 +335,38 @@ mod tests {
         until("told of the list", || w.ui.notice.borrow().as_deref() == Some(UNREADABLE));
         w.ui.dismiss_notice();
         until("deleted", || !w.ui.slots.list.unreadable());
+    }
+
+    /// Dismissing a message that took the notice's place gives up nothing the user no longer saw there.
+    #[test]
+    fn dismissing_another_message_keeps_the_tries() {
+        let (_held, _turn) = (offline(), signing_out());
+        let mut w = world(base(), &[("airvpn", &air(Some("d-1"), true)), ("nord", "{}")]);
+        w.ui.sign_out("airvpn");
+        until("told", || w.ui.slots_tried() && w.ui.notice.borrow().is_some());
+        let line = w.ui.notice.borrow().clone().unwrap();
+        // A program unbraid can't route.
+        assert_eq!(None, w.ui.rt().block_on(w.ui.add_program("/usr/bin/python3".into())));
+        dismiss_another(&w);
+        assert_eq!(1, w.ui.slots.list.pending().len());
+        // A VPN that won't stop.
+        w.ui.warn(&line);
+        ctl::REFUSES.store(true, Ordering::SeqCst);
+        w.ui.sign_out_all();
+        until("asked to try again", || w.ui.notice.borrow().as_deref() != Some(line.as_str()));
+        ctl::REFUSES.store(false, Ordering::SeqCst);
+        dismiss_another(&w);
+        assert_eq!(1, w.ui.slots.list.pending().len());
+        // Shown again, and dismissed itself.
+        w.ui.warn(&line);
+        w.ui.dismiss_notice();
+        until("given up", || w.ui.slots.list.pending().is_empty());
+
+        std::fs::write(w.ui.store.dir().join("releases.bin"), "garbage, and long enough").unwrap();
+        w.restart();
+        until("told of the list", || w.ui.notice.borrow().as_deref() == Some(UNREADABLE));
+        w.ui.notice.send_replace(Some("Another message".into()));
+        dismiss_another(&w);
+        assert!(w.ui.slots.list.unreadable());
     }
 }

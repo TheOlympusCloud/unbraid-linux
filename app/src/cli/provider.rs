@@ -341,7 +341,7 @@ mod tests {
             assert!(!w.ui.store().current_accounts().contains_key(p));
             (r.code, r.text)
         };
-        let kept = "Couldn't release this computer's device slot at AirVPN (unbraid) yet. unbraid will try again, or you can remove it in your AirVPN account.";
+        let kept = "Couldn't release this computer's device slot at AirVPN (unbraid) yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your AirVPN account.";
         assert_eq!((OK, kept.to_string()), sign_out("airvpn"));
         // Again with the notice still up: said again. Another provider's sign-out doesn't repeat it.
         w.ui.store().account("airvpn", Some(&account.to_string()));
@@ -359,7 +359,7 @@ mod tests {
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
         let r = ask(&w, Cmd::SignOutAll { yes: true });
         ctl::LOGS_OUT.store(true, Ordering::SeqCst);
-        let left = "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at Mullvad yet. unbraid will try again, or you can remove it in your Mullvad account.";
+        let left = "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at Mullvad yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your Mullvad account.";
         assert_eq!((OK, left), (r.code, r.text.as_str()));
         assert!(w.setup().tailscale() && w.ui.store().current_accounts().is_empty());
         w.ui.notice.send_replace(None);
