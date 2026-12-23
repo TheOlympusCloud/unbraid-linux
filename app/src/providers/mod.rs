@@ -674,8 +674,17 @@ pub(crate) mod tests {
             let a = key_provider::Account { port: 1637, ..account() };
             assert_eq!(
                 "1.2.3.5:1637",
-                peer(&key_provider::link(&AirVpn, &pinned_to("airvpn", pinned), &a, || Ok(list.clone())).unwrap())
-                    .endpoint
+                peer(
+                    &key_provider::link(&AirVpn, &pinned_to("airvpn", pinned.clone()), &a, || Ok(list.clone()))
+                        .unwrap()
+                )
+                .endpoint
+            );
+            // Another server on the address a pinned one had doesn't take its place.
+            let gone = Server { name: "C".into(), ip: "1.2.3.4".into(), ..pinned };
+            assert!(
+                key_provider::link(&AirVpn, &pinned_to("airvpn", gone), &a, || Ok(list.clone()))
+                    .is_err_and(|e| matches!(e, Error::NoLongerOffered(n) if n == "C"))
             );
         }
 

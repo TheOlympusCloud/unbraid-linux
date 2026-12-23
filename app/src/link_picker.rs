@@ -4,7 +4,7 @@ use crate::addr;
 use crate::compiler::{CLASH, clashes};
 use crate::error::{Error, Result};
 use crate::model::{DIRECT, Link, Location, Route, Server, Setup, WgPeer};
-use crate::providers::{ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu};
+use crate::providers::{ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord};
 use indexmap::{IndexMap, IndexSet};
 use std::collections::BTreeMap;
 
@@ -57,6 +57,20 @@ pub fn alone(setup: &Setup, links: &IndexMap<String, Link>, id: &str) -> bool {
     mine.is_none() || links.keys().filter(|o| key(o) == mine).count() <= 1
 }
 
+/// A pinned server as its provider finds it again: by host name, and where many servers share one (AirVPN has one per
+/// country), by name too.
+fn pin_key(provider: &str, s: &Server) -> String {
+    let name = if ["airvpn", "proton", "proton-free"].contains(&provider) { s.name.as_str() } else { "" };
+    format!("{provider}|{}|{name}", s.host)
+}
+
+/// What a pinned server no longer offered is remembered by: that server on that protocol. NordVPN's lists differ by
+/// protocol, so one without it rules out only the routes on it. None for a route without a pinned server.
+pub fn gone_key(l: &Location) -> Option<String> {
+    let mode = if l.provider == "nord" { nord::tech(l) } else { l.protocol.clone().unwrap_or_default() };
+    Some(format!("{}|{mode}", pin_key(&l.provider, l.pinned.as_ref()?)))
+}
+
 /// The fallback cache's key for `r`: its provider, its place and its pinned server (a pinned route is its own entry, so
 /// it can never inherit another server's tunnel). The place is written as the earlier
 /// app wrote it, so the tunnels it saved are found again.
@@ -76,12 +90,26 @@ pub fn cache_key(r: &Route) -> String {
         text(&l.region),
         text(&l.group),
         text(&l.protocol),
-        l.pinned.as_ref().map(server_id).unwrap_or_default()
+        l.pinned.as_ref().map(pin_id).unwrap_or_default()
     )
 }
 
 fn server_id(s: &Server) -> String {
     if s.ip.is_empty() { s.host.clone() } else { s.ip.clone() }
+}
+
+/// A pin without its address is its name too: AirVPN gives every server of a country one host name.
+fn pin_id(s: &Server) -> String {
+    if s.ip.is_empty() { format!("{}|{}", s.host, s.name) } else { s.ip.clone() }
+}
+
+/// `r`'s saved tunnel; a pinned route's only while it is that very server's.
+fn saved<'l>(r: &Route, last: &'l IndexMap<String, Link>) -> Option<&'l Link> {
+    let same = |l: &&Link| {
+        let key = |s| pin_key(&r.loc.provider, s);
+        r.loc.pinned.as_ref().is_none_or(|pin| key(pin) == key(l.server()))
+    };
+    last.get(&cache_key(r)).filter(same)
 }
 
 /// The part of `s` before its last `c`, or all of it.
@@ -186,14 +214,11 @@ pub fn pick<'p>(
     let gone: IndexMap<String, Error> = blocked
         .iter()
         .filter(|(_, e)| matches!(e, Error::NoLongerOffered(_)))
-        .filter_map(|(id, e)| {
-            let l = &setup.route(Some(id))?.loc;
-            Some((format!("{}|{}", l.provider, l.pinned.as_ref()?.host), e.clone()))
-        })
+        .filter_map(|(id, e)| Some((gone_key(&setup.route(Some(id))?.loc)?, e.clone())))
         .collect();
     for r in setup.active_routes().into_iter().filter(|r| !r.imported()) {
         if out.contains_key(&r.id)
-            && let Some(e) = r.loc.pinned.as_ref().and_then(|p| gone.get(&format!("{}|{}", r.loc.provider, p.host)))
+            && let Some(e) = gone_key(&r.loc).and_then(|k| gone.get(&k))
         {
             blocked.insert(r.id.clone(), e.clone());
             out.shift_remove(&r.id);
@@ -344,10 +369,10 @@ fn fresh<'p>(
         .get(p.id())
         .ok_or_else(|| Error::Auth { message: format!("Sign in to {} for {}", p.name(), r.name()), url: None })?;
     let pinned = r.loc.pinned.as_ref();
-    let cached = last.get(&cache_key(r));
+    let cached = saved(r, last);
     // A pinned server starts from its last refreshed copy, so going offline never brings back older details.
     let loc = match (pinned, cached.map(Link::server)) {
-        (Some(pin), Some(s)) if s.host == pin.host => Location { pinned: Some(s.clone()), ..r.loc.clone() },
+        (Some(_), Some(s)) => Location { pinned: Some(s.clone()), ..r.loc.clone() },
         _ => r.loc.clone(),
     };
     let tried = match again(p, r, acc, last, used) {
@@ -358,9 +383,7 @@ fn fresh<'p>(
     let l = match tried {
         Ok(l) => l,
         Err(e @ (Error::Auth { .. } | Error::NoLongerOffered(_) | Error::BadAddress(_))) => return Err(e),
-        Err(e) => match cached
-            .filter(|c| pinned.is_none_or(|pin| c.server().host == pin.host) && trusted(c, r, accounts, providers))
-        {
+        Err(e) => match cached.filter(|c| trusted(c, r, accounts, providers)) {
             Some(c) => c.clone(),
             None => {
                 return Err(match pinned {
@@ -872,6 +895,67 @@ mod tests {
             Some(&p as &dyn Provider)
         });
         assert_eq!("a", name(&r, "2"));
+    }
+
+    /// Two pins without addresses that share AirVPN's host name stay on their own servers, also from the cache.
+    #[test]
+    fn restored_pins_sharing_a_host_name_keep_their_own_servers() {
+        let ip = |name: &str| if name == "Aladfar" { "203.0.113.10" } else { "203.0.113.20" };
+        let gone = Arc::new(Mutex::new(""));
+        let g = gone.clone();
+        let p = Fake {
+            id: "airvpn",
+            connect: Some(Box::new(move |l| {
+                let pin = l.pinned.as_ref().unwrap();
+                if pin.name == *g.lock().unwrap() {
+                    return Err(Error::NoLongerOffered(pin.name.clone()));
+                }
+                Ok(link(&Server { ip: ip(&pin.name).into(), ..pin.clone() }))
+            })),
+            ..Fake::new(vec![])
+        };
+        let pin = |name: &str| {
+            let sv = Server { name: name.into(), host: "us.vpn.airdns.org".into(), ..Server::default() };
+            Location { provider: "airvpn".into(), pinned: Some(sv), ..loc("US") }
+        };
+        let s = setup(vec![Route::new("1", pin("Aladfar")), Route::new("2", pin("Aquila"))]);
+        let picked = |p: &Fake, last: &IndexMap<String, Link>| {
+            let accounts = pairs(&[("airvpn", "acc")]);
+            pick(&s, &none(), None, &none(), &accounts, last, &IndexSet::new(), &none(), false, &none(), &|_| {
+                Some(p as &dyn Provider)
+            })
+        };
+        let first = picked(&p, &none());
+        assert_eq!(2, first.remember.len());
+        let ips = |r: &Picked| -> IndexMap<String, String> {
+            r.links.iter().map(|(id, l)| (id.clone(), l.server().ip.clone())).collect()
+        };
+        let own = pairs(&[("1", "203.0.113.10"), ("2", "203.0.113.20")]);
+        assert_eq!(own, ips(&picked(&p, &first.remember)));
+        let down = Fake { id: "airvpn", online: false, ..Fake::new(vec![]) };
+        assert_eq!(own, ips(&picked(&down, &first.remember)));
+        // The one an earlier version saved under the host name alone may be another server's: not taken.
+        let older = |r: &Route| cache_key(r).rsplit_once('|').unwrap().0.to_string();
+        let last = IndexMap::from([(older(&s.routes[0]), first.links["1"].clone())]);
+        assert!(picked(&down, &last).links.is_empty());
+        // One of them no longer offered leaves its namesake running.
+        *gone.lock().unwrap() = "Aquila";
+        let r = picked(&p, &first.remember);
+        assert_eq!(vec!["1"], r.links.keys().collect::<Vec<_>>());
+        assert!(matches!(&r.blocked["2"], Error::NoLongerOffered(n) if n == "Aquila"));
+        assert_ne!(gone_key(&pin("Aladfar")), gone_key(&pin("Aquila")));
+    }
+
+    /// Gone for its protocol only: a NordVPN server missing from one protocol's list leaves routes on another running.
+    #[test]
+    fn a_server_is_gone_for_its_protocol() {
+        let nord = |protocol: Option<&str>, name: &str| {
+            let sv = Server { name: name.into(), ..a() };
+            gone_key(&Location { protocol: protocol.map(String::from), pinned: Some(sv), ..Location::of("nord") })
+        };
+        assert_ne!(nord(Some("wireguard_udp"), "a"), nord(Some("openvpn_udp"), "a"));
+        assert_eq!(nord(None, "a"), nord(Some("wireguard_udp"), "renamed"));
+        assert_eq!(None, gone_key(&Location::of("nord")));
     }
 
     /// A server no longer offered blocks every route pinned to it in the same pass, whichever asked first.
