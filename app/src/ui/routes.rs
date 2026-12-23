@@ -255,20 +255,38 @@ pub fn default_label(total: Option<usize>, chosen: usize) -> String {
     }
 }
 
-/// Asked before removing a route: `chose` apps chose it (in use), and it also goes from the saved profiles `others`.
-pub fn remove_text(chose: usize, others: &[String]) -> String {
-    let mut t = match chose {
-        0 => "No app chose it.".to_string(),
-        1 => "1 app chose it and follows the default route from now on.".into(),
-        n => format!("{n} apps chose it and follow the default route from now on."),
+/// Who loses a choice when routes `gone` are removed: how many apps chose one in the setup in use, and the saved
+/// profiles that list one.
+fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
+    let (it, goes) = if gone.len() == 1 { ("it", "It also goes") } else { ("one of them", "They also go") };
+    let mut t = match s.apps.values().filter(|r| gone.contains(*r)).count() {
+        0 => format!("No app chose {it}."),
+        1 => format!("1 app chose {it} and follows the default route from now on."),
+        n => format!("{n} apps chose {it} and follow the default route from now on."),
     };
+    let others = also_in(s, gone);
     if !others.is_empty() {
-        t += &format!(" It also goes from {}.", others.join(", "));
-    }
-    if chose > 0 || !others.is_empty() {
-        t += " You can add the route again, but not those choices.";
+        t += &format!(" {goes} from {}.", others.join(", "));
     }
     t
+}
+
+/// What is said of routes `gone` when the server or the Tailscale they go through is removed; none when there are none.
+pub fn gone_text(s: &Setup, gone: &IndexSet<String>) -> Option<String> {
+    let what = match gone.len() {
+        0 => return None,
+        1 => "The route through it is removed.",
+        _ => "The routes through it are removed.",
+    };
+    Some(format!("{what} {}", affected(s, gone)))
+}
+
+/// Asked before removing route `id`, said once a command did it.
+pub fn remove_text(s: &Setup, id: &str) -> String {
+    let gone = IndexSet::from([id.to_string()]);
+    let lost = s.apps.values().any(|r| r == id) || !also_in(s, &gone).is_empty();
+    let again = if lost { " You can add the route again, but not those choices." } else { "" };
+    affected(s, &gone) + again
 }
 
 /// Asked before taking a route out of profile `draft`, not in use, where `chose` apps chose it; `removes`: no other
@@ -449,11 +467,11 @@ fn new_default(shown: &Setup, apps: &[App], act: Act, text: &str, id: &str) -> R
     RouteAction { ask, ..action(act, text) }
 }
 
-/// The saved profiles, other than the one in use, that list route `id`: removing it takes it from them too.
-pub fn also_in(s: &Setup, id: &str) -> Vec<String> {
+/// The saved profiles, other than the one in use, that list one of routes `gone`: they go from there too.
+fn also_in(s: &Setup, gone: &IndexSet<String>) -> Vec<String> {
     s.saved()
         .into_iter()
-        .filter(|p| Some(&p.name) != s.profile.as_ref() && p.own().contains(id))
+        .filter(|p| Some(&p.name) != s.profile.as_ref() && !p.own().is_disjoint(gone))
         .map(|p| p.name)
         .collect()
 }
@@ -496,9 +514,9 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
         act,
         ..Question::default()
     };
-    let chose = shown.apps.values().filter(|r| *r == id).count();
     if let Some(d) = draft {
         if id != shown.default_route {
+            let chose = shown.apps.values().filter(|r| *r == id).count();
             let removes = drop_removes(s, d, id);
             let title = if removes { format!("Remove {name}?") } else { format!("Remove {name} from {d}?") };
             let drop = RouteAction {
@@ -516,12 +534,9 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
         sheet.actions.push(action(Act::Rename, "Rename"));
     }
     if id != s.default_route {
-        let others = also_in(s, id);
-        let also = others.join(", ");
-        let ask = route_refused(s, id).map_or_else(
-            || removal(format!("Remove {name}?"), remove_text(chose, &others), Act::Remove),
-            |r| choose_first(&r),
-        );
+        let also = also_in(s, &IndexSet::from([id.to_string()])).join(", ");
+        let ask = route_refused(s, id)
+            .map_or_else(|| removal(format!("Remove {name}?"), remove_text(s, id), Act::Remove), |r| choose_first(&r));
         let remove = |text: String| RouteAction { ask: Some(ask.clone()), ..action(Act::Remove, text) };
         menu.push(make_default.clone());
         menu.push(remove(if also.is_empty() {
@@ -1158,7 +1173,7 @@ mod tests {
              again, but not those choices.",
             us.text
         );
-        assert_eq!("No app chose it.", remove_text(0, &[]));
+        assert_eq!("No app chose it.", remove_text(&set_up(), "nowhere"));
         let new = ask(&v.exceptions[0], Act::MakeDefault).unwrap();
         assert_eq!("Make United States the default?", new.title);
         assert_eq!(

@@ -109,7 +109,7 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         prompt(
             "tsout",
             "Sign out of Tailscale?",
-            "Tailscale exit routes are removed. Their apps follow the default route.",
+            crate::ui::tailscale_text(s).unwrap_or_else(|| "It isn't used by any route.".into()),
             row("Sign out", "").act(Act::SignOutTailscale, "").danger(),
         )
     };
@@ -205,12 +205,17 @@ mod tests {
     fn a_default_through_tailscale_refuses_signing_out() {
         let mut w = World::new().at(&["tailscale"]);
         w.setup.home.tailscale = true;
-        let ask = |w: &World| w.view().dialogs.into_iter().find(|d| d.key == "tsout").unwrap().confirm.act;
-        assert_eq!(Act::SignOutTailscale, ask(&w));
+        let ask = |w: &World| {
+            let d = w.view().dialogs.into_iter().find(|d| d.key == "tsout").unwrap();
+            (d.confirm.act, d.text)
+        };
+        assert_eq!((Act::SignOutTailscale, "It isn't used by any route.".into()), ask(&w));
         w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });
-        assert_eq!(Act::SignOutTailscale, ask(&w));
+        w.setup.apps.insert("steam".into(), "ts".into());
+        let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
+        assert_eq!((Act::SignOutTailscale, who.into()), ask(&w));
         w.setup.default_route = "ts".into();
-        assert_eq!(Act::ChooseDefault, ask(&w));
+        assert_eq!(Act::ChooseDefault, ask(&w).0);
     }
 
     /// Sending files: the devices that take them, online first and only those clickable; while a send runs no other

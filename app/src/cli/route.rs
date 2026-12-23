@@ -4,7 +4,7 @@ use super::place::{Target, place, same};
 use super::serve::{as_shown, change, table};
 use super::*;
 use crate::model::{CarriesDefault, DIRECT, Route, Setup};
-use crate::ui::routes::{also_in, missing_apps_text, remove_text};
+use crate::ui::routes::{missing_apps_text, remove_text};
 use crate::ui::{Ui, picker};
 use serde_json::json;
 use std::sync::Arc;
@@ -272,13 +272,10 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             Err(e) => e,
             Ok(r) => {
                 // Said once it is done: the command was the answer the window asks for.
-                let now = ui.store().current();
-                let chose = now.apps.values().filter(|v| **v == r.id).count();
-                let others = also_in(&now, &r.id);
+                let text = remove_text(&ui.store().current(), &r.id);
                 match ui.remove_route(&r.id) {
                     Some(refused) => Reply::fail(FAILED, refused.text()),
-                    None if chose == 0 && others.is_empty() => Reply::ok(""),
-                    None => Reply::ok(remove_text(chose, &others)),
+                    None => Reply::ok(text),
                 }
             }
         },

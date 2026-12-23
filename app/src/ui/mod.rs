@@ -77,6 +77,16 @@ pub fn server_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
     s.refuses_removing(&server_routes(s, id), name.as_deref().unwrap_or("This server"))
 }
 
+/// Who signing out of Tailscale affects, none when no route uses an exit node: asked before, said once a command did.
+pub fn tailscale_text(s: &Setup) -> Option<String> {
+    routes::gone_text(s, &ts_routes(s))
+}
+
+/// Who removing saved server `id` affects, none when no route uses it: asked before, said once a command did.
+pub fn server_text(s: &Setup, id: &str) -> Option<String> {
+    routes::gone_text(s, &server_routes(s, id))
+}
+
 /// Why route `id` can't be removed from `s`: it is a default, there or in a saved profile.
 pub fn route_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
     let name = s.route(Some(id)).map(Route::name);

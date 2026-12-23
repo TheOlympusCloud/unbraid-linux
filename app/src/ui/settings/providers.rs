@@ -137,15 +137,10 @@ fn providers_dialogs(i: &Inputs) -> Vec<Dialog> {
             d.push(choose_first(key, &r));
             continue;
         }
-        let why = if used == 0 {
-            "It isn't used by any route."
-        } else {
-            "The routes using it are removed too; their apps follow the default route."
-        };
         d.push(prompt(
             key,
             format!("Remove {}?", sv.name()),
-            why,
+            crate::ui::server_text(s, &sv.id).unwrap_or_else(|| "It isn't used by any route.".into()),
             row("Remove", "").act(Act::RemoveServer, &sv.id).danger(),
         ));
     }
@@ -189,6 +184,17 @@ mod tests {
         let mut w = World::new();
         let ask = |w: &World| w.view().dialogs.into_iter().find(|d| d.key == "remove:s1").unwrap();
         assert_eq!(("Remove Home lab?", Act::RemoveServer), (ask(&w).title.as_str(), ask(&w).confirm.act));
+        assert_eq!("The route through it is removed. No app chose it.", ask(&w).text);
+        // Its routes, the apps on them and the other profiles that list them.
+        let lab = w.setup.route(Some("lab")).unwrap().clone();
+        w.setup.routes.push(Route { id: "lab2".into(), ..lab });
+        w.setup.apps.extend([("steam".into(), "lab".into()), ("mail".into(), "lab2".into())]);
+        w.setup.profiles = vec![crate::model::Profile::with_apps("Desk", "nl", &[("mail", "lab2")])];
+        assert_eq!(
+            "The routes through it are removed. 2 apps chose one of them and follow the default route from now on. \
+             They also go from Desk.",
+            ask(&w).text
+        );
         w.setup.default_route = "lab".into();
         let d = ask(&w);
         assert_eq!(
