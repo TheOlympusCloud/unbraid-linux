@@ -56,6 +56,10 @@ use tests::ctl;
 pub(crate) const TAILSCALE_LEFT: &str =
     "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.";
 
+pub(crate) fn not_stopped(what: &str) -> String {
+    format!("Couldn't stop the VPN to {what}. Try again.")
+}
+
 /// Whether taking route `id` out of profile `d` removes it altogether: no other profile lists it.
 fn drop_removes(s: &Setup, d: &str, id: &str) -> bool {
     !dropped(s, d, id).unlisted(&IndexSet::from([id.to_string()])).is_empty()
@@ -767,7 +771,7 @@ impl Ui {
     ) -> Option<T> {
         let done = ctl::while_stopped(f).await;
         if done.is_none() {
-            self.notice.send_replace(Some(format!("Couldn't stop the VPN to {what}. Try again.")));
+            self.notice.send_replace(Some(not_stopped(what)));
         }
         done
     }
