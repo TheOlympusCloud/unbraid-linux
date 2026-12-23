@@ -85,7 +85,7 @@ impl Ui {
     }
 
     /// Asks each provider with a release due to let go of its slot, all at the same time, and names those that failed
-    /// in the notice. How long until the next one is due.
+    /// in the notice. How long until the next look: an hour at most, as the wait stands still while the computer sleeps.
     fn release_due(&self, now: i64) -> Option<Duration> {
         let list = &self.slots.list;
         if list.unreadable() && !std::mem::replace(&mut held(&self.slots.told).unreadable, true) {
@@ -108,7 +108,7 @@ impl Ui {
             self.warn(&unreleased(r, again));
         }
         let next = list.pending().iter().map(|r| r.next).min()?;
-        Some(Duration::from_millis((next - now_ms()).max(1_000) as u64))
+        Some(Duration::from_millis((next - now_ms()).clamp(1_000, 3_600_000) as u64))
     }
 
     /// False when `r` is to be tried again.
@@ -291,7 +291,8 @@ mod tests {
                 }
                 Ok(format!(r#"{{"devices":[{listed}]}}"#))
             });
-            w.ui.release_due(now_ms() + days * day);
+            // Looked at again within the hour, however far the next try is.
+            assert!(w.ui.release_due(now_ms() + days * day) <= Some(Duration::from_secs(3_600)));
             assert_eq!((said, said), (lines().len(), w.ui.slots.list.pending().len()), "{:?}", lines());
         }
         assert_eq!(vec![mullvad], lines());
