@@ -351,6 +351,7 @@ fn warning(vpn: &VpnState, r: &Route) -> String {
             "Not answering. Check the gateway, or turn off Check internet access if it only reaches a private network."
                 .into()
         }
+        None if r.ss.is_some() => "Not answering. Check the server and its access key.".into(),
         // A provider's downloaded file may simply have expired.
         None => "Not answering. If this file came from a provider, it may have expired: download a new one.".into(),
     }

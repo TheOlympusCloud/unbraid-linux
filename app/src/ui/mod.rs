@@ -1910,10 +1910,12 @@ pub(crate) mod tests {
         }
 
         pub async fn forget_tailscale() -> Result<(), tonic::Status> {
-            match () {
-                _ if NO_ENGINE.load(Ordering::SeqCst) => Err(tonic::Status::unavailable("no socket")),
-                _ if KEEPS_NODE.load(Ordering::SeqCst) => Err(tonic::Status::internal("in use")),
-                _ => Ok(()),
+            if NO_ENGINE.load(Ordering::SeqCst) {
+                Err(tonic::Status::unavailable("no socket"))
+            } else if KEEPS_NODE.load(Ordering::SeqCst) {
+                Err(tonic::Status::internal("in use"))
+            } else {
+                Ok(())
             }
         }
 

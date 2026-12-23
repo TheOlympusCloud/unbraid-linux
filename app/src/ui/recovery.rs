@@ -4,13 +4,19 @@
 use super::*;
 use crate::store::{SETUP, Trouble};
 use crate::{engine, keyring, paths};
+use std::sync::LazyLock;
 
 pub const TITLE: &str = "unbraid couldn't open your saved settings.";
 /// Under "Start fresh?".
 pub const REMOVED: &str = "Your routes, sign-ins and settings on this computer are removed. You sign in and set up unbraid again. Statistics stay.";
 pub const STILL: &str = "Still couldn't open them.";
-/// Start fresh with the engine gone, which keeps the Tailscale sign-in: as [`engine::MISSING`] says of a connect.
-const NO_ENGINE: &str = "The unbraid engine isn't running, so this computer's Tailscale sign-in couldn't be deleted and nothing was removed. Start it with: sudo systemctl enable --now unbraid-engine. Then try again.";
+/// Start fresh with the engine gone, which keeps the Tailscale sign-in.
+static NO_ENGINE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}. Then try again: nothing was removed, because this computer's Tailscale sign-in couldn't be deleted.",
+        engine::MISSING
+    )
+});
 
 /// Why `store`'s saved settings can't be opened, for the user; none while they are open.
 pub fn why(store: &Store) -> Option<String> {
@@ -62,7 +68,7 @@ impl Ui {
             let node = store.ts_stored();
             if node && let Err(e) = ctl::forget_tailscale().await {
                 return Err(if engine::missing(&e) {
-                    NO_ENGINE
+                    NO_ENGINE.as_str()
                 } else {
                     "Couldn't delete this computer's Tailscale sign-in, so nothing was removed. Try again."
                 });
