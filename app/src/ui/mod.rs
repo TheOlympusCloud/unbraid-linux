@@ -849,7 +849,8 @@ impl Ui {
             if let Some(k) = auth_key.filter(|_| saved) {
                 blocking(move || clear_clip_if(&k)).await;
             }
-            if used && saved && on {
+            // Saved or not, as on a full disk: what can't start says so, a VPN left off wouldn't.
+            if used && on {
                 ctl::start();
             }
             Ok(left)
@@ -2407,6 +2408,20 @@ pub(crate) mod tests {
         let ended = switch(&w, hs.as_deref(), None);
         ctl::KEEPS_NODE.store(false, Ordering::SeqCst);
         assert_eq!((Ok(""), Some(SignIn::Asks)), (ended.0, *w.ui.store.ts_node.borrow()));
+    }
+
+    /// On a full disk the change is lost when the app quits, which it says; the VPN comes back all the same.
+    #[test]
+    fn a_server_change_that_isnt_saved_still_starts_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = signing_out();
+        let (w, hs) = on_tailscale();
+        let mode = |m| std::fs::set_permissions(w.dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let ended = switch(&w, hs.as_deref(), Some("hskey-1"));
+        mode(0o700);
+        assert_eq!((Ok(""), 1), ended);
+        assert_eq!((hs, Some("hskey-1".into())), (w.setup().home.ts_control_url, w.setup().home.ts_auth_key));
     }
 
     /// The same server again changes nothing; a new key on it signs in afresh and keeps the exit routes.
