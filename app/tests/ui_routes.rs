@@ -24,7 +24,7 @@ slint::slint! {
     import { Ink } from "../ui/theme.slint";
     import { Motion } from "../ui/motion.slint";
     export { RoutesPage, ProfilesPage, LimitSheetPage, Ink, Motion }
-    export { Act, RouteAction, Sheet, ExitLine, AppMark, RouteCard, ExitRow, HomeRow, Phase } from "../ui/routes.slint";
+    export { Act, Question, RouteAction, Sheet, ExitLine, AppMark, RouteCard, ExitRow, HomeRow, Phase } from "../ui/routes.slint";
     export { ProfileRow, ProfileSheetView, UseBarView } from "../ui/profiles.slint";
 
     // The window as it will be: the sidebar, then the page; the limit sheet over both.
@@ -56,20 +56,38 @@ fn list<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
 }
 
-fn action(a: &logic::RouteAction) -> RouteAction {
-    let act = match a.act {
+fn act(a: logic::Act) -> Act {
+    match a {
         logic::Act::ChangeLocation => Act::ChangeLocation,
         logic::Act::Rename => Act::Rename,
         logic::Act::Destinations => Act::Destinations,
         logic::Act::MakeDefault => Act::MakeDefault,
         logic::Act::MakeDirectDefault => Act::MakeDirectDefault,
+        logic::Act::ChooseDefault => Act::ChooseDefault,
         logic::Act::AssignInApps => Act::AssignInApps,
         logic::Act::Remove => Act::Remove,
         logic::Act::Drop => Act::Drop,
         logic::Act::Pause => Act::Pause,
         logic::Act::Disconnect => Act::Disconnect,
-    };
-    RouteAction { act, text: text(&a.text), danger: a.danger, minutes: a.minutes }
+    }
+}
+
+fn action(a: &logic::RouteAction) -> RouteAction {
+    let ask = a.ask.as_ref().map(|q| Question {
+        title: text(&q.title),
+        text: text(&q.text),
+        confirm: text(&q.confirm),
+        danger: q.danger,
+        act: act(q.act),
+        profile: text(&q.profile),
+    });
+    RouteAction {
+        act: act(a.act),
+        text: text(&a.text),
+        danger: a.danger,
+        minutes: a.minutes,
+        ask: ask.unwrap_or_default(),
+    }
 }
 
 fn sheet(s: &logic::Sheet) -> Sheet {
@@ -99,6 +117,7 @@ fn card(c: &logic::RouteCard) -> RouteCard {
         apps: list(c.apps.iter().map(|a| AppMark { pkg: text(&a.pkg), letter: text(&a.letter) }).collect()),
         more: c.more,
         exit: exit(&c.exit),
+        warning: text(&c.warning),
         wide: c.wide,
         menu: list(c.menu.iter().map(action).collect()),
         sheet: sheet(&c.sheet),
@@ -137,6 +156,8 @@ fn show_routes(shot: &Shot, v: &logic::RoutesView) {
     page.set_retry(text(&v.retry));
     page.set_use_bar(v.use_bar.as_ref().map(use_bar).unwrap_or_default());
     page.set_not_set(v.not_set);
+    page.set_default_missing(v.default_missing);
+    page.set_missing_apps(text(&v.missing_apps));
     page.set_default_route(card(&v.default_route));
     page.set_exceptions(list(v.exceptions.iter().map(card).collect()));
     page.set_all_default(v.all_default);
@@ -158,7 +179,7 @@ fn show_routes(shot: &Shot, v: &logic::RoutesView) {
     page.set_home(
         v.home
             .as_ref()
-            .map(|h| HomeRow { sub: text(&h.sub), login_url: text(&h.login_url), lit: h.lit })
+            .map(|h| HomeRow { title: text(&h.title), sub: text(&h.sub), login_url: text(&h.login_url), lit: h.lit })
             .unwrap_or_default(),
     );
     page.set_power(sheet(&v.power));
@@ -248,6 +269,7 @@ fn listed() -> Vec<logic::App> {
         pkg: pkg.into(),
         label: label.into(),
         group: group.iter().map(|g| g.to_string()).collect(),
+        system: false,
     };
     let fx = ["firefox", "firefox-private", "alacarte-made-1"];
     let lo = ["libreoffice-startcenter", "libreoffice-writer"];
@@ -339,7 +361,7 @@ fn routes_as_approved() {
         assert_eq!(GROUND, at(&px, 1280, 700, 290), "{file}: the ground between band and cards");
         assert_eq!(SURFACE, at(&px, 1280, 700, 120), "{file}: the band's surface");
         assert_eq!(BAD, at(&px, 1280, 1178, 160), "{file}: the power cookie, red while unprotected");
-        assert_eq!(SURFACE_TOP, at(&px, 1280, 700, 345), "{file}: the default route's card");
+        assert_eq!(SURFACE, at(&px, 1280, 600, 345), "{file}: the default route's card, a row like the others");
         assert_eq!(SURFACE, at(&px, 1280, 600, 535), "{file}: the first exception's row");
         assert_eq!(GROUND, at(&px, 1280, 600, 700), "{file}: Direct's row has no fill");
         assert_eq!(SURFACE, at(&px, 1280, 1000, 300), "{file}: the Exits card");
@@ -390,6 +412,9 @@ fn route_menu_and_sheet() {
     let px = render(&shot, 1280, 800, &dir.join("routes-menu.png"));
     assert_eq!(SURFACE_TOP, at(&px, 1280, 700, 480), "the menu's panel below the card");
     click(&shot, 680.0, 463.0, PointerEventButton::Left);
+    render(&shot, 1280, 800, &dir.join("routes-direct-question.png"));
+    assert_eq!("", made.borrow().as_str(), "it asks first");
+    click(&shot, 830.0, 447.0, PointerEventButton::Left);
     assert_eq!("direct", made.borrow().as_str(), "Make Direct the default");
     click(&shot, 400.0, 398.0, PointerEventButton::Left);
     let px = render(&shot, 1280, 800, &dir.join("routes-sheet.png"));

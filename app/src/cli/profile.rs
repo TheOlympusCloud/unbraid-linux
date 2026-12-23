@@ -2,7 +2,7 @@
 
 use super::serve::{keep_view, no_profile, settle, table};
 use super::*;
-use crate::model::Route;
+use crate::model::{DIRECT, PREVIOUS, Route};
 use crate::ui::Ui;
 use serde_json::json;
 use std::sync::Arc;
@@ -21,8 +21,13 @@ pub struct ProfileArgs {
 pub enum ProfileCmd {
     /// The saved profiles, the one in use marked
     List,
-    /// Switch to a profile: its routes connect
-    Use { name: String },
+    /// Switch to a profile: its routes connect. A setup in use that no profile holds is saved as Previous first
+    Use {
+        name: String,
+        /// Switch without saving that setup: it is lost
+        #[arg(long)]
+        discard: bool,
+    },
     /// Save a new profile: a copy of the setup in use, or empty
     New {
         name: String,
@@ -52,7 +57,11 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
                 .iter()
                 .map(|p| {
                     let mark = if s.profile.as_deref() == Some(p.name.as_str()) { "*" } else { "" };
-                    let default = s.route(Some(&p.default_route)).map_or_else(|| p.default_route.clone(), Route::name);
+                    let default = match s.route(Some(&p.default_route)).map(Route::name) {
+                        Some(n) => n,
+                        None if p.ready() && p.default_route != DIRECT => "no longer exists".into(),
+                        None => p.default_route.clone(),
+                    };
                     vec![mark.into(), p.name.clone(), default, p.apps.len().to_string()]
                 })
                 .collect();
@@ -71,14 +80,23 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
             };
             Reply::ok(text).with(json!(data))
         }
-        ProfileCmd::Use { name } if !exists(name) => no_profile(name),
-        ProfileCmd::Use { name } => keep_view(ui, || {
+        ProfileCmd::Use { name, .. } if !exists(name) => no_profile(name),
+        ProfileCmd::Use { name, discard } => keep_view(ui, || {
             let asked = ui.limit_ask.borrow().clone();
-            ui.use_profile(name);
+            let kept = s.loose() && !discard;
+            if !ui.use_profile(name, (!discard).then_some(PREVIOUS)) {
+                return Ok(Reply::fail(
+                    FAILED,
+                    format!(
+                        "No profile holds the setup in use, and it can't be saved as {PREVIOUS}: save it under a name \
+                         (unbraid profile new NAME), or add --discard to lose it"
+                    ),
+                ));
+            }
             settle(ui, req.over_limit, &asked)?;
             let s = ui.store().current();
             Ok(if s.profile.as_deref() == Some(name.as_str()) {
-                Reply::ok("")
+                Reply::ok(if kept { format!("Saved the setup in use as {PREVIOUS}") } else { String::new() })
             } else if s.profiles.iter().any(|p| p.name == *name && !p.ready()) {
                 Reply::fail(
                     ASK,
@@ -130,7 +148,40 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
 mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
+    use crate::model::Profile;
     use crate::ui::tests::base;
+
+    /// A setup no profile holds is saved as Previous before a switch, unless --discard says to lose it.
+    #[test]
+    fn a_switch_keeps_the_setup_in_use() {
+        let mut s = base();
+        s.profiles = vec![Profile::new("Trip", "us")];
+        let to = |name: &str, discard| {
+            Cmd::Profile(ProfileArgs { name: None, cmd: Some(ProfileCmd::Use { name: name.into(), discard }) })
+        };
+        let w = nord(s.clone());
+        let r = ask(&w, to("Trip", false));
+        assert_eq!((OK, "Saved the setup in use as Previous"), (r.code, r.text.as_str()));
+        assert_eq!(
+            (Some("Trip"), vec!["Trip", PREVIOUS]),
+            (w.setup().profile.as_deref(), w.setup().profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())
+        );
+        assert_eq!(
+            (OK, ""),
+            (ask(&w, to(PREVIOUS, false)).code, ask(&w, to("Trip", false)).text.as_str()),
+            "both saved"
+        );
+        let w = nord(s.clone());
+        assert_eq!(OK, ask(&w, to("Trip", true)).code);
+        assert_eq!(1, w.setup().profiles.len());
+        // It can't be saved over the profile switched to.
+        s.profiles = vec![Profile::new(PREVIOUS, "us")];
+        let w = nord(s);
+        let r = ask(&w, to(PREVIOUS, false));
+        assert_eq!(FAILED, r.code);
+        assert!(r.text.contains("--discard"), "{}", r.text);
+        assert_eq!(None, w.setup().profile);
+    }
 
     #[test]
     fn profiles() {
@@ -146,7 +197,13 @@ mod tests {
         );
         assert_eq!(OK, r.code);
         assert_eq!(None, *w.ui.viewing.borrow(), "the window doesn't jump to the new profile");
-        let r = ask(&w, Cmd::Profile(ProfileArgs { name: None, cmd: Some(ProfileCmd::Use { name: "Away".into() }) }));
+        let r = ask(
+            &w,
+            Cmd::Profile(ProfileArgs {
+                name: None,
+                cmd: Some(ProfileCmd::Use { name: "Away".into(), discard: false }),
+            }),
+        );
         assert_eq!(ASK, r.code, "an empty profile needs a default route first: {}", r.text);
         assert_eq!(Some("Home"), w.setup().profile.as_deref());
         let p = |cmd| ask(&w, Cmd::Profile(ProfileArgs { name: None, cmd: Some(cmd) }));

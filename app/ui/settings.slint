@@ -11,7 +11,7 @@ import { ImporterPage } from "importer.slint";
 
 // What a row, or a dialog's button, does when clicked; the row's [arg] says what it acts on.
 export enum SettingsAct {
-    none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, home-config, opt, filter, filter-routes,
+    none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, home-config, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, send-files, cancel-send, subnets,
     delete-stats, limit, sign-out, rename-server, remove-server
@@ -132,6 +132,8 @@ export global SettingsPage {
     // The home tunnel: its config file, from the desktop's file chooser; Remove.
     callback pick-home-config();
     callback remove-home-wg();
+    // Another default route: for saved profile [name], or the setup in use with "".
+    callback choose-default(name: string);
     callback set-opt(provider: string, key: string, value: string);
     // unbraid's filter: [id] one of the public filters, "" none; NextDNS and the user's own from their dialogs.
     callback set-filter(id: string);
@@ -200,6 +202,8 @@ export global SettingsPage {
             self.set-lan(!r.checked);
         } else if r.act == SettingsAct.home-config {
             self.pick-home-config();
+        } else if r.act == SettingsAct.choose-default {
+            self.choose-default(r.arg);
         } else if r.act == SettingsAct.opt {
             self.set-opt(self.provider, r.arg, r.end == SettingsEnd.toggle ? (r.checked ? "off" : "on") : r.value);
         } else if r.act == SettingsAct.filter {

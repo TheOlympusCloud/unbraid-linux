@@ -2,9 +2,9 @@
 
 use super::{
     APPS, Act, AppMark, AppWindow, ExitLine, ExitRow, HomeRow, LimitSheetPage, ProfileRow, ProfileSheetView,
-    ProfilesPage, RouteAction, RouteCard, RoutesPage, Sheet, UseBarView, Win, list, phase, sync, text, with,
+    ProfilesPage, Question, RouteAction, RouteCard, RoutesPage, Sheet, UseBarView, Win, list, phase, sync, text, with,
 };
-use crate::model::Setup;
+use crate::model::{PREVIOUS, Setup, eq_ignore_case};
 use crate::ui::{limit_sheet, profiles as plogic, routes as logic};
 use crate::vpn::{self, VpnState};
 use crate::{providers, stats};
@@ -30,20 +30,41 @@ pub struct Glue {
     exits: std::rc::Rc<slint::VecModel<ExitRow>>,
 }
 
-fn action(a: &logic::RouteAction) -> RouteAction {
-    let act = match a.act {
+fn act(a: logic::Act) -> Act {
+    match a {
         logic::Act::ChangeLocation => Act::ChangeLocation,
         logic::Act::Rename => Act::Rename,
         logic::Act::Destinations => Act::Destinations,
         logic::Act::MakeDefault => Act::MakeDefault,
         logic::Act::MakeDirectDefault => Act::MakeDirectDefault,
+        logic::Act::ChooseDefault => Act::ChooseDefault,
         logic::Act::AssignInApps => Act::AssignInApps,
         logic::Act::Remove => Act::Remove,
         logic::Act::Drop => Act::Drop,
         logic::Act::Pause => Act::Pause,
         logic::Act::Disconnect => Act::Disconnect,
-    };
-    RouteAction { act, text: text(&a.text), danger: a.danger, minutes: a.minutes }
+    }
+}
+
+fn question(q: &logic::Question) -> Question {
+    Question {
+        title: text(&q.title),
+        text: text(&q.text),
+        confirm: text(&q.confirm),
+        danger: q.danger,
+        act: act(q.act),
+        profile: text(&q.profile),
+    }
+}
+
+fn action(a: &logic::RouteAction) -> RouteAction {
+    RouteAction {
+        act: act(a.act),
+        text: text(&a.text),
+        danger: a.danger,
+        minutes: a.minutes,
+        ask: a.ask.as_ref().map(question).unwrap_or_default(),
+    }
 }
 
 fn sheet(s: &logic::Sheet) -> Sheet {
@@ -73,6 +94,7 @@ fn card(c: &logic::RouteCard) -> RouteCard {
         apps: list(c.apps.iter().map(|a| AppMark { pkg: text(&a.pkg), letter: text(&a.letter) }).collect()),
         more: c.more,
         exit: exit(&c.exit),
+        warning: text(&c.warning),
         wide: c.wide,
         menu: list(c.menu.iter().map(action).collect()),
         sheet: sheet(&c.sheet),
@@ -117,6 +139,12 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_choose_default(|| {
         with(|win| win.open_picker("default"));
     });
+    page.on_choose_default_of(|name| {
+        with(|win| win.choose_default(&name));
+    });
+    page.on_follow_default(|| {
+        with(|win| win.ui.follow_missing());
+    });
     page.on_change_location(|id| {
         with(|win| {
             let own = win.ui.own_route(&id);
@@ -145,16 +173,30 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| win.ui.set_destinations(&id, &t, vpn_dns));
     });
     page.on_remove_route(|id| {
+        // Refused while it is a default: the page offered another one instead, unless that changed meanwhile.
         with(|win| win.ui.remove_route(&id));
     });
     page.on_drop_route(|id| {
         with(|win| win.ui.drop_route(&id));
     });
     page.on_retry_switch(|name| {
-        with(|win| win.ui.use_profile(&name));
+        with(|win| win.ui.choose_profile(&name));
     });
     page.on_use_profile(|name| {
-        with(|win| win.ui.use_profile(&name));
+        with(|win| win.ui.choose_profile(&name));
+    });
+    page.on_save_and_switch(|name| {
+        with(|win| win.ui.save_and_switch(&name).err()).flatten().unwrap_or_default().into()
+    });
+    page.on_switch_anyway(|| {
+        with(|win| {
+            if let Some(name) = win.ui.switch_ask.send_replace(None) {
+                win.ui.use_profile(&name, None);
+            }
+        });
+    });
+    page.on_stay(|| {
+        with(|win| win.ui.switch_ask.send_replace(None));
     });
     page.on_dismiss_refused(|| {
         vpn::profiles::refused().send_replace(None);
@@ -252,7 +294,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         .apps
         .borrow()
         .iter()
-        .map(|a| logic::App { pkg: a.pkg.clone(), label: a.label.clone(), group: a.group.clone() })
+        .map(|a| logic::App { pkg: a.pkg.clone(), label: a.label.clone(), system: a.system, group: a.group.clone() })
         .collect();
     let live = stats::live().borrow().clone();
     let viewing = ui.viewing.borrow().clone();
@@ -307,6 +349,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_retry(text(&v.retry));
     page.set_use_bar(v.use_bar.as_ref().map(use_bar).unwrap_or_default());
     page.set_not_set(v.not_set);
+    page.set_default_missing(v.default_missing);
+    page.set_missing_apps(text(&v.missing_apps));
     if old.is_none_or(|o| o.default_route != v.default_route) {
         page.set_default_route(card(&v.default_route));
     }
@@ -337,7 +381,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_home(
         v.home
             .as_ref()
-            .map(|h| HomeRow { sub: text(&h.sub), login_url: text(&h.login_url), lit: h.lit })
+            .map(|h| HomeRow { title: text(&h.title), sub: text(&h.sub), login_url: text(&h.login_url), lit: h.lit })
             .unwrap_or_default(),
     );
     if old.is_none_or(|o| o.power != v.power) {
@@ -410,6 +454,13 @@ pub(super) fn show_limit(win: &Win) {
         page.set_text(text(&v.text));
         page.set_share(text(&v.share));
     }
+}
+
+/// The question before a switch that would lose the setup in use, over whichever page asked.
+pub(super) fn show_switch(win: &Win, setup: &Setup) {
+    let page = RoutesPage::get(&win.w);
+    page.set_switch_to(text(win.ui.switch_ask.borrow().as_deref().unwrap_or_default()));
+    page.set_previous(setup.profiles.iter().any(|p| eq_ignore_case(&p.name, PREVIOUS)));
 }
 
 /// Shows everything again on the next redraw.

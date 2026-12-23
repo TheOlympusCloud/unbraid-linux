@@ -40,7 +40,7 @@ export struct AppRow {
     today: string,
 }
 
-// A route the selected app can take: a tile in the panel, a row of its menu.
+// Where the selected app can go: a tile in the panel, a row of its menu; [id] "" follows the default.
 export struct RouteChoice {
     id: string,
     name: string,
@@ -79,7 +79,6 @@ export struct AppDetail {
     lookups: bool,
     lookups-sub: string,
     lookups-on: bool,
-    own: bool,
     today: string,
 }
 
@@ -99,6 +98,10 @@ export global AppsPage {
     in property <[ColumnHead]> heads;
     in property <bool> stats;
     in property <[AppRow]> rows;
+    // With no rows: why, and the button that brings apps back ("" none), the system apps with [empty-system].
+    in property <string> empty;
+    in property <string> empty-action;
+    in property <bool> empty-system;
     in property <string> selected;
     in property <int> selected-index: -1;
     in property <AppDetail> detail;
@@ -118,9 +121,8 @@ export global AppsPage {
     callback select(key: string);
     // The arrow keys: the row [by] rows on from the selected one, or the first.
     callback step(by: int);
-    // A route for the app: a route's id, or "direct".
+    // A route for the app: a route's id, "direct", or "" to follow the default.
     callback assign(key: string, route: string);
-    callback use-default(key: string);
     // A new route for this app: the location picker.
     callback new-route(key: string);
     callback copy-path(path: string);
@@ -536,7 +538,7 @@ export component AppsScreen inherits Rectangle {
     // The menu's height, as its rows add up: 38 px a row, 26 the label, 9 a line, 8 above and below.
     pure function menu-height() -> length {
         16px + (AppsPage.detail.leader != "" ? 2 * 38px : AppsPage.detail.default-only ? 38px
-            : 26px + AppsPage.detail.choices.length * 38px + 9px + (AppsPage.detail.own ? 2 : 1) * 38px)
+            : 26px + AppsPage.detail.choices.length * 38px + 9px + 38px)
             + (AppsPage.detail.copy != "" ? 9px + 38px : 0px)
     }
 
@@ -774,8 +776,22 @@ export component AppsScreen inherits Rectangle {
                                 padding: 16px;
                                 padding-left: 14px;
                                 padding-right: 14px;
+                                spacing: 8px;
+                                cross-axis-alignment: center;
                                 Sub {
-                                    text: "No apps match";
+                                    horizontal-stretch: 1;
+                                    text: AppsPage.empty;
+                                    wrap: word-wrap;
+                                }
+                                if AppsPage.empty-action != "": Secondary {
+                                    text: AppsPage.empty-action;
+                                    clicked => {
+                                        if AppsPage.empty-system {
+                                            AppsPage.toggle-system();
+                                        } else {
+                                            AppsPage.filter-all();
+                                        }
+                                    }
                                 }
                             }
                             Rectangle {
@@ -920,7 +936,7 @@ export component AppsScreen inherits Rectangle {
                             name: choice.name;
                             sub: choice.sub;
                             code: choice.code;
-                            mark-color: choice.direct ? Ink.direct : Ink.route(choice.hue);
+                            mark-color: choice.hue < 0 ? Ink.direct : Ink.route(choice.hue);
                             direct: choice.direct;
                             selected: choice.on;
                             clicked => {
@@ -970,14 +986,6 @@ export component AppsScreen inherits Rectangle {
                             passive: true;
                         }
                     }
-                    if AppsPage.detail.own: PillButton {
-                        horizontal-stretch: 1;
-                        text: "Use the default route";
-                        kind: PillKind.outline;
-                        clicked => {
-                            AppsPage.use-default(AppsPage.detail.key);
-                        }
-                    }
                     if AppsPage.detail.today != "": VerticalLayout {
                         padding-top: 6px;
                         Overline {
@@ -1024,19 +1032,12 @@ export component AppsScreen inherits Rectangle {
             }
             RouteMark {
                 code: choice.code;
-                color: choice.direct ? Ink.direct : Ink.route(choice.hue);
+                color: choice.hue < 0 ? Ink.direct : Ink.route(choice.hue);
                 direct: choice.direct;
                 accessible-role: none;
             }
         }
         if AppsPage.detail.choices.length > 0: MenuLine { }
-        if AppsPage.detail.own: MenuItem {
-            text: "Use the default route";
-            icon: Icons.back;
-            clicked => {
-                AppsPage.use-default(AppsPage.detail.key);
-            }
-        }
         if AppsPage.detail.choices.length > 0: MenuItem {
             text: "New route for this app…";
             icon: Icons.add;

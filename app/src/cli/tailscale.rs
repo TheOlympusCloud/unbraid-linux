@@ -170,7 +170,9 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             })
         }
         TailscaleCmd::SignOut => {
-            ui.sign_out_tailscale();
+            if let Some(refused) = ui.sign_out_tailscale() {
+                return Reply::fail(FAILED, refused.text());
+            }
             let store = ui.store().clone();
             wait_for(ui, "Signing out of Tailscale", move || {
                 let h = store.current().home;

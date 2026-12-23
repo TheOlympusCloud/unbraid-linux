@@ -158,6 +158,78 @@ async fn start(d: &Daemon, config: String) {
         .unwrap();
 }
 
+/// Two Shadowsocks exits, run by an engine of their own: route "a" leaves from 127.0.0.2, route "b" from 127.0.0.3.
+struct Exits {
+    routes: Vec<Route>,
+    _engine: Daemon,
+}
+
+impl Exits {
+    async fn start(bin: &Path, dir: &Path, name: &str) -> Exits {
+        let (a, b) = (port(), port());
+        let engine = daemon(bin, dir, name);
+        let routing = json!({
+            "log": {"level": "warn"},
+            "inbounds": [{"type": "shadowsocks", "tag": "ss1", "listen": "127.0.0.1", "listen_port": a, "method": "aes-128-gcm", "password": "one"},
+                         {"type": "shadowsocks", "tag": "ss2", "listen": "127.0.0.1", "listen_port": b, "method": "aes-128-gcm", "password": "two"}],
+            "outbounds": [{"type": "direct", "tag": "from2", "inet4_bind_address": "127.0.0.2"}, {"type": "direct", "tag": "from3", "inet4_bind_address": "127.0.0.3"}],
+            "route": {"rules": [{"inbound": ["ss1"], "outbound": "from2"}, {"inbound": ["ss2"], "outbound": "from3"}]},
+        });
+        start(&engine, routing.to_string()).await;
+        let ss = |name: &str, port: u16, password: &str| {
+            Some(SsProfile {
+                name: name.into(),
+                server: "127.0.0.1".into(),
+                port: port.into(),
+                method: "aes-128-gcm".into(),
+                password: password.into(),
+                plugin: None,
+                plugin_opts: None,
+            })
+        };
+        let routes = vec![
+            Route { ss: ss("Exit A", a, "one"), ..Route::new("a", Location::default()) },
+            Route { ss: ss("Exit B", b, "two"), hue: 1, ..Route::new("b", Location::default()) },
+        ];
+        Exits { routes, _engine: engine }
+    }
+
+    /// The Linux config for `default` and the programs in `apps`, as the app compiles it.
+    fn config(&self, default: &str, apps: &[(&PathBuf, &str)]) -> Value {
+        let setup = Setup {
+            routes: self.routes.clone(),
+            default_route: default.into(),
+            apps: apps.iter().map(|(p, r)| (p.to_string_lossy().into_owned(), r.to_string())).collect(),
+            ..Setup::default()
+        };
+        let link = |r: &Route| Link::Ss {
+            server: Server { name: r.name(), host: "127.0.0.1".into(), ip: "127.0.0.1".into(), ..Server::default() },
+            profile: r.ss.clone().unwrap(),
+        };
+        let links = setup.active_routes().iter().map(|r| (r.id.clone(), link(r))).collect();
+        let input = Input::new(setup, links, "app.unbraid", true, "tailscale", "cache.db");
+        let apps = |k: &str| Matchers { paths: vec![k.into()], ..Matchers::default() };
+        serde_json::from_str(&linux_pass::config(&compile(&input).unwrap(), apps, None, user())).unwrap()
+    }
+}
+
+fn copy_of_curl(to: &Path) -> PathBuf {
+    std::fs::copy("/usr/bin/curl", to).unwrap();
+    to.into()
+}
+
+/// The address the echo server on port `echo` sees `curl` come from, through the engine's inbound on `proxy`; "" when
+/// it is refused.
+fn seen(curl: &PathBuf, proxy: u16, echo: u16) -> String {
+    let out = Command::new(curl)
+        .args(["-s", "--max-time", "10", "--proxy", &format!("socks5://127.0.0.1:{proxy}")])
+        .arg(format!("http://127.0.0.1:{echo}/"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 /// Per-app routing through the real engine: three programs (copies of curl, told apart by their paths, as the engine
 /// tells apps apart) reach one echo server, which answers with the address it saw. The default route and route B are
 /// Shadowsocks exits leaving from 127.0.0.2 and 127.0.0.3; Direct leaves from 127.0.0.1. A local proxy inbound stands in
@@ -173,73 +245,13 @@ async fn each_program_leaves_through_its_own_exit() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    let echo = echo();
-    let (p1, p2, proxy) = (port(), port(), port());
-    let exits = daemon(&bin, tmp.path(), "exits");
-    let routing = json!({
-        "log": {"level": "warn"},
-        "inbounds": [{"type": "shadowsocks", "tag": "ss1", "listen": "127.0.0.1", "listen_port": p1, "method": "aes-128-gcm", "password": "one"},
-                     {"type": "shadowsocks", "tag": "ss2", "listen": "127.0.0.1", "listen_port": p2, "method": "aes-128-gcm", "password": "two"}],
-        "outbounds": [{"type": "direct", "tag": "from2", "inet4_bind_address": "127.0.0.2"}, {"type": "direct", "tag": "from3", "inet4_bind_address": "127.0.0.3"}],
-        "route": {"rules": [{"inbound": ["ss1"], "outbound": "from2"}, {"inbound": ["ss2"], "outbound": "from3"}]},
-    });
-    start(&exits, routing.to_string()).await;
+    let (echo, proxy) = (echo(), port());
+    let exits = Exits::start(&bin, tmp.path(), "exits").await;
 
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let curls: Vec<PathBuf> = ["curl-default", "curl-b", "curl-direct"]
-        .iter()
-        .map(|n| {
-            let f = bin_dir.join(n);
-            std::fs::copy("/usr/bin/curl", &f).unwrap();
-            f
-        })
-        .collect();
-    let path = |p: &PathBuf| p.to_string_lossy().into_owned();
-    let ss = |name: &str, port: u16, password: &str| SsProfile {
-        name: name.into(),
-        server: "127.0.0.1".into(),
-        port: port.into(),
-        method: "aes-128-gcm".into(),
-        password: password.into(),
-        plugin: None,
-        plugin_opts: None,
-    };
-    let setup = Setup {
-        routes: vec![
-            Route { ss: Some(ss("Exit A", p1, "one")), ..Route::new("a", Location::default()) },
-            Route { ss: Some(ss("Exit B", p2, "two")), hue: 1, ..Route::new("b", Location::default()) },
-        ],
-        default_route: "a".into(),
-        apps: [(path(&curls[1]), "b".to_string()), (path(&curls[2]), DIRECT.to_string())].into_iter().collect(),
-        ..Setup::default()
-    };
-    let links = setup
-        .active_routes()
-        .iter()
-        .map(|r| {
-            (
-                r.id.clone(),
-                Link::Ss {
-                    server: Server {
-                        name: r.name(),
-                        host: "127.0.0.1".into(),
-                        ip: "127.0.0.1".into(),
-                        ..Server::default()
-                    },
-                    profile: r.ss.clone().unwrap(),
-                },
-            )
-        })
-        .collect();
-    let input = Input::new(setup, links, "app.unbraid", true, "tailscale", "cache.db");
-    let mut config: Value = serde_json::from_str(&linux_pass::config(
-        &compile(&input).unwrap(),
-        |k| Matchers { paths: vec![k.into()], ..Matchers::default() },
-        None,
-        user(),
-    ))
-    .unwrap();
+    let curls = ["curl-default", "curl-b", "curl-direct"].map(|n| copy_of_curl(&bin_dir.join(n)));
+    let mut config = exits.config("a", &[(&curls[1], "b"), (&curls[2], DIRECT)]);
     // At debug level the engine logs each connection's process and the rule it matched: kept for a failure, below.
     config["log"] = json!({"level": "debug"});
     for i in config["inbounds"].as_array_mut().unwrap() {
@@ -250,22 +262,7 @@ async fn each_program_leaves_through_its_own_exit() {
     let app = daemon(&bin, tmp.path(), "app");
     start(&app, config.to_string()).await;
 
-    let seen = |curl: &PathBuf| {
-        let out = Command::new(curl)
-            .args([
-                "-s",
-                "--max-time",
-                "10",
-                "--proxy",
-                &format!("socks5://127.0.0.1:{proxy}"),
-                &format!("http://127.0.0.1:{echo}/"),
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    let got: Vec<String> = curls.iter().map(seen).collect();
+    let got = curls.each_ref().map(|curl| seen(curl, proxy, echo));
     let mut lines = vec![];
     if let Ok(mut logs) = StartedServiceClient::new(app.channel.clone()).subscribe_log(()).await.map(|r| r.into_inner())
     {
@@ -279,7 +276,49 @@ async fn each_program_leaves_through_its_own_exit() {
         .await;
     }
     std::fs::write(Path::new(OUT).join("engine-routing.log"), lines.join("\n")).unwrap();
-    assert_eq!(vec!["127.0.0.2", "127.0.0.3", "127.0.0.1"], got);
+    assert_eq!(["127.0.0.2", "127.0.0.3", "127.0.0.1"], got);
+}
+
+/// While an app has a VPN route of its own, a connection of this user's whose program the engine can't find is refused,
+/// whether the default is a VPN or Direct; one with no program on this computer, as a container's or a virtual
+/// machine's, still leaves by the default.
+#[tokio::test]
+async fn an_unknown_program_is_refused_and_a_forwarded_connection_is_not() {
+    let Some(bin) = engine().filter(|_| Path::new("/usr/bin/curl").exists()) else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let echo = echo();
+    let exits = Exits::start(&bin, tmp.path(), "exits-unknown").await;
+    let [known, routed, unknown] = ["known", "routed", "unknown"].map(|n| copy_of_curl(&tmp.path().join(n)));
+    // A program its user may run but not read is closed to the engine too, which runs as that user here: it learns whose
+    // connection it is, but not which program's.
+    std::fs::set_permissions(&unknown, std::fs::Permissions::from_mode(0o111)).unwrap();
+    let far = UdpSocket::bind("127.0.0.1:0").unwrap();
+    far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    for (default, from) in [("a", "127.0.0.2"), (DIRECT, "127.0.0.1")] {
+        let (proxy, udp) = (port(), port());
+        let mut config = exits.config(default, &[(&routed, "b")]);
+        config["inbounds"] = json!([
+            {"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy},
+            {"type": "direct", "tag": "forwarded", "listen": "127.0.0.1", "listen_port": udp, "network": "udp",
+             "override_address": "127.0.0.1", "override_port": far.local_addr().unwrap().port()},
+        ]);
+        let app = daemon(&bin, tmp.path(), &format!("unknown-{default}"));
+        start(&app, config.to_string()).await;
+        let got = [&known, &routed, &unknown].map(|curl| seen(curl, proxy, echo));
+        assert_eq!([from, "127.0.0.3", ""], got, "default {default}");
+        // A datagram whose socket is gone by the time the engine reads it: like a forwarded one, no socket here sent it.
+        // SAFETY: signals to the child this test started and still holds.
+        let signal = |s| assert_eq!(0, unsafe { libc::kill(app.child.id() as i32, s) });
+        signal(libc::SIGSTOP);
+        UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"hello", ("127.0.0.1", udp)).unwrap();
+        signal(libc::SIGCONT);
+        let mut b = [0; 16];
+        let (n, seen) = far.recv_from(&mut b).expect("the forwarded datagram");
+        assert_eq!((&b"hello"[..], from), (&b[..n], seen.ip().to_string().as_str()), "default {default}");
+    }
 }
 
 /// Two DNS servers of the user's own, the first silent: the second answers, in the real engine. As above, a local proxy

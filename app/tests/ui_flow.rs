@@ -603,7 +603,7 @@ fn d_tray_profile_switch() {
     assert!(ui.use_profile_outside("Travel"));
     assert_eq!(Some("Travel"), ui.viewing.borrow().as_deref());
     ui.view(None);
-    ui.use_profile("Solo"); // NordVPN: the Netherlands only, within 1
+    ui.use_profile("Solo", None); // NordVPN: the Netherlands only, within 1
     assert_eq!(Some("Solo"), app::store().current().profile.as_deref());
     assert!(ui.use_profile_outside("Home"));
     assert!(ui.limit_ask.borrow().is_some()); // and the United States: over 1

@@ -102,7 +102,7 @@ pub(super) fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
                     } else if r == DIRECT {
                         "Direct".into()
                     } else {
-                        s.route(Some(&r)).map_or(r.clone(), Route::name)
+                        s.route(Some(&r)).map_or("a route that no longer exists".into(), Route::name)
                     };
                     let via = match a.follows(&s) {
                         Some(k) => format!("{via} (with {k})"),

@@ -193,7 +193,10 @@ export component Prompt inherits Modal {
     in property <string> confirm;
     in property <bool> enabled: true;
     in property <bool> danger;
+    // A second way to answer, beside Cancel ("" for none).
+    in property <string> other;
     callback confirmed();
+    callback othered();
     callback dismissed();
     label: root.title;
     close => {
@@ -224,6 +227,13 @@ export component Prompt inherits Modal {
                     color: Ink.dim;
                     clicked => {
                         root.dismissed();
+                    }
+                }
+                if root.other != "": Secondary {
+                    text: root.other;
+                    color: Ink.dim;
+                    clicked => {
+                        root.othered();
                     }
                 }
                 Secondary {

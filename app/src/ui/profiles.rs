@@ -1,21 +1,51 @@
 //! Profiles: saved setups to switch between, on Routes. The Profiles page lists them to rename, delete and reorder; a
 //! sheet names a new one or edits one; a bar under Routes' header offers Use for one shown but not in use.
 
-use crate::model::{DIRECT, MAX_PROFILES, PROFILE_NAME, Profile, Route, Setup, graphemes, take_graphemes};
-use indexmap::{IndexMap, IndexSet};
+use crate::model::{
+    DIRECT, MAX_PROFILES, PREVIOUS, PROFILE_NAME, Profile, Route, Setup, eq_ignore_case, graphemes, take_graphemes,
+};
+use indexmap::IndexMap;
 
-/// What a profile keeps, in words: "Netherlands · 3 exceptions".
+/// Said when the setup in use couldn't be kept because every profile place is taken.
+pub const NO_ROOM: &str = "There's no room for another profile. Delete one first, or switch without saving.";
+
+/// The name a setup in use that no profile holds is saved under before switching to `target`: `raw` if it can name a
+/// profile, [`PREVIOUS`] when left blank (an older one is replaced). Else what to say.
+pub fn keep_name(s: &Setup, raw: &str, target: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return if eq_ignore_case(target, PREVIOUS) {
+            Err(format!("{PREVIOUS} is the profile you're switching to. Give this one another name."))
+        } else {
+            Ok(PREVIOUS.into())
+        };
+    }
+    if graphemes(raw.trim()) > PROFILE_NAME {
+        return Err(format!("Up to {PROFILE_NAME} characters"));
+    }
+    s.profile_name(raw, None)
+        .ok_or_else(|| "You already have a profile with this name, or it can't be used as one.".into())
+}
+
+/// Route `id` in words: its name, Direct, or that it no longer exists.
+fn default_name(s: &Setup, id: &str) -> String {
+    match s.route(Some(id)) {
+        Some(r) => r.name(),
+        None if id == DIRECT => "Direct".into(),
+        None => "Default route no longer exists".into(),
+    }
+}
+
+/// What a profile keeps, in words: "Netherlands · 3 apps elsewhere" (apps on a route other than its default).
 pub fn summary(s: &Setup, p: &Profile) -> String {
     if !p.ready() {
         return "Empty · no default route yet".into();
     }
-    let n = p.apps.values().collect::<IndexSet<_>>().len();
-    let exceptions = match n {
-        0 => "no exceptions".to_string(),
-        1 => "1 exception".to_string(),
-        n => format!("{n} exceptions"),
+    let elsewhere = match p.apps.values().filter(|r| **r != p.default_route).count() {
+        0 => "no apps elsewhere".to_string(),
+        1 => "1 app elsewhere".into(),
+        n => format!("{n} apps elsewhere"),
     };
-    format!("{} · {exceptions}", s.route(Some(&p.default_route)).map_or_else(|| "Direct".into(), Route::name))
+    format!("{} · {elsewhere}", default_name(s, &p.default_route))
 }
 
 /// Under Routes' header while a profile is shown but not in use: what is in use, Back to it (Close with none), and Use,
@@ -127,7 +157,7 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
         }
     });
     let mut by_route: IndexMap<&str, usize> = IndexMap::new();
-    for route in shown.apps.values() {
+    for route in shown.apps.values().filter(|r| **r != shown.default_route) {
         *by_route.entry(route.as_str()).or_default() += 1;
     }
     let ex: Vec<String> = by_route
@@ -138,7 +168,7 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
                 if *id == DIRECT {
                     "Direct".into()
                 } else {
-                    s.route(Some(id)).map_or_else(|| id.to_string(), Route::name)
+                    s.route(Some(id)).map_or_else(|| "A route that no longer exists".into(), Route::name)
                 },
                 if *n == 1 { "1 app".into() } else { format!("{n} apps") }
             )
@@ -172,11 +202,7 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
         } else {
             format!("Up to {PROFILE_NAME} characters")
         },
-        keeps_default: if !shown.ready() {
-            "Not set".into()
-        } else {
-            s.route(Some(&shown.default_route)).map_or_else(|| "Direct".into(), Route::name)
-        },
+        keeps_default: if !shown.ready() { "Not set".into() } else { default_name(s, &shown.default_route) },
         keeps_exceptions,
         save: if editing.is_none() { "Save profile" } else { "Save" }.into(),
     }
@@ -203,17 +229,33 @@ mod tests {
         }
     }
 
-    /// A profile in words: its default route and how many routes its exceptions use; an empty one says so.
+    /// A profile in words: its default route and how many apps go elsewhere (one that chose the default doesn't); an
+    /// empty one says so, and one whose default no longer exists.
     #[test]
     fn summaries() {
         let s = base();
         assert_eq!(
-            "Netherlands · 3 exceptions",
+            "Netherlands · 4 apps elsewhere",
             summary(&s, &Profile { apps: s.apps.clone(), ..Profile::new("Home", "nl") })
         );
-        assert_eq!("Italy · 1 exception", summary(&s, &Profile::with_apps("Work", "it", &[("a", "us"), ("b", "us")])));
-        assert_eq!("Direct · no exceptions", summary(&s, &Profile::new("Trip", DIRECT)));
+        assert_eq!(
+            "Italy · 1 app elsewhere",
+            summary(&s, &Profile::with_apps("Work", "it", &[("a", "us"), ("b", "it")]))
+        );
+        assert_eq!("Direct · no apps elsewhere", summary(&s, &Profile::new("Trip", DIRECT)));
+        assert_eq!("Default route no longer exists · no apps elsewhere", summary(&s, &Profile::new("Old", "gone")));
         assert_eq!("Empty · no default route yet", summary(&s, &Profile::new("New", "")));
+    }
+
+    /// What a setup no profile holds is saved as before a switch: the name typed, or Previous when left blank.
+    #[test]
+    fn names_to_keep_the_setup_under() {
+        let s = Setup { profiles: vec![Profile::new("Home", "nl"), Profile::new("previous", "us")], ..base() };
+        assert_eq!(Ok(PREVIOUS.to_string()), keep_name(&s, "  ", "Home"));
+        assert_eq!(Ok("Trip".to_string()), keep_name(&s, " Trip ", "Home"));
+        assert!(keep_name(&s, "", "previous").unwrap_err().contains("the profile you're switching to"));
+        assert!(keep_name(&s, "home", "previous").unwrap_err().contains("already have a profile"));
+        assert_eq!(Err("Up to 12 characters".to_string()), keep_name(&s, "A very long profile name", "Home"));
     }
 
     /// The use bar names what is in use, offers Back to it (Close with none), and Use once the profile has a default.
@@ -249,7 +291,7 @@ mod tests {
             ProfileRow {
                 name: "Home".into(),
                 in_use: true,
-                summary: "Netherlands · 3 exceptions".into(),
+                summary: "Netherlands · 4 apps elsewhere".into(),
                 code: "NL".into(),
                 hue: 0,
                 direct: false
@@ -319,6 +361,10 @@ mod tests {
         assert_eq!("🇳🇱🇳🇱🇳🇱🇳🇱🇳🇱🇳🇱🇳🇱🇳🇱🇳🇱🇳🇱🇳🇱🇳🇱", sheet(&s, None, false, &"🇳🇱".repeat(13)).name);
         let blank = sheet(&s, None, false, "   ");
         assert_eq!((false, ""), (blank.taken, blank.valid.as_str()));
+        // An app that chose the default isn't an exception.
+        let mut chosen = base();
+        chosen.apps = [("firefox".to_string(), "nl".to_string())].into_iter().collect();
+        assert_eq!(vec!["None"], sheet(&chosen, None, false, "").keeps_exceptions);
         // Editing keeps its own name; four routes' exceptions show three and how many more.
         assert_eq!("Home", sheet(&s, Some("Home"), false, "Home").valid);
         let mut many = base();

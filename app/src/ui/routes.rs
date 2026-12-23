@@ -1,13 +1,15 @@
 //! The Routes page: where each route goes out, the default route and the connection.
 
+use crate::compiler::MISSING_DEFAULT;
 use crate::exit_check::ExitReport;
-use crate::model::{DIRECT, Route, Server, Setup};
+use crate::model::{CarriesDefault, DIRECT, Route, Server, Setup};
 use crate::providers;
 use crate::stats;
 use crate::ui::picker::NORD_GROUPS;
 use crate::ui::profiles::{UseBarView, use_bar};
 use crate::ui::stats::rate;
-use crate::vpn::{Ask, Phase, VpnState, vpn_on};
+use crate::ui::{drop_removes, route_refused};
+use crate::vpn::{Ask, MISSING_APPS, Phase, TsNode, VpnState, vpn_on};
 use indexmap::{IndexMap, IndexSet};
 use std::collections::HashSet;
 
@@ -17,6 +19,7 @@ use std::collections::HashSet;
 pub struct App {
     pub pkg: String,
     pub label: String,
+    pub system: bool,
     pub group: Vec<String>,
 }
 
@@ -73,6 +76,8 @@ pub enum Act {
     Destinations,
     MakeDefault,
     MakeDirectDefault,
+    /// Opens the picker for the default route of a profile ([`Question::profile`]).
+    ChooseDefault,
     AssignInApps,
     Remove,
     Drop,
@@ -87,6 +92,32 @@ pub struct RouteAction {
     pub text: String,
     pub danger: bool,
     pub minutes: i32,
+    /// Asked first, when it moves or removes something.
+    pub ask: Option<Question>,
+}
+
+/// What a prompt asks before an action: its words, and what its yes does.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Question {
+    pub title: String,
+    pub text: String,
+    pub confirm: String,
+    pub danger: bool,
+    pub act: Act,
+    /// For [`Act::ChooseDefault`]: the saved profile whose default it is, "" for the setup in use.
+    pub profile: String,
+}
+
+/// Said instead of removing what carries a default: nothing picks another one by itself, the user chooses it.
+pub fn choose_first(r: &CarriesDefault) -> Question {
+    Question {
+        title: "Choose another default first".into(),
+        text: r.text(),
+        confirm: "Choose default".into(),
+        danger: false,
+        act: Act::ChooseDefault,
+        profile: if r.live { String::new() } else { r.profiles.first().cloned().unwrap_or_default() },
+    }
 }
 
 /// A sheet: its title, a line above its actions (`lead`), the actions, and a note under them.
@@ -117,7 +148,7 @@ pub struct RouteCard {
     pub place: String,
     /// The default route's server and its load while connected: "nl1256 · 9% load".
     pub server: String,
-    /// Who it carries: "All other apps · 8" on the default route, the apps on an exception.
+    /// Who it carries: "All other apps · 8" or "8 apps · 2 chosen" on the default route, the apps on an exception.
     pub apps_label: String,
     /// No app uses it: its label is dim.
     pub no_apps: bool,
@@ -126,6 +157,8 @@ pub struct RouteCard {
     /// Apps past those five: "+N".
     pub more: i32,
     pub exit: ExitLine,
+    /// Why it carries nothing now, in the bad ink; "" when it does.
+    pub warning: String,
     /// An IPv6 exit address, which takes a line of its own under the row.
     pub wide: bool,
     /// What its right click offers.
@@ -145,9 +178,11 @@ pub struct ExitRow {
     pub exit: ExitLine,
 }
 
-/// The home network's row: how it is reached and its subnets, and Tailscale's sign-in link while it asks for one.
+/// The home network's row: what it reaches and how, and Tailscale's sign-in link while it asks for one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HomeRow {
+    /// Its subnets and domains, else "Your tailnet" or "Home tunnel".
+    pub title: String,
     pub sub: String,
     pub login_url: String,
     /// Connected: its mark in its colour.
@@ -188,6 +223,10 @@ pub struct RoutesView {
     pub use_bar: Option<UseBarView>,
     /// An empty profile's default route, not chosen yet.
     pub not_set: bool,
+    /// The default names a route that no longer exists: another one to choose, in place of its row.
+    pub default_missing: bool,
+    /// Apps on a route that no longer exists, said once with Follow default; "" when none.
+    pub missing_apps: String,
     pub default_route: RouteCard,
     pub exceptions: Vec<RouteCard>,
     /// No exception yet: the note that every app takes the default route.
@@ -206,8 +245,85 @@ fn count(n: usize) -> String {
     if n == 1 { "1 app".into() } else { format!("{n} apps") }
 }
 
-/// Server name and, where the provider publishes it, its load: "nl1256 · 9% load".
+/// The default route's line: how many apps use it (`total`, none before the apps are listed) and how many of them chose
+/// it (`chosen`); the rest follow the default and move with it.
+pub fn default_label(total: Option<usize>, chosen: usize) -> String {
+    match total {
+        None => "All other apps".into(),
+        Some(n) if chosen == 0 => format!("All other apps · {n}"),
+        Some(n) => format!("{} · {chosen} chosen", count(n)),
+    }
+}
+
+/// Asked before removing a route: `chose` apps chose it (in use), and it also goes from the saved profiles `others`.
+pub fn remove_text(chose: usize, others: &[String]) -> String {
+    let mut t = match chose {
+        0 => "No app chose it.".to_string(),
+        1 => "1 app chose it and follows the default route from now on.".into(),
+        n => format!("{n} apps chose it and follow the default route from now on."),
+    };
+    if !others.is_empty() {
+        t += &format!(" It also goes from {}.", others.join(", "));
+    }
+    if chose > 0 || !others.is_empty() {
+        t += " You can add the route again, but not those choices.";
+    }
+    t
+}
+
+/// Asked before taking a route out of profile `draft`, not in use, where `chose` apps chose it; `elsewhere`: another
+/// profile or the setup in use lists it; `removes`: none does, so it goes altogether.
+pub fn drop_text(draft: &str, chose: usize, elsewhere: bool, removes: bool) -> String {
+    let apps = match chose {
+        0 => format!("No app in {draft} chose it."),
+        1 => format!("In {draft}, 1 app that chose it follows {draft}'s default route from now on."),
+        n => format!("In {draft}, {n} apps that chose it follow {draft}'s default route from now on."),
+    };
+    let route = match (removes, elsewhere) {
+        (true, _) => "No other profile lists this route, so it is removed.",
+        (_, true) => "The route stays for other profiles.",
+        _ => "No other profile uses it.",
+    };
+    format!("{apps} {route}")
+}
+
+/// The action that takes a route out of profile `draft`: the route itself goes when no other profile lists it.
+pub fn drop_label(draft: &str, removes: bool) -> String {
+    if removes { "Remove route".into() } else { format!("Remove from {draft}") }
+}
+
+/// Asked before a new default (`to`, none = Direct) moves `n` apps that follow the default.
+pub fn move_text(n: usize, to: Option<&str>) -> String {
+    let who = if n == 1 { "1 app that follows".to_string() } else { format!("{n} apps that follow") };
+    let to = to.map_or_else(|| "use Direct (no VPN).".into(), |t| format!("move to {t}."));
+    format!("{who} the default will {to} Apps that chose a route keep it.")
+}
+
+/// `n` apps whose chosen route no longer exists: offline until they get another.
+pub fn missing_apps_text(n: usize) -> String {
+    let (who, them) = if n == 1 {
+        ("1 app uses a route that no longer exists, so it's".to_string(), "it")
+    } else {
+        (format!("{n} apps use a route that no longer exists, so they're"), "them")
+    };
+    format!("{who} offline. Choose a route for {them}.")
+}
+
+/// The Tailscale exit device route `r` goes through, while Tailscale runs and says it is offline: the route's apps have
+/// no internet until it is back.
+pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNode> {
+    let r = r?;
+    let ip = r.ts_exit.as_ref()?;
+    let used = vpn.ts_state.as_deref() == Some("Running") && vpn.servers.get(&r.id).is_some_and(|s| s.host == *ip);
+    vpn.ts_exit_nodes.iter().find(|n| used && n.ip == *ip && !n.online)
+}
+
+/// Server name and, where the provider publishes it, its load: "nl1256 · 9% load". Nothing for an own server: its name
+/// is the route's, and nobody says its load.
 pub fn server_id(r: &Route, s: &Server) -> String {
+    if r.imported() {
+        return String::new();
+    }
     let name = if r.loc.provider == "nord" {
         s.host.split('.').next().unwrap_or_default().to_string()
     } else {
@@ -310,11 +426,31 @@ pub fn paused_left(vpn: &VpnState, now: i64) -> f32 {
 }
 
 fn action(act: Act, text: impl Into<String>) -> RouteAction {
-    RouteAction { act, text: text.into(), danger: matches!(act, Act::Remove | Act::Drop | Act::Disconnect), minutes: 0 }
+    RouteAction {
+        act,
+        text: text.into(),
+        danger: matches!(act, Act::Remove | Act::Drop | Act::Disconnect),
+        minutes: 0,
+        ask: None,
+    }
+}
+
+/// Making route `id` the default of `shown`: asked first when that moves apps, those that follow the default.
+fn new_default(shown: &Setup, apps: &[App], act: Act, text: &str, id: &str) -> RouteAction {
+    let n = apps.iter().filter(|a| shown.follows(&a.pkg) && a.follows(shown).is_none()).count();
+    let name = shown.route(Some(id)).map(Route::name);
+    let ask = (n > 0).then(|| Question {
+        title: format!("Make {} the default?", name.as_deref().unwrap_or("Direct")),
+        text: move_text(n, name.as_deref()),
+        confirm: "Make default".into(),
+        act,
+        ..Question::default()
+    });
+    RouteAction { ask, ..action(act, text) }
 }
 
 /// The saved profiles, other than the one in use, that list route `id`: removing it takes it from them too.
-fn also_in(s: &Setup, id: &str) -> Vec<String> {
+pub fn also_in(s: &Setup, id: &str) -> Vec<String> {
     s.saved()
         .into_iter()
         .filter(|p| Some(&p.name) != s.profile.as_ref() && p.own().contains(id))
@@ -325,37 +461,56 @@ fn also_in(s: &Setup, id: &str) -> Vec<String> {
 /// What route `id`'s right click offers (`menu`) and what its sheet does, in `shown` (the setup as the profile shown
 /// routes it). In a profile not in use (`draft`), nothing shared changes: no rename, and Remove only takes the route
 /// out of that profile.
-fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, id: &str) -> (Vec<RouteAction>, Sheet) {
+fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id: &str) -> (Vec<RouteAction>, Sheet) {
     let mut menu = vec![];
     let mut sheet = Sheet::default();
+    let make_default = new_default(shown, apps, Act::MakeDefault, "Make default", id);
     if id == DIRECT {
         sheet.title = "Direct".into();
         sheet.lead = "Apps here skip the VPN. Assign them in Apps.".into();
         if shown.default_route != DIRECT {
-            menu.push(action(Act::MakeDefault, "Make default"));
-            sheet.actions.push(action(Act::MakeDefault, "Make default"));
+            menu.push(make_default.clone());
+            sheet.actions.push(make_default);
         } else {
             menu.push(action(Act::AssignInApps, "Assign apps to Direct in Apps"));
         }
         return (menu, sheet);
     }
-    sheet.title = shown.route(Some(id)).map(Route::name).unwrap_or_default();
+    let name = shown.route(Some(id)).map(Route::name).unwrap_or_default();
+    sheet.title = name.clone();
     menu.push(action(Act::ChangeLocation, "Change location…"));
     sheet.actions.push(action(Act::ChangeLocation, "Change location"));
     if id == shown.default_route {
-        menu.push(action(Act::MakeDirectDefault, "Make Direct the default"));
-        sheet.actions.push(action(Act::MakeDirectDefault, "Make Direct the default"));
+        let direct = new_default(shown, apps, Act::MakeDirectDefault, "Make Direct the default", DIRECT);
+        menu.push(direct.clone());
+        sheet.actions.push(direct);
     }
     // A profile not in use edits its own copy of a shared route ([`crate::ui::Ui::set_destinations`]).
     menu.push(action(Act::Destinations, "Domains and networks…"));
     sheet.actions.push(action(Act::Destinations, "Domains and networks"));
+    let removal = |title: String, text: String, act: Act| Question {
+        title,
+        text,
+        confirm: "Remove".into(),
+        danger: true,
+        act,
+        ..Question::default()
+    };
+    let chose = shown.apps.values().filter(|r| *r == id).count();
     if let Some(d) = draft {
         if id != shown.default_route {
-            menu.push(action(Act::MakeDefault, "Make default"));
-            menu.push(action(Act::Drop, format!("Remove from {d}")));
-            sheet.actions.push(action(Act::MakeDefault, "Make default"));
-            sheet.actions.push(action(Act::Drop, format!("Remove from {d}")));
-            sheet.note = format!("Its apps in {d} will use its default route. The route stays for other profiles.");
+            let removes = drop_removes(s, d, id);
+            let live = s.profile.is_none()
+                && (s.default_route == id || s.apps.values().any(|r| r == id) || s.added.iter().any(|r| r == id));
+            let elsewhere = live || s.saved().iter().any(|p| p.name != d && p.own().contains(id));
+            let title = if removes { format!("Remove {name}?") } else { format!("Remove {name} from {d}?") };
+            let drop = RouteAction {
+                ask: Some(removal(title, drop_text(d, chose, elsewhere, removes), Act::Drop)),
+                ..action(Act::Drop, drop_label(d, removes))
+            };
+            menu.extend([make_default.clone(), drop.clone()]);
+            sheet.actions.extend([make_default, drop]);
+            sheet.note = format!("Its apps in {d} will use its default route.");
         }
         return (menu, sheet);
     }
@@ -364,17 +519,24 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, id: &str) -> (Ve
         sheet.actions.push(action(Act::Rename, "Rename"));
     }
     if id != s.default_route {
-        let others = also_in(s, id).join(", ");
-        menu.push(action(Act::MakeDefault, "Make default"));
-        menu.push(action(
-            Act::Remove,
-            if others.is_empty() { "Remove route".into() } else { format!("Remove route, also from {others}") },
-        ));
-        sheet.actions.push(action(Act::MakeDefault, "Make default"));
-        sheet.actions.push(action(Act::Remove, "Remove route"));
+        let others = also_in(s, id);
+        let also = others.join(", ");
+        let ask = route_refused(s, id).map_or_else(
+            || removal(format!("Remove {name}?"), remove_text(chose, &others), Act::Remove),
+            |r| choose_first(&r),
+        );
+        let remove = |text: String| RouteAction { ask: Some(ask.clone()), ..action(Act::Remove, text) };
+        menu.push(make_default.clone());
+        menu.push(remove(if also.is_empty() {
+            "Remove route".into()
+        } else {
+            format!("Remove route, also from {also}")
+        }));
+        sheet.actions.push(make_default);
+        sheet.actions.push(remove("Remove route".into()));
         sheet.note = format!(
             "Its apps will use the default route.{}",
-            if others.is_empty() { String::new() } else { format!(" It also goes from {others}.") }
+            if also.is_empty() { String::new() } else { format!(" It also goes from {also}.") }
         );
     }
     (menu, sheet)
@@ -448,9 +610,11 @@ pub fn view(i: &Inputs) -> RoutesView {
         })
         .collect();
     let labels: IndexMap<&str, &str> = i.apps.iter().map(|a| (a.pkg.as_str(), a.label.as_str())).collect();
-    // The default carries every app not sent elsewhere.
-    let default_apps =
-        i.apps.iter().filter(|a| shown.route_of(a.follows(&shown).unwrap_or(&a.pkg)) == shown.default_route).count();
+    // The default carries every app not sent elsewhere; its icons show the user's apps before the system's.
+    let mut default_apps: Vec<&App> =
+        i.apps.iter().filter(|a| shown.route_of(a.follows(&shown).unwrap_or(&a.pkg)) == shown.default_route).collect();
+    default_apps.sort_by_key(|a| a.system);
+    let default_apps: Vec<&str> = default_apps.iter().map(|a| a.pkg.as_str()).collect();
     // A route's report holds only for the engine and server it was taken on. A route with a tunnel and no answer yet is
     // being checked, so its card keeps its size meanwhile; it couldn't be checked only once every attempt failed.
     let exit_of = |id: &str| -> ExitLine {
@@ -470,8 +634,9 @@ pub fn view(i: &Inputs) -> RoutesView {
         let route = shown.route(Some(id));
         let pkgs = by_route.get(id).cloned().unwrap_or_default();
         let (apps, more) = marks(&pkgs, &labels);
-        let (menu, sheet) = route_actions(s, &shown, draft, id);
-        let exit = if route.is_some() { exit_of(id) } else { ExitLine::default() };
+        let (menu, sheet) = route_actions(s, &shown, draft, i.apps, id);
+        let offline = offline_exit(vpn, route).filter(|_| lit);
+        let exit = if route.is_some() && offline.is_none() { exit_of(id) } else { ExitLine::default() };
         RouteCard {
             id: id.into(),
             direct: route.is_none(),
@@ -490,6 +655,9 @@ pub fn view(i: &Inputs) -> RoutesView {
             more,
             wide: exit.ip && exit.text.contains(':'),
             exit,
+            warning: offline
+                .map(|n| format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name))
+                .unwrap_or_default(),
             menu,
             sheet,
         }
@@ -499,11 +667,15 @@ pub fn view(i: &Inputs) -> RoutesView {
         let server =
             route.and_then(|r| vpn.servers.get(&r.id).filter(|_| lit).map(|sv| server_id(r, sv))).unwrap_or_default();
         RouteCard {
-            apps_label: format!("All other apps · {default_apps}"),
+            // Those that chose it stay when the default changes.
+            apps_label: default_label(
+                (!i.apps.is_empty()).then_some(default_apps.len()),
+                default_apps.iter().filter(|a| shown.apps.contains_key(**a)).count(),
+            ),
             place: route.map_or_else(|| "No VPN for these apps".into(), |r| place(r, live)),
             server,
-            exit: exit_of(&shown.default_route),
-            apps: vec![],
+            // Its line counts its apps already: no "+N" beside the icons to read against it.
+            apps: marks(&default_apps, &labels).0,
             more: 0,
             no_apps: false,
             ..card(&shown.default_route)
@@ -545,9 +717,14 @@ pub fn view(i: &Inputs) -> RoutesView {
                     .unwrap_or_default()
             )
         };
-        let subnets = [s.home.subnets.as_slice(), s.home.domains.as_slice()].concat().join(", ");
+        let reaches = [s.home.subnets.as_slice(), s.home.domains.as_slice()].concat().join(", ");
         HomeRow {
-            sub: if subnets.trim().is_empty() { via } else { format!("{via} · {subnets}") },
+            title: match reaches {
+                _ if reaches.is_empty() && s.home.tailscale => "Your tailnet".into(),
+                _ if reaches.is_empty() => "Home tunnel".into(),
+                r => r,
+            },
+            sub: via,
             login_url: vpn.ts_login_url.clone().filter(|_| s.home.tailscale).unwrap_or_default(),
             lit: on,
         }
@@ -565,9 +742,16 @@ pub fn view(i: &Inputs) -> RoutesView {
     } else {
         vec![]
     };
+    // What the page says itself, with a way to fix it, isn't said again as the connection's error.
+    let missing_apps = shown.apps_on_missing().len();
+    let error = vpn.error.as_ref().map(|e| {
+        let e = if missing_apps > 0 { e.replace(MISSING_APPS, "") } else { e.clone() };
+        if shown.default_missing() { e.replace(MISSING_DEFAULT, "") } else { e }.trim().to_string()
+    });
+    let error = error.filter(|e| !e.is_empty());
     let sub = match () {
         _ if i.switching.is_some() => format!("To {} · apps reconnect for a moment", i.switching.unwrap_or_default()),
-        _ if vpn.error.is_some() => vpn.error.clone().unwrap_or_default(),
+        _ if error.is_some() => error.clone().unwrap_or_default(),
         _ if !setting_up.is_empty() => {
             format!("{} is setting up your key. Its routes can take a minute to work", setting_up.join(" and "))
         }
@@ -602,7 +786,7 @@ pub fn view(i: &Inputs) -> RoutesView {
         }
         .into(),
         sub,
-        sub_bad: vpn.error.is_some(),
+        sub_bad: error.is_some(),
         label: match vpn.phase {
             Phase::On | Phase::Connecting => "Pause or disconnect",
             Phase::Paused => "Resume",
@@ -630,9 +814,11 @@ pub fn view(i: &Inputs) -> RoutesView {
         retry: i.refused.map(|(to, _)| to.to_string()).unwrap_or_default(),
         use_bar: draft.map(|d| use_bar(d, s.profile.as_deref(), s.profiles.iter().any(|p| p.name == d && p.ready()))),
         not_set: shown.default_route.is_empty(),
+        default_missing: !shown.default_route.is_empty() && shown.default_missing(),
+        missing_apps: if missing_apps > 0 { missing_apps_text(missing_apps) } else { String::new() },
         default_route,
         exceptions,
-        all_default: shown.apps.is_empty() && !shown.default_route.is_empty(),
+        all_default: shown.apps.values().all(|r| *r == shown.default_route) && !shown.default_route.is_empty(),
         nord_note: s.active_routes().iter().filter(|r| !r.imported() && r.loc.provider == "nord").count() > 6,
         lit,
         exits: exits.collect(),
@@ -686,7 +872,12 @@ mod tests {
     }
 
     fn app(pkg: &str, label: &str, group: &[&str]) -> App {
-        App { pkg: pkg.into(), label: label.into(), group: group.iter().map(|g| g.to_string()).collect() }
+        App {
+            pkg: pkg.into(),
+            label: label.into(),
+            system: false,
+            group: group.iter().map(|g| g.to_string()).collect(),
+        }
     }
 
     /// The apps the screenshots list, Firefox's private window and a launcher entry running as Firefox.
@@ -805,7 +996,7 @@ mod tests {
         f.setup.apps.insert("org.example.Tool".into(), "us".into());
         f.setup.apps.move_index(6, 1);
         let v = f.view(None);
-        assert_eq!("All other apps · 0", v.default_route.apps_label);
+        assert_eq!("All other apps", v.default_route.apps_label);
         assert_eq!("firefox, Tool, thunderbird", v.exceptions[0].apps_label);
         assert_eq!("FOT", v.exceptions[0].apps.iter().map(|a| a.letter.as_str()).collect::<String>());
         assert_eq!("Terminal, code", v.exceptions[2].apps_label);
@@ -888,7 +1079,13 @@ mod tests {
             it.menu.iter().map(|a| a.text.as_str()).collect::<Vec<_>>()
         );
         assert_eq!(Act::Drop, it.menu[3].act);
-        assert_eq!("Its apps in Trip will use its default route. The route stays for other profiles.", it.sheet.note);
+        assert_eq!("Its apps in Trip will use its default route.", it.sheet.note);
+        let ask = it.menu[3].ask.as_ref().unwrap();
+        assert_eq!(("Remove Italy from Trip?", Act::Drop, true), (ask.title.as_str(), ask.act, ask.danger));
+        assert_eq!(
+            "In Trip, 1 app that chose it follows Trip's default route from now on. The route stays for other profiles.",
+            ask.text
+        );
         assert!(v.use_bar.unwrap().ready);
     }
 
@@ -949,6 +1146,147 @@ mod tests {
         assert!(v.exceptions[1].wide);
         assert_eq!("Couldn't check this exit's address", v.exceptions[0].exit.text);
         assert!(v.exceptions[0].exit.failed);
+    }
+
+    /// Before a route goes, the prompt says who is affected; one that carries a default isn't removed, and the prompt
+    /// leads to choosing another. A new default asks when apps follow the default, and leaves those that chose alone.
+    #[test]
+    fn removals_and_defaults_ask_first() {
+        let ask = |r: &RouteCard, act: Act| r.sheet.actions.iter().find(|a| a.act == act).unwrap().ask.clone();
+        let v = Fixture::new(set_up()).view(None);
+        let us = ask(&v.exceptions[0], Act::Remove).unwrap();
+        assert_eq!(("Remove United States?", "Remove", Act::Remove), (us.title.as_str(), us.confirm.as_str(), us.act));
+        assert_eq!(
+            "2 apps chose it and follow the default route from now on. It also goes from Home. You can add the route \
+             again, but not those choices.",
+            us.text
+        );
+        assert_eq!("No app chose it.", remove_text(0, &[]));
+        let new = ask(&v.exceptions[0], Act::MakeDefault).unwrap();
+        assert_eq!("Make United States the default?", new.title);
+        assert_eq!(
+            "8 apps that follow the default will move to United States. Apps that chose a route keep it.",
+            new.text
+        );
+        let direct = ask(&v.default_route, Act::MakeDirectDefault).unwrap();
+        assert_eq!("Make Direct the default?", direct.title);
+        assert!(move_text(1, None).starts_with("1 app that follows the default will use Direct (no VPN)."));
+        // Before the apps are listed nobody can say who moves: no question.
+        let mut f = Fixture::new(set_up());
+        f.apps.clear();
+        assert_eq!(None, ask(&f.view(None).exceptions[0], Act::MakeDefault));
+        // A saved profile's default: refused, with that profile to choose another in.
+        let mut s = set_up();
+        s.profiles[1].default_route = "us".into();
+        let refused = ask(&Fixture::new(s).view(None).exceptions[0], Act::Remove).unwrap();
+        assert_eq!(("Choose another default first", Act::ChooseDefault), (refused.title.as_str(), refused.act));
+        assert_eq!(("Home", false), (refused.profile.as_str(), refused.danger));
+    }
+
+    /// Taking a route out of its last profile removes it, and the action says so.
+    #[test]
+    fn a_route_leaving_its_last_profile_is_removed() {
+        let s = set_up().save_as("Desk").add("Trip", true).editing(Some("Trip"), |p| Profile {
+            default_route: "nl".into(),
+            added: vec!["lab".into()],
+            ..p
+        });
+        let v = Fixture::new(s).view(Some("Trip"));
+        let drop = v.exceptions[0].menu.last().unwrap();
+        assert_eq!("Remove route", drop.text);
+        let ask = drop.ask.as_ref().unwrap();
+        assert_eq!("Remove Home lab?", ask.title);
+        assert_eq!("No app in Trip chose it. No other profile lists this route, so it is removed.", ask.text);
+    }
+
+    /// A default or an app's route that no longer exists is said on the page, with what fixes it, and not again as the
+    /// connection's error.
+    #[test]
+    fn missing_routes_are_said_once() {
+        let mut s = set_up();
+        s.apps.insert("steam".into(), "gone".into());
+        let mut f = Fixture::new(s);
+        f.vpn.error = Some(MISSING_APPS.into());
+        let v = f.view(None);
+        assert_eq!("1 app uses a route that no longer exists, so it's offline. Choose a route for it.", v.missing_apps);
+        assert_eq!(("Click to connect", false, false), (v.sub.as_str(), v.sub_bad, v.default_missing));
+        f.setup.apps.insert("code".into(), "gone".into());
+        f.setup.default_route = "gone".into();
+        f.vpn.error = Some(format!("{MISSING_DEFAULT} Sign in to NordVPN"));
+        let v = f.view(None);
+        assert!(v.missing_apps.starts_with("2 apps use a route that no longer exists, so they're offline."));
+        assert_eq!(("Sign in to NordVPN", true, true), (v.sub.as_str(), v.sub_bad, v.default_missing));
+        assert!(!v.not_set);
+    }
+
+    /// The default route's row counts its apps and those that chose it, and shows the user's apps before the system's.
+    #[test]
+    fn the_default_routes_row() {
+        let mut s = set_up();
+        s.apps.insert("steam".into(), "nl".into());
+        let mut f = Fixture::new(s);
+        f.apps[3].system = true; // Chromium, the first of them
+        let d = f.view(None).default_route;
+        assert_eq!("8 apps · 1 chosen", d.apps_label);
+        assert_eq!(("SLGLS", 0), (d.apps.iter().map(|a| a.letter.as_str()).collect::<String>().as_str(), d.more));
+        // Apps that all chose the default leave nothing set apart.
+        f.setup.apps.retain(|_, r| r == "nl");
+        assert!(f.view(None).all_default);
+    }
+
+    /// An own server's card says nothing its route's name doesn't: no made-up server name or load, a FortiGate's too.
+    #[test]
+    fn an_own_server_has_no_server_line() {
+        let sv = Server { name: "Home lab".into(), host: "203.0.113.7".into(), load: 0, ..Default::default() };
+        let lab = set_up().routes[3].clone();
+        assert_eq!("", server_id(&lab, &sv));
+        let fg = Route { wg: None, forti: Some(Default::default()), ..lab };
+        assert_eq!("", server_id(&fg, &sv));
+    }
+
+    /// The home network's row names what it reaches, then how.
+    #[test]
+    fn home_network() {
+        let mut s = set_up();
+        s.home.tailscale = true;
+        let row = |s: &Setup| Fixture::new(s.clone()).view(None).home.map(|h| (h.title, h.sub)).unwrap();
+        assert_eq!(("Your tailnet".into(), "Tailscale".into()), row(&s));
+        s.home.subnets = vec!["192.168.178.0/24".into()];
+        s.home.domains = vec!["corp.example.com".into()];
+        assert_eq!(("192.168.178.0/24, corp.example.com".into(), "Tailscale".into()), row(&s));
+        s.home = crate::model::Home { wg: s.routes[3].wg.clone(), ..Default::default() };
+        assert_eq!(("Home tunnel".into(), "WireGuard · 203.0.113.7".into()), row(&s));
+    }
+
+    /// A route through a Tailscale exit device says so when that device is offline, and only then.
+    #[test]
+    fn an_offline_exit_device_is_named() {
+        let ip = "100.64.0.9";
+        let route = Route { ts_exit: Some(ip.into()), ..Route::new("ts", Location::default()) };
+        let vpn = |online: bool, state: &str, host: &str| VpnState {
+            phase: Phase::On,
+            ts_state: Some(state.into()),
+            servers: [("ts".to_string(), Server { name: "home-mac".into(), host: host.into(), ..Default::default() })]
+                .into_iter()
+                .collect(),
+            ts_exit_nodes: vec![TsNode { name: "home-mac".into(), ip: ip.into(), online, ..Default::default() }],
+            ..Default::default()
+        };
+        let named = |v: &VpnState, r: Option<&Route>| offline_exit(v, r).map(|n| n.name.clone());
+        assert_eq!(Some("home-mac".into()), named(&vpn(false, "Running", ip), Some(&route)));
+        assert_eq!(None, named(&vpn(true, "Running", ip), Some(&route)));
+        // Tailscale not running yet (signing in, starting): it knows nothing about the device, so nothing is claimed.
+        assert_eq!(None, named(&vpn(false, "Starting", ip), Some(&route)));
+        // The route doesn't use that device now (it was just changed and not applied yet).
+        assert_eq!(None, named(&vpn(false, "Running", "100.64.0.10"), Some(&route)));
+        // A route of a VPN provider, or none.
+        assert_eq!(None, named(&vpn(false, "Running", ip), Some(&set_up().routes[2])));
+        assert_eq!(None, named(&vpn(false, "Running", ip), None));
+        let mut f = Fixture::new(Setup { routes: vec![route], default_route: "ts".into(), ..Setup::default() });
+        f.vpn = vpn(false, "Running", ip);
+        let d = f.view(None).default_route;
+        assert_eq!("home-mac is offline: its apps have no internet. Click to choose another exit.", d.warning);
+        assert_eq!(ExitLine::default(), d.exit);
     }
 
     /// The band says what is happening, most pressing first: a switch, an error, a key being set up, then the state.
@@ -1053,7 +1391,7 @@ mod tests {
         assert_eq!(("250".to_string(), "Mbps".to_string()), rate(250_600_000));
     }
 
-    /// Many Nord locations at once: the note on Nord's limit. The home network shows its way in and subnets.
+    /// Many Nord locations at once: the note on Nord's limit. The home network shows its subnets and way in.
     #[test]
     fn notes_and_home() {
         let mut s = set_up();
@@ -1067,7 +1405,8 @@ mod tests {
         assert!(v.nord_note);
         assert_eq!(
             Some(HomeRow {
-                sub: "WireGuard · home.example.net · 192.168.1.0/24".into(),
+                title: "192.168.1.0/24".into(),
+                sub: "WireGuard · home.example.net".into(),
                 login_url: String::new(),
                 lit: false
             }),

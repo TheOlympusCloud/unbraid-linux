@@ -23,8 +23,8 @@ pub mod welcome;
 use crate::error::{Challenge, Error};
 use crate::exit_check::{self, ExitReport};
 use crate::model::{
-    Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, Prefs, Profile, Route, Setup,
-    SsProfile, WgPeer,
+    CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, PREVIOUS,
+    Prefs, Profile, Route, Setup, SsProfile, WgPeer,
 };
 use crate::prefs::SharedPreferences;
 use crate::providers::{self, PROTECT, Provider, nord};
@@ -51,16 +51,51 @@ use crate::vpn as ctl;
 #[cfg(test)]
 use tests::ctl;
 
-/// Removed routes' apps follow the default; a removed default becomes `fallback`, the first route left, or Direct.
-fn without(s: &Setup, gone: &HashSet<String>, fallback: Option<&str>) -> Setup {
-    let routes: Vec<Route> = s.routes.iter().filter(|r| !gone.contains(&r.id)).cloned().collect();
-    let default_route = match fallback {
-        _ if !gone.contains(&s.default_route) => s.default_route.clone(),
-        Some(f) => f.into(),
-        None => routes.first().map_or_else(|| DIRECT.into(), |r| r.id.clone()),
-    };
-    let apps = s.apps.iter().filter(|(_, v)| !gone.contains(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
-    Setup { routes, default_route, apps, ..s.clone() }
+/// Whether taking route `id` out of profile `d` removes it altogether: no other profile lists it.
+fn drop_removes(s: &Setup, d: &str, id: &str) -> bool {
+    !dropped(s, d, id).unlisted(&IndexSet::from([id.to_string()])).is_empty()
+}
+
+/// The routes through a Tailscale exit node: they go when Tailscale is signed out of.
+fn ts_routes(s: &Setup) -> IndexSet<String> {
+    s.routes.iter().filter(|r| r.ts_exit.is_some()).map(|r| r.id.clone()).collect()
+}
+
+/// The routes through saved server `id`: they go with it.
+fn server_routes(s: &Setup, id: &str) -> IndexSet<String> {
+    s.routes.iter().filter(|r| r.own.as_deref() == Some(id)).map(|r| r.id.clone()).collect()
+}
+
+/// Why signing out of Tailscale is refused in `s`: one of its routes is a default.
+pub fn tailscale_refused(s: &Setup) -> Option<CarriesDefault> {
+    s.refuses_removing(&ts_routes(s), "Tailscale")
+}
+
+/// Why saved server `id` can't be removed from `s`: a route through it is a default.
+pub fn server_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
+    let name = s.servers.iter().find(|v| v.id == id).map(OwnServer::name).filter(|n| !n.is_empty());
+    s.refuses_removing(&server_routes(s, id), name.as_deref().unwrap_or("This server"))
+}
+
+/// Why route `id` can't be removed from `s`: it is a default, there or in a saved profile.
+pub fn route_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
+    let name = s.route(Some(id)).map(Route::name);
+    s.refuses_removing(&IndexSet::from([id.to_string()]), name.as_deref().unwrap_or("This route"))
+}
+
+/// `s` without routes `gone`; the store then puts their apps back on the default ([`Setup::tidy`]). Check
+/// [`Setup::refuses_removing`] first: the default itself never moves.
+fn without(s: &Setup, gone: &IndexSet<String>) -> Setup {
+    Setup { routes: s.routes.iter().filter(|r| !gone.contains(&r.id)).cloned().collect(), ..s.clone() }
+}
+
+/// `s` with route `id` taken out of profile `d`.
+fn dropped(s: &Setup, d: &str, id: &str) -> Setup {
+    s.editing(Some(d), |mut p| {
+        p.apps.retain(|_, v| v != id);
+        p.added.retain(|a| a != id);
+        p
+    })
 }
 
 /// A route change that would take a provider over its connection limit, waiting for the user's answer: `apply` saves
@@ -139,6 +174,8 @@ pub struct Ui {
     /// Icons drawn, the most recently used last.
     icons: Mutex<IndexMap<String, Arc<RgbaImage>>>,
     pub limit_ask: watch::Sender<Option<Arc<LimitAsk>>>,
+    /// The profile a switch waits for: no profile holds the setup in use, so the user is asked whether to save it first.
+    pub switch_ask: watch::Sender<Option<String>>,
     /// The profile shown on Routes and Apps when it isn't the one in use; none = the one in use (the live setup).
     pub viewing: watch::Sender<Option<String>>,
     /// Set by a profile asked for from the command line: the window shows Routes, where the profile is shown to be used.
@@ -286,6 +323,7 @@ impl Ui {
             apps_asked: Mutex::new(0),
             icons: Mutex::default(),
             limit_ask: watch::Sender::new(None),
+            switch_ask: watch::Sender::new(None),
             viewing: watch::Sender::new(None),
             routes_wanted: watch::Sender::new(false),
         });
@@ -551,7 +589,7 @@ impl Ui {
         });
     }
 
-    /// The sign-in itself: the account saved, a fresh install's default route pointed at it, its countries read.
+    /// The sign-in itself: the account saved, a fresh install's placeholder route pointed at it, its countries read.
     fn signed_in_to(
         self: &Arc<Self>,
         p: &'static dyn Provider,
@@ -572,28 +610,9 @@ impl Ui {
         let blob = p.sign_in(&clean)?;
         let saved = self.store.account(id, Some(&blob));
         held(&providers::SIGNED_IN_AT).insert(id.into(), now_ms());
-        // First provider on a fresh install: point the default route at it.
-        let accounts = self.store.current_accounts();
-        self.store.update(|s| {
-            let d =
-                s.route(Some(&s.default_route)).filter(|d| !d.imported() && !accounts.contains_key(&d.loc.provider));
-            match d {
-                _ if s.routes.is_empty() => Setup {
-                    routes: vec![Route::new("main", Location::of(id))],
-                    default_route: "main".into(),
-                    ..s.clone()
-                },
-                Some(d) => Setup {
-                    routes: s
-                        .routes
-                        .iter()
-                        .map(|r| if r.id == d.id { Route { loc: Location::of(id), ..r.clone() } } else { r.clone() })
-                        .collect(),
-                    ..s.clone()
-                },
-                None => s.clone(),
-            }
-        });
+        // First provider on a fresh install: its placeholder route goes there. Nothing else moves.
+        let before: Vec<String> = self.store.current_accounts().into_keys().filter(|k| k != id).collect();
+        self.store.update(|s| s.signed_in(id, &before));
         self.signed_in.send_replace(true);
         if saved {
             input.values().for_each(|v| clear_clip_if(v));
@@ -766,18 +785,33 @@ impl Ui {
     }
 
     /// Turns Tailscale off, drops its exit routes (their apps follow the default) and logs this device out of its tailnet.
-    pub fn sign_out_tailscale(self: &Arc<Self>) {
+    /// Refused, changing nothing, while one of those routes is a default.
+    pub fn sign_out_tailscale(self: &Arc<Self>) -> Option<CarriesDefault> {
+        /// However the sign-out ends, its routes are no longer held.
+        struct Held(Arc<Store>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.unreserve(ts_routes);
+            }
+        }
+        // Checked before anything that can't be undone (the log-out, the stop), and held: until the routes are gone, no
+        // edit can make one of them a default.
+        let refused = self.store.reserve(ts_routes, "Tailscale");
+        if refused.is_some() {
+            return refused;
+        }
+        let going = Held(self.store.clone());
         let had = self.store.current().tailscale();
         let ui = self.clone();
         self.rt.spawn(async move {
+            let _going = going;
             let logged_out = ui.stop_vpn(had).await;
             let store = ui.store.clone();
             let off = ui.while_stopped("turn Tailscale off", async move {
                 let st = store.clone();
                 blocking(move || {
                     st.update(|s| {
-                        let gone = s.routes.iter().filter(|r| r.ts_exit.is_some()).map(|r| r.id.clone()).collect();
-                        let mut s = without(s, &gone, None);
+                        let mut s = without(s, &ts_routes(s));
                         s.home.tailscale = false;
                         s.home.ts_auth_key = None;
                         s
@@ -795,6 +829,7 @@ impl Ui {
             ui.check_tailscale();
             ui.reset_if_empty();
         });
+        None
     }
 
     /// Signs out of everything: back to the first-run screen.
@@ -1075,16 +1110,17 @@ impl Ui {
 
     /// The route exiting at `loc`: an existing one, or a new one.
     fn route_at(&self, loc: &Location) -> String {
-        let s = self.store.current();
-        if let Some(r) = s.routes.iter().find(|r| !r.imported() && r.loc.ident() == loc.ident()) {
-            return r.id.clone();
-        }
-        let id = new_id(&s);
+        let mut id = String::new();
+        // Found or added in one edit, so asking twice at once adds one.
         self.store.edit(|s| {
-            let mut s = s.clone();
-            let hue = next_hue(&s);
-            s.routes.push(Route { hue, ..Route::new(&id, loc.clone()) });
-            s
+            if let Some(r) = s.routes.iter().find(|r| !r.imported() && r.loc.ident() == loc.ident()) {
+                id = r.id.clone();
+                return s.clone();
+            }
+            id = new_id(s);
+            let mut n = s.clone();
+            n.routes.push(Route { hue: next_hue(s), ..Route::new(&id, loc.clone()) });
+            n
         });
         id
     }
@@ -1122,6 +1158,7 @@ impl Ui {
                             wg: None,
                             ovpn: None,
                             ss: None,
+                            forti: None,
                             ts_exit: None,
                             ts_name: None,
                             own: None,
@@ -1150,25 +1187,16 @@ impl Ui {
             if !n.routes.contains(&r) {
                 n.routes.push(r.clone());
             }
-            // As assign: an app given the default route follows the default.
-            n.editing(draft_of(viewing.borrow().as_deref(), s).as_deref(), |mut p| {
-                if r.id == p.default_route {
-                    p.apps.shift_remove(&pkg);
-                } else {
-                    p.apps.insert(pkg.clone(), r.id.clone());
-                }
-                p
-            })
+            // As assign: the app chose this route, also when it is the default.
+            n.editing(draft_of(viewing.borrow().as_deref(), s).as_deref(), |p| p.assigned(&pkg, Some(&r.id)))
         };
         if self.draft().is_some() { self.store.edit(f) } else { self.guarded(|| {}, f) }
     }
 
     /// Sets the default route of the profile being viewed to `loc` (a route already exiting there, or a new one).
     pub fn choose_default(&self, loc: &Location) {
-        if self.draft().is_some() {
-            let id = self.route_at(loc);
-            self.set_default(&id);
-        }
+        let id = if self.draft().is_some() { self.route_at(loc) } else { self.add_route(loc) };
+        self.set_default(&id);
     }
 
     /// Saves `f`, unless it takes a provider over its limit ([`limits::over`]): then nothing changes until the user
@@ -1272,13 +1300,16 @@ impl Ui {
     }
 
     /// Saves one of the user's own servers; with a `target` ("" new route, "app:<key>" or a route id) that route uses
-    /// it too. It applies at once; the future says whether it was written, so the window clears the clipboard only then.
+    /// it too, as does a new route for the first import into a new install: it replaces the placeholder. It applies at
+    /// once; the future says whether it was written, so the window clears the clipboard only then.
     pub fn import_server(
         &self,
         target: Option<&str>,
         server: OwnServer,
     ) -> impl Future<Output = bool> + Send + 'static {
-        let s = OwnServer { id: new_server_id(&self.store.current().servers), ..server };
+        let now = self.store.current();
+        let target = target.or((self.alone() && now.untouched()).then_some(""));
+        let s = OwnServer { id: new_server_id(&now.servers), ..server };
         let added = s.clone();
         self.store.edit(|c| {
             let mut c = c.clone();
@@ -1299,16 +1330,32 @@ impl Ui {
         async move { written.await.unwrap_or(false) }
     }
 
-    /// Route `target` exits through saved server `s`; returns the route id.
+    /// No provider is signed in, and the setup in use is the one shown: an import may replace a new install's placeholder.
+    fn alone(&self) -> bool {
+        self.store.accounts().borrow().is_empty() && self.draft().is_none()
+    }
+
+    /// Route `target` exits through saved server `s`; returns the route id. For a new route ("", "app:<key>",
+    /// "default") a route already through `s` is reused, as a provider location's is, instead of adding another.
     pub fn use_server(&self, target: &str, s: &OwnServer) -> String {
-        self.add_imported(target, |r| Route {
-            wg: s.wg.clone(),
-            ovpn: s.ovpn.clone(),
-            ss: s.ss.clone(),
-            forti: s.forti.clone(),
-            own: Some(s.id.clone()),
-            ..r
-        })
+        let now = self.store.current();
+        let reuse = if now.route(Some(target)).is_none() { now.server_route(s, self.draft().as_deref()) } else { None };
+        let Some(id) = reuse else {
+            return self.add_imported(target, |r| Route {
+                wg: s.wg.clone(),
+                ovpn: s.ovpn.clone(),
+                ss: s.ss.clone(),
+                forti: s.forti.clone(),
+                own: Some(s.id.clone()),
+                ..r
+            });
+        };
+        if let Some(pkg) = target.strip_prefix("app:") {
+            self.assign(pkg, Some(&id));
+        } else if target.is_empty() {
+            self.keep(&id);
+        }
+        id
     }
 
     /// Renames a saved server and every route using it.
@@ -1329,26 +1376,32 @@ impl Ui {
         });
     }
 
-    /// Removes a saved server and the routes using it; their apps follow the default route (or go Direct if that was
-    /// one).
-    pub fn remove_server(self: &Arc<Self>, id: &str) {
+    /// Removes a saved server and the routes using it; their apps follow the default route. Refused, changing nothing,
+    /// while one of them is a default.
+    pub fn remove_server(self: &Arc<Self>, id: &str) -> Option<CarriesDefault> {
+        let mut refused = None;
         self.store.edit(|s| {
-            let gone = s.routes.iter().filter(|r| r.own.as_deref() == Some(id)).map(|r| r.id.clone()).collect();
-            let mut n = without(s, &gone, None);
-            n.servers.retain(|v| v.id != id);
+            refused = server_refused(s, id);
+            let mut n = s.clone();
+            if refused.is_none() {
+                n = without(s, &server_routes(s, id));
+                n.servers.retain(|v| v.id != id);
+            }
             n
         });
-        self.reset_if_empty();
+        if refused.is_none() {
+            self.reset_if_empty();
+        }
+        refused
     }
 
     /// Gives an imported source to a route and returns its id. `target` is "" (new route), "app:<key>" (new route for
     /// that app) or a route id (replace that route's source). `source` receives the blank route and sets wg/ovpn/ss or
-    /// ts_exit. With no provider signed in, the unusable provider routes are dropped and the new route becomes the default.
+    /// ts_exit. The first one into a new install, with no provider signed in, replaces its placeholder and is the default.
     pub fn add_imported(&self, target: &str, source: impl FnOnce(Route) -> Route) -> String {
         let s = self.store.current();
         let id = if s.route(Some(target)).is_some() { target.to_string() } else { new_id(&s) };
-        let no_accounts = self.store.accounts().borrow().is_empty();
-        let viewing = self.viewing.borrow().clone();
+        let alone = self.alone();
         self.store.edit(|s| {
             let blank = match s.route(Some(&id)) {
                 Some(r) => Route {
@@ -1364,18 +1417,7 @@ impl Ui {
                 },
                 None => Route { hue: next_hue(s), ..Route::new(&id, Location::default()) },
             };
-            let r = source(blank);
-            let mut next = s.clone();
-            match next.routes.iter_mut().find(|x| x.id == id) {
-                Some(x) => *x = r,
-                None => next.routes.push(r),
-            }
-            // With no provider account left, provider routes go; not while editing a profile not in use (nothing live changes).
-            if no_accounts && draft_of(viewing.as_deref(), s).is_none() {
-                let dead = next.routes.iter().filter(|r| !r.imported()).map(|r| r.id.clone()).collect();
-                next = without(&next, &dead, Some(&id));
-            }
-            next
+            s.imported(source(blank), alone)
         });
         if let Some(pkg) = target.strip_prefix("app:") {
             self.assign(pkg, Some(&id));
@@ -1417,33 +1459,27 @@ impl Ui {
                     self.assign(pkg, Some(&o.id));
                 } else if target.is_empty() {
                     self.keep(&o.id);
+                } else if target == "default" {
+                    self.set_default(&o.id);
                 }
             }
             _ => {
-                self.add_imported(target, via);
+                let id = self.add_imported(target, via);
+                if target == "default" {
+                    self.set_default(&id);
+                }
             }
         }
         old.is_some()
     }
 
-    /// Skips providers: Tailscale becomes the only network feature, and the unusable provider route goes.
+    /// Skips providers: Tailscale becomes the only network feature. A new install's unusable placeholder route goes, and
+    /// Direct is the default then; routes set up before stay.
     pub fn use_tailscale_only(&self) {
         let no_accounts = self.store.accounts().borrow().is_empty();
         self.store.edit(|s| {
-            let routes: Vec<Route> = if no_accounts {
-                s.routes.iter().filter(|r| r.imported()).cloned().collect()
-            } else {
-                s.routes.clone()
-            };
-            let has = |id: &str| routes.iter().any(|r| r.id == id);
-            let default_route = if has(&s.default_route) {
-                s.default_route.clone()
-            } else {
-                routes.first().map_or_else(|| DIRECT.into(), |r| r.id.clone())
-            };
-            let apps =
-                s.apps.iter().filter(|(_, v)| *v == DIRECT || has(v)).map(|(k, v)| (k.clone(), v.clone())).collect();
-            Setup { routes, default_route, apps, home: Home { tailscale: true, ..s.home.clone() }, ..s.clone() }
+            let on = Setup { home: Home { tailscale: true, ..s.home.clone() }, ..s.clone() };
+            if no_accounts && s.untouched() { Setup { routes: vec![], default_route: DIRECT.into(), ..on } } else { on }
         });
         self.signed_in.send_replace(true);
     }
@@ -1490,24 +1526,21 @@ impl Ui {
         }
     }
 
-    pub fn remove_route(&self, id: &str) {
+    /// Removes route `id`; its apps follow the default. Refused, changing nothing, while it is a default.
+    pub fn remove_route(&self, id: &str) -> Option<CarriesDefault> {
+        let mut refused = None;
         self.store.edit(|s| {
-            if s.routes.len() <= 1 && s.default_route == id {
-                s.clone()
-            } else {
-                without(s, &HashSet::from([id.to_string()]), None)
-            }
+            refused = route_refused(s, id);
+            if refused.is_some() { s.clone() } else { without(s, &IndexSet::from([id.to_string()])) }
         });
+        refused
     }
 
-    /// Makes route `id` the default of the profile being viewed (saved only, nothing connects) or of the live setup.
+    /// Makes route `id` the default of the profile being viewed (saved only, nothing connects) or of the live setup. Apps
+    /// that chose a route keep it; the others move with the default.
     pub fn set_default(&self, id: &str) {
         let id = id.to_string();
-        self.edit_routes(move |mut p| {
-            p.apps.retain(|_, v| *v != id);
-            p.default_route = id.clone();
-            p
-        });
+        self.edit_routes(move |p| Profile { default_route: id.clone(), ..p });
     }
 
     /// `f` on the profile being viewed when it isn't the one in use (nothing connects, no limit to check), else live and
@@ -1560,16 +1593,10 @@ impl Ui {
     }
 
     /// Takes route `id` out of the profile being viewed: its apps there follow that profile's default. The route stays
-    /// for others.
+    /// for others; when no profile lists it any more it goes too, as it would be offered nowhere.
     pub fn drop_route(&self, id: &str) {
         if let Some(d) = self.draft() {
-            self.store.edit(|s| {
-                s.editing(Some(&d), |mut p| {
-                    p.apps.retain(|_, v| v != id);
-                    p.added.retain(|a| a != id);
-                    p
-                })
-            });
+            self.store.edit(|s| dropped(s, &d, id).without_unlisted(&IndexSet::from([id.to_string()])));
         }
     }
 
@@ -1631,37 +1658,79 @@ impl Ui {
 
     // ---- profiles ---------------------------------------------------------------------------------------------------
 
-    /// Switches to profile `name` from outside the window (the tray). True when the switch waits on the window: an
-    /// empty profile, shown to be given a default route, or a provider's limit to answer ([`Ui::limit_ask`], which only
-    /// it shows).
+    /// Switches to profile `name` from outside the window (the tray), which can't ask: a setup no profile holds is saved
+    /// as [`PREVIOUS`] first. True when the switch waits on the window: an empty profile, shown to be given a default
+    /// route, a provider's limit to answer ([`Ui::limit_ask`], which only it shows), or no room left to save the setup
+    /// ([`Ui::switch_ask`]).
     pub fn use_profile_outside(self: &Arc<Self>, name: &str) -> bool {
         self.limit_ask.send_replace(None); // a question left from an earlier switch: this one replaces it
-        self.use_profile(name);
+        self.switch_ask.send_replace(None);
+        if !self.use_profile(name, Some(PREVIOUS)) {
+            self.switch_ask.send_replace(Some(name.into()));
+            return true;
+        }
         self.limit_ask.borrow().is_some() || self.viewing.borrow().as_deref() == Some(name)
     }
 
-    /// Switches to profile `name`, at once or after the user's yes to a provider's limit.
-    pub fn use_profile(self: &Arc<Self>, name: &str) {
+    /// Switches to profile `name` from the window, which asks first when that would lose the setup in use
+    /// ([`Ui::switch_ask`]).
+    pub fn choose_profile(self: &Arc<Self>, name: &str) {
+        let s = self.store.current();
+        if s.loose() && s.profiles.iter().any(|p| p.name == name && p.ready()) {
+            self.switch_ask.send_replace(Some(name.into()));
+        } else {
+            self.use_profile(name, None);
+        }
+    }
+
+    /// The answer to [`Ui::switch_ask`]: the setup in use saved as `name` (blank: [`PREVIOUS`]), then the switch. What
+    /// is wrong when it can't be, and the question stays.
+    pub fn save_and_switch(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        let Some(to) = self.switch_ask.borrow().clone() else { return Ok(()) };
+        let keep = profiles::keep_name(&self.store.current(), name, &to)?;
+        if !self.use_profile(&to, Some(&keep)) {
+            return Err(profiles::NO_ROOM.into());
+        }
+        self.switch_ask.send_replace(None);
+        Ok(())
+    }
+
+    /// Switches to profile `name`, at once or after the user's yes to a provider's limit. With `keep_as`, a setup in use
+    /// that no profile holds is first saved as that profile. False, changing nothing, when it can't be: too many
+    /// profiles already, or `keep_as` is `name` itself.
+    pub fn use_profile(self: &Arc<Self>, name: &str, keep_as: Option<&str>) -> bool {
         ctl::profiles::refused().send_replace(None);
         let s = self.store.current();
-        let Some(p) = s.profiles.iter().find(|p| p.name == name) else { return };
+        let Some(p) = s.profiles.iter().find(|p| p.name == name) else { return true };
         if s.profile.as_deref() == Some(name) {
             self.viewing.send_replace(None);
-            return;
+            return true;
         }
         // An empty profile can't be used yet: it is shown, to be given a default route.
         if !p.ready() {
             self.viewing.send_replace(Some(name.into()));
-            return;
+            return true;
         }
-        let (me, to, n) = (Arc::downgrade(self), name.to_string(), name.to_string());
+        let (to, keep) = (name.to_string(), keep_as.map(str::to_string));
+        let switched = move |s: &Setup| match &keep {
+            Some(k) => s.use_keeping(&to, k),
+            None => s.use_profile(&to),
+        };
+        if switched(&s).profile.as_deref() != Some(name) {
+            return false;
+        }
+        let (me, to) = (Arc::downgrade(self), name.to_string());
         let after = move || {
-            if let Some(ui) = me.upgrade() {
+            // A switch confirmed later may find no room left to keep the setup, and then changes nothing.
+            if let Some(ui) = me.upgrade()
+                && ui.store.current().profile.as_deref() == Some(&to)
+            {
                 ui.viewing.send_replace(None);
                 ctl::profiles::started(&to);
             }
         };
-        self.guarded(after, move |s| s.use_profile(&n));
+        self.guarded(after, switched);
+        true
     }
 
     /// A new profile `raw`: with none in use, the current setup saved as it and in use (nothing reconnects); otherwise a
@@ -1702,20 +1771,17 @@ impl Ui {
         self.store.edit(|s| s.move_profile(name, by));
     }
 
-    /// `route_id` none or equal to the default: the app follows the default.
+    /// App `pkg` chose route `route_id` (the default too: it stays there when the default changes); none = it follows the
+    /// default.
     pub fn assign(&self, pkg: &str, route_id: Option<&str>) {
         let (pkg, route) = (pkg.to_string(), route_id.map(str::to_string));
-        self.edit_routes(move |mut p| {
-            match route.as_ref().filter(|r| **r != p.default_route) {
-                Some(r) => {
-                    p.apps.insert(pkg.clone(), r.clone());
-                }
-                None => {
-                    p.apps.shift_remove(&pkg);
-                }
-            }
-            p
-        });
+        self.edit_routes(move |p| p.assigned(&pkg, route.as_deref()));
+    }
+
+    /// Apps of the profile being viewed on a route that no longer exists follow its default from now on.
+    pub fn follow_missing(&self) {
+        let missing: Vec<String> = self.shown().apps_on_missing().into_iter().map(str::to_string).collect();
+        self.edit_routes(move |p| missing.iter().fold(p, |p, pkg| p.assigned(pkg, None)));
     }
 
     // ---- settings ---------------------------------------------------------------------------------------------------
@@ -2019,7 +2085,8 @@ pub(crate) mod tests {
         assert_eq!((2, vec![id.clone()]), (w.setup().route(Some(&id)).unwrap().hue, w.setup().added));
         assert_eq!(id, w.ui.add_route(&it));
         assert_eq!(3, w.setup().routes.len());
-        w.ui.remove_route("nl");
+        w.ui.set_default("us");
+        assert_eq!(None, w.ui.remove_route("nl"));
         let fr = w.ui.add_route(&Location::country("nord", 74, "FR", "France"));
         assert_eq!(0, w.setup().route(Some(&fr)).unwrap().hue, "a free hue comes back");
         for (i, c) in ["DE", "ES", "PT", "SE"].into_iter().enumerate() {
@@ -2031,57 +2098,186 @@ pub(crate) mod tests {
         assert_eq!(8, s.routes.iter().map(|r| &r.id).collect::<HashSet<_>>().len());
     }
 
-    /// A removed route's apps follow the default, and a removed default gives way to the first route left; the last
-    /// route stays while it is the default. A saved server takes the routes using it along.
+    /// A removed route's apps follow the default; a saved server takes the routes using it along. What carries a
+    /// default, in use or in a saved profile, isn't removed: nothing picks another one by itself.
     #[test]
     fn removing_routes_and_servers() {
         let mut s = base();
         s.apps = apps(&[("firefox", "us"), ("code", "nl")]);
         let w = world(s, &[("nord", "{}")]);
-        w.ui.remove_route("nl");
+        let refused = |live: bool, profiles: &[&str], name: &str| {
+            Some(CarriesDefault { name: name.into(), live, profiles: profiles.iter().map(|p| p.to_string()).collect() })
+        };
+        let before = w.setup();
+        assert_eq!(refused(true, &[], "Netherlands"), w.ui.remove_route("nl"));
+        assert_eq!(before, w.setup());
+        assert_eq!(None, w.ui.remove_route("us"));
         let s = w.setup();
-        assert_eq!((vec!["us"], "us", apps(&[("firefox", "us")])), (ids(&s), s.default_route.as_str(), s.apps.clone()));
-        w.ui.remove_route("us");
-        assert_eq!(vec!["us"], ids(&w.setup()), "the only route, and the default");
+        assert_eq!((vec!["nl"], "nl", apps(&[("code", "nl")])), (ids(&s), s.default_route.as_str(), s.apps.clone()));
         assert!(w.rt.block_on(w.ui.import_server(Some(""), wg("Home VPS"))));
         let server = w.setup().servers[0].clone();
         let app = w.ui.use_server("app:mpv", &server);
-        assert_eq!((3, Some(&app)), (w.setup().routes.len(), w.setup().apps.get("mpv")));
-        w.ui.remove_server(&server.id);
+        assert_eq!((2, Some(&app)), (w.setup().routes.len(), w.setup().apps.get("mpv")), "its own route, reused");
+        w.ui.store.update(|s| Setup { profiles: vec![Profile::new("Trip", &app)], ..s.clone() });
+        assert_eq!(refused(false, &["Trip"], "Home VPS"), w.ui.remove_server(&server.id));
+        assert_eq!((2, 1), (w.setup().routes.len(), w.setup().servers.len()));
+        w.ui.store.update(|s| Setup { profiles: vec![], ..s.clone() });
+        assert_eq!(None, w.ui.remove_server(&server.id));
         let s = w.setup();
-        assert_eq!((vec!["us"], 0, None), (ids(&s), s.servers.len(), s.apps.get("mpv")));
+        assert_eq!((vec!["nl"], 0, None), (ids(&s), s.servers.len(), s.apps.get("mpv")));
     }
 
-    /// With no provider signed in, an import drops the unusable provider routes, whose apps follow it, and becomes the
-    /// default; Direct apps stay Direct.
+    /// With no provider signed in, an import into a new install replaces its placeholder and is the default; into a
+    /// setup of the user's it is one more route, and theirs and the default stay.
     #[test]
-    fn without_accounts_an_import_becomes_the_default() {
-        let mut s = base();
-        s.apps = apps(&[("firefox", "us"), ("bank", DIRECT)]);
-        let w = world(s, &[]);
+    fn an_import_becomes_a_new_installs_default() {
+        let w = world(Setup::fresh(), &[]);
         assert!(!*w.ui.signed_in.borrow());
         let id = w.ui.use_server("", &wg("Home VPS"));
         let s = w.setup();
-        assert_eq!(
-            (vec![id.as_str()], id.as_str(), apps(&[("bank", DIRECT)])),
-            (ids(&s), s.default_route.as_str(), s.apps.clone())
-        );
+        assert_eq!((vec![id.as_str()], id.as_str()), (ids(&s), s.default_route.as_str()));
         assert!(*w.ui.signed_in.borrow());
+        let more = w.ui.use_server("", &wg("Office"));
+        let s = w.setup();
+        assert_eq!((vec![id.as_str(), more.as_str()], id.as_str()), (ids(&s), s.default_route.as_str()));
+
+        let mut s = base();
+        s.apps = apps(&[("firefox", "us"), ("bank", DIRECT)]);
+        let w = world(s, &[]);
+        let id = w.ui.use_server("", &wg("Home VPS"));
+        let s = w.setup();
+        assert_eq!((vec!["nl", "us", id.as_str()], "nl"), (ids(&s), s.default_route.as_str()));
+        assert_eq!(apps(&[("firefox", "us"), ("bank", DIRECT)]), s.apps);
     }
 
-    /// The last thing to route through removed: no route is left (the default is Direct), and the app goes back to
-    /// its first run.
+    /// The last thing to route through removed, once Direct is the default: the app goes back to its first run.
     #[test]
     fn removing_the_last_server_signs_out() {
         let _turn = signing_out();
-        let w = world(base(), &[]);
+        let w = world(Setup::fresh(), &[]);
         assert!(w.rt.block_on(w.ui.import_server(Some(""), wg("Home VPS"))));
         let s = w.setup();
         assert_eq!(vec![s.default_route.as_str()], ids(&s));
-        w.ui.remove_server(&s.servers[0].id);
+        assert!(w.ui.remove_server(&s.servers[0].id).is_some(), "it is the default");
+        w.ui.set_default(DIRECT);
+        assert_eq!(None, w.ui.remove_server(&s.servers[0].id));
         let s = w.setup();
         assert_eq!((0, DIRECT), (s.routes.len(), s.default_route.as_str()));
         until("signed out", || !*w.ui.signed_in.borrow());
+    }
+
+    /// Signing out of Tailscale takes its exit routes, unless one is a default: then nothing is stopped or logged out.
+    #[test]
+    fn a_default_keeps_tailscale_signed_in() {
+        let _turn = signing_out();
+        let mut s = base();
+        s.home.tailscale = true;
+        s.routes.push(Route { ts_exit: Some("100.64.0.1".into()), ..Route::new("ts", Location::default()) });
+        s.apps = apps(&[("firefox", "ts")]);
+        s.profiles = vec![Profile::new("Trip", "ts")];
+        let w = world(s, &[("nord", "{}")]);
+        let refused = w.ui.sign_out_tailscale().expect("Trip's default");
+        assert_eq!(
+            "Tailscale carries the default route of Trip. Choose another default route there first.",
+            refused.text()
+        );
+        assert!(w.setup().home.tailscale && w.setup().routes.len() == 3);
+        w.ui.view(Some("Trip"));
+        w.ui.set_default("us");
+        w.ui.view(None);
+        assert_eq!(None, w.ui.sign_out_tailscale());
+        until("signed out of Tailscale", || !w.setup().home.tailscale);
+        assert_eq!((vec!["nl", "us"], IndexMap::new()), (ids(&w.setup()), w.setup().apps));
+    }
+
+    /// A quick double click asks for the same place, server or exit twice: one route.
+    #[test]
+    fn asking_twice_adds_one_route() {
+        let w = world(base(), &[("nord", "{}")]);
+        let it = Location::country("nord", 106, "IT", "Italy");
+        std::thread::scope(|t| {
+            for _ in 0..8 {
+                t.spawn(|| w.ui.add_route(&it));
+            }
+        });
+        assert_eq!(3, w.setup().routes.len());
+        assert!(w.rt.block_on(w.ui.import_server(None, wg("Home VPS"))));
+        let server = w.setup().servers[0].clone();
+        let id = w.ui.use_server("", &server);
+        assert_eq!((id, 4), (w.ui.use_server("", &server), w.setup().routes.len()));
+        w.ui.add_ts_exit("", "100.64.0.9", None);
+        w.ui.add_ts_exit("", "100.64.0.9", None);
+        assert_eq!(5, w.setup().routes.len());
+    }
+
+    /// A route changed from a server of the user's own to a provider's place keeps nothing of the server, a FortiGate's
+    /// too.
+    #[test]
+    fn a_new_location_drops_the_old_source() {
+        let mut s = base();
+        s.routes[1] = Route { forti: Some(FortiProfile::default()), own: Some("s1".into()), ..us() };
+        let w = world(s, &[("nord", "{}")]);
+        assert!(w.setup().routes[1].imported());
+        w.ui.set_location("us", &us().loc);
+        assert_eq!(us(), w.setup().routes[1]);
+    }
+
+    /// Apps on a route that no longer exists follow the default once asked, in the profile shown; a missing default
+    /// gives way to any place chosen for it, a Tailscale exit too.
+    #[test]
+    fn missing_routes_are_replaced_when_asked() {
+        let mut s = base();
+        s.default_route = "gone".into();
+        s.apps = apps(&[("firefox", "lost"), ("code", "us")]);
+        s.profiles = vec![Profile::with_apps("Trip", "nl", &[("mpv", "lost")])];
+        let w = world(s, &[("nord", "{}")]);
+        assert_eq!(("gone", 2), (w.setup().default_route.as_str(), w.setup().apps.len()), "nothing is moved by itself");
+        w.ui.follow_missing();
+        assert_eq!(apps(&[("code", "us")]), w.setup().apps);
+        assert_eq!(1, w.setup().profiles[0].apps.len(), "another profile's stay");
+        w.ui.view(Some("Trip"));
+        w.ui.follow_missing();
+        assert!(w.setup().profiles[0].apps.is_empty());
+        w.ui.view(None);
+        w.ui.choose_default(&us().loc);
+        assert_eq!("us", w.setup().default_route);
+        w.ui.add_ts_exit("default", "100.64.0.9", None);
+        let s = w.setup();
+        assert_eq!(Some("100.64.0.9"), s.route(Some(&s.default_route)).unwrap().ts_exit.as_deref());
+        w.ui.set_default("nl");
+        w.ui.add_ts_exit("default", "100.64.0.8", None);
+        assert_eq!(s.default_route, w.setup().default_route, "the one exit route, reused");
+    }
+
+    /// Switching from the window asks first when no profile holds the setup in use; saved under a name, or as Previous,
+    /// it can be gone back to. Nothing is lost when it can't be saved.
+    #[test]
+    fn a_switch_asks_to_save_the_setup_in_use() {
+        let mut s = base();
+        s.apps = apps(&[("firefox", "us")]);
+        s.profiles = vec![Profile::new("Solo", "nl")];
+        let w = world(s.clone(), &[("nord", "{}")]);
+        let names = || w.setup().profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        w.ui.choose_profile("Solo");
+        assert_eq!((None, Some("Solo".to_string())), (w.setup().profile, w.ui.switch_ask.borrow().clone()));
+        assert!(w.ui.save_and_switch("solo").unwrap_err().contains("already have a profile"));
+        assert!(w.ui.switch_ask.borrow().is_some(), "still asked");
+        assert_eq!(Ok(()), w.ui.save_and_switch(""));
+        assert_eq!((Some("Solo".to_string()), None), (w.setup().profile, w.ui.switch_ask.borrow().clone()));
+        assert_eq!(vec!["Solo", PREVIOUS], names());
+        assert_eq!(s.apps, profile(&w.setup(), PREVIOUS).apps);
+        // In use and saved: a switch asks nothing.
+        w.ui.choose_profile(PREVIOUS);
+        assert_eq!((Some(PREVIOUS.to_string()), None), (w.setup().profile, w.ui.switch_ask.borrow().clone()));
+
+        // No room for another profile: the tray leaves the question to the window, and saving says why it can't.
+        s.profiles = (0..crate::model::MAX_PROFILES).map(|i| Profile::new(&format!("P{i}"), "nl")).collect();
+        let w = world(s, &[("nord", "{}")]);
+        assert!(w.ui.use_profile_outside("P1"));
+        assert_eq!((None, Some("P1".to_string())), (w.setup().profile, w.ui.switch_ask.borrow().clone()));
+        assert_eq!(Err(profiles::NO_ROOM.to_string()), w.ui.save_and_switch("Mine"));
+        assert!(w.ui.use_profile("P1", None), "without saving");
+        assert_eq!(Some("P1".to_string()), w.setup().profile);
     }
 
     /// Signing out releases each provider's device slot once the VPN is down and says which it couldn't, after the
@@ -2137,7 +2333,7 @@ pub(crate) mod tests {
     }
 
     /// While a profile not in use is shown, a route it shares gets a copy of its own before it changes, so the live
-    /// setup and the other profiles keep theirs. Dropping a route takes it out of that profile only.
+    /// setup and the other profiles keep theirs. Dropping a route takes it out of that profile only; one no other lists goes.
     #[test]
     fn a_draft_owns_and_drops_its_routes() {
         let mut s = base();
@@ -2167,7 +2363,8 @@ pub(crate) mod tests {
         w.ui.drop_route(&us2);
         let s = w.setup();
         assert!(profile(&s, "Travel").apps.is_empty());
-        assert!(s.route(Some(&us2)).is_some(), "the route stays for the others");
+        assert!(s.route(Some(&us2)).is_none(), "no other profile lists the copy: it goes");
+        assert!(s.route(Some("us")).is_some());
         w.ui.view(None);
         w.ui.drop_route("us");
         assert_eq!(Some(&"us".to_string()), w.setup().apps.get("firefox"), "only a profile not in use drops routes");
@@ -2187,14 +2384,14 @@ pub(crate) mod tests {
         assert!(w.ui.use_profile_outside("Travel"));
         assert_eq!(Some("Travel"), w.ui.viewing.borrow().as_deref());
         w.ui.view(None);
-        w.ui.use_profile("Solo"); // NordVPN: the Netherlands only, within 1
+        w.ui.use_profile("Solo", None); // NordVPN: the Netherlands only, within 1
         assert_eq!(Some("Solo".into()), in_use());
         assert!(w.ui.use_profile_outside("Home")); // and the United States: over 1
         assert_eq!(Some("Solo".into()), in_use());
         let ask = w.ui.limit_ask.borrow().clone().expect("asked");
         (ask.apply)();
         assert_eq!((Some("Home".into()), None), (in_use(), w.ui.viewing.borrow().clone()));
-        w.ui.use_profile("Solo");
+        w.ui.use_profile("Solo", None);
         w.ui.store.update(|s| {
             let mut s = s.clone();
             s.opts["nord"].insert(LIMIT_OPT.into(), "10".into());

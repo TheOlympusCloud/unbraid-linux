@@ -176,10 +176,10 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
         },
         ServerCmd::Remove { server: key } => match find_server(&s, key) {
             Err(e) => e,
-            Ok(v) => {
-                ui.remove_server(&v.id);
-                Reply::ok("")
-            }
+            Ok(v) => match ui.remove_server(&v.id) {
+                Some(refused) => Reply::fail(FAILED, refused.text()),
+                None => Reply::ok(""),
+            },
         },
     }
 }

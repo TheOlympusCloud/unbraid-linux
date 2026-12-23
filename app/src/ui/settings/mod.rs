@@ -28,7 +28,7 @@ use stats::stats_page;
 use tailscale::{HTTPS_URL, tailscale_page};
 
 use crate::desktop_settings::Theme;
-use crate::model::{Filter, OWN, Route, Setup, own_dns};
+use crate::model::{CarriesDefault, Filter, OWN, Route, Setup, own_dns};
 use crate::providers::{Device, Opt, Provider};
 use crate::taildrop::Sending;
 use crate::ui::status::Tone;
@@ -61,6 +61,8 @@ pub enum Act {
     Lan,
     /// Picks the home tunnel's config file.
     HomeConfig,
+    /// Picks another default route: of saved profile `arg`, or of the setup in use with "".
+    ChooseDefault,
     /// A provider setting, `arg` its key: a switch flips, a choice sets `value`.
     Opt,
     /// unbraid's filter is `arg` ("" none).
@@ -326,6 +328,12 @@ pub struct Dialog {
 
 fn prompt(key: impl Into<String>, title: impl Into<String>, text: impl Into<String>, confirm: Row) -> Dialog {
     Dialog { key: key.into(), title: title.into(), text: text.into(), confirm, ..Dialog::default() }
+}
+
+/// In place of dialog `key`, which would remove what carries a default: why it can't, and Choose default.
+fn choose_first(key: impl Into<String>, r: &CarriesDefault) -> Dialog {
+    let q = crate::ui::routes::choose_first(r);
+    prompt(key, q.title, q.text, row(q.confirm, "").act(Act::ChooseDefault, q.profile))
 }
 
 fn sheet(key: impl Into<String>, title: impl Into<String>, text: impl Into<String>, rows: Vec<Row>) -> Dialog {

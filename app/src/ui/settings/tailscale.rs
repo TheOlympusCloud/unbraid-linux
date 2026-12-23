@@ -105,13 +105,16 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             ],
         ));
     }
-    let dialogs = vec![
+    let sign_out = || {
         prompt(
             "tsout",
             "Sign out of Tailscale?",
             "Tailscale exit routes are removed. Their apps follow the default route.",
             row("Sign out", "").act(Act::SignOutTailscale, "").danger(),
-        ),
+        )
+    };
+    let dialogs = vec![
+        crate::ui::tailscale_refused(s).map_or_else(sign_out, |r| choose_first("tsout", &r)),
         Dialog {
             inputs: vec![
                 input("Server URL", "https://headscale.example.com", h.ts_control_url.clone().unwrap_or_default()),
@@ -194,6 +197,20 @@ mod tests {
         assert_eq!("Sign-in needed", tailscale_sub(true, true, Some("NeedsLogin")));
         assert_eq!("Connected", tailscale_sub(true, true, Some("Running")));
         assert_eq!("Connects with unbraid", tailscale_sub(true, false, None));
+    }
+
+    /// Signing out takes the routes through an exit device with it: while one is a default, its dialog says to choose
+    /// another first.
+    #[test]
+    fn a_default_through_tailscale_refuses_signing_out() {
+        let mut w = World::new().at(&["tailscale"]);
+        w.setup.home.tailscale = true;
+        let ask = |w: &World| w.view().dialogs.into_iter().find(|d| d.key == "tsout").unwrap().confirm.act;
+        assert_eq!(Act::SignOutTailscale, ask(&w));
+        w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });
+        assert_eq!(Act::SignOutTailscale, ask(&w));
+        w.setup.default_route = "ts".into();
+        assert_eq!(Act::ChooseDefault, ask(&w));
     }
 
     /// Sending files: the devices that take them, online first and only those clickable; while a send runs no other

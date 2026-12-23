@@ -358,6 +358,34 @@
                 "outbound": "r-nl"
             },
             {
+                "action": "reject",
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [
+                            {
+                                "user_id": [
+                                    1000
+                                ]
+                            },
+                            {
+                                "process_path_regex": [
+                                    "."
+                                ],
+                                "invert": true
+                            }
+                        ]
+                    },
+                    {
+                        "network": "icmp",
+                        "invert": true
+                    }
+                ]
+            },
+            {
                 "action": "resolve",
                 "server": "dns-r-ss"
             },
