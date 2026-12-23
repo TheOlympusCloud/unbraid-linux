@@ -16,7 +16,7 @@ pub use behaviour::set_direct_ping;
 pub use dns::{save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
 pub use local::{PICK_HOME_CONFIG, home_subnets, remove_home_wg, set_lan, set_subnets};
 pub use provider::provider_opts;
-pub use tailscale::{allow_suffix, set_tailscale, tailscale_sub};
+pub use tailscale::{allow_suffix, set_tailscale, tailscale_sub, ts_signed_in};
 
 use about::{about_page, legal_page, notices};
 use behaviour::behaviour_page;
@@ -33,7 +33,7 @@ use crate::manual::clean_name;
 use crate::model::{CarriesDefault, Filter, OWN, Route, Setup, own_dns, take_graphemes};
 use crate::providers::{Device, Opt, Provider};
 use crate::taildrop::Sending;
-use crate::ts_login;
+use crate::ts_login::{self, SignIn};
 use crate::ui::importer::NAME;
 use crate::ui::status::Tone;
 use crate::vpn::{Phase, VpnState};
@@ -373,8 +373,8 @@ pub struct Inputs<'a> {
     pub opts: &'a [Opt],
     pub device: Option<&'a Device>,
     pub plan: Option<&'a str>,
-    /// A Tailscale node is still kept on this computer, even with Tailscale off.
-    pub ts_stored: bool,
+    /// The Tailscale node kept on this computer, even with Tailscale off ([`crate::store::Store::ts_node`]).
+    pub ts_node: Option<SignIn>,
     /// The last send of files to a tailnet device ([`crate::taildrop::sending`]).
     pub sending: Option<&'a Sending>,
     /// Starting at login ([`crate::autostart::Autostart`]): whether, connecting too, and minimised to the tray.
@@ -597,7 +597,7 @@ pub(super) mod tests {
                 opts: &self.opts,
                 device: None,
                 plan: None,
-                ts_stored: false,
+                ts_node: None,
                 sending: self.sending.as_ref(),
                 login: self.login,
                 theme: Theme::System,

@@ -1,4 +1,4 @@
-//! Tailscale's sign-in: the link checked before it is opened, and the control server's address.
+//! Tailscale's sign-in: the link checked before it is opened, the control server's address, and how this computer signed in.
 //!
 //! Tailscale sign-in links come from the control server, so a malicious or compromised one could send any link: one into
 //! another app, or a phishing page. Only an HTTPS link to the control server itself (or to Tailscale's own servers when
@@ -21,6 +21,8 @@ pub struct Check {
 }
 
 pub const CONTROL_ERROR: &str = "Enter a valid https:// address for Headscale in Settings.";
+pub const UNREADABLE: &str = "Couldn't open the saved Tailscale sign-in. Try again. If it keeps failing, sign out of \
+                              Tailscale in Settings and sign in again.";
 const TAILSCALE_CONTROL: [&str; 2] = ["controlplane.tailscale.com", "login.tailscale.com"];
 
 /// An https:// address: `url` cleaned as [`Check::url`] is, `host` lowercase and without a final dot, a literal IPv6
@@ -31,10 +33,72 @@ pub struct HttpsEndpoint {
     pub port: u16,
 }
 
+/// How this computer signed in to Tailscale, or that it didn't: kept with its node ([`crate::store::Store::ts_node`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignIn {
+    Key,
+    Browser,
+    /// A node from an older version, never seen running or asking since: signed in, how isn't known.
+    Unknown,
+    /// New, and never seen past asking to sign in: not signed in, on no tailnet's list.
+    Asks,
+    /// Not signed in, but still on its tailnet's list: it waits for approval, or its sign-in expired.
+    Listed,
+}
+
+impl SignIn {
+    /// As the note of it is written; older versions wrote "1" for any node.
+    pub fn id(self) -> &'static str {
+        match self {
+            SignIn::Key => "key",
+            SignIn::Browser => "browser",
+            SignIn::Unknown => "1",
+            SignIn::Asks => "none",
+            SignIn::Listed => "listed",
+        }
+    }
+
+    pub fn of(id: &str) -> SignIn {
+        let known = [SignIn::Key, SignIn::Browser, SignIn::Asks, SignIn::Listed];
+        known.into_iter().find(|s| s.id() == id).unwrap_or(SignIn::Unknown)
+    }
+}
+
 /// Whether a sign-in waits, from a Tailscale status: no once signed in (Running), yes with a sign-in link, else as
 /// `was`. A restarted engine reports no link at first: that alone never ends a sign-in.
 pub fn pending(auth_url: &str, backend: Option<&str>, was: bool) -> bool {
     backend != Some("Running") && (was || !auth_url.is_empty())
+}
+
+/// How this computer is signed in, from a Tailscale status and what was known: decided once the node runs (the way just
+/// tried, else a saved key means the key), forgotten when it needs signing in, else kept. Waiting for approval, or for a
+/// new sign-in after one that worked, it is listed in its tailnet.
+pub fn sign_in(backend: &str, was: SignIn, trying: Option<SignIn>, key_saved: bool) -> SignIn {
+    match (backend, was) {
+        ("Running", SignIn::Unknown | SignIn::Asks | SignIn::Listed) => {
+            trying.unwrap_or(if key_saved { SignIn::Key } else { SignIn::Browser })
+        }
+        ("NeedsMachineAuth", SignIn::Asks) => SignIn::Listed,
+        ("NeedsLogin", SignIn::Key | SignIn::Browser | SignIn::Unknown) => SignIn::Listed,
+        _ => was,
+    }
+}
+
+/// How the `node` kept on this computer is signed in; none without one, or when it isn't now.
+pub fn signed_in(node: Option<SignIn>) -> Option<SignIn> {
+    node.filter(|n| !matches!(n, SignIn::Asks | SignIn::Listed))
+}
+
+/// Whether a tailnet lists this computer by the `node` kept on it, signed in now or not.
+pub fn joined(node: Option<SignIn>) -> bool {
+    node.is_some_and(|n| n != SignIn::Asks)
+}
+
+/// The engine's `error` says that it couldn't open the node's saved keys. It leaves them as they are, and doesn't start.
+pub fn unreadable(error: &str) -> bool {
+    error.contains("tsnet: ")
+        && (error.contains("tailscaled.") || error.contains("NewLocalBackend: "))
+        && !error.contains("no space left")
 }
 
 pub fn check(url: &str, control_url: Option<&str>) -> Check {
@@ -126,6 +190,7 @@ fn ipv6(h: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use SignIn::*;
     use Verdict::*;
 
     fn v(url: &str, control: Option<&str>) -> Verdict {
@@ -158,6 +223,70 @@ mod tests {
     #[test]
     fn a_blank_saved_server_is_not_the_default() {
         assert_eq!(Ask, v("https://login.tailscale.com/a/x", Some("  ")));
+    }
+
+    /// The way just tried wins; with none (an older sign-in, or the app closed meanwhile) a saved key means the key.
+    #[test]
+    fn the_method_is_decided_once_the_node_runs() {
+        let runs = |was, trying, key_saved| sign_in("Running", was, trying, key_saved);
+        for new in [Unknown, Asks, Listed] {
+            assert_eq!(Browser, runs(new, Some(Browser), true));
+            assert_eq!(Key, runs(new, Some(Key), false));
+            assert_eq!(Key, runs(new, None, true));
+            assert_eq!(Browser, runs(new, None, false));
+        }
+        // Decided once: a later run never changes it.
+        assert_eq!(Key, runs(Key, Some(Browser), false));
+        assert_eq!(Browser, runs(Browser, None, true));
+    }
+
+    /// Needing to sign in again forgets it, but not that the tailnet lists this computer; starting, stopping or waiting
+    /// for approval keeps what was known.
+    #[test]
+    fn the_method_is_forgotten_only_when_sign_in_is_needed() {
+        for s in [Key, Browser, Unknown, Listed] {
+            assert_eq!(Listed, sign_in("NeedsLogin", s, Some(Key), true), "{s:?}");
+        }
+        assert_eq!(Asks, sign_in("NeedsLogin", Asks, None, true));
+        assert_eq!([Listed; 2], [Asks, Listed].map(|s| sign_in("NeedsMachineAuth", s, Some(Key), false)));
+        for s in ["", "NoState", "Starting", "Stopped", "NeedsMachineAuth"] {
+            assert_eq!(Key, sign_in(s, Key, Some(Browser), false), "{s}");
+            assert_eq!(Unknown, sign_in(s, Unknown, Some(Key), true), "{s}");
+        }
+    }
+
+    /// A node from an older version counts as signed in, never as signed out: signing in again would delete a node that
+    /// works.
+    #[test]
+    fn an_older_sign_in_counts_as_signed_in() {
+        assert_eq!(Some(Unknown), signed_in(Some(SignIn::of("1"))));
+        assert_eq!(Some(Key), signed_in(Some(Key)));
+        assert_eq!([None; 3], [None, Some(Asks), Some(Listed)].map(signed_in));
+    }
+
+    /// Only a computer that never got further than asking to sign in is on no tailnet's list.
+    #[test]
+    fn a_computer_stays_listed_when_its_sign_in_ends() {
+        assert!([Key, Browser, Unknown, Listed].iter().all(|s| joined(Some(*s))));
+        assert!(!joined(None) && !joined(Some(Asks)));
+    }
+
+    /// Only what the engine says of the node's own files, not every failure of a start with Tailscale.
+    #[test]
+    fn unreadable_keys_are_told_from_other_failures() {
+        let start = "start service: post-start endpoint: post-start endpoint/tailscale[ts]: ";
+        for e in [
+            "tsnet: failed to migrate existing TPM-sealed state file to plaintext format: failed to unmarshal \"/x/tailscaled.state\": unexpected end of JSON input",
+            "tsnet: starting backend: initMachineKeyLocked: invalid key in _machinekey key of FileStore(\"/x/tailscaled.state\")",
+            "tsnet: NewLocalBackend: unmarshaling known profiles: invalid character 'g'",
+            "tsnet: logpolicy.LoadConfig for /x/tailscaled.log.conf: invalid character 'g'",
+        ] {
+            assert!(unreadable(&format!("{start}{e}")), "{e}");
+        }
+        for e in ["tsnet: open /x/tailscaled.state.tmp1: no space left on device", "tsnet: netmon.New: no route", "TUN"]
+        {
+            assert!(!unreadable(&format!("{start}{e}")), "{e}");
+        }
     }
 
     #[test]

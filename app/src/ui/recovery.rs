@@ -62,11 +62,13 @@ impl Ui {
         let (store, slots) = (self.store.clone(), self.slots.list.clone());
         let done = ctl::while_stopped(async move {
             if store.unreadable.borrow().is_none() {
-                return Ok(false);
+                return Ok(None);
             }
             // The Tailscale sign-in first: if it stays, so does everything else.
-            let node = store.ts_stored();
-            if node && let Err(e) = ctl::forget_tailscale().await {
+            let node = *store.ts_node.borrow();
+            if node.is_some()
+                && let Err(e) = ctl::forget_tailscale(&store).await
+            {
                 return Err(if engine::missing(&e) {
                     NO_ENGINE.as_str()
                 } else {
@@ -83,7 +85,7 @@ impl Ui {
         });
         let node = done.await.unwrap_or(Err("Couldn't stop the VPN to start fresh. Try again."))?;
         // The engine wasn't running, so the tailnet still lists this computer.
-        self.tailscale_left(node.then_some(false));
+        self.tailscale_left(node, false);
         self.opened();
         Ok(())
     }
@@ -142,7 +144,7 @@ mod tests {
     fn starting_fresh_takes_the_tailscale_sign_in_first() {
         let _turn = signing_out();
         let mut w = world(base(), &[("nord", "blob")]);
-        w.ui.store.set_ts_stored(true);
+        w.ui.store.set_ts_node(Some(SignIn::Key));
         w.broken();
         let ui = w.ui.clone();
         let accounts = ui.store.dir().join("accounts.bin");
@@ -162,5 +164,13 @@ mod tests {
             ui.notice.borrow().as_ref().is_some_and(|n| n.contains("admin console"))
         });
         assert!(ui.store.update(Setup::clone));
+
+        // One that never signed in is on no list.
+        let mut w = world(base(), &[]);
+        w.ui.store.set_ts_node(Some(SignIn::Asks));
+        w.broken();
+        let ui = w.ui.clone();
+        ui.rt.block_on(ui.start_fresh()).unwrap();
+        assert_eq!((None, None), (*w.ui.store.ts_node.borrow(), w.ui.notice.borrow().clone()));
     }
 }

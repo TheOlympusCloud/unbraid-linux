@@ -311,6 +311,7 @@ mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
     use crate::providers::tests::offline;
+    use crate::ts_login::SignIn;
     use crate::ui::tests::{base, ctl, signing_out, world};
     use std::sync::atomic::Ordering;
 
@@ -364,6 +365,7 @@ mod tests {
             assert_eq!((FAILED, "Couldn't stop the VPN to sign out. Try again."), (r.code, r.text.as_str()));
         }
         w.ui.notice.send_replace(None);
+        w.ui.store().set_ts_node(Some(SignIn::Browser));
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
         let r = ask(&w, Cmd::SignOutAll { yes: true });
         ctl::LOGS_OUT.store(true, Ordering::SeqCst);
@@ -377,6 +379,7 @@ mod tests {
         // With only Tailscale left: said each time it fails, and no longer once it works.
         let tailscale = left.lines().next().unwrap();
         for (works, said) in [(false, tailscale), (false, tailscale), (true, "")] {
+            w.ui.store().set_ts_node(Some(SignIn::Browser));
             ctl::LOGS_OUT.store(works, Ordering::SeqCst);
             let r = ask(&w, Cmd::SignOutAll { yes: true });
             ctl::LOGS_OUT.store(true, Ordering::SeqCst);

@@ -14,6 +14,7 @@ use tonic::transport::Channel;
 use unbraid::apps::Matchers;
 use unbraid::compiler::{Input, compile};
 use unbraid::engine::{Engine, channel};
+use unbraid::engine_api::daemon::managed_service_client::ManagedServiceClient;
 use unbraid::engine_api::daemon::started_service_client::StartedServiceClient;
 use unbraid::engine_api::desktop::StartServiceRequest;
 use unbraid::engine_api::desktop::desktop_service_client::DesktopServiceClient;
@@ -259,6 +260,40 @@ fn seen_at(curl: &Path, proxy: u16, host: &str, echo: u16) -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).find_map(|p| match p.is_dir() {
+        true => find(&p, name),
+        false => p.ends_with(name).then_some(p),
+    })
+}
+
+/// Tailscale keys the engine can't read stop its start with an error the app tells from others, and stay as they are:
+/// signing out is the user's to choose, never a side effect of a damaged file.
+#[tokio::test]
+async fn unreadable_tailscale_keys_are_kept_and_reported() {
+    let Some(bin) = engine() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let d = daemon(&bin, dir.path(), "tailscale-keys");
+    let config = json!({
+        "endpoints": [{"type": "tailscale", "tag": "ts", "state_directory": "tailscale", "control_url": "https://127.0.0.1:9"}],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+    })
+    .to_string();
+    let mut desktop = DesktopServiceClient::new(d.channel.clone());
+    // A node of its own first: the engine keeps it in this user's folder.
+    start(&d, config.clone()).await;
+    ManagedServiceClient::new(d.channel.clone()).stop_service(()).await.unwrap();
+    let state = find(&dir.path().join("tailscale-keys-work"), "tailscaled.state").expect("the node's keys");
+    assert!(std::fs::read_to_string(&state).unwrap().contains("_machinekey"));
+    for keys in [r#"{"_machinekey":"cHJpdmtl"#, r#"{"_machinekey":"Z2FyYmFnZQ=="}"#] {
+        std::fs::write(&state, keys).unwrap();
+        let request = StartServiceRequest { config_content: config.clone(), options: None };
+        let refused = desktop.start_service(request).await.expect_err(keys);
+        assert!(unbraid::ts_login::unreadable(&refused.to_string()), "{refused}");
+        assert_eq!(keys, std::fs::read_to_string(&state).unwrap());
+    }
 }
 
 /// Per-app routing through the real engine: three programs (copies of curl, told apart by their paths, as the engine
