@@ -140,6 +140,18 @@ impl Releases {
         self.list().unreadable
     }
 
+    /// Signs in to `provider`. A sign-out of this very account kept only until its removal is on disk goes first: the
+    /// next start would sign this one out for it.
+    pub fn sign_in(&self, provider: &str, blob: &str) -> bool {
+        let mut l = self.list();
+        let kept = l.all.len();
+        l.all.retain(|r| !(r.done && r.provider == provider && r.blob == blob));
+        if l.all.len() < kept {
+            self.write(&mut l);
+        }
+        self.store.account(provider, Some(blob))
+    }
+
     /// Signs out of `provider`. Its account is first kept here, then forgotten: a sign-out cut short still releases the
     /// slot later, and never leaves the account signed in.
     pub fn sign_out(&self, provider: &str, now: i64) {
@@ -322,6 +334,24 @@ mod tests {
         assert!(next.pending().is_empty() && accounts(&next).is_empty());
         assert!(accounts(&open(dir.path())).is_empty());
         assert!(!dir.path().join(FILE).exists(), "the sign-out is on disk now: nothing left to keep");
+    }
+
+    /// Signed in again with the same account while such a record stays: the next start leaves it signed in.
+    #[test]
+    fn a_later_sign_in_outlives_the_record_of_the_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = signed_in(dir.path(), &[("nord", "blob-n")]);
+        let (file, away) = (dir.path().join("accounts.bin"), dir.path().join("away"));
+        fs::rename(&file, &away).unwrap();
+        fs::create_dir_all(file.join("in the way")).unwrap(); // the accounts can't be written
+        s.sign_out("nord", 1_000);
+        s.released(&s.pending()[0]);
+        fs::remove_dir_all(&file).unwrap();
+        fs::rename(&away, &file).unwrap();
+        assert!(s.sign_in("nord", "blob-n"));
+        let next = open(dir.path());
+        assert!(next.pending().is_empty());
+        assert_eq!(vec!["blob-n"], accounts(&next));
     }
 
     /// A list that won't open is kept aside unchanged, reported, and joined again once it opens.
