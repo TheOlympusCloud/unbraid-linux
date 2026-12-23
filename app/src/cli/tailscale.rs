@@ -24,7 +24,7 @@ pub enum TailscaleCmd {
     /// Skip VPN providers: Tailscale only
     Only,
     /// Use a self-hosted control server (Headscale), and an auth key read from stdin or a file. Another server signs this
-    /// computer out of the old one first, and its exit routes go; unbraid erases the key once it signed in
+    /// computer out of the old one first, and its exit routes go; unbraid erases the key once it has signed in
     Server {
         /// The control server's https:// address; "default" for Tailscale's own
         #[arg(long)]
@@ -38,7 +38,7 @@ pub enum TailscaleCmd {
         auth_key_file: Option<PathBuf>,
         #[arg(skip)]
         auth_key: Option<String>,
-        /// Change it also when routes go
+        /// Yes, remove the exit routes too
         #[arg(long)]
         yes: bool,
     },
@@ -147,7 +147,10 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 use crate::ts_login::Verdict;
                 // The window's own check: a link to another host is asked about, a bad one refused.
                 let c = crate::ts_login::check(&u, s.home.ts_control_url.as_deref());
-                ui.live().ts_try.send_replace(Some(SignIn::Browser));
+                // The browser signs in with it, unless a saved key gets there first.
+                if c.url.is_some() && s.home.ts_auth_key.is_none() {
+                    ui.live().ts_try.send_replace(Some(SignIn::Browser));
+                }
                 match (c.verdict, c.url) {
                     (Verdict::Open, Some(url)) => Reply::ok(url.clone()).with(json!({ "url": url })),
                     (Verdict::Ask, Some(url)) => {
@@ -263,7 +266,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
 mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
-    use crate::model::{Location, Route};
+    use crate::model::{Home, Location, Route, Setup};
     use crate::ui::tests::{base, ctl, signing_out};
     use std::sync::atomic::Ordering;
 
@@ -353,6 +356,29 @@ mod tests {
         let stuck = said(server(Some(hs), Some("hskey-1"), false));
         ctl::REFUSES.store(false, Ordering::SeqCst);
         assert_eq!((FAILED, "Couldn't stop the VPN to switch servers. Try again.".into()), stuck);
+    }
+
+    /// The link is for the browser, which then signs in: noted, unless a saved key may get there first or the link is
+    /// refused.
+    #[test]
+    fn a_sign_in_link_is_for_the_browser() {
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = nord(s);
+        for (link, key, code, tries) in [
+            ("https://login.tailscale.com/a/1", None, OK, Some(SignIn::Browser)),
+            ("https://login.tailscale.com/a/1", Some("tskey-1"), OK, None),
+            ("file:///etc/passwd", None, FAILED, None),
+        ] {
+            w.live.ts_try.send_replace(None);
+            w.live.state.send_modify(|v| v.ts_login_url = Some(link.into()));
+            w.ui.store().update(|s| Setup {
+                home: Home { ts_auth_key: key.map(str::to_string), ..s.home.clone() },
+                ..s.clone()
+            });
+            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Login));
+            assert_eq!((code, tries), (r.code, *w.live.ts_try.borrow()), "{link} {key:?}");
+        }
     }
 
     /// How this computer is signed in, and where, in words and for scripts.

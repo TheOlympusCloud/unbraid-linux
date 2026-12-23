@@ -242,7 +242,7 @@ Before you log in, while paused and if unbraid stops, apps use your normal conne
 
 Settings, Tailscale, Reach your tailnet turns it on. Then sign in with your browser or with an auth key, on Tailscale or
 on a Headscale server of your own (set Server first). The browser opens only a sign-in page of the server you chose; a
-link to another address is shown and asks first. The key is erased once it signed this computer in, and the page keeps
+link to another address is shown and asks first. The key is erased once it has signed this computer in, and the page keeps
 saying how you signed in.
 
 Another server is another tailnet: unbraid signs this computer out of the old one first, then removes the routes through
