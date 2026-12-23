@@ -98,7 +98,7 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_dismiss_notice(|| {
-        with(|win| win.ui.notice.send_replace(None));
+        with(|win| win.ui.dismiss_notice());
     });
     p.on_pick(|id| page(|g| g.step = Some(id.into())));
     // Back, or Esc in the form: the provider's half-filled form is forgotten.

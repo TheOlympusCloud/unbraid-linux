@@ -21,7 +21,7 @@ use crate::catalog::{self, Entry};
 use crate::error::{Error, Result};
 use crate::manual::{self, length, require};
 use crate::model::{Country, Link, Location, Server};
-use crate::{APP, http};
+use crate::{APP, addr, http};
 use indexmap::IndexMap;
 use rand::Rng;
 use rand::seq::IndexedRandom;
@@ -143,6 +143,7 @@ pub(crate) fn link(entries: Option<&[Entry]>, loc: &Location, a: &Account, rnd: 
             server(&e, ipv4s(&e).choose(rnd).copied().unwrap_or_default())
         }
     };
+    addr::usable(&sv)?;
     let profile = manual::parse_ovpn(&profile(&sv.ip)?, &sv.name, &a.username, &a.password)?;
     Ok(Link::Ovpn { server: sv, profile })
 }
@@ -169,9 +170,9 @@ fn server(e: &Entry, ip: &str) -> Server {
         host: e.hostname.clone(),
         ip: ip.into(),
         public_key: String::new(),
-        load: 0,
         city: e.city.clone().unwrap_or_default(),
         country: catalog::code(e.place()),
+        ..Server::default()
     }
 }
 

@@ -54,16 +54,6 @@ pub fn mtu(value: Option<&str>) -> i32 {
     value.and_then(|v| v.parse::<i32>().ok()).filter(|m| (MTU_MIN..=MTU_MAX).contains(m)).unwrap_or(MTU_MIN)
 }
 
-/// `server` as `list` (the provider's current one) has it; as saved when there is no list; gone if it lacks it.
-pub fn as_listed(server: &Server, list: Option<Vec<Server>>) -> Result<Server> {
-    match list {
-        None => Ok(server.clone()),
-        Some(l) => {
-            l.into_iter().find(|s| s.host == server.host).ok_or_else(|| Error::NoLongerOffered(server.name.clone()))
-        }
-    }
-}
-
 /// Whether the earlier app counted `e` as an I/O failure, one a provider may fall back from: every kind but bad input
 /// and a bad state.
 pub(crate) fn is_io(e: &Error) -> bool {
@@ -162,8 +152,18 @@ pub trait Provider: Send + Sync {
     fn protocol(&self) -> String {
         "WireGuard".into()
     }
+    /// Releases this computer's device or session; false when that couldn't be done and should be tried again.
     fn sign_out(&self, _account: &str) -> bool {
         true
+    }
+    /// The name the provider gave this computer's device, as saved with `account` (no request); none when it keeps none.
+    fn device_name(&self, _account: &str) -> Option<String> {
+        None
+    }
+    /// True only when signing out `old` provably can't touch what the signed-in `current` uses: they name different
+    /// devices or sessions. False when that can't be told.
+    fn other_device(&self, _old: &str, _current: &str) -> bool {
+        false
     }
     fn revoked(&self, _account: &str) -> bool {
         false
@@ -234,6 +234,8 @@ pub struct ImportGuide {
     pub open_vpn: bool,
     pub r#where: &'static str,
     pub url: &'static str,
+    /// What to know before importing the file; "" nothing.
+    pub note: &'static str,
 }
 
 pub const IMPORTS: &[ImportGuide] = &[
@@ -243,6 +245,7 @@ pub const IMPORTS: &[ImportGuide] = &[
         open_vpn: false,
         r#where: "Member Area → Manual configuration → WireGuard",
         url: "https://my.purevpn.com/",
+        note: "Import and connect within about 30 minutes of downloading: PureVPN files that aren't used soon stop working.",
     },
     ImportGuide {
         id: "cyberghost",
@@ -250,6 +253,7 @@ pub const IMPORTS: &[ImportGuide] = &[
         open_vpn: true,
         r#where: "My Devices → Configure new device → OpenVPN",
         url: "https://my.cyberghostvpn.com/",
+        note: "",
     },
 ];
 
@@ -325,6 +329,7 @@ pub fn default_opt(provider: &str, key: &str) -> Option<String> {
 pub(crate) mod tests {
     use super::*;
     use crate::catalog::Entry;
+    use crate::http::fake;
     use crate::model::WgPeer;
     use crate::snapshot::Snapshot;
     use serde_json::{Map, Value, json};
@@ -556,8 +561,8 @@ pub(crate) mod tests {
         fn relays() -> String {
             format!(
                 r#"{{"locations":{{"se-got":{{"country":"Sweden","city":"Gothenburg"}}}},"wireguard":{{"relays":[
-                {{"hostname":"se-got-wg-001","location":"se-got","active":true,"ipv4_addr_in":"10.0.0.9","public_key":"{KEY2}","weight":1}},
-                {{"hostname":"se-got-wg-002","location":"se-got","active":false,"ipv4_addr_in":"10.0.0.10","public_key":"{KEY2}","weight":1}}]}}}}"#
+                {{"hostname":"se-got-wg-001","location":"se-got","active":true,"ipv4_addr_in":"185.65.135.9","public_key":"{KEY2}","weight":1}},
+                {{"hostname":"se-got-wg-002","location":"se-got","active":false,"ipv4_addr_in":"185.65.135.10","public_key":"{KEY2}","weight":1}}]}}}}"#
             )
         }
 
@@ -576,26 +581,32 @@ pub(crate) mod tests {
                 host: "se-got-wg-001".into(),
                 ip: "10.0.0.1".into(),
                 public_key: KEY1.into(),
-                load: 0,
                 city: "Gothenburg".into(),
-                country: String::new(),
+                ..Server::default()
             };
             let l =
                 mullvad::link(Some(&list), &pinned_to("mullvad", stale.clone()), &a, &mut rand::rng(), false).unwrap();
-            assert_eq!("10.0.0.9:51820", peer(&l).endpoint);
+            assert_eq!("185.65.135.9:51820", peer(&l).endpoint);
             assert_eq!(KEY2, peer(&l).public_key);
             assert_eq!(KEY2, l.server().public_key);
-            // The list is down: the pinned values stand in.
-            assert_eq!(
-                "10.0.0.1:51820",
-                peer(&mullvad::link(None, &pinned_to("mullvad", stale.clone()), &a, &mut rand::rng(), false).unwrap())
-                    .endpoint
-            );
+            // The list is down: the pinned values stand in, if the saved address is a public one.
+            let saved = |ip: &str| {
+                let pin = Server { ip: ip.into(), ..stale.clone() };
+                mullvad::link(None, &pinned_to("mullvad", pin), &a, &mut rand::rng(), false)
+            };
+            assert_eq!("185.65.135.7:51820", peer(&saved("185.65.135.7").unwrap()).endpoint);
+            // Saved before addresses were checked: refused with a clear reason, never dialled.
+            for ip in ["10.0.0.1", "vpn.example"] {
+                assert_eq!(
+                    "se-got-wg-001 has a saved address that can't be used. Pick the server again",
+                    saved(ip).unwrap_err().to_string()
+                );
+            }
             // A relay the list no longer offers is an error, not a stale endpoint.
             let inactive = Server {
                 name: "se-got-wg-002".into(),
                 host: "se-got-wg-002".into(),
-                ip: "10.0.0.10".into(),
+                ip: "185.65.135.10".into(),
                 ..stale.clone()
             };
             let unknown = Server { name: "se-got-wg-777".into(), host: "se-got-wg-777".into(), ..stale.clone() };
@@ -695,19 +706,279 @@ pub(crate) mod tests {
 
             let sv = |id: i64, host: &str| {
                 format!(
-                    r#"{{"id":{id},"name":"United States #{id}","hostname":"{host}.nordvpn.com","station":"89.187.175.{id}","load":3,
+                    r#"{{"id":{id},"name":"United States #{id}","hostname":"{host}.nordvpn.com","station":"89.187.175.{}","load":3,
                     "locations":[{{"country":{{"code":"US","city":{{"name":"Dallas"}}}}}}],
-                    "technologies":[{{"identifier":"wireguard_udp","metadata":[{{"name":"public_key","value":"{KEY1}"}}]}}]}}"#
+                    "technologies":[{{"identifier":"wireguard_udp","metadata":[{{"name":"public_key","value":"{KEY1}"}}]}}]}}"#,
+                    id % 250
                 )
             };
             let all = format!("[{},{},{}]", sv(947235, "us2943"), sv(947238, "us2944"), sv(5, "us1"));
-            let mine = nord_api::with_ids(&all, &ids, true).unwrap();
+            let mine = nord_api::with_ids(&all, &ids, true).unwrap().servers;
             assert_eq!(
                 vec!["us2943.nordvpn.com", "us2944.nordvpn.com"],
                 mine.iter().map(|s| s.host.as_str()).collect::<Vec<_>>()
             );
             assert_eq!("Dallas", mine[0].city);
             assert_eq!(KEY1, mine[0].public_key);
+        }
+
+        fn nord_account() -> String {
+            format!(r#"{{"token":"t","key":"{PRIV}"}}"#)
+        }
+
+        fn nord_server(id: i64, host: &str, key: &str) -> String {
+            format!(
+                r#"{{"id":{id},"name":"United States #{id}","hostname":"{host}.nordvpn.com","station":"89.187.175.235","load":3,
+                "locations":[{{"country":{{"code":"US"}}}}],
+                "technologies":[{{"identifier":"wireguard_udp","metadata":[{{"name":"public_key","value":"{key}"}}]}}]}}"#
+            )
+        }
+
+        /// Nord's two Dedicated IP answers: the account's own services, then the servers of that group. The paths
+        /// asked for are kept in the result.
+        fn nord_dedicated(ids: &str, key: &str, loc: Location) -> (Result<Link>, Vec<String>) {
+            let mut services =
+                r#"[{"ID":1,"expires_at":"2099-01-01 00:00:00","service":{"id":1,"name":"VPN"},"details":{}}"#
+                    .to_string();
+            if !ids.is_empty() {
+                services += &format!(
+                    r#",{{"ID":2,"expires_at":"2099-01-01 00:00:00","service":{{"id":11,"name":"Dedicated IP"}},"details":{{"servers":[{ids}]}}}}"#
+                );
+            }
+            services += "]";
+            let servers = format!("[{}]", nord_server(947235, "us2943", key));
+            let paths = Arc::new(Mutex::new(vec![]));
+            let asked = paths.clone();
+            let answer = move |url: &str| {
+                let path = url.split_once("nordvpn.com").unwrap().1.split('?').next().unwrap().to_string();
+                let body = if path == "/v1/users/services" { services.clone() } else { servers.clone() };
+                asked.lock().unwrap().push(path);
+                (200, body)
+            };
+            let link = fake::answering(answer, || Nord.connect(&loc, &nord_account()));
+            let paths = paths.lock().unwrap().clone();
+            (link, paths)
+        }
+
+        /// What the user reads of a failure, the same on a route and in the server list.
+        fn shown(r: Result<Link>) -> String {
+            let e = r.unwrap_err();
+            let on_a_route = crate::redact::message(&e, "fallback");
+            assert_eq!(on_a_route, crate::http::explain_list(&e, "NordVPN"));
+            on_a_route
+        }
+
+        fn dedicated_ip() -> Location {
+            Location { group: Some("legacy_dedicated_ip".into()), ..by_code("nord", "US") }
+        }
+
+        /// The account's Dedicated IP server is dropped for details this computer can't use, which empties the list:
+        /// the user owns one, so it must not be told to add one, and must know NordVPN's answer was unusable.
+        #[test]
+        fn nord_dedicated_server_dropped_for_its_key_says_its_details_are_unusable() {
+            let why = shown(nord_dedicated(r#"{"id":947235}"#, "", dedicated_ip()).0);
+            assert!(why.contains("can't use") && why.contains("Try again later"), "{why}");
+            assert!(!why.contains("no Dedicated IP") && !why.contains("Add one in your Nord Account"), "{why}");
+        }
+
+        /// An account that really has no Dedicated IP is still told to add one, and its servers are never asked for.
+        #[test]
+        fn nord_dedicated_account_without_one_is_still_told_to_add_one() {
+            let (link, paths) = nord_dedicated("", KEY1, dedicated_ip());
+            let why = shown(link);
+            assert!(why.contains("no Dedicated IP") && why.contains("Add one in your Nord Account"), "{why}");
+            assert_eq!(vec!["/v1/users/services"], paths);
+        }
+
+        /// One in another country than the route's says so.
+        #[test]
+        fn nord_dedicated_ip_elsewhere_says_where_it_isnt() {
+            let germany = Location { group: Some("legacy_dedicated_ip".into()), ..by_code("nord", "DE") };
+            let why = shown(nord_dedicated(r#"{"id":947235}"#, KEY1, germany).0);
+            assert!(why.starts_with("Your Dedicated IP isn't in "), "{why}");
+        }
+
+        /// A pinned Dedicated IP server the account's own list lacks is gone, as any other pin; one it names with a key
+        /// that can't be used is not.
+        #[test]
+        fn nord_pinned_dedicated_server_left_out_of_the_accounts_list_is_no_longer_offered() {
+            let pin = |host: &str| {
+                let pinned = Server {
+                    name: "United States #9".into(),
+                    host: host.into(),
+                    ip: "89.187.175.9".into(),
+                    public_key: KEY2.into(),
+                    country: "US".into(),
+                    ..Server::default()
+                };
+                Location { pinned: Some(pinned), ..dedicated_ip() }
+            };
+            let gone = nord_dedicated(r#"{"id":947235}"#, KEY1, pin("us9.nordvpn.com")).0;
+            assert!(matches!(gone, Err(Error::NoLongerOffered(_))), "{gone:?}");
+            let unusable = nord_dedicated(r#"{"id":947235}"#, "", pin("us2943.nordvpn.com")).0;
+            assert!(shown(unusable).contains("this computer can't use"));
+        }
+
+        /// A pin made from Fastest anywhere has no country; saved without its address, its server's country finds it in
+        /// Nord's list, or without one the whole list by its exact host name.
+        #[test]
+        fn nord_pin_without_a_country_is_found_again() {
+            let connect = |country: &str, countries_down: bool| {
+                let pinned = Server {
+                    name: "United States #1234".into(),
+                    host: "us1234.nordvpn.com".into(),
+                    country: country.into(),
+                    ..Server::default()
+                };
+                let lists = Arc::new(Mutex::new(vec![]));
+                let asked = lists.clone();
+                let answer = move |url: &str| {
+                    if url.contains("/servers/countries") {
+                        let all =
+                            r#"[{"id":81,"name":"Germany","code":"DE"},{"id":228,"name":"United States","code":"US"}]"#;
+                        return (if countries_down { 500 } else { 200 }, all.into());
+                    }
+                    asked.lock().unwrap().push(url.to_string());
+                    let found = url.contains("country_id%5D=228") || !url.contains("country_id");
+                    (200, if found { format!("[{}]", nord_server(1234, "us1234", KEY1)) } else { "[]".into() })
+                };
+                let loc = pinned_to("nord", pinned);
+                let link = fake::answering(answer, || Nord.connect(&loc, &nord_account())).unwrap();
+                assert_eq!("89.187.175.235:51820", peer(&link).endpoint);
+                assert_eq!(KEY1, peer(&link).public_key);
+                let lists = lists.lock().unwrap();
+                assert_eq!(1, lists.len());
+                lists[0].contains("country_id%5D=228")
+            };
+            assert!(connect("US", false));
+            // The server as Nord's list returned it, without a country: the whole list finds it.
+            assert!(!connect("", false));
+            // With its country code but Nord's countries unreadable, the whole list still finds it.
+            assert!(!connect("US", true));
+        }
+
+        /// One server whose WireGuard key can't be used is left out of the list: kept, it would reach the compiler,
+        /// which requires a valid key for the whole config, and every route would fail to start.
+        #[test]
+        fn nord_servers_without_a_usable_key_are_left_out() {
+            let all = [("us1", KEY1), ("us2", ""), ("us3", "not-a-key"), ("us4", KEY2)];
+            let body = format!("[{}]", all.map(|(host, key)| nord_server(1, host, key)).join(","));
+            let hosts = |need_key| {
+                let servers = nord_api::parse_servers(&body, need_key).unwrap().servers;
+                servers.into_iter().map(|s| s.host).collect::<Vec<_>>()
+            };
+            assert_eq!(vec!["us1.nordvpn.com", "us4.nordvpn.com"], hosts(true));
+            // OpenVPN's servers carry no key at all, so nothing is dropped for them.
+            assert_eq!(4, hosts(false).len());
+        }
+
+        #[test]
+        fn nord_refuses_a_malformed_wireguard_key_at_sign_in() {
+            let key = format!("{}=", "A".repeat(43));
+            let reply = |k: String| {
+                let body = format!(r#"{{"nordlynx_private_key":"{k}","username":"u","password":"p"}}"#);
+                fake::answering(move |_| (200, body.clone()), || nord_api::credentials("t"))
+            };
+            assert_eq!(key, reply(key.clone()).unwrap().0);
+            // The last is 32 bytes without the final "=": some decoders take it, the engine refuses it.
+            for bad in ["short".to_string(), "A".repeat(43)] {
+                assert!(reply(bad).unwrap_err().to_string().starts_with("Unexpected reply"));
+            }
+        }
+
+        // ---- what the sign-in form says when a provider answers its first request with an error status
+
+        #[test]
+        fn a_refused_sign_in_says_so_and_what_to_do() {
+            let _held = offline();
+            let shown = |code: u16, p: &dyn Provider, field: &str, value: &str| {
+                let signed = fake::answering(move |_| (code, "{}".into()), || p.sign_in(&input(&[(field, value)])));
+                crate::http::explain(&signed.unwrap_err(), p.name())
+            };
+            let token = "a".repeat(64);
+            let nord = |code| shown(code, &Nord, "token", &token);
+            let mullvad = |code| shown(code, &Mullvad, "account", "1234567890123456");
+            let pia = |code| {
+                let login = input(&[("username", "p1234567"), ("password", "x")]);
+                let signed = fake::answering(move |_| (code, "{}".into()), || Pia.sign_in(&login));
+                crate::http::explain(&signed.unwrap_err(), "PIA")
+            };
+            let airvpn = |code| {
+                *airvpn::API_CALL.write().unwrap() = Arc::new(move |_, _, _| Err(Error::Status { code }));
+                crate::http::explain(&AirVpn.sign_in(&input(&[("key", &token)])).unwrap_err(), "AirVPN")
+            };
+            for code in [400, 401, 403] {
+                assert_eq!(
+                    "NordVPN didn't accept this token. Create a new one in your Nord Account under NordVPN, manual setup, and paste it here.",
+                    nord(code)
+                );
+                assert_eq!("PIA refused that username or password", pia(code));
+                assert_eq!("Mullvad doesn't recognise that account number", mullvad(code));
+                assert_eq!("AirVPN didn't accept that API key. Check it in the Client Area under API", airvpn(code));
+            }
+            // Trouble on the provider's side still says to try again later.
+            assert_eq!("NordVPN couldn't sign you in right now (error 503). Try again later", nord(503));
+            assert_eq!("NordVPN has had too many attempts. Wait a few minutes and try again", nord(429));
+            assert_eq!("PIA couldn't sign you in right now (error 500). Try again later", pia(500));
+        }
+
+        // ---- addresses a provider's list hands over
+
+        #[test]
+        fn servers_at_local_or_malformed_addresses_are_dropped() {
+            let l = mullvad::parse(&format!(
+                r#"{{"locations":{{"se-got":{{"country":"Sweden","city":"Gothenburg"}}}},"wireguard":{{"relays":[
+                {{"hostname":"a","location":"se-got","ipv4_addr_in":"192.168.1.1","public_key":"{KEY1}"}},
+                {{"hostname":"b","location":"se-got","ipv4_addr_in":"185.65.135.9","public_key":"{KEY1}"}}]}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(vec!["b"], l.usable().map(|r| r.hostname.as_str()).collect::<Vec<_>>());
+
+            let l = crate::providers::ivpn::parse(&format!(
+                r#"{{"wireguard":[{{"gateway":"nl.gw","country_code":"NL","country":"Netherlands","city":"Amsterdam","hosts":[
+                {{"hostname":"a","host":"10.1.2.3","public_key":"{KEY1}","local_ip":"172.16.0.1/12"}},
+                {{"hostname":"b","host":"1.2.3.4","public_key":"{KEY1}","local_ip":"172.16.0.1/12"}}]}}]}}"#
+            ))
+            .unwrap();
+            assert_eq!(vec!["b"], l.wireguard[0].hosts.iter().map(|h| h.hostname.as_str()).collect::<Vec<_>>());
+
+            let air = airvpn::parse(
+                r#"{"servers":[
+                {"public_name":"A","country_name":"Austria","country_code":"at","location":"Vienna","ip_v4_in1":"127.0.0.1","health":"ok"},
+                {"public_name":"B","country_name":"Austria","country_code":"at","location":"Vienna","ip_v4_in1":"1.2.3.5","ip_v4_in3":"10.0.0.1","health":"ok"}]}"#,
+                KEY1,
+            )
+            .unwrap();
+            assert_eq!(vec![vec!["1.2.3.5".to_string()]], air.into_iter().map(|e| e.ips).collect::<Vec<_>>());
+
+            let ws = windscribe::parse(&format!(
+                r#"{{"data":[{{"name":"X","country_code":"nl","status":1,"groups":[{{"city":"A","wg_pubkey":"{KEY1}","nodes":[
+                {{"hostname":"x-1.w.com","ip3":"999.2.3.4","health":1}},{{"hostname":"x-2.w.com","ip3":"192.168.0.2","health":1}},
+                {{"hostname":"x-3.w.com","ip3":"1.2.3.5","health":1}}]}}]}}]}}"#
+            ))
+            .unwrap();
+            let kept: Vec<String> = windscribe::rows(&ws).into_iter().map(|r| r.node.hostname).collect();
+            assert_eq!(vec!["x-3.w.com"], kept);
+
+            let nord = |host: &str, station: &str| nord_server(1, host, KEY1).replace("89.187.175.235", station);
+            let body = format!(
+                "[{},{},{}]",
+                nord("us1", "89.187.175.947235"),
+                nord("us2", "10.5.0.1"),
+                nord("us3", "89.187.175.235")
+            );
+            let place = nord_api::parse_servers(&body, true).unwrap();
+            assert_eq!(vec!["us3.nordvpn.com"], place.servers.iter().map(|s| s.host.as_str()).collect::<Vec<_>>());
+            // A pin must still tell a server left out from one the list no longer has.
+            assert_eq!(3, place.named.len());
+
+            let rs = crate::providers::pia::parse_regions(concat!(
+                r#"{"regions":[{"id":"a","name":"A","country":"NL","servers":{"wg":[{"ip":"10.1.1.1","cn":"x"}]}},"#,
+                r#"{"id":"b","name":"B","country":"NL","servers":{"wg":[{"ip":"192.168.0.1","cn":"y"},{"ip":"1.1.1.3","cn":"z"}]}}]}"#
+            ))
+            .unwrap();
+            assert_eq!(vec!["b"], rs.iter().map(|r| r.id.as_str()).collect::<Vec<_>>());
+            assert_eq!(vec!["z"], rs[0].servers.wg.iter().map(|w| w.cn.as_str()).collect::<Vec<_>>());
         }
 
         // ---- Windscribe, AirVPN
@@ -978,7 +1249,7 @@ pub(crate) mod tests {
             // Nothing but a dotted IPv4 goes into the profile, a saved pinned address included.
             for bad in ["1.2.3.4\nscript-security 2", "1.2.3", "1.2.3.256", "a.b.c.d", " 1.2.3.4", "١.2.3.4"] {
                 let pinned = pinned_to("expressvpn", Server { ip: bad.into(), ..ex.clone() });
-                assert!(matches!(expressvpn::link(None, &pinned, &login, rnd), Err(Error::Invalid(_))), "{bad}");
+                assert!(matches!(expressvpn::link(None, &pinned, &login, rnd), Err(Error::BadAddress(_))), "{bad}");
             }
         }
 

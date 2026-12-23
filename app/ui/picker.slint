@@ -75,6 +75,8 @@ export global PickerPage {
     in-out property <string> query;
     in property <string> placeholder;
     in property <[PickRow]> rows;
+    // The choices that wait for a location; "" none do.
+    in property <string> pending;
     // Route options' value; "" hides the bar.
     in property <string> options;
     // The country open beside the list ("" none), its rows, and what the panel says while none is.
@@ -1027,6 +1029,17 @@ export component PickerScreen inherits Rectangle {
                             item: row;
                             tint: root.tint;
                         }
+                    }
+                }
+                if PickerPage.pending != "": HorizontalLayout {
+                    padding-left: Metrics.gutter + 8px;
+                    padding-right: Metrics.gutter + 8px;
+                    padding-top: 8px;
+                    Caption {
+                        text: PickerPage.pending;
+                        color: Ink.accent;
+                        wrap: word-wrap;
+                        accessible-live-region: polite;
                     }
                 }
                 if PickerPage.options != "": HorizontalLayout {

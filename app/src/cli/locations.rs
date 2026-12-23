@@ -15,7 +15,7 @@ pub struct LocationsArgs {
     /// Only this country, with its cities
     #[arg(long)]
     pub country: Option<String>,
-    /// The country's servers too, least loaded first (asks the provider)
+    /// The country's servers too, least loaded first and those with a problem last (asks the provider)
     #[arg(long, requires = "country")]
     pub servers: bool,
     /// NordVPN: only countries with this server type (p2p, dedicated-ip, double-vpn, onion)
@@ -31,7 +31,10 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
         Ok(x) => x,
         Err(e) => return e,
     };
-    let mut list = countries(ui, p.id(), a.refresh);
+    let mut list = match countries(ui, p.id(), a.refresh) {
+        Ok(list) => list,
+        Err(e) => return e,
+    };
     if let Some(g) = &a.group {
         let group = match nord_group(g) {
             Ok(Some(g)) if p.id() == "nord" => g,
@@ -42,6 +45,12 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
             return Reply::fail(FAILED, "Couldn't read which countries have that server type");
         };
         list.retain(|c| allowed.iter().any(|x| same(x, &c.code)));
+        if list.is_empty() {
+            return Reply::fail(
+                FAILED,
+                format!("No country offers {} right now", picker::nord_labels(Some(&group), None).0),
+            );
+        }
     }
     if list.is_empty() {
         return Reply::fail(FAILED, format!("{} lists no countries: unbraid provider refresh {}", p.name(), p.id()));
@@ -75,17 +84,21 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
     let mut data =
         json!({ "code": c.code, "name": c.name, "cities": c.cities.iter().map(|t| &t.name).collect::<Vec<_>>() });
     if a.servers {
-        let list = picker::servers(&Location::country(p.id(), c.id, &c.code, &c.name), Some(&account));
+        let list = match picker::servers(&Location::country(p.id(), c.id, &c.code, &c.name), Some(&account)) {
+            Ok(list) => list,
+            Err(why) => return Reply::fail(FAILED, why),
+        };
         let rows: Vec<Vec<String>> = list
             .iter()
             .map(|v| {
-                vec![v.name.clone(), v.city.clone(), if v.load >= 0 { format!("{}%", v.load) } else { String::new() }]
+                let load = if v.load >= 0 { format!("{}%", v.load) } else { String::new() };
+                vec![v.name.clone(), v.city.clone(), load, v.note.text.clone()]
             })
             .collect();
-        text = format!("{text}\n{}", table(&["SERVER", "CITY", "LOAD"], &rows));
+        text = format!("{text}\n{}", table(&["SERVER", "CITY", "LOAD", "NOTE"], &rows));
         data["servers"] = json!(
             list.iter()
-                .map(|v| json!({ "name": v.name, "city": v.city, "load": (v.load >= 0).then_some(v.load) }))
+                .map(|v| json!({ "name": v.name, "city": v.city, "load": (v.load >= 0).then_some(v.load), "note": v.note.text }))
                 .collect::<Vec<_>>()
         );
     }

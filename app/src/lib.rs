@@ -1,6 +1,7 @@
 //! Unbraid by TheOlympus: every app its own VPN exit, on Linux. The app around the engine (sing-box's Linux daemon,
 //! `unbraid-engine`): the setup and its store, providers, the engine's config, statistics and the window.
 
+pub mod addr;
 pub mod app;
 pub mod apps;
 pub mod autostart;
@@ -33,6 +34,7 @@ pub mod prefs;
 pub mod probe;
 pub mod providers;
 pub mod redact;
+pub mod releases;
 pub mod snapshot;
 pub mod speed_test;
 pub mod sqlite;

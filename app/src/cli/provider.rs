@@ -1,7 +1,7 @@
 //! `unbraid provider`: signing in and out, and each provider's settings.
 
 use super::place::{countries, signed_in};
-use super::serve::{table, until, wait_for};
+use super::serve::{signed_out, table, until};
 use super::*;
 use crate::limits::LIMIT_OPT;
 use crate::providers::Provider;
@@ -187,7 +187,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 return Reply::ok(format!("Not signed in to {}", p.name()));
             }
             ui.sign_out(p.id());
-            wait_for(ui, "Signing out", || !ui.store().current_accounts().contains_key(p.id()))
+            signed_out(ui, &[p.id().into()], || !ui.store().current_accounts().contains_key(p.id()))
         }
         ProviderCmd::Set { provider: id, key, value } => {
             let (p, account) = match signed_in(ui, id) {
@@ -230,7 +230,10 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 Ok(x) => x,
                 Err(e) => return e,
             };
-            let n = countries(ui, p.id(), true).len();
+            let n = match countries(ui, p.id(), true) {
+                Ok(list) => list.len(),
+                Err(e) => return e,
+            };
             Reply::ok(format!("{n} countries")).with(json!({ "countries": n }))
         }
     }
@@ -307,7 +310,9 @@ fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String
 mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
-    use crate::ui::tests::base;
+    use crate::providers::tests::offline;
+    use crate::ui::tests::{base, ctl, signing_out, world};
+    use std::sync::atomic::Ordering;
 
     /// A secret field is never taken from the command line, where every user's `ps` reads it.
     #[test]
@@ -319,6 +324,65 @@ mod tests {
         std::fs::write(&f, "1234 5678\n").unwrap();
         let input = sign_in_input("mullvad", &[], &[format!("account={}", f.display())], None, &[]).unwrap();
         assert_eq!(vec![("account".to_string(), "1234 5678".to_string())], input);
+    }
+
+    /// What the window says of a list that couldn't be read, or a device slot that couldn't be released, is said here
+    /// too.
+    #[test]
+    fn what_failed_is_said_here_too() {
+        let (_held, _turn) = (offline(), signing_out());
+        let account = json!({ "privateKey": "k", "address": ["10.0.0.2/32"], "dns": ["10.0.0.1"], "port": 1637, "mtu": 1320,
+            "apiKey": "a".repeat(32), "device": "unbraid", "deviceId": "d-1", "ownDevice": true });
+        let w = world(base(), &[("nord", "{}"), ("airvpn", &account.to_string())]);
+        let r = ask(&w, Cmd::Provider(ProviderCmd::Refresh { provider: "airvpn".into() }));
+        assert_eq!((FAILED, "Couldn't reach AirVPN. Check the connection."), (r.code, r.text.as_str()));
+        let sign_out = |p: &str| {
+            let r = ask(&w, Cmd::Provider(ProviderCmd::SignOut { provider: p.into() }));
+            assert!(!w.ui.store().current_accounts().contains_key(p));
+            (r.code, r.text)
+        };
+        let kept = "Couldn't release this computer's device slot at AirVPN (unbraid) yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your AirVPN account.";
+        assert_eq!((OK, kept.to_string()), sign_out("airvpn"));
+        // Again with the notice still up: said again. Another provider's sign-out doesn't repeat it.
+        w.ui.store().account("airvpn", Some(&account.to_string()));
+        assert_eq!((OK, kept.to_string()), sign_out("airvpn"));
+        assert_eq!((OK, String::new()), sign_out("nord"));
+    }
+
+    /// Signing out of everything keeps Tailscale's setting: it is done all the same, and names all that is left behind.
+    #[test]
+    fn signing_out_of_everything_ends_with_tailscale_on() {
+        let _turn = signing_out();
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = world(s, &[("nord", "{}"), ("mullvad", "not an account")]);
+        // A VPN that won't stop: said each time.
+        for _ in 0..2 {
+            ctl::REFUSES.store(true, Ordering::SeqCst);
+            let r = ask(&w, Cmd::SignOutAll { yes: true });
+            ctl::REFUSES.store(false, Ordering::SeqCst);
+            assert_eq!((FAILED, "Couldn't stop the VPN to sign out. Try again."), (r.code, r.text.as_str()));
+        }
+        w.ui.notice.send_replace(None);
+        ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+        let r = ask(&w, Cmd::SignOutAll { yes: true });
+        ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+        let left = "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at Mullvad yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your Mullvad account.";
+        assert_eq!((OK, left), (r.code, r.text.as_str()));
+        assert!(w.setup().tailscale() && w.ui.store().current_accounts().is_empty());
+        w.ui.notice.send_replace(None);
+        w.ui.store().account("nord", Some("{}"));
+        let r = ask(&w, Cmd::SignOutAll { yes: true });
+        assert_eq!((OK, ""), (r.code, r.text.as_str()));
+        // With only Tailscale left: said each time it fails, and no longer once it works.
+        let tailscale = left.lines().next().unwrap();
+        for (works, said) in [(false, tailscale), (false, tailscale), (true, "")] {
+            ctl::LOGS_OUT.store(works, Ordering::SeqCst);
+            let r = ask(&w, Cmd::SignOutAll { yes: true });
+            ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+            assert_eq!((OK, said), (r.code, r.text.as_str()));
+        }
+        assert_eq!(None, *w.ui.notice.borrow());
     }
 
     /// A question's secret field isn't taken from the command line either.

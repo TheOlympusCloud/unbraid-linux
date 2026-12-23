@@ -16,13 +16,12 @@ use super::{AUTO, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, encode
 use crate::error::{Error, Result};
 use crate::manual::require;
 use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
-use crate::{APP, http, limits};
+use crate::wg_conf::valid_wg_key;
+use crate::{APP, addr, http, limits};
 use indexmap::{IndexMap, IndexSet};
 use rand::Rng;
 use rand::seq::IndexedRandom;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::time::Duration;
 
 /// Curve25519 key pairs in WireGuard's base64 form, for providers that register our own public key.
 pub(crate) mod wg_keys {
@@ -46,35 +45,6 @@ pub(crate) mod wg_keys {
         let public = PublicKey::from(&StaticSecret::from(raw));
         Keys { private: STANDARD.encode(raw), public: STANDARD.encode(public.as_bytes()) }
     }
-}
-
-/// POSTs JSON and returns status and body without failing on 4xx: Mullvad and IVPN report why a sign-in failed in the
-/// error body, which [`http`] discards. The request is sent once, never replayed (a registration whose reply was lost
-/// must not be made twice); any error therefore means no HTTP status was seen.
-pub(crate) fn post_json_raw(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
-    let io = |e: reqwest::Error| Error::Io(e.without_url().to_string());
-    let client = reqwest::blocking::Client::builder()
-        .tls_backend_preconfigured(http::named(None, None)?)
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(io)?;
-    let mut request = client
-        .post(url)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
-        .body(body.to_string());
-    for (k, v) in headers {
-        request = request.header(*k, *v);
-    }
-    let reply = request.send().map_err(io)?;
-    let code = reply.status().as_u16();
-    let mut text = Vec::new();
-    reply.take(1 << 20).read_to_end(&mut text)?;
-    Ok((code, String::from_utf8_lossy(&text).into_owned()))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -151,9 +121,11 @@ pub(crate) struct RelayList {
 }
 
 impl RelayList {
-    /// Active relays whose location is known.
+    /// Active relays whose location is known, with an address and a key that can be used.
     pub(crate) fn usable(&self) -> impl Iterator<Item = &Relay> {
-        self.wireguard.relays.iter().filter(|r| r.active && self.locations.contains_key(&r.location))
+        self.wireguard.relays.iter().filter(|r| {
+            r.active && self.locations.contains_key(&r.location) && addr::server(&r.ip) && valid_wg_key(&r.public_key)
+        })
     }
 }
 
@@ -168,6 +140,7 @@ const EXTRA: [(&str, i32, &str); 3] =
     [("adult", 8, "Adult content"), ("gambling", 16, "Gambling"), ("social", 32, "Social media")];
 const SLOTS: i32 = 5;
 const DEVICES: &str = "https://mullvad.net/account/devices";
+const UNKNOWN: &str = "Mullvad doesn't recognise that account number";
 
 pub struct Mullvad;
 
@@ -248,9 +221,9 @@ impl Provider for Mullvad {
             .filter(|c| !c.is_whitespace() && *c != '-')
             .collect();
         require!(n.len() == 16 && n.bytes().all(|b| b.is_ascii_digit()), "A Mullvad account number has 16 digits");
-        let token = access_token(&n)?;
+        let token = http::signing_in(UNKNOWN, None, || access_token(&n))?;
         let keys = wg_keys::generate();
-        let reply = match post_json_raw(
+        let reply = match http::post_json(
             &format!("{API}/accounts/v1/devices"),
             &format!(r#"{{"pubkey":"{}","hijack_dns":false}}"#, keys.public),
             &[("Authorization", &bearer(&token))],
@@ -259,41 +232,38 @@ impl Provider for Mullvad {
             Err(e) if is_io(&e) => return adopted(&token, &n, &keys).ok_or(e),
             Err(e) => return Err(e),
         };
-        device(reply, &n, &keys.private)
+        // The registration went through, so the slot is taken by this key: a reply that says nothing the app can use is
+        // reconciled as a reply that never arrived. The id it did give frees the slot when the list can't hand the
+        // device back, so only a device that stays is said to be left.
+        match device(reply.clone(), &n, &keys.private) {
+            Err(e @ Error::Fail(_)) => match adopted(&token, &n, &keys) {
+                Some(blob) => Ok(blob),
+                None if made(&reply).is_some_and(|id| was_gone(remove(&token, &id)).is_ok()) => Err(e),
+                None => Err(Error::DeviceLeft(format!(
+                    "Mullvad took this device but its reply couldn't be used, so {APP} couldn't find the device this sign-in made. Remove it in the Mullvad account page, then try again later"
+                ))),
+            },
+            signed => signed,
+        }
     }
 
     fn sign_out(&self, blob: &str) -> bool {
-        let release = || -> Result<()> {
-            let a = account(blob)?;
-            let token = access_token(&a.account)?;
-            match http::delete(
-                &format!("{API}/accounts/v1/devices/{}", http::enc(&a.device_id)),
-                &[("Authorization", &bearer(&token))],
-            ) {
-                Err(Error::Status { code: 404 }) | Ok(_) => Ok(()),
-                Err(e) => Err(e),
-            }
-        };
-        release().is_ok()
+        account(blob).is_ok_and(|a| gone(token_reply(&a.account), |token| remove(token, &a.device_id)).is_ok())
     }
 
-    /// Mullvad answers 404 for a device removed from the account.
     fn revoked(&self, blob: &str) -> bool {
-        let check = || -> Result<String> {
-            let a = account(blob)?;
-            http::get(
-                &format!("{API}/accounts/v1/devices/{}", http::enc(&a.device_id)),
-                &[("Authorization", &bearer(&access_token(&a.account)?))],
-                None,
-                None,
-            )
+        let lookup = |token: &str, id: &str| {
+            http::get(&format!("{API}/accounts/v1/devices/{}", http::enc(id)), &[("Authorization", &bearer(token))])
         };
-        match check() {
-            Ok(_) => false,
-            Err(Error::Status { code }) => code == 404,
-            Err(Error::Auth { .. }) => true,
-            Err(_) => false,
-        }
+        account(blob).and_then(|a| gone(token_reply(&a.account), |token| lookup(token, &a.device_id))).unwrap_or(false)
+    }
+
+    fn device_name(&self, blob: &str) -> Option<String> {
+        account(blob).ok().map(|a| title(&a.device)).filter(|n| !n.trim().is_empty())
+    }
+
+    fn other_device(&self, old: &str, current: &str) -> bool {
+        matches!((account(old), account(current)), (Ok(o), Ok(c)) if !o.device_id.trim().is_empty() && o.device_id != c.device_id)
     }
 
     /// This computer's device and how many of the slots are taken (the page's device count); offline, the name saved at
@@ -301,9 +271,7 @@ impl Provider for Mullvad {
     fn device(&self, blob: &str) -> Option<Device> {
         let a = account(blob).ok()?;
         let list = access_token(&a.account)
-            .and_then(|token| {
-                http::get(&format!("{API}/accounts/v1/devices"), &[("Authorization", &bearer(&token))], None, None)
-            })
+            .and_then(|token| http::get(&format!("{API}/accounts/v1/devices"), &[("Authorization", &bearer(&token))]))
             .and_then(|body| devices(&body))
             .ok();
         Some(device_line(&a, list.as_deref()))
@@ -311,9 +279,7 @@ impl Provider for Mullvad {
 
     fn plan(&self, blob: &str) -> Option<String> {
         let token = access_token(&account(blob).ok()?.account).ok()?;
-        let body =
-            http::get(&format!("{API}/accounts/v1/accounts/me"), &[("Authorization", &bearer(&token))], None, None)
-                .ok()?;
+        let body = http::get(&format!("{API}/accounts/v1/accounts/me"), &[("Authorization", &bearer(&token))]).ok()?;
         expiry(&body).ok()?.map(|t| plans::line(Some(t), chrono::Utc::now().timestamp()))
     }
 
@@ -342,7 +308,7 @@ pub(crate) fn devices(body: &str) -> Result<Vec<DeviceReply>> {
 
 pub(crate) fn device_line(a: &Account, list: Option<&[DeviceReply]>) -> Device {
     let name = list.and_then(|l| l.iter().find(|d| d.id == a.device_id)).map_or(a.device.as_str(), |d| d.name.as_str());
-    let name = name.split(' ').map(capitalized).collect::<Vec<_>>().join(" ");
+    let name = title(name);
     Device {
         line: format!(
             "Its own device{}, removed when you sign out",
@@ -353,9 +319,13 @@ pub(crate) fn device_line(a: &Account, list: Option<&[DeviceReply]>) -> Device {
     }
 }
 
-fn capitalized(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+/// A device's name with each word capitalised, as Mullvad's apps show it.
+fn title(name: &str) -> String {
+    let capitalized = |word: &str| {
+        let mut chars = word.chars();
+        chars.next().map(|c| c.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
+    };
+    name.split(' ').map(capitalized).collect::<Vec<_>>().join(" ")
 }
 
 /// The paid-until time (epoch seconds) from an `accounts/me` reply, e.g. "2026-11-22T12:00:00+00:00".
@@ -368,13 +338,45 @@ fn bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
 
+fn token_reply(account: &str) -> Result<(u16, String)> {
+    http::post_json(&format!("{API}/auth/v1/token"), &format!(r#"{{"account_number":"{account}"}}"#), &[])
+}
+
 fn access_token(account: &str) -> Result<String> {
-    token(post_json_raw(&format!("{API}/auth/v1/token"), &format!(r#"{{"account_number":"{account}"}}"#), &[])?)
+    token(token_reply(account)?)
+}
+
+fn remove(token: &str, id: &str) -> Result<String> {
+    http::delete(&format!("{API}/accounts/v1/devices/{}", http::enc(id)), &[("Authorization", &bearer(token))])
+}
+
+/// Whether Mullvad says a device is gone when `ask` asks about it (or deletes it): it answers 404, or the account number
+/// is no longer valid and its devices went with it. Any other refusal is no proof (a 401 means the request wasn't
+/// authorised, not that the device was removed), and the token request's own 404 says nothing about the device.
+pub(crate) fn gone(token_reply: Result<(u16, String)>, ask: impl FnOnce(&str) -> Result<String>) -> Result<bool> {
+    let reply = token_reply?;
+    if unknown_account(&reply) {
+        return Ok(true);
+    }
+    was_gone(ask(&token(reply)?))
+}
+
+/// A device request's answer: Mullvad no longer had the device (404), or did what was asked.
+fn was_gone(answer: Result<String>) -> Result<bool> {
+    match answer {
+        Ok(_) => Ok(false),
+        Err(Error::Status { code: 404 }) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+fn unknown_account((code, body): &(u16, String)) -> bool {
+    *code == 400 && body.contains("INVALID_ACCOUNT")
 }
 
 /// The device Mullvad registered for `keys` although its reply never arrived, if the account lists one.
 fn adopted(token: &str, account: &str, keys: &wg_keys::Keys) -> Option<String> {
-    http::get(&format!("{API}/accounts/v1/devices"), &[("Authorization", &bearer(token))], None, None)
+    http::get(&format!("{API}/accounts/v1/devices"), &[("Authorization", &bearer(token))])
         .and_then(|list| adopt(&list, account, keys))
         .ok()
         .flatten()
@@ -384,14 +386,26 @@ pub(crate) fn adopt(list: &str, account: &str, keys: &wg_keys::Keys) -> Result<O
     devices(list)?.into_iter().find(|d| d.pubkey == keys.public).map(|d| blob(account, &keys.private, d)).transpose()
 }
 
-pub(crate) fn token((code, body): (u16, String)) -> Result<String> {
-    if code == 400 && body.contains("INVALID_ACCOUNT") || code == 401 || code == 403 {
-        return Err(Error::Auth { message: "Mullvad doesn't recognise that account number".into(), url: None });
+pub(crate) fn token(reply: (u16, String)) -> Result<String> {
+    let unknown = unknown_account(&reply);
+    let (code, body) = reply;
+    if unknown || code == 401 || code == 403 {
+        return Err(Error::Auth { message: UNKNOWN.into(), url: None });
     }
     if !(200..=299).contains(&code) {
         return Err(Error::Status { code });
     }
     Ok(http::parsed("Mullvad", || serde_json::from_str::<TokenReply>(&body))?.access_token)
+}
+
+/// The id of the device a registration's reply names, read without its address, which may be one the app can't use.
+fn made((code, body): &(u16, String)) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Made {
+        id: String,
+    }
+    let made = serde_json::from_str::<Made>(body).ok().filter(|_| *code == 201)?;
+    Some(made.id).filter(|id| !id.trim().is_empty())
 }
 
 pub(crate) fn device((code, body): (u16, String), account: &str, private_key: &str) -> Result<String> {
@@ -408,6 +422,7 @@ pub(crate) fn device((code, body): (u16, String), account: &str, private_key: &s
 }
 
 fn blob(account: &str, private_key: &str, d: DeviceReply) -> Result<String> {
+    addr::assigned(&d.ipv4_address).ok_or_else(|| addr::unexpected("Mullvad"))?;
     encode(&Account {
         account: account.into(),
         private_key: private_key.into(),
@@ -426,7 +441,7 @@ fn owned_only() -> bool {
 }
 
 fn fetch() -> Result<RelayList> {
-    parse(&http::get(&format!("{API}/public/relays/wireguard/v2"), &[], None, None)?)
+    parse(&http::get(&format!("{API}/public/relays/wireguard/v2"), &[])?)
 }
 
 pub(crate) fn parse(body: &str) -> Result<RelayList> {
@@ -509,6 +524,7 @@ pub(crate) fn link(
             server(pick(&rs, rnd), l)
         }
     };
+    addr::usable(&sv)?;
     let address = format!("{}/32", a.ipv4_address.split('/').next().unwrap_or_default());
     let peer = WgPeer {
         dns: vec![DNS.into()],
@@ -557,9 +573,8 @@ fn server(r: &Relay, l: &RelayList) -> Server {
         host: r.hostname.clone(),
         ip: r.ip.clone(),
         public_key: r.public_key.clone(),
-        load: 0,
         city,
-        country: String::new(),
+        ..Server::default()
     }
 }
 
@@ -712,8 +727,8 @@ mod tests {
     fn weight_decides_the_pick() {
         let rs = parse(
             r#"{"locations":{"xx-aaa":{"country":"X","city":"A"}},"wireguard":{"relays":[
-            {"hostname":"xx-aaa-wg-001","location":"xx-aaa","active":true,"ipv4_addr_in":"1.1.1.1","public_key":"k","weight":0},
-            {"hostname":"xx-aaa-wg-002","location":"xx-aaa","active":true,"ipv4_addr_in":"1.1.1.2","public_key":"k","weight":100}]}}"#,
+            {"hostname":"xx-aaa-wg-001","location":"xx-aaa","active":true,"ipv4_addr_in":"1.1.1.1","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI=","weight":0},
+            {"hostname":"xx-aaa-wg-002","location":"xx-aaa","active":true,"ipv4_addr_in":"1.1.1.2","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI=","weight":100}]}}"#,
         )
         .unwrap();
         assert!((1..=30).all(|i| {
@@ -813,6 +828,58 @@ mod tests {
             device: "x".into(),
         };
         assert_eq!(expected, account(&blob).unwrap());
+    }
+
+    /// A device address that isn't one is refused, not saved for every config to fail on.
+    #[test]
+    fn a_malformed_device_address_is_refused() {
+        let reply = r#"{"id":"d","pubkey":"k","ipv4_address":"10.68.1.2.5/32"}"#;
+        let e = device((201, reply.into()), "1234567890123456", "priv").unwrap_err();
+        assert!(matches!(e, Error::Fail(_)) && e.to_string().starts_with("Unexpected reply"), "{e}");
+    }
+
+    /// Mullvad took the key but its reply can't be used: the device it lists is adopted; else its slot is freed; and
+    /// only when neither works is it said to be left.
+    #[test]
+    fn an_unusable_registration_reply_never_loses_the_slot() {
+        let sign_in = |listed: bool, freed: bool| {
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let removals = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (key, count) = (sent.clone(), removals.clone());
+            let answer = move |method: &str, url: &str, body: &str| {
+                if url.ends_with("/token") {
+                    return (200, r#"{"access_token":"tok"}"#.to_string());
+                }
+                match method {
+                    "POST" => {
+                        *key.borrow_mut() = body.split('"').nth(3).unwrap().to_string();
+                        (201, r#"{"id":"d-1","ipv4_address":"nope"}"#.into())
+                    }
+                    "DELETE" => {
+                        count.set(count.get() + 1);
+                        (if freed { 204 } else { 500 }, String::new())
+                    }
+                    _ if listed => {
+                        let own = format!(
+                            r#"{{"id":"d-1","name":"a","pubkey":"{}","ipv4_address":"10.68.0.1/32"}}"#,
+                            key.borrow()
+                        );
+                        (200, format!("[{own}]"))
+                    }
+                    _ => (500, String::new()),
+                }
+            };
+            let signed = http::fake::served(answer, || Mullvad.sign_in(&input(&[("account", "1234567890123456")])));
+            (signed, removals.get())
+        };
+        let (adopted, removals) = sign_in(true, false);
+        assert_eq!("d-1", account(&adopted.unwrap()).unwrap().device_id);
+        assert_eq!(0, removals);
+        let (freed, removals) = sign_in(false, true);
+        assert!(freed.unwrap_err().to_string().starts_with("Unexpected reply"));
+        assert_eq!(1, removals);
+        let (left, _) = sign_in(false, false);
+        assert!(matches!(left, Err(Error::DeviceLeft(m)) if m.contains("Remove it in the Mullvad account page")));
     }
 
     #[test]

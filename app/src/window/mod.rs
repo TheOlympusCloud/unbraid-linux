@@ -487,6 +487,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(ui.routes_wanted.subscribe());
     follow(ui.countries.subscribe());
     follow(ui.catalogs_read.subscribe());
+    follow(ui.fetches.subscribe());
     follow(ui.refreshed.subscribe());
     follow(ui.ts_stored.subscribe());
     follow(ds::theme().subscribe());

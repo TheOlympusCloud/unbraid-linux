@@ -1,5 +1,6 @@
 //! Minimal blocking HTTPS client shared by providers: size-capped bodies, the certificate name always checked.
-//! A transient DNS failure gets one more try. Every call blocks; run them off the window's thread.
+//! A transient DNS failure gets one more try. No redirect is followed: it would take every header along, an API key among
+//! them, to whatever host it names, and no provider needs one. Every call blocks; run them off the window's thread.
 
 use crate::error::{Error, Result};
 use crate::redact;
@@ -21,17 +22,32 @@ use url::{Host, Url};
 
 const MAX_BODY: usize = 8 << 20;
 
-pub fn get(
-    url: &str,
-    headers: &[(&str, &str)],
-    tls: Option<&RootCertStore>,
-    verify_host: Option<&str>,
-) -> Result<String> {
-    call(Method::GET, url, headers, None, tls, verify_host)
+/// A request with headers carries the account's credentials in them, so a 401 means they were refused. A 401 to one
+/// without, such as a public server list, is an ordinary failed request.
+pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
+    call(Method::GET, url, headers, None, None, !headers.is_empty())
+}
+
+/// A request whose URL carries the account's credentials, to a server reached by IP: its certificate must be `tls`'s
+/// (the provider's own CA) and for `host`, whatever the URL says.
+pub fn get_pinned(url: &str, tls: &RootCertStore, host: &str) -> Result<String> {
+    call(Method::GET, url, &[], None, Some((tls, host)), true)
 }
 
 pub fn delete(url: &str, headers: &[(&str, &str)]) -> Result<String> {
-    call(Method::DELETE, url, headers, None, None, None)
+    call(Method::DELETE, url, headers, None, None, true)
+}
+
+/// Runs a sign-in's first request with what the user entered. A refusal, or a 400, 401 or 403 to it, means the provider
+/// didn't accept what was entered, so the user is told `message` (and pointed to `url`), never to try again later;
+/// server errors and network failures pass through unchanged.
+pub fn signing_in<T>(message: &str, url: Option<&str>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    f().map_err(|e| match e {
+        Error::Auth { .. } | Error::Status { code: 400 | 401 | 403 } => {
+            Error::Auth { message: message.into(), url: url.map(String::from) }
+        }
+        e => e,
+    })
 }
 
 /// Parses a provider reply. JSON errors quote the input, which may hold tokens or keys, so they are replaced by a fixed
@@ -47,7 +63,14 @@ pub fn explain(e: &(dyn std::error::Error + 'static), provider: &str) -> String 
         if m.trim().is_empty() { format!("{provider} didn't accept these details") } else { m }
     };
     match e.downcast_ref::<Error>() {
-        Some(Error::Invalid(_) | Error::Auth { .. } | Error::Fail(_) | Error::NoLongerOffered(_)) => own(),
+        Some(
+            Error::Invalid(_)
+            | Error::Auth { .. }
+            | Error::Fail(_)
+            | Error::DeviceLeft(_)
+            | Error::NoLongerOffered(_)
+            | Error::BadAddress(_),
+        ) => own(),
         // A JSON error is input that couldn't be used, like any other.
         None if e.is::<serde_json::Error>() => own(),
         Some(Error::Status { code: 429 }) => {
@@ -62,9 +85,30 @@ pub fn explain(e: &(dyn std::error::Error + 'static), provider: &str) -> String 
     }
 }
 
+/// What a failed server-list fetch at `provider` tells the user: as [`explain`], but about the list, not a sign-in.
+pub fn explain_list(e: &Error, provider: &str) -> String {
+    match e {
+        Error::Status { code } if *code != 429 => {
+            format!("Couldn't load {provider}'s servers (error {code}). Try again later")
+        }
+        Error::State(_) => format!("Couldn't load {provider}'s servers. Try again"),
+        e => explain(e, provider),
+    }
+}
+
+/// POSTs JSON and returns status and body without failing on 4xx: Mullvad and IVPN report why a sign-in failed in the
+/// error body, which the other calls discard. The request is sent once, never replayed (a registration whose reply was
+/// lost must not be made twice); any error therefore means no HTTP status was seen.
+pub fn post_json(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
+    let (code, reply) = exchange(Method::POST, url, headers, Some((body.into(), "application/json")), None)?;
+    let mut b = Vec::new();
+    reply.take(1 << 20).read_to_end(&mut b)?;
+    Ok((code, String::from_utf8_lossy(&b).into_owned()))
+}
+
 pub fn post_form(url: &str, form: &[(&str, &str)], headers: &[(&str, &str)]) -> Result<String> {
     let body = form.iter().map(|(k, v)| enc(k) + "=" + &enc(v)).collect::<Vec<_>>().join("&");
-    call(Method::POST, url, headers, Some((body, "application/x-www-form-urlencoded")), None, None)
+    call(Method::POST, url, headers, Some((body, "application/x-www-form-urlencoded")), None, true)
 }
 
 /// `s` encoded for a form or a query: letters, digits and `.-*_` as they are, a space as `+`, the rest as `%XX`.
@@ -242,78 +286,17 @@ fn items(mut d: &[u8]) -> Option<Vec<(u8, &[u8])>> {
     Some(all)
 }
 
-/// `tls` replaces the trust store (e.g. a provider's pinned CA); `verify_host` checks the certificate against that
-/// name instead of the URL host (needed when connecting to a server by IP).
+/// `signed`: the request carries the account's credentials, so a 401 means they were refused.
 fn call(
     method: Method,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<(String, &str)>,
-    tls: Option<&RootCertStore>,
-    verify_host: Option<&str>,
+    pin: Option<(&RootCertStore, &str)>,
+    signed: bool,
 ) -> Result<String> {
-    // The URL is left out of errors: it may carry a token.
-    let url = Url::parse(url).map_err(|e| Error::Io(format!("Invalid URL: {e}")))?;
-    if url.scheme() != "https" {
-        return Err(Error::Invalid("HTTPS only".into()));
-    }
-    let addrs = match addresses(&url) {
-        Err(_) => {
-            thread::sleep(Duration::from_millis(1500));
-            addresses(&url)?
-        }
-        Ok(addrs) => addrs,
-    };
-    once(method, &url, &addrs, headers, body, tls, verify_host)
-}
-
-/// The addresses of `url`'s host, looked up before connecting so that a failed lookup can be told apart.
-fn addresses(url: &Url) -> Result<Vec<SocketAddr>> {
-    let Some(Host::Domain(host)) = url.host() else { return Ok(vec![]) };
-    let port = url.port_or_known_default().unwrap_or(443);
-    (host, port).to_socket_addrs().map(Iterator::collect).map_err(|e| Error::Io(format!("{host}: {e}")))
-}
-
-fn once(
-    method: Method,
-    url: &Url,
-    addrs: &[SocketAddr],
-    headers: &[(&str, &str)],
-    body: Option<(String, &str)>,
-    tls: Option<&RootCertStore>,
-    verify_host: Option<&str>,
-) -> Result<String> {
-    let mut client = Client::builder()
-        .tls_backend_preconfigured(named(tls, verify_host)?)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .no_proxy()
-        // Redirects stay on HTTPS: one elsewhere ends the call with its 3xx.
-        .redirect(redirect::Policy::custom(|a| {
-            if a.url().scheme() != "https" {
-                a.stop()
-            } else if a.previous().len() > 20 {
-                a.error("Too many redirects")
-            } else {
-                a.follow()
-            }
-        }));
-    if let Some(Host::Domain(host)) = url.host() {
-        client = client.resolve_to_addrs(host, addrs);
-    }
-    let mut h = HeaderMap::new();
-    h.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    for (k, v) in headers {
-        h.insert(HeaderName::from_bytes(k.as_bytes()).map_err(|e| Error::Invalid(e.to_string()))?, value(v)?);
-    }
-    let mut request = client.build().map_err(io)?.request(method, url.clone());
-    if let Some((body, kind)) = body {
-        h.insert(CONTENT_TYPE, value(kind)?);
-        request = request.body(body);
-    }
-    let reply = request.headers(h).send().map_err(io)?;
-    let code = reply.status().as_u16();
-    if code == 401 {
+    let (code, reply) = exchange(method, url, headers, body, pin)?;
+    if code == 401 && signed {
         return Err(Error::Auth { message: "Sign-in was refused".into(), url: None });
     }
     if !(200..=299).contains(&code) {
@@ -325,6 +308,61 @@ fn once(
         return Err(Error::Io("Response too large".into()));
     }
     Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Sends a request once and answers with its status and its body, not read yet. `pin` replaces the trust store, and
+/// checks the certificate against that name instead of the URL's host.
+fn exchange(
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<(String, &str)>,
+    pin: Option<(&RootCertStore, &str)>,
+) -> Result<(u16, Box<dyn Read>)> {
+    // The URL is left out of errors: it may carry a token.
+    let url = Url::parse(url).map_err(|e| Error::Io(format!("Invalid URL: {e}")))?;
+    if url.scheme() != "https" {
+        return Err(Error::Invalid("HTTPS only".into()));
+    }
+    #[cfg(test)]
+    if let Some((code, body)) = fake::reply(method.as_str(), url.as_str(), body.as_ref().map_or("", |(b, _)| b)) {
+        return Ok((code, Box::new(std::io::Cursor::new(body))));
+    }
+    let addrs = match addresses(&url) {
+        Err(_) => {
+            thread::sleep(Duration::from_millis(1500));
+            addresses(&url)?
+        }
+        Ok(addrs) => addrs,
+    };
+    let mut client = Client::builder()
+        .tls_backend_preconfigured(named(pin.map(|(tls, _)| tls), pin.map(|(_, host)| host))?)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .no_proxy()
+        .redirect(redirect::Policy::none());
+    if let Some(Host::Domain(host)) = url.host() {
+        client = client.resolve_to_addrs(host, &addrs);
+    }
+    let mut h = HeaderMap::new();
+    h.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    for (k, v) in headers {
+        h.insert(HeaderName::from_bytes(k.as_bytes()).map_err(|e| Error::Invalid(e.to_string()))?, value(v)?);
+    }
+    let mut request = client.build().map_err(io)?.request(method, url);
+    if let Some((body, kind)) = body {
+        h.insert(CONTENT_TYPE, value(kind)?);
+        request = request.body(body);
+    }
+    let reply = request.headers(h).send().map_err(io)?;
+    Ok((reply.status().as_u16(), Box::new(reply)))
+}
+
+/// The addresses of `url`'s host, looked up before connecting so that a failed lookup can be told apart.
+fn addresses(url: &Url) -> Result<Vec<SocketAddr>> {
+    let Some(Host::Domain(host)) = url.host() else { return Ok(vec![]) };
+    let port = url.port_or_known_default().unwrap_or(443);
+    (host, port).to_socket_addrs().map(Iterator::collect).map_err(|e| Error::Io(format!("{host}: {e}")))
 }
 
 fn value(v: &str) -> Result<HeaderValue> {
@@ -343,6 +381,35 @@ fn io(e: reqwest::Error) -> Error {
     Error::Io(text)
 }
 
+/// Tests answer in the network's place.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::cell::RefCell;
+
+    type Answer = Box<dyn FnMut(&str, &str, &str) -> (u16, String)>;
+    thread_local!(static ANSWER: RefCell<Option<Answer>> = const { RefCell::new(None) });
+
+    /// Runs `f` with every request made on this thread answered by `answer`, given its URL.
+    pub(crate) fn answering<T>(mut answer: impl FnMut(&str) -> (u16, String) + 'static, f: impl FnOnce() -> T) -> T {
+        served(move |_, url, _| answer(url), f)
+    }
+
+    /// As [`answering`], given the method, the URL and the body.
+    pub(crate) fn served<T>(
+        answer: impl FnMut(&str, &str, &str) -> (u16, String) + 'static,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        ANSWER.with(|a| *a.borrow_mut() = Some(Box::new(answer)));
+        let result = f();
+        ANSWER.with(|a| *a.borrow_mut() = None);
+        result
+    }
+
+    pub(super) fn reply(method: &str, url: &str, body: &str) -> Option<(u16, String)> {
+        ANSWER.with(|a| a.borrow_mut().as_mut().map(|f| f(method, url, body)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +418,7 @@ mod tests {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Sign-in failures say what happened, in the app's own words; a provider's reply text never reaches the screen.
     #[test]
@@ -395,6 +463,15 @@ mod tests {
 
     /// An HTTPS server on 127.0.0.1 answering "{}" to every request, for as long as the tests run; its port.
     fn serving(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> u16 {
+        answering(cert, key, "200 OK").0
+    }
+
+    /// As [`serving`], with that status (a redirect to itself, when it is one); its port and how often it was asked.
+    fn answering(
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+        status: &'static str,
+    ) -> (u16, Arc<AtomicUsize>) {
         let tls = Arc::new(
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()
@@ -405,6 +482,8 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
         thread::spawn(move || {
             for tcp in listener.incoming().flatten() {
                 let mut s = BufReader::new(StreamOwned::new(ServerConnection::new(tls.clone()).unwrap(), tcp));
@@ -413,12 +492,65 @@ mod tests {
                     line.clear();
                 }
                 let mut s = s.into_inner();
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                count.fetch_add(1, Ordering::SeqCst);
+                let head = format!("HTTP/1.1 {status}\r\nLocation: https://127.0.0.1:{port}/\r\nContent-Length: 2");
+                let _ = s.write_all(format!("{head}\r\nConnection: close\r\n\r\n{{}}").as_bytes());
                 s.conn.send_close_notify();
                 let _ = s.flush();
             }
         });
-        port
+        (port, asked)
+    }
+
+    /// A redirect is never followed, so a credential header can't travel to the host it names.
+    #[test]
+    fn redirects_are_not_followed() {
+        for (status, code) in [("302 Found", 302), ("307 Temporary Redirect", 307)] {
+            let (cert, key) = keys("unbraid-test", None);
+            let (port, asked) = answering(cert.clone(), key, status);
+            let url = format!("https://127.0.0.1:{port}/x");
+            let pin = Some((&trusting(&cert), "unbraid-test"));
+            let e = call(Method::GET, &url, &[("API-KEY", "k")], None, pin, true).unwrap_err();
+            assert!(matches!(e, Error::Status { code: c } if c == code), "{e:?}");
+            let json = Some(("{}".to_string(), "application/json"));
+            let (posted, _) = exchange(Method::POST, &url, &[("Authorization", "Bearer t")], json, pin).unwrap();
+            assert_eq!(code, posted);
+            assert_eq!(2, asked.load(Ordering::SeqCst));
+        }
+    }
+
+    /// A 401 means refused credentials only for a request that carried them; a public list's 401 is an ordinary failure.
+    #[test]
+    fn only_401s_to_signed_requests_are_refusals() {
+        fake::answering(
+            |_| (401, "{}".into()),
+            || {
+                assert!(matches!(get("https://api.example/public/list", &[]), Err(Error::Status { code: 401 })));
+                let me = get("https://api.example/me", &[("Authorization", "Bearer t")]);
+                assert!(matches!(me, Err(Error::Auth { .. })));
+                let added = get_pinned("https://192.0.2.1:1337/addKey?pt=t", &RootCertStore::empty(), "x");
+                assert!(matches!(added, Err(Error::Auth { .. })));
+                let token = post_form("https://api.example/token", &[("username", "u")], &[]);
+                assert!(matches!(token, Err(Error::Auth { .. })));
+                assert!(matches!(crate::providers::nord_api::countries(), Err(Error::Status { code: 401 })));
+            },
+        );
+    }
+
+    /// A server list that fails to load says so, never that a sign-in failed.
+    #[test]
+    fn a_failed_list_is_not_a_sign_in() {
+        let x = |e| explain_list(&e, "NordVPN");
+        assert_eq!("Couldn't load NordVPN's servers (error 503). Try again later", x(Error::Status { code: 503 }));
+        assert_eq!("Couldn't reach NordVPN. Check the connection.", x(Error::Io("x".into())));
+        assert_eq!(
+            "NordVPN has had too many attempts. Wait a few minutes and try again",
+            x(Error::Status { code: 429 })
+        );
+        assert_eq!("Couldn't load NordVPN's servers. Try again", x(Error::State("x".into())));
+        for code in [400, 500, 503] {
+            assert!(!x(Error::Status { code }).contains("sign"));
+        }
     }
 
     /// A server reached by its address, its certificate checked against a name the caller gives (PIA's, whose
@@ -427,8 +559,8 @@ mod tests {
     fn http_checks_the_given_name() {
         let (cert, key) = keys("unbraid-test", None);
         let url = format!("https://127.0.0.1:{}/addKey", serving(cert.clone(), key));
-        assert_eq!("{}", get(&url, &[], Some(&trusting(&cert)), Some("unbraid-test")).unwrap());
-        let e = get(&url, &[], Some(&trusting(&cert)), Some("other-test")).unwrap_err();
+        assert_eq!("{}", get_pinned(&url, &trusting(&cert), "unbraid-test").unwrap());
+        let e = get_pinned(&url, &trusting(&cert), "other-test").unwrap_err();
         assert!(matches!(&e, Error::Io(m) if m.contains("certificate not valid for name")), "{e:?}");
     }
 
@@ -448,9 +580,9 @@ mod tests {
 
         let (cert, key) = keys("unbraid-test", None);
         let url = format!("https://127.0.0.1:{}/", serving(cert.clone(), key));
-        assert!(get(&url, &[], Some(&trusting(&cert)), None).is_err());
+        assert!(get_pinned(&url, &trusting(&cert), "127.0.0.1").is_err());
         let stranger = keys("unbraid-test", None).0;
-        let e = get(&url, &[], Some(&trusting(&stranger)), Some("unbraid-test")).unwrap_err();
+        let e = get_pinned(&url, &trusting(&stranger), "unbraid-test").unwrap_err();
         assert!(matches!(&e, Error::Io(m) if m.contains("invalid peer certificate")), "{e:?}");
     }
 }

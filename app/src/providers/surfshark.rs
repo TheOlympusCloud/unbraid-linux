@@ -72,7 +72,7 @@ pub(crate) static SNAPSHOT: LazyLock<RwLock<Snapshot>> =
     LazyLock::new(|| RwLock::new(Snapshot::file("servers-surfshark.json")));
 
 pub(crate) static LIVE: LazyLock<RwLock<Source<String>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(|| http::get(API, &[], None, None))));
+    LazyLock::new(|| RwLock::new(Arc::new(|| http::get(API, &[]))));
 
 fn snapshot() -> Option<String> {
     SNAPSHOT.read().unwrap_or_else(PoisonError::into_inner).read()

@@ -12,6 +12,7 @@ pub mod picker;
 pub mod profiles;
 pub mod qr;
 pub mod recovery;
+mod releases;
 pub mod routes;
 pub mod settings;
 pub mod sign_in;
@@ -22,6 +23,7 @@ pub mod welcome;
 
 use crate::error::{Challenge, Error};
 use crate::exit_check::{self, ExitReport};
+use crate::manual::clean_name;
 use crate::model::{
     CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, PREVIOUS,
     Prefs, Profile, Route, Setup, SsProfile, WgPeer,
@@ -43,13 +45,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 // What the connection is asked. Tests answer it themselves, so they never start the app's own connection.
 #[cfg(not(test))]
 use crate::vpn as ctl;
 #[cfg(test)]
 use tests::ctl;
+
+pub(crate) const TAILSCALE_LEFT: &str =
+    "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.";
+
+pub(crate) fn not_stopped(what: &str) -> String {
+    format!("Couldn't stop the VPN to {what}. Try again.")
+}
 
 /// Whether taking route `id` out of profile `d` removes it altogether: no other profile lists it.
 fn drop_removes(s: &Setup, d: &str, id: &str) -> bool {
@@ -147,6 +156,13 @@ impl Pending {
     }
 }
 
+/// A provider's server-list fetch under way, or why the last one failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fetch {
+    Loading,
+    Failed(String),
+}
+
 /// The window's model, one for as long as the window lives.
 pub struct Ui {
     store: Arc<Store>,
@@ -161,6 +177,8 @@ pub struct Ui {
     pub countries: watch::Sender<IndexMap<String, Vec<Country>>>,
     /// True once the saved catalogs are read: until then an empty one means not read yet, not missing.
     pub catalogs_read: watch::Sender<bool>,
+    /// Each provider's server-list fetch under way or failed; none once it worked.
+    pub fetches: watch::Sender<IndexMap<String, Fetch>>,
     /// Counts catalog refreshes, also ones that brought the same list (its saved copy is fresh again).
     pub refreshed: watch::Sender<i32>,
     pub apps: watch::Sender<Vec<AppInfo>>,
@@ -170,7 +188,9 @@ pub struct Ui {
     pub exits: watch::Sender<IndexMap<String, ExitReport>>,
     /// Engine start and attempts asked of it: four at most, also when Routes is opened again.
     tried: Mutex<(i32, i32)>,
-    /// Something sign-out couldn't finish and the user must do by hand; shown in Settings, cleared by setting none.
+    /// The device slots of the providers signed out of.
+    slots: releases::Slots,
+    /// Something sign-out couldn't finish and the user must do by hand; shown in Settings until it is dismissed.
     pub notice: watch::Sender<Option<String>>,
     pub forms: watch::Sender<Forms>,
     pending: Mutex<Pending>,
@@ -216,9 +236,9 @@ fn clear_clip_if(secret: &str) {
     }
 }
 
-/// True if the provider released this computer's slot (or has nothing to release).
-fn release(id: &str, blob: &str) -> bool {
-    providers::get(id).is_none_or(|p| p.sign_out(blob))
+/// A route's own blocking choice at `provider`: one equal to its page's is dropped, so the route follows the page again.
+fn own_blocking(s: &Setup, provider: &str, on: bool) -> Option<bool> {
+    Some(on).filter(|on| *on != (s.opt(provider, PROTECT).as_deref() == Some("on")))
 }
 
 fn provider_name(id: &str) -> String {
@@ -311,6 +331,7 @@ impl Ui {
     ) -> Arc<Ui> {
         let disclosed = ui_prefs.is_some_and(|p| p.get_boolean("disclosure_accepted", false));
         let ui = Arc::new(Ui {
+            slots: releases::Slots::new(store.clone()),
             store,
             rt,
             live,
@@ -319,6 +340,7 @@ impl Ui {
             signed_in: watch::Sender::new(false),
             countries: watch::Sender::new(IndexMap::new()),
             catalogs_read: watch::Sender::new(false),
+            fetches: watch::Sender::default(),
             refreshed: watch::Sender::new(0),
             apps: watch::Sender::new(vec![]),
             disclosed: watch::Sender::new(disclosed),
@@ -339,6 +361,7 @@ impl Ui {
         });
         ui.opened();
         ui.follow_exits();
+        ui.follow_releases();
         ui
     }
 
@@ -371,6 +394,7 @@ impl Ui {
             u.catalogs_read.send_replace(true);
         });
         self.save_imported_servers();
+        self.slots.ask();
     }
 
     /// The setup as it stands, and its changes to come.
@@ -591,6 +615,8 @@ impl Ui {
                     } else {
                         f.challenges.shift_remove(id);
                     }
+                } else if let (Some(Error::DeviceLeft(_)), Some(e)) = (&failure, &error) {
+                    ui.warn(e); // no form to show it in, but the device still has to be removed by hand
                 }
             });
             ui.signing.send_modify(|s| {
@@ -617,8 +643,14 @@ impl Ui {
             })
             .collect();
         clean.extend(asked.map(|c| c.keep.clone()).unwrap_or_default());
-        let blob = p.sign_in(&clean)?;
-        let saved = self.store.account(id, Some(&blob));
+        // No release of this provider runs meanwhile: it could remove the device this sign-in uses.
+        let turn = self.slots.turn(id);
+        let saved = {
+            let _turn = held(&turn);
+            let blob = p.sign_in(&clean)?;
+            self.slots.list.sign_in(id, &blob)
+        };
+        self.slots.ask();
         held(&providers::SIGNED_IN_AT).insert(id.into(), now_ms());
         // First provider on a fresh install: its placeholder route goes there. Nothing else moves.
         let before: Vec<String> = self.store.current_accounts().into_keys().filter(|k| k != id).collect();
@@ -687,32 +719,35 @@ impl Ui {
         self.rt.spawn_blocking(move || clear_clip_if(&secret));
     }
 
+    /// Adds `text` to the notice, once.
     fn warn(&self, text: &str) {
         self.notice.send_modify(|n| {
             *n = Some(match n.take() {
+                Some(old) if old.lines().any(|l| l == text) => old,
                 Some(old) => format!("{old}\n{text}"),
                 None => text.into(),
             })
         });
     }
 
-    fn unreleased(&self, names: &[String]) {
-        let all = names.join(", ");
-        self.warn(&format!(
-            "Couldn't release this computer's device slot at {all}. Remove it in your {all} account{}.",
-            if names.len() > 1 { "s" } else { "" }
-        ));
+    /// Takes the line `text` out of the notice.
+    pub(crate) fn unwarn(&self, text: &str) {
+        self.notice.send_if_modified(|n| {
+            let Some(old) = n.as_deref().filter(|n| n.lines().any(|l| l == text)) else { return false };
+            let left = old.lines().filter(|l| *l != text).collect::<Vec<_>>().join("\n");
+            *n = (!left.is_empty()).then_some(left);
+            true
+        });
     }
 
+    /// Signs out of `provider`: the account goes at once, and its device slot is released, now or later.
     pub fn sign_out(self: &Arc<Self>, provider: &str) {
         let (ui, provider) = (self.clone(), provider.to_string());
         self.rt.spawn_blocking(move || {
-            let blob = ui.store.current_accounts().get(&provider).cloned();
-            ui.store.account(&provider, None); // a failed save shows the unsaved banner; the account is out of memory either way
+            // A failed save shows the unsaved banner; the account is out of memory either way.
+            ui.slots.list.sign_out(&provider, now_ms());
             ui.reset_if_empty();
-            if blob.is_some_and(|b| !release(&provider, &b)) {
-                ui.unreleased(&[provider_name(&provider)]);
-            }
+            ui.slots.ask();
         });
     }
 
@@ -736,14 +771,14 @@ impl Ui {
     ) -> Option<T> {
         let done = ctl::while_stopped(f).await;
         if done.is_none() {
-            self.notice.send_replace(Some(format!("Couldn't stop the VPN to {what}. Try again.")));
+            self.notice.send_replace(Some(not_stopped(what)));
         }
         done
     }
 
     fn tailscale_left(&self, logged_out: Option<bool>) {
         if logged_out == Some(false) {
-            self.warn("Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.");
+            self.warn(TAILSCALE_LEFT);
         }
     }
 
@@ -834,23 +869,17 @@ impl Ui {
         None
     }
 
-    /// Signs out of everything: back to the first-run screen.
-    pub fn sign_out_all(self: &Arc<Self>) {
-        let accounts = self.store.current_accounts();
+    /// Signs out of everything: back to the first-run screen. The work's handle, for who waits for its end.
+    pub fn sign_out_all(self: &Arc<Self>) -> JoinHandle<()> {
         let tailscale = self.store.current().tailscale();
         let ui = self.clone();
         self.rt.spawn(async move {
             let logged_out = ui.stop_vpn(tailscale).await;
-            let store = ui.store.clone();
-            if ui.while_stopped("sign out", async move { blocking(move || store.sign_out_all()).await }).await.is_none()
-            {
+            let list = ui.slots.list.clone();
+            let out = async move { blocking(move || list.sign_out_all(now_ms())).await };
+            if ui.while_stopped("sign out", out).await.is_none() {
                 return;
             }
-            // Released only now: a running tunnel would lose its key while still carrying traffic.
-            let revoked: Vec<_> = accounts
-                .into_iter()
-                .map(|(id, blob)| (provider_name(&id), tokio::task::spawn_blocking(move || release(&id, &blob))))
-                .collect();
             // Nothing a provider asked or linked to outlives signing out of everything.
             ui.forms.send_modify(|f| {
                 f.form.clear();
@@ -861,29 +890,53 @@ impl Ui {
             ui.import_draft.send_modify(Draft::clear);
             ui.signed_in.send_replace(false);
             ui.tailscale_left(logged_out);
-            let mut kept = vec![];
-            for (name, released) in revoked {
-                if !released.await.unwrap_or(false) {
-                    kept.push(name);
-                }
-            }
-            if !kept.is_empty() {
-                ui.unreleased(&kept);
-            }
-        });
+            // Released only now: a running tunnel would lose its key while still carrying traffic.
+            ui.slots.ask();
+        })
     }
 
+    /// Reads `provider`'s countries again; none while signed out of it. [`Ui::fetches`] says how it goes.
     pub fn refresh_countries(self: &Arc<Self>, provider: &str) {
-        let (ui, id) = (self.clone(), provider.to_string());
+        let Some(p) = providers::get(provider) else { return };
+        // What a list depends on: the account, and the provider page's settings (Mullvad-owned only).
+        let id = p.id();
+        let wants = |ui: &Ui| (ui.store.current_accounts().get(id).cloned(), ui.store.current().opts.get(id).cloned());
+        let start = |f: &mut IndexMap<_, _>| f.insert(id.to_string(), Fetch::Loading) != Some(Fetch::Loading);
+        // One at a time: a Retry while one is under way starts no second.
+        if wants(self).0.is_none() || !self.fetches.send_if_modified(start) {
+            return;
+        }
+        let ui = self.clone();
         self.rt.spawn_blocking(move || {
-            let Some(p) = providers::get(&id) else { return };
-            let Some(account) = ui.store.current_accounts().get(&id).cloned() else { return };
-            if let Ok(c) = p.countries(&account) {
-                ui.countries.send_modify(|all| {
-                    all.insert(id.clone(), c.clone());
+            let mut again = true;
+            while again {
+                let asked = wants(&ui);
+                // An empty reply is no list: it never takes the place of one read before.
+                let some = |c: Vec<Country>| {
+                    let none = || Error::Fail(format!("{} lists no servers right now. Try again later", p.name()));
+                    if c.is_empty() { Err(none()) } else { Ok(c) }
+                };
+                let got = asked.0.as_ref().map(|account| p.countries(account).and_then(some));
+                if let Some(Ok(c)) = &got {
+                    ui.countries.send_modify(|all| {
+                        all.insert(id.to_string(), c.clone());
+                    });
+                }
+                // The account or a setting changed while this list was read: read it again.
+                ui.fetches.send_modify(|f| {
+                    again = wants(&ui) != asked;
+                    if again {
+                        return;
+                    }
+                    match &got {
+                        Some(Err(e)) => f.insert(id.to_string(), Fetch::Failed(http::explain_list(e, p.name()))),
+                        _ => f.shift_remove(id),
+                    };
                 });
                 // A fetched list is shown even when its cache can't be written; only a saved one counts as refreshed.
-                if ui.store.set_countries(&id, &c) {
+                if let (Some(Ok(c)), false) = (&got, again)
+                    && ui.store.set_countries(id, c)
+                {
                     ui.refreshed.send_modify(|n| *n += 1);
                 }
             }
@@ -1140,8 +1193,10 @@ impl Ui {
         });
     }
 
-    /// Points route `id` at a provider location, dropping any imported source it had.
-    pub fn set_location(&self, id: &str, loc: &Location) {
+    /// Points route `id` at a provider location, dropping any imported source it had. `blocking`, when set, is the
+    /// provider's own blocking chosen with it: one change, so a connection-limit question answered No leaves both as they
+    /// were.
+    pub fn set_location(&self, id: &str, loc: &Location, blocking: Option<bool>) {
         let (id, loc) = (id.to_string(), loc.clone());
         self.guarded(
             || {},
@@ -1154,7 +1209,10 @@ impl Ui {
                             return r.clone();
                         }
                         // A route's blocking choice belongs to its provider: another provider starts from its own page.
-                        let filter = r.filter.filter(|_| r.loc.provider == loc.provider && !r.imported());
+                        let filter = match blocking {
+                            Some(on) => own_blocking(s, &loc.provider, on),
+                            None => r.filter.filter(|_| r.loc.provider == loc.provider && !r.imported()),
+                        };
                         Route {
                             loc: loc.clone(),
                             wg: None,
@@ -1362,7 +1420,7 @@ impl Ui {
 
     /// Renames a saved server and every route using it.
     pub fn rename_server(&self, id: &str, name: &str) {
-        let n: String = name.trim().chars().take(40).collect();
+        let n = clean_name(name, importer::NAME);
         if n.is_empty() {
             return;
         }
@@ -1491,7 +1549,7 @@ impl Ui {
         if let Some(own) = self.store.current().route(Some(id)).and_then(|r| r.own.clone()) {
             return self.rename_server(&own, name);
         }
-        let n: String = name.trim().chars().take(40).collect();
+        let n = clean_name(name, importer::NAME);
         if n.is_empty() {
             return;
         }
@@ -1802,13 +1860,12 @@ impl Ui {
 
     // Settings apply at once and reach the disk on the store's writer, in the order they were made, as every edit does.
 
-    /// Route `id`'s own blocking choice; one equal to its provider page's is dropped, so the route follows the page again.
+    /// Route `id`'s own blocking choice ([`own_blocking`]).
     pub fn set_filter(&self, id: &str, on: bool) {
         self.store.edit(|s| {
             let mut n = s.clone();
             for r in n.routes.iter_mut().filter(|r| r.id == id) {
-                let page = s.opt(&r.loc.provider, PROTECT).as_deref() == Some("on");
-                r.filter = Some(on).filter(|o| *o != page);
+                r.filter = own_blocking(s, &r.loc.provider, on);
             }
             n
         });
@@ -1887,7 +1944,7 @@ pub(crate) mod tests {
     /// The connection, as these tests have it: commands do nothing, work that needs the VPN off runs unless
     /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says and goes unless [`ctl::KEEPS_NODE`] or
     /// [`ctl::NO_ENGINE`].
-    pub(super) mod ctl {
+    pub(crate) mod ctl {
         use std::sync::LazyLock;
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::sync::watch;
@@ -1906,6 +1963,7 @@ pub(crate) mod tests {
         }
 
         pub async fn tailscale_logout() -> bool {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await; // the real one asks the control server
             LOGS_OUT.load(Ordering::SeqCst)
         }
 
@@ -1941,7 +1999,8 @@ pub(crate) mod tests {
 
     use crate::limits::LIMIT_OPT;
     use crate::model::Server;
-    use std::sync::atomic::Ordering;
+    use crate::providers::{airvpn, tests::offline};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
 
     /// A window's model on a store, a runtime and a connection of its own (the command line's tests use it too).
@@ -1963,8 +2022,13 @@ pub(crate) mod tests {
             let setup = self.dir.path().join("setup.bin");
             let good = std::fs::read(&setup).unwrap();
             std::fs::write(&setup, "garbage, and long enough").unwrap();
-            self.ui = start(open_store(self.dir.path()), &self.rt, self.live);
+            self.restart();
             good
+        }
+
+        /// Starts again on what is saved.
+        pub(crate) fn restart(&mut self) {
+            self.ui = start(open_store(self.dir.path()), &self.rt, self.live);
         }
     }
 
@@ -2188,6 +2252,26 @@ pub(crate) mod tests {
         until("signed out", || !*w.ui.signed_in.borrow());
     }
 
+    /// Going back to the first run keeps the word of a tailnet this computer couldn't leave, said just now or before.
+    #[test]
+    fn the_first_run_still_names_the_tailnet_left_behind() {
+        let _turn = signing_out();
+        let mut s = Setup::fresh();
+        s.home.tailscale = true;
+        let w = world(s, &[]);
+        ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+        assert_eq!(None, w.ui.sign_out_tailscale());
+        until("Tailscale off", || !*w.ui.signed_in.borrow());
+        ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+        assert_eq!(Some(TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
+
+        let w = world(Setup::fresh(), &[("nord", "{}")]);
+        w.ui.warn(TAILSCALE_LEFT);
+        w.ui.sign_out("nord");
+        until("the last provider out", || !*w.ui.signed_in.borrow());
+        assert_eq!(Some(TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
+    }
+
     /// Signing out of Tailscale takes its exit routes, unless one is a default: then nothing is stopped or logged out.
     #[test]
     fn a_default_keeps_tailscale_signed_in() {
@@ -2240,7 +2324,7 @@ pub(crate) mod tests {
         s.routes[1] = Route { forti: Some(FortiProfile::default()), own: Some("s1".into()), ..us() };
         let w = world(s, &[("nord", "{}")]);
         assert!(w.setup().routes[1].imported());
-        w.ui.set_location("us", &us().loc);
+        w.ui.set_location("us", &us().loc, None);
         assert_eq!(us(), w.setup().routes[1]);
     }
 
@@ -2302,6 +2386,59 @@ pub(crate) mod tests {
         assert_eq!(Some("P1".to_string()), w.setup().profile);
     }
 
+    /// A location takes the blocking chosen with it along as one change: before the limit's answer neither applies.
+    #[test]
+    fn a_location_and_its_blocking_are_one_change() {
+        let mut s = base();
+        s.opts.insert("nord".into(), IndexMap::from([(LIMIT_OPT.to_string(), "1".to_string())]));
+        s.routes[1].loc.provider = "mullvad".into();
+        s.apps = apps(&[("firefox", "us")]);
+        let w = world(s.clone(), &[("nord", "{}")]);
+        w.ui.set_location("us", &us().loc, Some(false));
+        let ask = w.ui.limit_ask.borrow().clone().expect("asked");
+        assert_eq!(s.routes, w.setup().routes);
+        (ask.apply)();
+        assert_eq!((us().loc, Some(false)), (w.setup().routes[1].loc.clone(), w.setup().routes[1].filter));
+        w.ui.set_location("us", &us().loc, Some(true));
+        assert_eq!(None, w.setup().routes[1].filter, "as NordVPN's page has it: the route follows the page");
+    }
+
+    /// A server list that couldn't be read says why. One is read at a time, and again when a setting it depends on
+    /// changed meanwhile.
+    #[test]
+    fn a_failed_list_says_why() {
+        let _held = offline();
+        let account = r#"{"privateKey":"k","address":["10.0.0.2/32"],"dns":[],"port":1637,"mtu":1320,"publicKey":"PyLCXAQT8KkM4T+dUsOQfn+Ub3pGxfGlxkIApuig+hk="}"#;
+        let w = world(base(), &[("airvpn", account)]);
+        let fetch = || w.ui.fetches.borrow().get("airvpn").cloned();
+        w.ui.refresh_countries("airvpn");
+        assert!(fetch().is_some(), "from the moment it is asked for");
+        until("failed", || fetch() == Some(Fetch::Failed("Couldn't reach AirVPN. Check the connection.".into())));
+        let (reads, ui) = (Arc::new(AtomicUsize::new(0)), Arc::downgrade(&w.ui));
+        let n = reads.clone();
+        *airvpn::STATUS.write().unwrap() = Arc::new(move || {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                ui.upgrade().unwrap().set_opt("airvpn", "a setting", "on");
+            }
+            Ok(crate::providers::tests::fixture("providers/airvpn_status.json"))
+        });
+        w.ui.refresh_countries("airvpn");
+        until("read", || fetch().is_none());
+        assert_eq!(2, reads.load(Ordering::SeqCst));
+        let list = || w.ui.countries.borrow()["airvpn"].clone();
+        let read = list();
+        assert!(!read.is_empty());
+        // An empty reply is no list: it is said, and the one read before stays.
+        *airvpn::STATUS.write().unwrap() = Arc::new(|| Ok(r#"{"servers":[]}"#.into()));
+        *airvpn::CATALOGUE.write().unwrap() = Arc::new(|| Ok(vec![]));
+        w.ui.refresh_countries("airvpn");
+        until("empty", || fetch() == Some(Fetch::Failed("AirVPN lists no servers right now. Try again later".into())));
+        assert_eq!(read, list());
+        w.ui.fetches.send_modify(IndexMap::clear);
+        w.ui.refresh_countries("mullvad");
+        assert!(w.ui.fetches.borrow().is_empty(), "nothing to read while signed out");
+    }
+
     /// Signing out releases each provider's device slot once the VPN is down and says which it couldn't, after the
     /// tailnet this computer stays in; a VPN that won't stop signs nothing out and asks to try again.
     #[test]
@@ -2315,7 +2452,9 @@ pub(crate) mod tests {
         w.ui.sign_out("mullvad");
         until("Mullvad's slot", || notice().is_some());
         assert_eq!(
-            Some("Couldn't release this computer's device slot at Mullvad. Remove it in your Mullvad account."),
+            Some(
+                "Couldn't release this computer's device slot at Mullvad yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your Mullvad account."
+            ),
             notice().as_deref()
         );
         assert_eq!(
@@ -2340,11 +2479,11 @@ pub(crate) mod tests {
         w.ui.import_draft.send_modify(Draft::shadowsocks);
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
         w.ui.sign_out_all();
-        until("signed out", || !*w.ui.signed_in.borrow() && notice().is_some_and(|n| n.contains("slot")));
+        until("signed out", || !*w.ui.signed_in.borrow() && notice().is_some_and(|n| n.contains("at AirVPN")));
         ctl::LOGS_OUT.store(true, Ordering::SeqCst);
         assert_eq!(
             Some(
-                "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at IVPN, AirVPN. Remove it in your IVPN, AirVPN accounts."
+                "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at IVPN yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your IVPN account.\nCouldn't release this computer's device slot at AirVPN yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your AirVPN account."
             ),
             notice().as_deref()
         );

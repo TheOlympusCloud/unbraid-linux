@@ -728,7 +728,7 @@ impl Store {
         ok
     }
 
-    fn seal(&self, name: &str, value: &str) -> bool {
+    pub(crate) fn seal(&self, name: &str, value: &str) -> bool {
         let Ok(key) = self.key() else { return false };
         let cipher = Aes256Gcm::new(&key.into());
         let iv: [u8; 12] = rand::random();
@@ -739,7 +739,7 @@ impl Store {
     }
 
     /// What the sealed file `name` holds; none when there is no such file.
-    fn unseal(&self, name: &'static str) -> std::result::Result<Option<String>, Trouble> {
+    pub(crate) fn unseal(&self, name: &'static str) -> std::result::Result<Option<String>, Trouble> {
         let b = match fs::read(self.dir.join(name)) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -909,6 +909,21 @@ mod tests {
         s.catalog_date("provider", 123);
         assert_eq!(Some(&123), s.catalog_dates.borrow().get("provider"));
         assert_eq!(Some(&123), store(dir.path()).catalog_dates.borrow().get("provider"));
+    }
+
+    /// A list saved a day ago or more is read again, and so is one dated in the future (the clock was wrong).
+    #[test]
+    fn countries_are_fresh_for_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        assert!(!s.countries_fresh("nord"));
+        assert!(s.set_countries("nord", &[]) && s.countries_fresh("nord"));
+        let (file, now) = (dir.path().join("countries-nord.json"), std::time::SystemTime::now());
+        let hour = std::time::Duration::from_secs(3_600);
+        for at in [now - 25 * hour, now + hour] {
+            fs::File::options().write(true).open(&file).unwrap().set_modified(at).unwrap();
+            assert!(!s.countries_fresh("nord"));
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Chooses the tunnel each active route runs. Kept free of the engine and the window so it can be tested.
 
+use crate::addr;
 use crate::compiler::{CLASH, clashes};
 use crate::error::{Error, Result};
 use crate::model::{DIRECT, Link, Location, Route, Server, Setup, WgPeer};
@@ -157,14 +158,14 @@ pub fn pick<'p>(
         } else {
             let unchanged = applied.and_then(|a| a.route(Some(&r.id))).is_some_and(|a| !a.imported() && a.loc == r.loc)
                 && applied_accounts.get(&r.loc.provider) == accounts.get(&r.loc.provider);
-            match keep.get(&r.id).filter(|l| unchanged && trusted(l, r, accounts, providers)) {
+            match keep.get(&r.id).filter(|l| unchanged && trusted(l, r, accounts, providers) && addr::usable_link(l)) {
                 Some(l) => Ok(l.clone()),
                 None if offline && !accounts.contains_key(&r.loc.provider) => {
                     let name = providers(&r.loc.provider).map_or(r.loc.provider.as_str(), |p| p.name());
                     Err(Error::Auth { message: format!("Sign in to {name} for {}", r.name()), url: None })
                 }
                 None if offline => Err(Error::Fail(WAITING.into())),
-                None => fresh(r, accounts, last, &used, providers),
+                None => fresh(r, accounts, last, &used, providers).and_then(usable),
             }
         };
         match link {
@@ -313,6 +314,11 @@ fn trusted<'p>(
     p.trusts(l, acc)
 }
 
+/// `l`, or why not: an address in it is one no server can have, which would stop every route's config.
+fn usable(l: Link) -> Result<Link> {
+    if addr::usable_link(&l) { Ok(l) } else { Err(Error::BadAddress(l.server().name.clone())) }
+}
+
 fn fresh<'p>(
     r: &Route,
     accounts: &IndexMap<String, String>,
@@ -338,13 +344,19 @@ fn fresh<'p>(
     };
     let l = match tried {
         Ok(l) => l,
-        Err(e @ (Error::Auth { .. } | Error::NoLongerOffered(_))) => return Err(e),
+        Err(e @ (Error::Auth { .. } | Error::NoLongerOffered(_) | Error::BadAddress(_))) => return Err(e),
         Err(e) => match cached
             .filter(|c| pinned.is_none_or(|pin| c.server().host == pin.host) && trusted(c, r, accounts, providers))
         {
             Some(c) => c.clone(),
             None => {
-                return Err(pinned.map_or(e, |pin| Error::Fail(format!("{}: {} is unreachable", r.name(), pin.name))));
+                return Err(match pinned {
+                    // A `Fail` is the provider's own answer, which says more.
+                    Some(pin) if !matches!(e, Error::Fail(_)) => {
+                        Error::Fail(format!("{}: {} is unreachable", r.name(), pin.name))
+                    }
+                    _ => e,
+                });
             }
         },
     };
@@ -396,7 +408,7 @@ mod tests {
     use super::*;
     use crate::compiler::tests::{opts, pairs, strs};
     use crate::model::Country;
-    use crate::providers::{Field, as_listed};
+    use crate::providers::Field;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -416,7 +428,7 @@ mod tests {
         Server {
             name: n.into(),
             host: "shared.example".into(),
-            ip: ip.map_or_else(|| format!("10.0.0.{}", n.len()), String::from),
+            ip: ip.map_or_else(|| format!("203.0.113.{}", n.len()), String::from),
             public_key: "pub".into(),
             load: 0,
             ..Server::default()
@@ -428,11 +440,11 @@ mod tests {
     }
 
     fn b() -> Server {
-        server("bb", Some("10.0.0.9"))
+        server("bb", Some("203.0.113.9"))
     }
 
     /// Server [`a`] in the port steps.
-    const KA: &str = "fake|10.0.0.1";
+    const KA: &str = "fake|203.0.113.1";
 
     fn steps(step: &[(&str, usize)]) -> Steps {
         step.iter().map(|(k, v)| (k.to_string(), *v)).collect()
@@ -595,6 +607,18 @@ mod tests {
             failed.blocked["1"]
         );
         assert_eq!(a(), *pick_from(&setup(vec![Route::new("1", l.clone())]), &p, &cached(&Route::new("1", l), &a()), &[]).links["1"].server());
+    }
+
+    /// What the provider says of a pinned server is kept; with a last good tunnel to it, that is used all the same.
+    #[test]
+    fn a_pinned_route_says_what_its_provider_said() {
+        let says = || Error::Fail("NordVPN sent details for a this computer can't use. Try again later.".into());
+        let p = Fake { connect: Some(Box::new(move |_| Err(says()))), ..Fake::new(vec![a()]) };
+        let r = Route::new("1", pinned("NL", &a()));
+        let s = setup(vec![r.clone()]);
+        let failed = pick_from(&s, &p, &none(), &[]);
+        assert_eq!(says().to_string(), crate::redact::message(&failed.blocked["1"], "fallback"));
+        assert_eq!(a(), *pick_from(&s, &p, &cached(&r, &a()), &[]).links["1"].server());
     }
 
     #[test]
@@ -812,9 +836,29 @@ mod tests {
             ..Fake::new(vec![a()])
         };
         let r = Route::new("1", pinned("NL", &a()));
-        let newer = Server { ip: "10.0.0.77".into(), public_key: "newer".into(), ..a() };
+        let newer = Server { ip: "203.0.113.77".into(), public_key: "newer".into(), ..a() };
         pick_from(&setup(vec![r.clone()]), &p, &cached(&r, &newer), &[]);
         assert_eq!(Some(newer), *asked.lock().unwrap());
+    }
+
+    /// A tunnel to an address no server can have is never used, kept, cached or new: its route says so, the others run.
+    #[test]
+    fn an_unusable_address_blocks_its_route_only() {
+        let bad = server("bad", Some("127.0.0.1"));
+        let p = Fake::new(vec![a()]);
+        let (one, two) = (Route::new("1", pinned("NL", &bad)), Route::new("2", loc("DE")));
+        let s = setup(vec![one.clone(), two.clone()]);
+        let told = |r: &Picked| matches!(&r.blocked["1"], Error::BadAddress(n) if n == "bad") && name(r, "2") == "a";
+        assert!(told(&pick_from(&s, &p, &none(), &[])));
+        let down = Fake { online: false, ..Fake::new(vec![]) };
+        let last = IndexMap::from([(cache_key(&one), link(&bad)), (cache_key(&two), link(&a()))]);
+        assert!(told(&pick_from(&s, &down, &last, &[])), "the last one is no fallback");
+        // Kept from before addresses were checked: picked again.
+        let keep = IndexMap::from([("2".to_string(), link(&bad))]);
+        let r = pick(&s, &keep, Some(&s), &acc(), &acc(), &none(), &IndexSet::new(), &none(), false, &none(), &|_| {
+            Some(&p as &dyn Provider)
+        });
+        assert_eq!("a", name(&r, "2"));
     }
 
     /// A server no longer offered blocks every route pinned to it in the same pass, whichever asked first.
@@ -849,14 +893,6 @@ mod tests {
             .links
             .is_empty()
         );
-        // The pin decision: as listed now, as saved without a list, gone when the list lacks it.
-        let fresh = Server { ip: "10.0.0.88".into(), ..a() };
-        assert_eq!(fresh, as_listed(&a(), Some(vec![fresh.clone()])).unwrap());
-        assert_eq!(a(), as_listed(&a(), None).unwrap());
-        assert!(matches!(
-            as_listed(&a(), Some(vec![Server { host: "elsewhere.example".into(), ..b() }])),
-            Err(Error::NoLongerOffered(_))
-        ));
     }
 
     /// A pinned server the provider no longer lists is blocked, never brought back from the cache.

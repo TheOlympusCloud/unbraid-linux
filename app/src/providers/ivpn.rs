@@ -11,12 +11,13 @@
 //! so a `session/new` whose reply is lost in transit leaves an orphaned session (one of the account's device slots) that
 //! only the user can remove in the IVPN client area; it cannot be reconciled here.
 
-use super::mullvad::{post_json_raw, wg_keys};
+use super::mullvad::wg_keys;
 use super::{AUTO, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, encode};
 use crate::error::{Challenge, Error, Result};
 use crate::manual::require;
-use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
-use crate::{APP, compiler, http, limits};
+use crate::model::{City, Country, Link, Location, Note, Server, WgPeer, eq_ignore_case, stable_id};
+use crate::wg_conf::valid_wg_key;
+use crate::{APP, addr, http, limits};
 use base64::Engine;
 use base64::alphabet::STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
@@ -24,6 +25,7 @@ use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -107,6 +109,9 @@ pub(crate) struct Host {
     pub(crate) local_ip: String,
     #[serde(default)]
     pub(crate) load: f64,
+    /// The company hosting it.
+    #[serde(default)]
+    pub(crate) isp: String,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -163,6 +168,42 @@ pub(crate) struct Config {
 pub(crate) struct ServerList {
     pub(crate) wireguard: Vec<Gateway>,
     pub(crate) config: Config,
+    /// Host names IVPN's status list marks inactive or in maintenance ([`down`]): picked only when nothing else is left.
+    #[serde(skip)]
+    pub(crate) down: HashSet<String>,
+}
+
+/// IVPN's status list, `/v5/servers/stats`.
+#[derive(Deserialize)]
+struct Stats {
+    #[serde(default)]
+    servers: Vec<Stat>,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct Stat {
+    is_active: bool,
+    in_maintenance: bool,
+    hosts: StatHosts,
+}
+
+impl Default for Stat {
+    fn default() -> Self {
+        Stat { is_active: true, in_maintenance: false, hosts: StatHosts::default() }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StatHosts {
+    wireguard: Option<StatHost>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StatHost {
+    hostname: String,
 }
 
 impl ServerList {
@@ -172,7 +213,8 @@ impl ServerList {
         udp.filter_map(|p| p.port).collect::<IndexSet<_>>().into_iter().collect()
     }
 
-    /// Hosts for `loc`: a city (gateway) if [`Location::region`] is set, else its country, else everything.
+    /// Hosts for `loc`, best first (up before down, then by load): a city (gateway) if [`Location::region`] is set, else
+    /// its country, else everything.
     pub(crate) fn matching(&self, loc: &Location) -> Vec<(&Gateway, &Host)> {
         let gateways = self.wireguard.iter().filter(|g| match (&loc.region, &loc.country_code, &loc.country) {
             (Some(region), ..) => g.gateway == *region,
@@ -180,7 +222,11 @@ impl ServerList {
             (None, None, Some(country)) => g.country == *country,
             (None, None, None) => true,
         });
-        gateways.flat_map(|g| g.hosts.iter().map(move |h| (g, h))).collect()
+        let mut hosts: Vec<(&Gateway, &Host)> = gateways.flat_map(|g| g.hosts.iter().map(move |h| (g, h))).collect();
+        hosts.sort_by(|(_, a), (_, b)| {
+            self.down.contains(&a.hostname).cmp(&self.down.contains(&b.hostname)).then(a.load.total_cmp(&b.load))
+        });
+        hosts
     }
 }
 
@@ -248,7 +294,7 @@ impl Provider for Ivpn {
     fn device(&self, blob: &str) -> Option<Device> {
         let a = account(blob).ok()?;
         // The status check names the session and plan as they are now; offline, as at sign-in.
-        let now = post_json_raw(&format!("{API}/v4/session/status"), &session_body(&a.session_token), &[])
+        let now = http::post_json(&format!("{API}/v4/session/status"), &session_body(&a.session_token), &[])
             .ok()
             .and_then(|(_, body)| serde_json::from_str::<SessionReply>(&body).ok())
             .filter(|r| r.status == Some(200));
@@ -278,7 +324,7 @@ impl Provider for Ivpn {
         let pick = list
             .split('|')
             .nth(if opts(HARDCORE).as_deref() == Some("on") { 1 } else { 0 })
-            .filter(|ip| compiler::ipv4(ip).is_some_and(|(_, len)| len == 32) && !ip.contains('/'));
+            .filter(|ip| addr::bare(ip));
         Some(pick.unwrap_or(OISD.split('|').next().unwrap_or_default()).to_string())
     }
 
@@ -319,19 +365,32 @@ impl Provider for Ivpn {
                 body.insert(k, answer.into());
             }
         }
-        session(post_json_raw(&format!("{API}/v4/session/new"), &encode(&body)?, &[])?, &acct, &keys.private)
+        let reply = http::post_json(&format!("{API}/v4/session/new"), &encode(&body)?, &[])?;
+        match (session(reply.clone(), &acct, &keys.private), opened(&reply)) {
+            // The session this sign-in just took is of no use without an address: its slot is given back.
+            (Err(Error::Fail(_)), Some(token)) if !close(&token) => Err(Error::DeviceLeft(format!(
+                "IVPN sent this sign-in an address {APP} can't use, so {APP} didn't finish signing in, and it couldn't free the device this sign-in took. Remove it in the IVPN client area, then try again later"
+            ))),
+            (signed, _) => signed,
+        }
     }
 
     fn sign_out(&self, blob: &str) -> bool {
-        account(blob)
-            .and_then(|a| post_json_raw(&format!("{API}/v4/session/delete"), &session_body(&a.session_token), &[]))
-            .is_ok_and(|(code, _)| (200..=299).contains(&code))
+        account(blob).is_ok_and(|a| close(&a.session_token))
+    }
+
+    fn device_name(&self, blob: &str) -> Option<String> {
+        account(blob).ok().map(|a| a.device).filter(|n| !n.trim().is_empty())
+    }
+
+    fn other_device(&self, old: &str, current: &str) -> bool {
+        matches!((account(old), account(current)), (Ok(o), Ok(c)) if !o.session_token.trim().is_empty() && o.session_token != c.session_token)
     }
 
     /// IVPN's session status answers 601 (session not found) once the session was logged out elsewhere.
     fn revoked(&self, blob: &str) -> bool {
         account(blob)
-            .and_then(|a| post_json_raw(&format!("{API}/v4/session/status"), &session_body(&a.session_token), &[]))
+            .and_then(|a| http::post_json(&format!("{API}/v4/session/status"), &session_body(&a.session_token), &[]))
             .is_ok_and(|reply| session_gone(&reply))
     }
 
@@ -341,16 +400,36 @@ impl Provider for Ivpn {
 
     // A pinned server is looked up in the current list (its address and key may have changed); the saved one only offline.
     fn connect(&self, loc: &Location, blob: &str) -> Result<Link> {
-        let list = if loc.pinned.is_none() { Some(fetch()?) } else { fetch().ok() };
+        let list = if loc.pinned.is_none() { Some(with_status()?) } else { fetch().ok() };
         link(list.as_ref(), loc, &account(blob)?)
     }
 
     fn servers(&self, loc: &Location, _account: &str, limit: usize) -> Result<Vec<Server>> {
-        let l = fetch()?;
-        let mut hosts = l.matching(loc);
-        hosts.sort_by(|a, b| a.1.load.total_cmp(&b.1.load));
-        Ok(hosts.into_iter().take(limit).map(|(g, h)| server(g, h)).collect())
+        Ok(listed(&with_status()?, loc, limit))
     }
+}
+
+/// `loc`'s servers best first, each with its note: out of service, and the hosting company.
+pub(crate) fn listed(l: &ServerList, loc: &Location, limit: usize) -> Vec<Server> {
+    let noted = |(g, h): (&Gateway, &Host)| {
+        let problem = l.down.contains(&h.hostname);
+        let isp: String = h.isp.trim().chars().take(40).collect();
+        let text = problem.then_some("Out of service").into_iter().chain(Some(isp.as_str()).filter(|i| !i.is_empty()));
+        Server { note: Note { text: text.collect::<Vec<_>>().join(" · "), problem }, ..server(g, h) }
+    };
+    l.matching(loc).into_iter().take(limit).map(noted).collect()
+}
+
+/// Gives a session back; false when IVPN couldn't be asked or didn't.
+fn close(token: &str) -> bool {
+    http::post_json(&format!("{API}/v4/session/delete"), &session_body(token), &[])
+        .is_ok_and(|(code, _)| (200..=299).contains(&code))
+}
+
+/// The session a sign-in's reply opened, whatever else it says.
+fn opened((code, body): &(u16, String)) -> Option<String> {
+    let r = serde_json::from_str::<SessionReply>(body).ok()?;
+    r.token.filter(|_| r.status.unwrap_or(*code as i64) == 200)
 }
 
 fn session_body(token: &str) -> String {
@@ -453,12 +532,13 @@ pub(crate) fn session((code, body): (u16, String), account: &str, private_key: &
         .wireguard
         .and_then(|w| w.ip_address)
         .ok_or_else(|| Error::Fail("IVPN didn't assign a WireGuard address. Try again later".into()))?;
+    let ip = addr::assigned(&ip).ok_or_else(|| addr::unexpected("IVPN"))?;
     let token = o.token.ok_or_else(|| Error::Fail("IVPN didn't return a session. Try again later".into()))?;
     encode(&Account {
         account_id: account.into(),
         session_token: token,
         private_key: private_key.into(),
-        ip_address: ip.split('/').next().unwrap_or_default().into(),
+        ip_address: ip.into(),
         device: o.device.unwrap_or_default().chars().take(64).collect(),
         limit: o.service.as_ref().map_or(0, Status::device_limit),
     })
@@ -469,11 +549,33 @@ pub fn account(blob: &str) -> Result<Account> {
 }
 
 fn fetch() -> Result<ServerList> {
-    parse(&http::get(&format!("{API}/v5/servers.json"), &[], None, None)?)
+    parse(&http::get(&format!("{API}/v5/servers.json"), &[])?)
 }
 
+/// The list, with the hosts that are down; none is when IVPN's status list can't be read.
+fn with_status() -> Result<ServerList> {
+    let down = |body: String| down(&body).ok();
+    let l = fetch()?;
+    Ok(ServerList {
+        down: http::get(&format!("{API}/v5/servers/stats"), &[]).ok().and_then(down).unwrap_or_default(),
+        ..l
+    })
+}
+
+/// The WireGuard hosts a status list marks inactive or in maintenance.
+pub(crate) fn down(body: &str) -> Result<HashSet<String>> {
+    let s: Stats = http::parsed("IVPN", || serde_json::from_str(body))?;
+    let out = s.servers.into_iter().filter(|x| !x.is_active || x.in_maintenance).filter_map(|x| x.hosts.wireguard);
+    Ok(out.map(|h| h.hostname).filter(|h| !h.trim().is_empty()).collect())
+}
+
+/// The list, without hosts at an address no server can have or with a key that can't be used.
 pub(crate) fn parse(body: &str) -> Result<ServerList> {
-    http::parsed("IVPN", || serde_json::from_str(body))
+    let mut l: ServerList = http::parsed("IVPN", || serde_json::from_str(body))?;
+    for g in &mut l.wireguard {
+        g.hosts.retain(|h| addr::server(&h.host) && valid_wg_key(&h.public_key));
+    }
+    Ok(l)
 }
 
 pub(crate) fn countries(l: &ServerList) -> Vec<Country> {
@@ -518,7 +620,7 @@ pub(crate) fn link(l: Option<&ServerList>, loc: &Location, a: &Account) -> Resul
                 None => l
                     .matching(loc)
                     .into_iter()
-                    .min_by(|a, b| a.1.load.total_cmp(&b.1.load))
+                    .next()
                     .ok_or_else(|| Error::Io(format!("No IVPN server for {}", loc.label())))?,
             };
             (server(g, h), h.local_ip.split('/').next().unwrap_or_default().to_string())
@@ -528,6 +630,7 @@ pub(crate) fn link(l: Option<&ServerList>, loc: &Location, a: &Account) -> Resul
         .map(|l| l.ports())
         .map(|listed| FALLBACK.into_iter().filter(|p| listed.contains(p)).collect())
         .unwrap_or_default();
+    addr::usable(&sv)?;
     let address = format!("{}/32", a.ip_address.split('/').next().unwrap_or_default());
     let peer = WgPeer {
         dns: vec![dns],
@@ -551,7 +654,7 @@ fn server(g: &Gateway, h: &Host) -> Server {
         public_key: h.public_key.clone(),
         load: h.load.round() as i32,
         city: g.city.clone(),
-        country: String::new(),
+        ..Server::default()
     }
 }
 
@@ -614,6 +717,50 @@ mod tests {
         let hosts: Vec<&Host> = list.wireguard.iter().flat_map(|g| &g.hosts).collect();
         assert!(!hosts.is_empty());
         assert!(hosts.iter().all(|h| h.public_key.len() == 44 && crate::wg_conf::valid_wg_key(&h.public_key)));
+    }
+
+    /// Hosts IVPN's status list marks inactive or in maintenance are picked last, and only when nothing else is left.
+    #[test]
+    fn down_hosts_are_picked_last() {
+        let status = r#"{"servers":[
+            {"gateway":"a","is_active":false,"in_maintenance":false,"hosts":{"wireguard":{"hostname":"x1.wg.ivpn.net"}}},
+            {"gateway":"b","is_active":true,"in_maintenance":true,"hosts":{"wireguard":{"hostname":"x2.wg.ivpn.net"}}},
+            {"gateway":"c","is_active":true,"in_maintenance":false,"hosts":{"wireguard":{"hostname":"x3.wg.ivpn.net"}}},
+            {"gateway":"d","is_active":false,"hosts":{}}],"config":{}}"#;
+        let marked = HashSet::from(["x1.wg.ivpn.net".to_string(), "x2.wg.ivpn.net".to_string()]);
+        assert_eq!(marked, down(status).unwrap().into_iter().collect::<HashSet<_>>());
+
+        let list = list();
+        let mut nl: Vec<&Host> =
+            list.wireguard.iter().filter(|g| g.country_code == "NL").flat_map(|g| &g.hosts).collect();
+        nl.sort_by(|a, b| a.load.total_cmp(&b.load));
+        assert!(nl.len() > 1 && !nl[0].isp.is_empty());
+        let loc = by_code("ivpn", "NL");
+        let with =
+            |hosts: &[&Host]| ServerList { down: hosts.iter().map(|h| h.hostname.clone()).collect(), ..list.clone() };
+        let picked = |hosts: &[&Host]| link(Some(&with(hosts)), &loc, &acct()).unwrap().server().host.clone();
+        assert_eq!(nl[1].hostname, picked(&nl[..1]));
+        assert_eq!(nl[0].hostname, picked(&nl));
+        // The server list says so, with the hosting company, and lists it last; a saved server never keeps the note.
+        let listed = listed(&with(&nl[..1]), &loc, 20);
+        let (first, last) = (&listed[0], &listed[listed.len() - 1]);
+        assert_eq!(nl[0].hostname, last.host);
+        assert_eq!(
+            (format!("Out of service · {}", nl[0].isp).as_str(), true),
+            (last.note.text.as_str(), last.note.problem)
+        );
+        assert_eq!((nl[1].isp.as_str(), false), (first.note.text.as_str(), first.note.problem));
+        let saved: Server = serde_json::from_str(&serde_json::to_string(last).unwrap()).unwrap();
+        assert_eq!(("", false), (saved.note.text.as_str(), saved.note.problem));
+        assert_eq!(*last, saved);
+    }
+
+    /// A tunnel address that isn't one is refused, not saved for every config to fail on.
+    #[test]
+    fn a_malformed_tunnel_address_is_refused() {
+        let reply = r#"{"status":200,"token":"tok","service_status":{"is_active":true},"wireguard":{"status":200,"ip_address":"172.16.1"}}"#;
+        let e = session((200, reply.into()), "i-ABCD-EFGH-IJKL", "priv").unwrap_err();
+        assert!(matches!(e, Error::Fail(_)) && e.to_string().starts_with("Unexpected reply"), "{e}");
     }
 
     #[test]

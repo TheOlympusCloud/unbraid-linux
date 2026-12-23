@@ -8,6 +8,9 @@ connects to, and why.
 
 - Your setup and provider logins are kept in `~/.local/share/unbraid`, which only you can open, sealed with a key kept
   in your desktop keyring (or, without one, in a file only you can read).
+- Signing out deletes a login. If the provider didn't release this computer's device, the login stays sealed there only
+  to try that again. It is deleted once the device is released, you dismiss the notice about it, or unbraid gives up:
+  after six tries, or a failed one two weeks after you signed out.
 - The engine never writes the running configuration to disk. A Tailscale node's keys, and a file your devices send
   until unbraid has saved it in your Downloads folder, stay in the engine's own folder, which only root can read.
 - The list of installed apps is read on your computer, so you can assign routes, and never leaves it.

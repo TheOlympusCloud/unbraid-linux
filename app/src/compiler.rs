@@ -2268,7 +2268,7 @@ PersistentKeepalive = 25
 
     #[test]
     fn parses_nord_recommendations() {
-        let s = parse_servers(&fixture("recommendations.json"), true).unwrap();
+        let s = parse_servers(&fixture("recommendations.json"), true).unwrap().servers;
         assert_eq!(1, s.len());
         assert!(Regex::new(r"^nl\d+\.nordvpn\.com$").unwrap().is_match(&s[0].host), "{}", s[0].host);
         assert_eq!("Amsterdam", s[0].city);

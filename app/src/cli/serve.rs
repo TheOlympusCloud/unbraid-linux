@@ -5,6 +5,7 @@
 use super::*;
 use crate::model::Setup;
 use crate::ui::{LimitAsk, Ui};
+use indexmap::IndexSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -202,16 +203,39 @@ pub(super) fn until(limit: Duration, f: impl Fn() -> bool) -> bool {
 /// Waits for `done` after work the model runs off its thread; a notice it leaves meanwhile (something it couldn't do,
 /// or asks to be tried again) is the answer instead.
 pub(super) fn wait_for(ui: &Arc<Ui>, what: &str, done: impl Fn() -> bool) -> Reply {
-    let before = ui.notice.borrow().clone();
-    let changed = || *ui.notice.borrow() != before;
-    if !until(WAIT, || done() || changed()) {
+    let before = notice(ui);
+    let said = || new_lines(ui, &before);
+    if !until(WAIT, || done() || !said().is_empty()) {
         return Reply::fail(FAILED, format!("{what} is taking long; the window shows how it ends"));
     }
-    match ui.notice.borrow().clone().filter(|_| changed()) {
-        Some(n) if !done() => Reply::fail(FAILED, n),
-        Some(n) => Reply::ok(n),
-        None => Reply::ok(""),
+    match said().join("\n") {
+        n if !n.is_empty() && !done() => Reply::fail(FAILED, n),
+        n => Reply::ok(n),
     }
+}
+
+fn notice(ui: &Ui) -> Vec<String> {
+    ui.notice.borrow().iter().flat_map(|n| n.lines()).map(String::from).collect()
+}
+
+fn new_lines(ui: &Ui, before: &[String]) -> Vec<String> {
+    notice(ui).into_iter().filter(|l| !before.contains(l)).collect()
+}
+
+/// Waits for a sign-out of `providers` that `out` tells of, then for their device slots' first try: what couldn't be
+/// released is said here too, also when the notice says it already.
+pub(super) fn signed_out(ui: &Arc<Ui>, providers: &[String], out: impl Fn() -> bool) -> Reply {
+    let before = notice(ui);
+    let r = wait_for(ui, "Signing out", &out);
+    // Tailscale's line comes just before the end.
+    if !until(Duration::from_secs(1), &out) {
+        return r;
+    }
+    if !until(WAIT, || ui.slots_tried()) {
+        return Reply::ok("Signed out. The device slot is still being released; the window says if that fails");
+    }
+    let said: IndexSet<String> = new_lines(ui, &before).into_iter().chain(ui.unreleased(providers)).collect();
+    Reply::ok(said.into_iter().collect::<Vec<_>>().join("\n"))
 }
 
 #[cfg(test)]
@@ -249,6 +273,25 @@ pub(super) mod tests {
 
     pub(crate) fn at(country: &str) -> Place {
         Place { provider: Some("nord".into()), country: Some(country.into()), ..Place::default() }
+    }
+
+    /// Only a line the notice didn't have is an answer: one dismissed, or gone, while waiting is not.
+    #[test]
+    fn a_line_leaving_the_notice_ends_no_wait() {
+        let w = world(base(), &[]);
+        w.ui.notice.send_replace(Some("one\nanother".into()));
+        let polls = std::cell::Cell::new(0);
+        let r = wait_for(&w.ui, "Waiting", || {
+            polls.set(polls.get() + 1);
+            w.ui.notice.send_replace((polls.get() < 3).then(|| "another".into()));
+            polls.get() > 5
+        });
+        assert_eq!((OK, "", true), (r.code, r.text.as_str(), polls.get() > 5));
+        let r = wait_for(&w.ui, "Waiting", || {
+            w.ui.notice.send_replace(Some("it went wrong".into()));
+            false
+        });
+        assert_eq!((FAILED, "it went wrong"), (r.code, r.text.as_str()));
     }
 
     /// --profile edits that saved profile alone, as the window does while it shows it; the window keeps showing

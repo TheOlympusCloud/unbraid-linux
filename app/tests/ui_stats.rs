@@ -634,11 +634,9 @@ fn connected() -> World {
     let server = |name: &str, city: &str| Server {
         name: name.into(),
         host: format!("{name}.nordvpn.com"),
-        ip: String::new(),
-        public_key: String::new(),
         load: 9,
         city: city.into(),
-        country: String::new(),
+        ..Server::default()
     };
     let vpn = VpnState {
         phase: VpnPhase::On,

@@ -59,7 +59,7 @@ impl Ui {
     /// The reset the user confirmed: a new install, but for the statistics and what the window remembers. What stopped
     /// it, else nothing. Settings that opened meanwhile stay.
     pub async fn start_fresh(self: &Arc<Self>) -> Result<(), &'static str> {
-        let store = self.store.clone();
+        let (store, slots) = (self.store.clone(), self.slots.list.clone());
         let done = ctl::while_stopped(async move {
             if store.unreadable.borrow().is_none() {
                 return Ok(false);
@@ -78,6 +78,7 @@ impl Ui {
                     "Couldn't replace the saved settings. Check that you can write to their folder, then try again.",
                 );
             }
+            blocking(move || slots.clear()).await;
             Ok(node)
         });
         let node = done.await.unwrap_or(Err("Couldn't stop the VPN to start fresh. Try again."))?;

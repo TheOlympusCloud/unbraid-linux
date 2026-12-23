@@ -150,7 +150,12 @@ connect on Routes.
 The window is laid out for a computer. The sidebar keeps the connection and its power button in view, with the pages:
 Routes, Apps, Stats and Settings; in a narrow window it folds to icons. Apps is a table to search and sort, with the
 selected app's route choices in a panel beside it, and a right click on an app or a route offers its choices at once.
-Choosing a location opens a dialog: the countries on the left, a country's cities and servers on the right.
+Choosing a location opens a dialog: the countries on the left, a country's cities and servers on the right. A protocol
+or the provider's blocking changed there waits for the location you click; closing the dialog leaves the route as it is.
+
+Signing out of a provider also gives back the device slot this computer uses there. If the provider doesn't release it,
+unbraid tries again over the next days, and the notice in Settings names the device in case you want to remove it
+yourself. Dismissing that notice ends the tries.
 
 | | |
 |---|---|
