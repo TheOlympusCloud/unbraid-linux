@@ -4,7 +4,7 @@ use crate::addr;
 use crate::compiler::{CLASH, clashes};
 use crate::error::{Error, Result};
 use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, WgPeer};
-use crate::providers::{ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord};
+use crate::providers::{AUTO_PROTOCOL, ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord};
 use crate::sites::applied;
 use crate::store::same_account;
 use indexmap::{IndexMap, IndexSet};
@@ -19,7 +19,7 @@ pub fn waiting(e: &Error) -> bool {
 }
 
 /// Automatic's port steps on this network: how many ports a server ([`server_key`]), or a route that left a dead one
-/// ([`route_step_key`]), has moved past.
+/// ([`route_step_key`]), has moved past; and the routes on OpenVPN TCP since every port failed ([`tcp_key`]).
 pub type Steps = IndexMap<String, usize>;
 
 /// `blocked`: routes that got no tunnel, with why; their apps are blocked until one is found
@@ -52,6 +52,39 @@ pub fn step_of(step: &Steps, r: &Route, l: &Link, alone: bool) -> usize {
     if alone { server.max(of(&route_step_key(r))) } else { server }
 }
 
+/// Where route `r`, on the Automatic protocol ([`AUTO_PROTOCOL`]), is noted as moved on to OpenVPN TCP. Tied to where
+/// it goes, as [`route_step_key`] is, and to its pinned server: one that was down says nothing of the next.
+pub fn tcp_key(r: &Route) -> String {
+    let pin = r.loc.pinned.as_ref().map(|s| pin_key(&r.loc.provider, s)).unwrap_or_default();
+    format!("tcp|{}|{pin}", route_step_key(r))
+}
+
+/// Whether `r` is on the Automatic protocol.
+pub fn automatic(r: &Route) -> bool {
+    !r.imported() && r.loc.protocol.as_deref() == Some(AUTO_PROTOCOL)
+}
+
+/// Whether `r` goes over to OpenVPN TCP when WireGuard fails: on Automatic, with an account that can use it.
+pub fn falls_back<'p>(
+    r: &Route,
+    accounts: &IndexMap<String, String>,
+    providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
+) -> bool {
+    let p = providers(&r.loc.provider).zip(accounts.get(&r.loc.provider));
+    automatic(r) && p.is_some_and(|(p, acc)| p.falls_back(acc))
+}
+
+/// Where `r` goes, with Automatic as the protocol it uses now: OpenVPN TCP (`tcp`) or WireGuard (none).
+fn resolved(r: &Route, tcp: bool) -> Location {
+    let now = tcp.then(|| "openvpn_tcp".to_string());
+    Location { protocol: if automatic(r) { now } else { r.loc.protocol.clone() }, ..r.loc.clone() }
+}
+
+/// Whether `l`, kept or saved, is of the protocol `r` uses now.
+fn of_protocol(r: &Route, l: &Link, tcp: bool) -> bool {
+    !automatic(r) || matches!(l, Link::Ovpn { .. }) == tcp
+}
+
 /// Whether route `id`'s tunnel is the only one of `links` on its server ([`server_key`]).
 pub fn alone(setup: &Setup, links: &IndexMap<String, Link>, id: &str) -> bool {
     let key = |id: &str| Some(server_key(setup.route(Some(id))?, links.get(id)?));
@@ -60,7 +93,8 @@ pub fn alone(setup: &Setup, links: &IndexMap<String, Link>, id: &str) -> bool {
 }
 
 /// A pinned server as its provider finds it again: by host name, and where many servers share one (AirVPN has one per
-/// country), by name too.
+/// country), by name too. Proton VPN also names several servers per host, but finds one again by its address too, so it
+/// isn't among the providers with `shared_hosts`.
 fn pin_key(provider: &str, s: &Server) -> String {
     let name = if ["airvpn", "proton", "proton-free"].contains(&provider) { s.name.as_str() } else { "" };
     format!("{provider}|{}|{name}", s.host)
@@ -129,7 +163,7 @@ fn before_last(s: &str, c: char) -> &str {
 /// `avoid`: servers ("provider|ip") to stay away from, ones that just stopped answering. `refused`: routes whose provider
 /// refused the account it still has, blocked as they are and never given a cached tunnel. `offline`: no provider calls;
 /// a route without a tunnel it can keep is blocked, for a policy to install before them. `step`: the port steps the
-/// tunnels are installed with ([`ported`]).
+/// tunnels are installed with ([`ported`]), and what the Automatic protocol is now ([`tcp_key`]).
 #[allow(clippy::too_many_arguments)]
 pub fn pick<'p>(
     setup: &Setup,
@@ -190,14 +224,19 @@ pub fn pick<'p>(
         } else {
             let unchanged = applied.and_then(|a| a.route(Some(&r.id))).is_some_and(|a| !a.imported() && a.loc == r.loc)
                 && same_account(&r.loc.provider, applied_accounts.get(&r.loc.provider), accounts.get(&r.loc.provider));
-            match keep.get(&r.id).filter(|l| unchanged && trusted(l, r, accounts, providers) && addr::usable_link(l)) {
+            // An account that can't use OpenVPN TCP is on WireGuard, whatever was noted with the one before.
+            let tcp = step.contains_key(&tcp_key(r)) && falls_back(r, accounts, providers);
+            let same = |l: &&Link| {
+                unchanged && trusted(l, r, accounts, providers) && addr::usable_link(l) && of_protocol(r, l, tcp)
+            };
+            match keep.get(&r.id).filter(same) {
                 Some(l) => Ok(l.clone()),
                 None if offline && !accounts.contains_key(&r.loc.provider) => {
                     let name = providers(&r.loc.provider).map_or(r.loc.provider.as_str(), |p| p.name());
                     Err(Error::Auth { message: format!("Sign in to {name} for {}", r.name()), url: None })
                 }
                 None if offline => Err(Error::Fail(WAITING.into())),
-                None => fresh(r, accounts, last, &used, providers).and_then(usable),
+                None => fresh(r, accounts, last, &used, tcp, providers).and_then(usable),
             }
         };
         match link {
@@ -375,6 +414,7 @@ fn fresh<'p>(
     accounts: &IndexMap<String, String>,
     last: &IndexMap<String, Link>,
     used: &IndexSet<String>,
+    tcp: bool,
     providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
 ) -> Result<Link> {
     let p = providers(&r.loc.provider).ok_or_else(|| Error::State(format!("Unknown provider {}", r.loc.provider)))?;
@@ -384,9 +424,10 @@ fn fresh<'p>(
     let pinned = r.loc.pinned.as_ref();
     let cached = saved(r, last);
     // A pinned server starts from its last refreshed copy, so going offline never brings back older details.
+    let loc = resolved(r, tcp);
     let loc = match (pinned, cached.map(Link::server)) {
-        (Some(_), Some(s)) => Location { pinned: Some(s.clone()), ..r.loc.clone() },
-        _ => r.loc.clone(),
+        (Some(_), Some(s)) => Location { pinned: Some(s.clone()), ..loc },
+        _ => loc,
     };
     let tried = match again(p, r, acc, last, used) {
         Ok(Some(l)) => Ok(l),
@@ -398,7 +439,7 @@ fn fresh<'p>(
         Err(e @ (Error::Auth { .. } | Error::NoLongerOffered(_) | Error::BadAddress(_) | Error::Unsupported(_))) => {
             return Err(e);
         }
-        Err(e) => match cached.filter(|c| trusted(c, r, accounts, providers)) {
+        Err(e) => match cached.filter(|c| trusted(c, r, accounts, providers) && of_protocol(r, c, tcp)) {
             Some(c) => c.clone(),
             None => {
                 return Err(match pinned {
@@ -415,8 +456,8 @@ fn fresh<'p>(
     if pinned.is_some() || !taken(l.server()) {
         return Ok(l);
     }
-    let other = p.servers(&r.loc, acc, 10).and_then(|list| match list.into_iter().find(|s| !taken(s)) {
-        Some(s) => p.connect(&Location { pinned: Some(s), ..r.loc.clone() }, acc).map(Some),
+    let other = p.servers(&loc, acc, 10).and_then(|list| match list.into_iter().find(|s| !taken(s)) {
+        Some(s) => p.connect(&Location { pinned: Some(s), ..loc.clone() }, acc).map(Some),
         None => Ok(None),
     });
     match other {
@@ -560,6 +601,9 @@ mod tests {
         }
         fn trusts(&self, _: &Link, _: &str) -> bool {
             self.trusted
+        }
+        fn falls_back(&self, account: &str) -> bool {
+            account != "pasted"
         }
     }
 
@@ -721,6 +765,86 @@ mod tests {
         };
         assert!(kept(&blob("old", 0)) && kept(&blob("old", 5)));
         assert!(!kept(&blob("new", 0)) && !kept(&none()));
+    }
+
+    /// Automatic is WireGuard until every port failed on this network, then OpenVPN TCP; neither one's kept or saved
+    /// tunnel stands in for the other.
+    #[test]
+    fn automatic_goes_over_to_open_vpn_tcp() {
+        let ovpn = |sv: &Server| Link::Ovpn {
+            server: sv.clone(),
+            profile: crate::model::OvpnProfile {
+                name: sv.name.clone(),
+                config: format!("client\nremote {} 443", sv.ip),
+                username: "u".into(),
+                password: "p".into(),
+            },
+        };
+        let online = Fake {
+            connect: Some(Box::new(move |loc| {
+                let sv = loc.pinned.clone().unwrap_or_else(a);
+                match loc.protocol.as_deref() {
+                    None => Ok(link(&sv)),
+                    Some("openvpn_tcp") => Ok(ovpn(&sv)),
+                    other => Err(Error::Fail(format!("asked for {other:?}"))),
+                }
+            })),
+            ..Fake::new(vec![a(), b()])
+        };
+        let offline = Fake { online: false, ..Fake::new(vec![a()]) };
+        let auto = |l: Location| Route::new("1", Location { protocol: Some(AUTO_PROTOCOL.into()), ..l });
+        let kind = |p: &Picked| p.links.get("1").map(|l| matches!(l, Link::Ovpn { .. }));
+        for r in [auto(loc("NL")), auto(pinned("NL", &a()))] {
+            let tcp = steps(&[(&tcp_key(&r), 1)]);
+            let s = setup(vec![r.clone()]);
+            let run = |p: &Fake, keep: &IndexMap<String, Link>, last: &IndexMap<String, Link>, step: &Steps| {
+                let (a, avoid) = (acc(), IndexSet::new());
+                kind(&pick(&s, keep, Some(&s), &a, &a, last, &avoid, &none(), false, step, &|_| {
+                    Some(p as &dyn Provider)
+                }))
+            };
+            let kept = |l: Link| IndexMap::from([("1".to_string(), l)]);
+            let saved = |l: Link| IndexMap::from([(cache_key(&r), l)]);
+            assert_eq!([Some(false), Some(true)], [none(), tcp.clone()].map(|t| run(&online, &none(), &none(), &t)));
+            for (l, over) in [(link(&a()), false), (ovpn(&a()), true)] {
+                // Kept, and saved with the provider unreachable, only on its own protocol.
+                for (step, now) in [(none(), false), (tcp.clone(), true)] {
+                    let own = (now == over).then_some(over);
+                    assert_eq!(Some(now), run(&online, &kept(l.clone()), &none(), &step));
+                    assert_eq!(own, run(&offline, &kept(l.clone()), &none(), &step));
+                    assert_eq!(own, run(&offline, &none(), &saved(l.clone()), &step));
+                }
+            }
+        }
+        // Another server for a route whose first choice is taken is asked for the same way.
+        let r = auto(loc("NL"));
+        let tcp = steps(&[(&tcp_key(&r), 1)]);
+        let s = setup(vec![Route::new("0", pinned("DE", &a())), r.clone()]);
+        let two = pick(&s, &none(), None, &none(), &acc(), &none(), &IndexSet::new(), &none(), false, &tcp, &|_| {
+            Some(&online as &dyn Provider)
+        });
+        assert_eq!((Some(true), "bb".to_string()), (kind(&two), name(&two, "1")));
+        // The same mark, but the route now goes elsewhere, its account can't have OpenVPN, or it has a protocol of its
+        // own: WireGuard.
+        let now = |r: &Route, account: &str, step: &Steps| {
+            let accounts = pairs(&[("fake", account)]);
+            let s = setup(vec![r.clone()]);
+            kind(&pick(&s, &none(), None, &none(), &accounts, &none(), &IndexSet::new(), &none(), false, step, &|_| {
+                Some(&online as &dyn Provider)
+            }))
+        };
+        let pin = auto(pinned("NL", &a()));
+        let on_pin = steps(&[(&tcp_key(&pin), 1)]);
+        assert_eq!([Some(true); 2], [now(&r, "acc", &tcp), now(&pin, "acc", &on_pin)]);
+        for moved in [&auto(loc("DE")), &pin, &Route::new("1", loc("NL"))] {
+            assert_eq!(Some(false), now(moved, "acc", &tcp));
+        }
+        let other = auto(pinned("NL", &Server { host: "other.example".into(), ..b() }));
+        assert_eq!([Some(false); 2], [&other, &r].map(|r| now(r, "acc", &on_pin)));
+        assert_eq!([Some(false); 2], [now(&r, "pasted", &tcp), now(&pin, "pasted", &on_pin)]);
+        // AirVPN's servers of one country share a host name, and are still two servers.
+        let air = |s: Server| tcp_key(&auto(Location { provider: "airvpn".into(), ..pinned("NL", &s) }));
+        assert_ne!(air(a()), air(b()));
     }
 
     #[test]

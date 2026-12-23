@@ -31,7 +31,7 @@ pub struct Place {
     #[arg(long, requires = "provider")]
     pub group: Option<String>,
     /// The protocol, for NordVPN: nordlynx (the default), openvpn-udp or openvpn-tcp; for AirVPN: wireguard (the
-    /// default), openvpn-udp or openvpn-tcp
+    /// default), openvpn-udp, openvpn-tcp or auto (WireGuard, then OpenVPN TCP when a network blocks it)
     #[arg(long, requires = "provider")]
     pub protocol: Option<String>,
     /// One of your own servers, by id or name (unbraid server list)
@@ -195,9 +195,13 @@ mod tests {
             assert_eq!(Ok(Some("openvpn_udp".into())), read(p, "openvpn-udp"));
             assert_eq!(Ok(Some("openvpn_tcp".into())), read(p, "OpenVPN TCP"));
         }
+        assert_eq!(
+            [Ok(Some("auto".into())), Ok(Some("auto".into()))],
+            ["auto", "Automatic"].map(|w| read("airvpn", w))
+        );
         assert_eq!(Err("No protocol ikev2: nordlynx, openvpn-udp or openvpn-tcp".into()), read("nord", "ikev2"));
         assert_eq!(
-            Err("No protocol nordlynx: wireguard, openvpn-udp or openvpn-tcp".into()),
+            Err("No protocol nordlynx: wireguard, openvpn-udp, openvpn-tcp or auto".into()),
             read("airvpn", "nordlynx")
         );
         let one = "Mullvad has one protocol, WireGuard: --protocol is for NordVPN and AirVPN";

@@ -1475,6 +1475,8 @@ mod tests {
             // WireGuard stays as it was: no OpenVPN profile asked for.
             asked.lock().unwrap().clear();
             assert!(matches!(AirVpn.connect(&by_country("airvpn", "Netherlands"), &blob), Ok(Link::Wg { .. })));
+            // Automatic, asked directly, is WireGuard too: what it goes over to is settled per route.
+            assert!(matches!(AirVpn.connect(&over("auto"), &blob), Ok(Link::Wg { .. })));
             assert!(asked.lock().unwrap().is_empty());
 
             // A profile that would dial anything else is refused: another address, the other entry, another port or

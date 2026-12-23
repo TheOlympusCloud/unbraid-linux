@@ -57,6 +57,8 @@ pub struct VpnState {
     pub phase: Phase,
     pub since: i64,
     pub servers: IndexMap<String, Server>,
+    /// Routes on the Automatic protocol that run over OpenVPN TCP, as WireGuard failed on this network.
+    pub on_tcp: IndexSet<String>,
     pub error: Option<String>,
     pub ts_login_url: Option<String>,
     pub ts_state: Option<String>,
@@ -732,8 +734,10 @@ impl Session {
         }
         // After a loss, first with the tunnels there are: the user waits for apps to work again, not for the providers.
         let again = self.hold.is_some();
-        // Due keys are replaced before any tunnel is built with them.
         if !again {
+            // The user connects: WireGuard gets another chance on this network.
+            self.port_step.retain(|k, _| !k.starts_with("tcp|"));
+            // Due keys are replaced before any tunnel is built with them.
             let (store, setup) = (self.store.clone(), setup.clone());
             blocking(move || rotation::run(&store, &setup, now_ms(), false)).await;
         }
@@ -748,6 +752,7 @@ impl Session {
             phase: Phase::On,
             since: now_ms(),
             servers: servers(&picked.links),
+            on_tcp: on_tcp(&setup, &picked.links),
             error: blocked_text(&setup, &picked.blocked),
             stuck: stuck(&setup, &picked.blocked),
             engine: self.starts,
@@ -852,9 +857,9 @@ impl Session {
         // Published after tags and running: whoever sees this engine number also sees the tunnels it runs. The new
         // engine numbers its connections afresh; statistics read the new servers when they first see them.
         if fresh {
-            let (servers, starts) = (servers(links), self.starts);
+            let (servers, on_tcp, starts) = (servers(links), on_tcp(setup, links), self.starts);
             self.live.state.send_modify(|v| {
-                v.servers = servers;
+                (v.servers, v.on_tcp) = (servers, on_tcp);
                 v.restarted(starts);
             });
         }
@@ -1228,10 +1233,10 @@ impl Session {
                 if health {
                     self.health_start = self.starts;
                 }
-                let (servers, error, stuck) =
-                    (servers(&picked.links), blocked_text(setup, &picked.blocked), stuck(setup, &picked.blocked));
+                let (servers, on_tcp) = (servers(&picked.links), on_tcp(setup, &picked.links));
+                let (error, stuck) = (blocked_text(setup, &picked.blocked), stuck(setup, &picked.blocked));
                 self.live.state.send_modify(|v| {
-                    v.servers = servers;
+                    (v.servers, v.on_tcp) = (servers, on_tcp);
                     v.error = error;
                     v.stuck = stuck;
                     // An own server that is no longer checked isn't said to fail.
@@ -1498,10 +1503,23 @@ impl Session {
         // A dead tunnel on Automatic also tries its next port: a failed check can't tell a blocked port from a dead server.
         // Per server, so one that died never moves its provider's healthy ones to a port this network may block. A route
         // that also moves takes its step along: a new server on the first port again would fail the same way.
+        // On the Automatic protocol, WireGuard that failed on its server's last port gives way to OpenVPN TCP, pinned or not;
+        // an account that can't use that goes on through the ports.
+        let accounts = self.store.current_accounts();
+        let to_tcp = |id: &String| {
+            let (Some(r), Some(l @ Link::Wg { ports, .. })) = (s.route(Some(id)), self.links.get(id)) else {
+                return false;
+            };
+            let step = || link_picker::step_of(&self.port_step, r, l, link_picker::alone(&s, &self.links, id));
+            link_picker::falls_back(r, &accounts, &providers::get) && (!self.steps(&s, id) || step() + 1 >= ports.len())
+        };
         let movable: Vec<&String> =
-            moving.iter().copied().filter(|id| s.route(Some(id)).is_some_and(health::movable)).collect();
+            moving.iter().copied().filter(|id| s.route(Some(id)).is_some_and(health::movable) || to_tcp(id)).collect();
         let mut step = self.port_step.clone();
-        let stepped: Vec<&String> = moving.into_iter().filter(|id| self.steps(&s, id)).collect();
+        step.extend(
+            moving.iter().filter(|id| to_tcp(id)).filter_map(|id| Some((link_picker::tcp_key(s.route(Some(id))?), 1))),
+        );
+        let stepped: Vec<&String> = moving.into_iter().filter(|id| !to_tcp(id) && self.steps(&s, id)).collect();
         for id in &stepped {
             let (Some(r), Some(l)) = (s.route(Some(id)), self.links.get(*id)) else { continue };
             let key = link_picker::server_key(r, l);
@@ -2100,6 +2118,12 @@ fn servers(links: &IndexMap<String, Link>) -> IndexMap<String, Server> {
     links.iter().map(|(id, l)| (id.clone(), l.server().clone())).collect()
 }
 
+/// The routes of [`VpnState::on_tcp`].
+fn on_tcp(setup: &Setup, links: &IndexMap<String, Link>) -> IndexSet<String> {
+    let auto = |id: &String| setup.route(Some(id)).is_some_and(link_picker::automatic);
+    links.iter().filter(|(id, l)| matches!(l, Link::Ovpn { .. }) && auto(id)).map(|(id, _)| id.clone()).collect()
+}
+
 /// A route still waits for its provider to give it a server.
 fn waits(p: &Picked) -> bool {
     p.blocked.values().any(link_picker::waiting)
@@ -2418,6 +2442,8 @@ mod tests {
             let mut s = session(dir.path());
             s.store.update(|_| setup.clone());
             assert!(s.store.account("airvpn", Some(&providers::encode(&asked).unwrap())));
+            let tcp = link_picker::tcp_key(&setup.routes[0]);
+            s.port_step = IndexMap::from([(tcp.clone(), 1), ("airvpn|1.2.3.4".to_string(), 1)]);
             if lost {
                 connected(&mut s, &setup);
                 rt.block_on(s.lost(s.session, None));
@@ -2428,6 +2454,8 @@ mod tests {
             }
             let now = key_provider::account(&s.store.current_accounts()["airvpn"]).unwrap();
             assert_eq!(settled, now.renewing == 0, "lost: {lost}");
+            // The Automatic protocol starts with WireGuard again too, on the port that was reached.
+            assert_eq!((!settled, true), (s.port_step.contains_key(&tcp), s.port_step.contains_key("airvpn|1.2.3.4")));
         }
     }
 
@@ -2885,6 +2913,110 @@ mod tests {
         assert!(s.new_network(Some("wlp2s0 192.168.1.1".into())));
         assert!(s.port_step.is_empty());
         assert!(!s.new_network(Some("wlp2s0 192.168.1.1".into())));
+    }
+
+    /// On the Automatic protocol a dead WireGuard tunnel tries every port and then OpenVPN TCP, pinned or not; a route
+    /// that asks for WireGuard only goes on through the ports. Another network starts with WireGuard again.
+    #[tokio::test]
+    async fn an_automatic_route_ends_on_open_vpn_tcp() {
+        use crate::providers::key_provider;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let place = |ip: &str, protocol: Option<&str>, pinned: bool| {
+            let server = Server { name: ip.into(), host: ip.into(), ip: ip.into(), ..Server::default() };
+            let loc = Location {
+                protocol: protocol.map(String::from),
+                pinned: pinned.then(|| server.clone()),
+                ..Location::country("airvpn", 1, "NL", "Netherlands")
+            };
+            let peer = WgPeer::new(
+                "x",
+                "k",
+                vec!["10.64.0.2/32".into()],
+                "p",
+                &format!("{ip}:1637"),
+                vec!["0.0.0.0/0".into()],
+            );
+            let ports = vec![1637, 47107, 51820];
+            (loc, Link::Wg { server, peer, ports, entries: vec![], port_entry: Default::default() })
+        };
+        let all = [
+            ("auto", place("194.0.0.1", Some("auto"), false)),
+            ("pin", place("194.0.0.2", Some("auto"), true)),
+            ("wg", place("194.0.0.3", None, true)),
+        ];
+        let mut setup = Setup {
+            routes: all.iter().map(|(id, (loc, _))| Route::new(id, loc.clone())).collect(),
+            default_route: "auto".into(),
+            apps: [("firefox", "pin"), ("mpv", "wg")].map(|(a, r)| (a.to_string(), r.to_string())).into(),
+            ..Setup::default()
+        };
+        s.links = all.iter().map(|(id, (_, l))| (id.to_string(), l.clone())).collect();
+        connected(&mut s, &setup);
+        let account = |api_key: Option<&str>| {
+            providers::encode(&key_provider::Account {
+                api_key: api_key.map(String::from),
+                device: Some("unbraid".into()),
+                ..key_provider::Account::new("k", vec!["10.64.0.2/32".into()], vec![], 1637, 1320)
+            })
+            .unwrap()
+        };
+        assert!(s.store.account("airvpn", Some(&account(Some("key")))));
+        *s.live.tags.write().unwrap() = all.iter().map(|(id, _)| (id.to_string(), format!("r-{id}"))).collect();
+        let keys: Vec<(String, String)> =
+            setup.routes.iter().map(|r| (link_picker::tcp_key(r), r.id.clone())).collect();
+        let tcp = |s: &Session| -> Vec<String> {
+            keys.iter().filter(|(k, _)| s.port_step.contains_key(k)).map(|(_, id)| id.clone()).collect()
+        };
+        let (mut c, mut now) = (Checks { slow: 1, ..Checks::default() }, 10_000_000);
+        let mut dead = |s: &mut Session| {
+            now += 31 * 60_000;
+            let r = round(s, &mut c, now, &[], false);
+            s.judge(&mut c, &r).unwrap().keep.keys().cloned().collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            assert_eq!((vec!["pin", "wg"], vec![]), (dead(&mut s).iter().map(String::as_str).collect(), tcp(&s)));
+        }
+        assert_eq!((vec!["wg".to_string()], vec!["auto".to_string(), "pin".to_string()]), (dead(&mut s), tcp(&s)));
+        assert_eq!(
+            (2, 3),
+            (s.port_step["airvpn|194.0.0.1"], s.port_step["airvpn|194.0.0.3"]),
+            "only WireGuard steps on"
+        );
+        assert!(s.new_network(Some("wlp2s0 192.168.1.1".into())) && tcp(&s).is_empty());
+
+        // With one port set, there is no other port to try first.
+        setup.opts = [("airvpn".to_string(), [(PORT_OPT.to_string(), "1637".to_string())].into())].into();
+        connected(&mut s, &setup);
+        let (mut c, now) = (Checks { slow: 1, ..Checks::default() }, now + 31 * 60_000);
+        let r = Round { network: s.net.network(), ..round(&s, &mut c, now, &[], false) };
+        assert_eq!(vec!["wg"], s.judge(&mut c, &r).unwrap().keep.keys().collect::<Vec<_>>());
+        assert_eq!(vec!["auto", "pin"], tcp(&s));
+
+        // A pasted config can't use OpenVPN: the ports are tried again.
+        assert!(s.store.account("airvpn", Some(&account(None))));
+        s.port_step.clear();
+        let (mut c, now) = (Checks { slow: 1, ..Checks::default() }, now + 31 * 60_000);
+        let r = Round { network: s.net.network(), ..round(&s, &mut c, now, &[], false) };
+        assert!(s.judge(&mut c, &r).is_some() && tcp(&s).is_empty());
+
+        // The window is told which Automatic routes are on OpenVPN.
+        let over = |id: &str| {
+            (
+                id.to_string(),
+                Link::Ovpn {
+                    server: Server::default(),
+                    profile: crate::model::OvpnProfile {
+                        name: id.into(),
+                        config: String::new(),
+                        username: String::new(),
+                        password: String::new(),
+                    },
+                },
+            )
+        };
+        let links = IndexMap::from([over("auto"), ("pin".into(), s.links["pin"].clone()), over("wg")]);
+        assert_eq!(IndexSet::from(["auto".to_string()]), on_tcp(&setup, &links));
     }
 
     /// Every tunnel in `by_tag` failed for the fourth time, over a minute, but for those in `up`.

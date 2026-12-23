@@ -30,6 +30,9 @@ pub const MTU_MIN: i32 = 1280;
 pub const MTU_MAX: i32 = 1420;
 /// Key of a provider's entry address setting: the number of one of a server's entries, from 1.
 pub const ENTRY_OPT: &str = "entry";
+/// A route's protocol ([`Provider::protocols`]) that is WireGuard until that fails on every port of this network, then
+/// OpenVPN over TCP ([`crate::link_picker::tcp_key`]).
+pub const AUTO_PROTOCOL: &str = "auto";
 /// Key of a provider's new key setting ([`Provider::rotate`]): days between new keys, or "off".
 pub const ROTATE_OPT: &str = "rotate";
 pub const ROTATE_CHOICES: [(&str, &str); 6] = [
@@ -165,6 +168,10 @@ pub trait Provider: Send + Sync {
     /// The protocols a route can choose; none when there is just [`Provider::protocol`].
     fn protocols(&self) -> &'static [Protocol] {
         &[]
+    }
+    /// Whether `account` can use OpenVPN TCP, which a route on [`AUTO_PROTOCOL`] goes over to.
+    fn falls_back(&self, _account: &str) -> bool {
+        false
     }
     /// Releases this computer's device or session; false when that couldn't be done and should be tried again.
     fn sign_out(&self, _account: &str) -> bool {
