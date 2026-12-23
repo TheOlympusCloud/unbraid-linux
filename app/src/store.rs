@@ -8,6 +8,7 @@ use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use indexmap::{IndexMap, IndexSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,18 @@ enum Job {
 /// Which routes are about to be removed from a setup.
 pub type Going = fn(&Setup) -> IndexSet<String>;
 
+/// Routes held for a removal under way ([`Store::reserve`]) until this is dropped, however the removal ends.
+pub struct Hold {
+    store: Arc<Store>,
+    number: u64,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.store.reserved.lock().unwrap().remove(&self.number);
+    }
+}
+
 pub struct Store {
     dir: PathBuf,
     key_of: KeySource,
@@ -64,8 +77,10 @@ pub struct Store {
     sync: Mutex<()>,
     // Its own lock, not the one saves hold: a tap's edit never waits for a write under way. Changes still apply one at a time.
     changing: Mutex<()>,
-    /// The routes about to be removed, each set as [`Store::reserve`] named it.
-    reserved: Mutex<Vec<Going>>,
+    /// The routes about to be removed, each set as [`Store::reserve`] named it, by its [`Hold`]'s number.
+    reserved: Mutex<BTreeMap<u64, Going>>,
+    /// Set when a change was dropped because it would make one of them a default, for a command to say so.
+    pub held_back: AtomicBool,
     queued: Arc<AtomicBool>,
     writer: Mutex<mpsc::Sender<Job>>,
 }
@@ -110,7 +125,8 @@ impl Store {
                 catalog_dates: watch::Sender::new(IndexMap::new()),
                 sync: Mutex::new(()),
                 changing: Mutex::new(()),
-                reserved: Mutex::new(vec![]),
+                reserved: Mutex::default(),
+                held_back: AtomicBool::new(false),
                 queued,
                 writer: Mutex::new(tx),
             }
@@ -307,15 +323,15 @@ impl Store {
         self.accounts.borrow().clone()
     }
 
-    /// Applies `f`; false when it couldn't be written (see `unsaved`), so callers keep a pasted secret on the clipboard.
-    /// While the saved settings can't be opened nothing changes: false, as it is for every change here.
+    /// Applies `f`; false when it was dropped (see `held_back`) or couldn't be written (see `unsaved`), so callers keep
+    /// a pasted secret on the clipboard. While the saved settings can't be opened nothing changes: false, as it is for
+    /// every change here.
     pub fn update(&self, f: impl FnOnce(&Setup) -> Setup) -> bool {
         if self.locked() {
             return false;
         }
         let _g = self.sync.lock().unwrap();
-        self.change(f);
-        self.save_setup()
+        self.change(f) && self.save_setup()
     }
 
     /// Applies `f` at once and writes it on the store's writer, so a tap never waits for the keyring and the disk. Each
@@ -340,38 +356,37 @@ impl Store {
     }
 
     // Wherever a route is removed, the profiles that used it are mended here. A change that makes a [`Store::reserve`]d
-    // route a default is dropped.
-    fn change(&self, f: impl FnOnce(&Setup) -> Setup) {
+    // route a default is dropped: false.
+    fn change(&self, f: impl FnOnce(&Setup) -> Setup) -> bool {
         let _c = self.changing.lock().unwrap();
-        self.setup.send_modify(|s| {
+        self.setup.send_if_modified(|s| {
             let new = f(s);
             let gone = s.routes.iter().map(|r| r.id.clone()).filter(|id| new.route(Some(id)).is_none()).collect();
             let new = new.tidy(&gone).after(s);
-            if self.reserved.lock().unwrap().iter().all(|going| new.refuses_removing(&going(&new), "").is_none()) {
+            let applies =
+                self.reserved.lock().unwrap().values().all(|going| new.refuses_removing(&going(&new), "").is_none());
+            if applies {
                 *s = new;
+            } else {
+                self.held_back.store(true, Ordering::SeqCst);
             }
-        });
+            applies
+        })
     }
 
     /// Holds the routes `going` names, which are about to be removed (as `name`): why they can't go
-    /// ([`Setup::refuses_removing`]), with nothing held; else no change can make one of them a default until
-    /// [`Store::unreserve`].
-    pub fn reserve(&self, going: Going, name: &str) -> Option<CarriesDefault> {
+    /// ([`Setup::refuses_removing`]), with nothing held; else no change can make one of them a default until the
+    /// [`Hold`] is dropped.
+    pub fn reserve(self: &Arc<Self>, going: Going, name: &str) -> std::result::Result<Hold, CarriesDefault> {
         let _c = self.changing.lock().unwrap();
         let s = self.current();
-        let refused = s.refuses_removing(&going(&s), name);
-        if refused.is_none() {
-            self.reserved.lock().unwrap().push(going);
+        if let Some(refused) = s.refuses_removing(&going(&s), name) {
+            return Err(refused);
         }
-        refused
-    }
-
-    /// Ends a [`Store::reserve`].
-    pub fn unreserve(&self, going: Going) {
         let mut held = self.reserved.lock().unwrap();
-        if let Some(i) = held.iter().position(|g| std::ptr::fn_addr_eq(*g, going)) {
-            held.remove(i);
-        }
+        let number = held.last_key_value().map_or(0, |(n, _)| n + 1);
+        held.insert(number, going);
+        Ok(Hold { store: self.clone(), number })
     }
 
     // A keyring hiccup must not crash a tap: the change stays in memory, the banner says so, and a retry writes it.
@@ -980,7 +995,8 @@ mod tests {
             s.routes.iter().filter(|r| r.ts_exit.is_some()).map(|r| r.id.clone()).collect()
         }
         let make_default = |id: &'static str| s.update(move |s| Setup { default_route: id.into(), ..s.clone() });
-        assert_eq!(None, s.reserve(gone, "Tailscale")); // only an app's route: may go
+        let hold = s.reserve(gone, "Tailscale").expect("only an app's route: may go");
+        let other = s.reserve(gone, "Tailscale").expect("a second removal of the same routes");
         make_default("t"); // from another page or a command, meanwhile
         assert_eq!("nl", s.current().default_route);
         s.update(|s| {
@@ -993,10 +1009,14 @@ mod tests {
             s
         }); // anything else still applies
         assert_eq!("t", s.current().apps["other"]);
-        s.unreserve(gone);
+        drop(hold);
+        make_default("t");
+        assert_eq!("nl", s.current().default_route, "the other one still holds them");
+        drop(other);
         make_default("t");
         assert_eq!("t", s.current().default_route);
-        assert_eq!("Tailscale", s.reserve(gone, "Tailscale").unwrap().name); // now a default: refused, nothing held
+        // Now a default: refused, with nothing held.
+        assert_eq!("Tailscale", s.reserve(gone, "Tailscale").err().unwrap().name);
         make_default("nl");
         make_default("t");
         assert_eq!("t", s.current().default_route);

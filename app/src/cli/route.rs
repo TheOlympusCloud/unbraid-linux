@@ -391,6 +391,33 @@ mod tests {
         assert_eq!("us", w.setup().default_route);
     }
 
+    /// While a removal under way holds a route (Tailscale's sign-out), a command that would make it a default, one way
+    /// or another, says that it didn't.
+    #[test]
+    fn a_held_route_is_not_made_the_default() {
+        let mut s = base();
+        s.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) });
+        let w = nord(s);
+        let exits = |s: &Setup| s.routes.iter().filter(|r| r.ts_exit.is_some()).map(|r| r.id.clone()).collect();
+        let hold = w.ui.store().reserve(exits, "Tailscale").expect("no default");
+        let node = || Place { tailscale_exit: Some("100.64.0.9".into()), ..Place::default() };
+        let default = || RouteCmd::Default { route: "ts".into() };
+        for cmd in [
+            default(),
+            RouteCmd::Set { route: "default".into(), place: node() },
+            RouteCmd::Add { place: node(), default: true },
+        ] {
+            let r = ask(&w, Cmd::Route(cmd.clone()));
+            assert_eq!(FAILED, r.code, "{cmd:?}: {}", r.text);
+            assert!(r.text.contains("a route that is being removed"), "{}", r.text);
+            assert_eq!("nl", w.setup().default_route);
+        }
+        assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Default { route: "us".into() })).code, "any other still can be");
+        drop(hold);
+        assert_eq!(OK, ask(&w, Cmd::Route(default())).code);
+        assert_eq!("ts", w.setup().default_route);
+    }
+
     /// Taken out of the last profile that lists it, a route goes, and the answer says so.
     #[test]
     fn a_route_leaving_its_last_profile_goes() {

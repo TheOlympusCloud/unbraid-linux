@@ -787,24 +787,16 @@ impl Ui {
     /// Turns Tailscale off, drops its exit routes (their apps follow the default) and logs this device out of its tailnet.
     /// Refused, changing nothing, while one of those routes is a default.
     pub fn sign_out_tailscale(self: &Arc<Self>) -> Option<CarriesDefault> {
-        /// However the sign-out ends, its routes are no longer held.
-        struct Held(Arc<Store>);
-        impl Drop for Held {
-            fn drop(&mut self) {
-                self.0.unreserve(ts_routes);
-            }
-        }
         // Checked before anything that can't be undone (the log-out, the stop), and held: until the routes are gone, no
         // edit can make one of them a default.
-        let refused = self.store.reserve(ts_routes, "Tailscale");
-        if refused.is_some() {
-            return refused;
-        }
-        let going = Held(self.store.clone());
+        let hold = match self.store.reserve(ts_routes, "Tailscale") {
+            Ok(hold) => hold,
+            Err(refused) => return Some(refused),
+        };
         let had = self.store.current().tailscale();
         let ui = self.clone();
         self.rt.spawn(async move {
-            let _going = going;
+            let _hold = hold;
             let logged_out = ui.stop_vpn(had).await;
             let store = ui.store.clone();
             let off = ui.while_stopped("turn Tailscale off", async move {

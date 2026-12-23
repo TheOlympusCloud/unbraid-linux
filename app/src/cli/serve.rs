@@ -5,6 +5,7 @@
 use super::*;
 use crate::model::Setup;
 use crate::ui::{LimitAsk, Ui};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// One change at a time. The launcher's words (connect, disconnect, pause, status) never take it: they don't wait
@@ -43,11 +44,16 @@ pub fn answer(ui: &Arc<Ui>, req: Request) -> Reply {
         return Reply::fail(ASK, why);
     }
     let asked = ui.limit_ask.borrow().clone();
+    ui.store().held_back.store(false, Ordering::SeqCst);
     let mut r = run(ui, &req);
     if let Err(e) = settle(ui, req.over_limit, &asked) {
         r = e;
     }
     ui.store().flush();
+    if r.code == OK && ui.store().held_back.load(Ordering::SeqCst) {
+        r.text = "The default route didn't change: it would use a route that is being removed".into();
+        r.code = FAILED;
+    }
     if r.code == OK && *ui.store().unsaved.borrow() {
         r.text = format!("{}\nCouldn't save this: it is lost when unbraid quits.", r.text).trim().into();
         r.code = FAILED;
