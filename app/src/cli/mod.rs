@@ -388,7 +388,11 @@ fn start_background(socket: &Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(format!("{APP} didn't start within {} s", START_WAIT.as_secs()))
+    // It answers once its settings are open, and the key to them is usually in the keyring.
+    Err(format!(
+        "{APP} didn't start within {} s. Your desktop's keyring may be waiting to be unlocked: unlock it, then try again",
+        START_WAIT.as_secs()
+    ))
 }
 
 /// Prints `r` as text (errors to stderr) or as JSON, and gives its exit code.

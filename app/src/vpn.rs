@@ -252,15 +252,15 @@ pub async fn tailscale_logout() -> bool {
 
 /// Deletes the Tailscale node the engine keeps for this user (its state is the engine's, in its root-only folder);
 /// only while stopped ([`while_stopped`]). An engine that never ran for this user has none to delete.
-pub async fn forget_tailscale() -> bool {
-    let e = engine::get().forget().await.err();
-    let gone = e.as_ref().is_none_or(|e| e.code() == tonic::Code::Unknown);
-    if gone {
-        app::store().set_ts_stored(false);
-    } else if let Some(e) = &e {
-        log::w(TAG, &format!("tailscale: node not deleted: {}", redact::log(e)));
+pub async fn forget_tailscale() -> std::result::Result<(), tonic::Status> {
+    if let Err(e) = engine::get().forget().await
+        && e.code() != tonic::Code::Unknown
+    {
+        log::w(TAG, &format!("tailscale: node not deleted: {}", redact::log(&e)));
+        return Err(e);
     }
-    gone
+    app::store().set_ts_stored(false);
+    Ok(())
 }
 
 /// The engine's domain table (fake IP → domain) names every site looked up. The engine keeps it in memory only

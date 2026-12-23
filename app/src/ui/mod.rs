@@ -771,7 +771,7 @@ impl Ui {
             let (store, key) = (ui.store.clone(), auth_key.clone());
             // The new server is saved before the lock opens: a connect waiting for it starts with the new node, never the old one.
             let saved = ui.while_stopped("switch servers", async move {
-                ctl::forget_tailscale().await;
+                let _ = ctl::forget_tailscale().await;
                 blocking(move || {
                     store.set_ts_suffix(None);
                     store.update(|s| {
@@ -820,7 +820,7 @@ impl Ui {
                     })
                 })
                 .await;
-                ctl::forget_tailscale().await;
+                let _ = ctl::forget_tailscale().await;
                 blocking(move || store.set_ts_suffix(None)).await;
             });
             if off.await.is_none() {
@@ -1873,7 +1873,8 @@ pub(crate) mod tests {
     use super::*;
 
     /// The connection, as these tests have it: commands do nothing, work that needs the VPN off runs unless
-    /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says and goes unless [`ctl::KEEPS_NODE`].
+    /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says and goes unless [`ctl::KEEPS_NODE`] or
+    /// [`ctl::NO_ENGINE`].
     pub(super) mod ctl {
         use std::sync::LazyLock;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1882,6 +1883,7 @@ pub(crate) mod tests {
         pub static REFUSES: AtomicBool = AtomicBool::new(false);
         pub static LOGS_OUT: AtomicBool = AtomicBool::new(true);
         pub static KEEPS_NODE: AtomicBool = AtomicBool::new(false);
+        pub static NO_ENGINE: AtomicBool = AtomicBool::new(false);
 
         pub fn start() {}
         pub fn stop() {}
@@ -1895,8 +1897,12 @@ pub(crate) mod tests {
             LOGS_OUT.load(Ordering::SeqCst)
         }
 
-        pub async fn forget_tailscale() -> bool {
-            !KEEPS_NODE.load(Ordering::SeqCst)
+        pub async fn forget_tailscale() -> Result<(), tonic::Status> {
+            match () {
+                _ if NO_ENGINE.load(Ordering::SeqCst) => Err(tonic::Status::unavailable("no socket")),
+                _ if KEEPS_NODE.load(Ordering::SeqCst) => Err(tonic::Status::internal("in use")),
+                _ => Ok(()),
+            }
         }
 
         pub fn forget_lookups() -> bool {

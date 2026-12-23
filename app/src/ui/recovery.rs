@@ -3,12 +3,14 @@
 
 use super::*;
 use crate::store::{SETUP, Trouble};
-use crate::{keyring, paths};
+use crate::{engine, keyring, paths};
 
 pub const TITLE: &str = "unbraid couldn't open your saved settings.";
 /// Under "Start fresh?".
 pub const REMOVED: &str = "Your routes, sign-ins and settings on this computer are removed. You sign in and set up unbraid again. Statistics stay.";
 pub const STILL: &str = "Still couldn't open them.";
+/// Start fresh with the engine gone, which keeps the Tailscale sign-in: as [`engine::MISSING`] says of a connect.
+const NO_ENGINE: &str = "The unbraid engine isn't running, so this computer's Tailscale sign-in couldn't be deleted and nothing was removed. Start it with: sudo systemctl enable --now unbraid-engine. Then try again.";
 
 /// Why `store`'s saved settings can't be opened, for the user; none while they are open.
 pub fn why(store: &Store) -> Option<String> {
@@ -58,8 +60,12 @@ impl Ui {
             }
             // The Tailscale sign-in first: if it stays, so does everything else.
             let node = store.ts_stored();
-            if node && !ctl::forget_tailscale().await {
-                return Err("Couldn't delete this computer's Tailscale sign-in, so nothing was removed. Try again.");
+            if node && let Err(e) = ctl::forget_tailscale().await {
+                return Err(if engine::missing(&e) {
+                    NO_ENGINE
+                } else {
+                    "Couldn't delete this computer's Tailscale sign-in, so nothing was removed. Try again."
+                });
             }
             if !blocking(move || store.start_fresh()).await {
                 return Err(
@@ -133,11 +139,15 @@ mod tests {
         w.broken();
         let ui = w.ui.clone();
         let accounts = ui.store.dir().join("accounts.bin");
-        for stands in [&ctl::REFUSES, &ctl::KEEPS_NODE] {
+        for (stands, says) in [
+            (&ctl::REFUSES, "stop the VPN"),
+            (&ctl::KEEPS_NODE, "Couldn't delete"),
+            (&ctl::NO_ENGINE, "--now unbraid-engine"),
+        ] {
             stands.store(true, Ordering::SeqCst);
             let refused = ui.rt.block_on(ui.start_fresh());
             stands.store(false, Ordering::SeqCst);
-            assert!(refused.is_err() && accounts.exists() && why(&ui.store).is_some());
+            assert!(refused.unwrap_err().contains(says) && accounts.exists() && why(&ui.store).is_some());
         }
         ui.rt.block_on(ui.start_fresh()).unwrap();
         assert!(!accounts.exists() && why(&ui.store).is_none() && !*ui.signed_in.borrow());
