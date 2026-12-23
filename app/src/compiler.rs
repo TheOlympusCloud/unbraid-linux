@@ -9,6 +9,7 @@ use crate::fortinet;
 use crate::manual::{self, require};
 use crate::model::{DIRECT, Dns, Home, Link, Location, Route, Setup, WgPeer, by_name};
 use crate::providers::{MTU_MAX, MTU_MIN};
+use crate::ts_login;
 use crate::wg_conf::valid_wg_key;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
@@ -48,7 +49,6 @@ static IPV4: LazyLock<Regex> =
 static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$").unwrap()
 });
-static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9+.-]*$").unwrap());
 
 /// What a config is compiled from.
 #[derive(Clone, Debug)]
@@ -194,6 +194,11 @@ pub fn compile(i: &Input) -> Result<String> {
     // Only a route that runs chooses the exit: a blocked one never moves another's apps to its own node.
     let ts_exit = active.iter().find_map(|r| r.ts_exit.as_ref());
     let ts = s.home.tailscale || ts_exit.is_some();
+    // Over plain HTTP a network attacker could hand Tailscale a fake control-server key.
+    let ts_control = match s.home.ts_control_url.as_ref().filter(|_| ts) {
+        Some(u) => Some(ts_login::control(u).ok_or_else(|| Error::Invalid(ts_login::CONTROL_ERROR.into()))?),
+        None => None,
+    };
     // An exit keeps the endpoint running, but only the home toggle grants every app tailnet access.
     let home_ts = s.home.tailscale;
     let is_ovpn = |id: &str| matches!(i.links.get(id), Some(Link::Ovpn { .. }));
@@ -460,10 +465,8 @@ pub fn compile(i: &Input) -> Result<String> {
         if let Some(k) = &s.home.ts_auth_key {
             e.insert("auth_key".into(), json!(k));
         }
-        if let Some(u) = &s.home.ts_control_url {
-            // Over plain HTTP a network attacker could hand Tailscale a fake control-server key.
-            require!(u.starts_with("https://"), "Headscale needs an https:// address. Change it in Settings.");
-            e.insert("control_url".into(), json!(u));
+        if let Some(c) = &ts_control {
+            e.insert("control_url".into(), json!(c.url));
         }
         if let Some(x) = ts_exit {
             e.insert("exit_node".into(), json!(x));
@@ -524,28 +527,24 @@ pub fn compile(i: &Input) -> Result<String> {
     // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
     // can't carry them before the sign-in. Other apps keep their own exits, and once signed in these sites follow the
     // exit too (the engine's own control traffic never needs the rule).
-    let mut ts_login: Vec<(&str, Value)> = vec![];
+    let mut login_sites: Vec<(&str, Value)> = vec![];
     if ts && i.ts_login_pending {
         if ts_exit.is_some() && official_ts(&s.home) {
-            ts_login.push(("domain_suffix", json!(["tailscale.com", "tailscale.io"])));
+            login_sites.push(("domain_suffix", json!(["tailscale.com", "tailscale.io"])));
         }
-        if let Some(u) = &s.home.ts_control_url {
-            let host = uri_host(u)
-                .map_err(|_| Error::Invalid("Headscale needs an https:// address. Change it in Settings.".into()))?;
-            // An address only when it truly is one (no lookup): "1hs.example.com" is a name.
-            ts_login.extend(host.and_then(|h| {
-                match h.strip_prefix('[') {
-                    _ if ipv4(h).is_some() => Some(("ip_cidr", json!([format!("{h}/32")]))),
-                    Some(v6) => Some(v6.trim_end_matches(']'))
-                        .filter(|a| !a.contains('%'))
-                        .map(|a| ("ip_cidr", json!([format!("{a}/128")]))), // a zone can't be routed on
-                    None => Some(("domain", json!([h]))),
-                }
-            }));
-        }
+        // An address only when it truly is one (no lookup): "1hs.example.com" is a name.
+        login_sites.extend(ts_control.as_ref().map(|c| c.host.as_str()).and_then(|h| {
+            match h.strip_prefix('[') {
+                _ if ipv4(h).is_some() => Some(("ip_cidr", json!([format!("{h}/32")]))),
+                Some(v6) => Some(v6.trim_end_matches(']'))
+                    .filter(|a| !a.contains('%'))
+                    .map(|a| ("ip_cidr", json!([format!("{a}/128")]))), // a zone can't be routed on
+                None => Some(("domain", json!([h]))),
+            }
+        }));
     }
     let login_rules = |base: Value| {
-        ts_login.iter().map(move |(k, v)| {
+        login_sites.iter().map(move |(k, v)| {
             let mut o = base.clone();
             o[*k] = v.clone();
             o
@@ -854,12 +853,7 @@ pub fn ts_suffix(raw: Option<&str>) -> Option<String> {
 
 /// Tailscale's own control server (none set, or one on tailscale.com) rather than a Headscale.
 pub fn official_ts(h: &Home) -> bool {
-    let Some(u) = &h.ts_control_url else { return true };
-    uri_host(u)
-        .ok()
-        .flatten()
-        .map(str::to_lowercase)
-        .is_some_and(|h| h == "tailscale.com" || h.ends_with(".tailscale.com"))
+    h.ts_control_url.as_ref().is_none_or(|u| ts_login::control(u).is_some_and(|c| ts_login::tailscale_host(&c.host)))
 }
 
 /// The suffix the tailnet's DNS may answer for every app: a tailnet's own under ts.net on Tailscale's server; on Headscale
@@ -867,58 +861,6 @@ pub fn official_ts(h: &Home) -> bool {
 pub fn trusted_suffix(raw: Option<&str>, h: &Home) -> Option<String> {
     ts_suffix(raw)
         .filter(|t| if official_ts(h) { t.ends_with(".ts.net") } else { Some(t) == h.ts_suffix_allowed.as_ref() })
-}
-
-/// The host in `url` as java.net.URI reads it, which the earlier app went by: an error for a text it refuses, none for an
-/// authority that isn't a server's name or address. A literal IPv6 address keeps its brackets.
-fn uri_host(url: &str) -> std::result::Result<Option<&str>, ()> {
-    let refused = |c: char| c.is_whitespace() || c.is_control() || "\"<>\\^`{|}".contains(c);
-    if url.chars().any(refused)
-        || url.split('%').skip(1).any(|e| !e.get(..2).is_some_and(|h| h.chars().all(|c| c.is_ascii_hexdigit())))
-    {
-        return Err(());
-    }
-    let Some((scheme, rest)) = url.split_once("://").filter(|(s, _)| !s.contains(['/', '?', '#'])) else {
-        return Ok(None);
-    };
-    if !SCHEME.is_match(scheme) {
-        return Err(());
-    }
-    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    if tail[..tail.find(['?', '#']).unwrap_or(tail.len())].contains(['[', ']']) {
-        return Err(());
-    }
-    let host_port = authority.split_once('@').map_or(authority, |(_, h)| h);
-    let port_ok = |p: &str| p.is_empty() || (p.chars().all(|c| c.is_ascii_digit()) && p.parse::<i32>().is_ok());
-    if let Some(v6) = host_port.strip_prefix('[') {
-        let Some((addr, after)) = v6.split_once(']') else { return Err(()) };
-        let (ip, zone) = addr.split_once('%').unwrap_or((addr, ""));
-        let valid = ip.contains(':')
-            && ip.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-            && !addr.ends_with('%');
-        if !valid
-            || !zone.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c))
-            || !(after.is_empty() || after.strip_prefix(':').is_some_and(port_ok))
-        {
-            return Err(());
-        }
-        return Ok(Some(&host_port[..addr.len() + 2]));
-    }
-    let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
-    let address = host.split('.').count() == 4
-        && host.split('.').all(|o| {
-            !o.is_empty() && o.chars().all(|c| c.is_ascii_digit()) && o.parse::<u32>().is_ok_and(|n| n <= 255)
-        });
-    let labels: Vec<&str> = host.strip_suffix('.').unwrap_or(host).split('.').collect();
-    let label = |l: &&str| {
-        !l.is_empty()
-            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-    };
-    let name = labels.iter().all(label)
-        && (labels.len() == 1 || labels.last().is_some_and(|l| l.starts_with(|c: char| c.is_ascii_alphabetic())));
-    Ok(((address || name) && port_ok(port)).then_some(host))
 }
 
 fn sha(s: &str) -> String {
@@ -1942,15 +1884,55 @@ PersistentKeepalive = 25
         }
     }
 
-    /// Over plain HTTP the Headscale key exchange could be faked, so such a control URL is refused, not used.
+    /// Over plain HTTP the Headscale key exchange could be faked, and Tailscale adds its own paths to the address, so
+    /// one that can't take them is refused with what to change, not used.
     #[test]
-    fn headscale_needs_https() {
-        let with = |url: &str| Setup {
-            home: Home { tailscale: true, ts_control_url: Some(url.into()), ..example().home },
-            ..example()
-        };
-        assert!(compiled(&with("https://hs.example.com")).to_string().contains("https://hs.example.com"));
-        assert!(matches!(compile(&input(&with("http://hs.example.com"))), Err(Error::Invalid(_))));
+    fn invalid_headscale_control_fails_with_an_editable_settings_error() {
+        for url in [
+            "http://hs.example.com",
+            "https://hs.example.com/Team|East",
+            "https://hs.example.com:",
+            "https://hs.example.com:65536",
+            "https://hs.example.com/team?region=east",
+            "https://hs.example.com/team#id",
+        ] {
+            let s = headscale(url);
+            let refused = compile(&Input { ts_login_pending: true, ..input(&s) });
+            assert!(matches!(&refused, Err(Error::Invalid(e)) if e == ts_login::CONTROL_ERROR), "{url}");
+            // Tailscale off: an address it can't use never stops the routes.
+            compiled(&Setup { home: Home { tailscale: false, ..s.home }, ..example() });
+        }
+    }
+
+    #[test]
+    fn headscale_control_keeps_the_prefix_and_port() {
+        let url = "https://hs.example.com:8443/Team%20East/";
+        assert_eq!(url, ts_endpoint(&headscale(url))["control_url"]);
+    }
+
+    #[test]
+    fn official_headscale_classification_ignores_the_root_dot() {
+        let official = |url: &str| official_ts(&headscale(url).home);
+        assert!(official("https://CONTROLPLANE.Tailscale.COM."));
+        assert!(!official("https://tailscale.com.example.net."));
+    }
+
+    /// The engine signs in with the saved key; once unbraid erases it, the next config has none.
+    #[test]
+    fn tailscale_key_is_in_the_config_only_while_saved() {
+        for key in [Some("tskey-test"), None] {
+            let home = Home { tailscale: true, ts_auth_key: key.map(str::to_string), ..example().home };
+            assert_eq!(key, ts_endpoint(&Setup { home, ..example() }).get("auth_key").and_then(Value::as_str));
+        }
+    }
+
+    fn headscale(url: &str) -> Setup {
+        let home = Home { tailscale: true, ts_control_url: Some(url.into()), ..example().home };
+        Setup { home, ..example() }
+    }
+
+    fn ts_endpoint(s: &Setup) -> Value {
+        single(compiled(s)["endpoints"].as_array().unwrap(), |e| e["type"] == "tailscale").clone()
     }
 
     /// Apps test "online?" with a TCP connect to 8.8.8.8:53; a hijacked TCP flow never completes, so only UDP is hijacked.

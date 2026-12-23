@@ -138,7 +138,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 match (c.verdict, c.url) {
                     (Verdict::Open, Some(url)) => Reply::ok(url.clone()).with(json!({ "url": url })),
                     (Verdict::Ask, Some(url)) => {
-                        let host = c.host.unwrap_or_default();
+                        let host = c.destination.unwrap_or_default();
                         let warning = format!(
                             "This sign-in link goes to {host}, not your control server: open it only if you trust {host}"
                         );

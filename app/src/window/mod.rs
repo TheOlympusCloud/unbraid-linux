@@ -942,7 +942,7 @@ impl Win {
         w.set_ts_host(
             ts.as_ref()
                 .filter(|c| c.verdict == crate::ts_login::Verdict::Ask)
-                .and_then(|c| c.host.as_deref())
+                .and_then(|c| c.destination.as_deref())
                 .unwrap_or("")
                 .into(),
         );

@@ -26,13 +26,14 @@ use local::local_page;
 use provider::provider_page;
 use providers::providers_page;
 use stats::stats_page;
-use tailscale::{HTTPS_URL, tailscale_page};
+use tailscale::tailscale_page;
 
 use crate::desktop_settings::Theme;
 use crate::manual::clean_name;
 use crate::model::{CarriesDefault, Filter, OWN, Route, Setup, own_dns, take_graphemes};
 use crate::providers::{Device, Opt, Provider};
 use crate::taildrop::Sending;
+use crate::ts_login;
 use crate::ui::importer::NAME;
 use crate::ui::status::Tone;
 use crate::vpn::{Phase, VpnState};
@@ -497,7 +498,7 @@ pub fn valid(key: &str, a: &str) -> bool {
         "filter:nextdns" => {
             !Filter { id: Some("nextdns".into()), value: a.into(), ..Filter::default() }.servers().is_empty()
         }
-        "tsserver" => a.trim().is_empty() || HTTPS_URL.is_match(a.trim()),
+        "tsserver" => a.trim().is_empty() || ts_login::control(a).is_some(),
         "subnets" => home_subnets(a).is_some(),
         k if k.starts_with("limit:") => a.is_empty() || a.parse::<i32>().is_ok_and(|n| (1..=999).contains(&n)),
         k if k.starts_with("server:") => !clean_name(a, NAME).is_empty(),
@@ -623,6 +624,7 @@ pub(super) mod tests {
             valid("tsserver", "")
                 && valid("tsserver", " https://hs.example.com:8080/x ")
                 && !valid("tsserver", "http://hs.example.com")
+                && !valid("tsserver", "https://hs.example.com:65536")
         );
         assert!(valid("filter:own", "tls://dns.example.com") && !valid("filter:own", "dns.example.com"));
         assert!(valid("filter:own", "9.9.9.9, tls://dns.example.com") && !valid("filter:own", "9.9.9.9, nope"));
