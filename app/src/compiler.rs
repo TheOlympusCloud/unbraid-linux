@@ -7,7 +7,7 @@
 use crate::error::{Error, Result};
 use crate::fortinet;
 use crate::manual::{self, require};
-use crate::model::{DIRECT, Dns, Home, Link, Route, Setup, WgPeer, by_name};
+use crate::model::{DIRECT, Dns, Home, Link, Location, Route, Setup, WgPeer, by_name};
 use crate::providers::{MTU_MAX, MTU_MIN};
 use crate::wg_conf::valid_wg_key;
 use indexmap::{IndexMap, IndexSet};
@@ -612,6 +612,20 @@ pub fn compile(i: &Input) -> Result<String> {
         "experimental": {"cache_file": {"enabled": true, "path": i.cache_file, "store_fakeip": true}},
     });
     Ok(config.to_string())
+}
+
+/// `i` with every route refused and no home network: what runs while neither a new setup nor the one before it starts, so
+/// no app on a route falls back to the normal connection. Apps on Direct, explicitly or by default, keep working.
+pub fn offline(i: Input) -> Input {
+    let mut setup = i.setup;
+    setup.home = Home::default();
+    setup.prefs.lan = false;
+    if setup.default_missing() {
+        // A route to refuse, so that this one starts.
+        setup.routes.push(Route::new(&setup.default_route, Location::default()));
+    }
+    let blocked = setup.active_routes().into_iter().map(|r| r.id.clone()).collect();
+    Input { setup, links: IndexMap::new(), probe: None, ts_suffix: None, ts_login_pending: false, blocked, ..i }
 }
 
 /// `cidr` with its host bits cleared ("192.168.1.0/16" → "192.168.0.0/16"), as the system reads it; none if not IPv4.
@@ -1537,6 +1551,38 @@ PersistentKeepalive = 25
         assert_eq!(None, endpoint(&with_blocked(&two, true, &["t1", "t2"])));
         let home = Setup { home: Home { tailscale: true, ..Home::default() }, ..two };
         assert!(endpoint(&with_blocked(&home, true, &["t1", "t2"])).unwrap().get("exit_node").is_none());
+    }
+
+    /// What runs when neither a new setup nor the one before it starts: apps on Direct keep working, with their filter;
+    /// everything else, the home and local networks included, is refused, whatever the setup.
+    #[test]
+    fn offline_refuses_all_but_direct() {
+        let refuse = json!({"action": "reject", "no_drop": true});
+        let off = |s: Setup| {
+            let probe = Some((40000, "pw".into()));
+            json(&offline(Input { lockdown: true, probe, ts_login_pending: true, ..input(&s) }))
+        };
+        let c = off(example());
+        assert_eq!(
+            (json!([]), 1, 1),
+            (c["endpoints"].clone(), c["outbounds"].as_array().unwrap().len(), c["inbounds"].as_array().unwrap().len())
+        );
+        let r = rules(&c);
+        assert_eq!(Some(&refuse), r.last());
+        let to: Vec<&Value> = r.iter().filter(|r| r.get("outbound").is_some()).collect();
+        assert_eq!(vec![&json!({"package_name": ["com.x", "com.y"], "outbound": "direct"})], to);
+        for app in ["com.a", "com.b"] {
+            assert_eq!("reject", single(r, |r| r["package_name"] == json!([app]))["action"]);
+            assert_eq!("reject", single(dns_rules(&c), |r| r["package_name"] == json!([app]))["action"]);
+        }
+        assert_eq!("reject", dns_rules(&c).last().unwrap()["action"]);
+        // With Direct as the default, only the apps on a route are refused; what no app is known for may be one of theirs.
+        let c = off(Setup { default_route: DIRECT.into(), ..example() });
+        assert_eq!("direct", c["route"]["final"]);
+        assert_eq!("reject", single(rules(&c), |r| r["package_name"] == json!(["com.a"]))["action"]);
+        assert_eq!("reject", single(rules(&c), |r| r["package_name_regex"] == json!(["."]))["action"]);
+        // A default that no longer exists is refused like the rest, instead of nothing starting.
+        assert_eq!(Some(&refuse), rules(&off(Setup { default_route: "gone".into(), ..example() })).last());
     }
 
     /// A blocked default refuses everything not sent elsewhere, after the home and LAN rules, and never resolves it locally.
@@ -2664,10 +2710,20 @@ PersistentKeepalive = 25
         login: bool,
         refused: &'static [(&'static str, &'static str)],
         linux: bool,
+        offline: bool,
     }
 
     fn g(setup: Setup) -> Golden {
-        Golden { setup, step: &[], ts_suffix: None, fake_block: 0, login: false, refused: &[], linux: true }
+        Golden {
+            setup,
+            step: &[],
+            ts_suffix: None,
+            fake_block: 0,
+            login: false,
+            refused: &[],
+            linux: true,
+            offline: false,
+        }
     }
 
     /// As the app runs it: picked (kept tunnels, imports built), ported, compiled under lockdown, then made a Linux
@@ -2713,7 +2769,7 @@ PersistentKeepalive = 25
             ts_login_pending: g.login,
             ..Input::new(g.setup.clone(), links, "app.unbraid", g.linux, "tailscale", "cache.db")
         };
-        let mut config = raw(&i);
+        let mut config = raw(&if g.offline { offline(i) } else { i });
         if g.linux {
             config = crate::linux_pass::config(&config, g_apps, Some("/usr/lib/unbraid/bin/unbraid"), 1000);
             keep("compiled-linux", &config);
@@ -3092,6 +3148,13 @@ PersistentKeepalive = 25
     fn golden_blocked() {
         let s = g_setup(vec![g_nl(), g_se(), g_ch()], "nl", &[("firefox", "ch"), ("steam", "se")]);
         golden("blocked", Golden { refused: &[("nl", "Sign in to NordVPN"), ("se", "Sign in to Mullvad")], ..g(s) });
+    }
+
+    /// The same setup with neither it nor the one before it starting: only Direct apps get out.
+    #[test]
+    fn golden_offline() {
+        let s = g_setup(vec![g_nl(), g_se(), g_fg()], "nl", &[("firefox", "fg"), ("steam", "se"), ("spotify", DIRECT)]);
+        golden("offline", Golden { offline: true, ..g(s) });
     }
 
     /// A setup 2.8.2 saved, sealed with the key 0, 1, …, 31: every kind of route, domains and networks through two of

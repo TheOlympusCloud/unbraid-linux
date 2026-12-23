@@ -4,7 +4,7 @@ post_install() {
 }
 
 post_upgrade() {
-    # A running engine keeps the old program until it restarts; the app reconnects when asked.
+    # A running engine keeps the old program until it restarts; the app then connects again.
     systemctl try-restart unbraid-engine.service >/dev/null 2>&1 || true
 }
 

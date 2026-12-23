@@ -2,13 +2,17 @@
 //! (`UNBRAID_ENGINE_BIN`).
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use std::collections::HashMap;
 use std::fs::File;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 use tonic::Code;
+use unbraid::compiler::fake_ranges;
 use unbraid::engine::Engine;
 use unbraid::engine_api::unbraid::ProtonSignIn;
+use unbraid::fake_pool::{CAPACITY, Step, step};
 
 /// The engine to run, if it is built: $UNBRAID_ENGINE_BIN, else the one engine/build.sh built.
 fn engine() -> Option<PathBuf> {
@@ -125,4 +129,62 @@ async fn sign_in_calls_need_no_service() {
     assert_eq!([256; 3], [&proof.client_ephemeral, &proof.client_proof, &proof.expected_server_proof].map(|p| size(p)));
     let unsigned = ProtonSignIn { modulus: "unsigned modulus".into(), ..sign_in };
     assert_eq!(Code::InvalidArgument, e.proton_sign_in_proof(unsigned).await.unwrap_err().code());
+}
+
+/// Every address of a block given out: each name gets its own and keeps it, then new names are refused rather than given
+/// one an app may still hold. The app's count sees that coming in time to move, and knows it when it is there. On the
+/// next block, new names are answered again, never with an address of the one before.
+#[tokio::test]
+async fn a_used_up_block_gives_no_address_twice() {
+    let Some(bin) = engine() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let (_daemon, e) = daemon(&bin, tmp.path());
+    let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Lookups as the TUN hands them over, answered from `range` as the app's are.
+    let config = |range: &str| {
+        format!(
+            r#"{{"dns": {{"servers": [{{"type": "local", "tag": "local"}}, {{"type": "fakeip", "tag": "fake", "inet4_range": "{range}"}}],
+                "rules": [{{"query_type": ["A", "AAAA"], "server": "fake", "rewrite_ttl": 1}}], "strategy": "ipv4_only"}},
+                "inbounds": [{{"type": "direct", "tag": "tun", "listen": "127.0.0.1", "listen_port": {port}, "network": "udp"}}],
+                "route": {{"rules": [{{"inbound": ["tun"], "action": "hijack-dns"}}]}}}}"#
+        )
+    };
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.connect(("127.0.0.1", port)).unwrap();
+    let ask = |i: i32| -> Option<Ipv4Addr> {
+        let name = format!("n{i}");
+        let mut q = vec![(i >> 8) as u8, i as u8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, name.len() as u8];
+        q.extend(name.as_bytes());
+        q.extend(b"\x07example\0\0\x01\0\x01");
+        s.send(&q).unwrap();
+        let mut b = [0; 512];
+        let n = s.recv(&mut b).unwrap();
+        assert_eq!(q[..2], b[..2]);
+        (b[3] & 15 == 0 && b[7] == 1).then(|| Ipv4Addr::new(b[n - 4], b[n - 3], b[n - 2], b[n - 1]))
+    };
+    let ranges = fake_ranges();
+    e.start(&config(&ranges[0])).await.unwrap();
+    assert_eq!(CAPACITY, e.fake_ip_remaining().await.unwrap());
+    let mut given = HashMap::new();
+    let mut due = None;
+    let used_up = loop {
+        let i = given.len() as i32;
+        assert!(i <= CAPACITY, "the engine gave more than a block holds");
+        let Some(ip) = ask(i) else { break i };
+        assert!(given.insert(ip, i).is_none(), "{ip} was given twice");
+        // As often as a busy computer's would be counted.
+        if i % 500 == 0 && due.is_none() && step(e.fake_ip_remaining().await.unwrap(), Some(0)) != Step::Nothing {
+            due = Some(i);
+        }
+    };
+    assert!(due.is_some_and(|d| d + 2_500 < used_up), "due at {due:?}, used up at {used_up}");
+    assert_eq!(Step::Exhausted, step(e.fake_ip_remaining().await.unwrap(), Some(0)));
+    assert_eq!(None, ask(used_up + 1));
+    let first = *given.iter().find(|(_, i)| **i == 0).unwrap().0;
+    assert_eq!(Some(first), ask(0));
+    e.start(&config(&ranges[1])).await.unwrap();
+    let fresh = ask(used_up + 1).unwrap();
+    assert!(!given.contains_key(&fresh) && fresh.octets()[2] >= 64, "{fresh}");
+    e.stop().await.unwrap();
 }

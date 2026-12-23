@@ -9,6 +9,7 @@ use crate::compiler::{self, Input, MISSING_DEFAULT, TS_TAG};
 use crate::engine::{self, Engine};
 use crate::engine_api::daemon::{TailscaleEndpointStatus, TailscalePeer};
 use crate::error::{Error, Result};
+use crate::fake_pool::{self, Step};
 use crate::health::{self, Streak};
 use crate::link_picker::{self, Picked};
 use crate::model::{Link, Server, Setup};
@@ -78,6 +79,8 @@ pub struct VpnState {
     pub stuck: IndexMap<String, bool>,
     /// Routes whose tunnel keeps dropping ([`crate::health`]).
     pub dropping: IndexSet<String>,
+    /// Connecting again after a loss, with the engine refusing all but Direct apps until then ([`Session::lose`]).
+    pub offline: bool,
     /// Counts engine starts, each of which restarts every tunnel: what was observed of an earlier one no longer holds.
     pub engine: i32,
     /// [`setup_hash`] of the setup the engine runs in full (no route still waiting for a server): a profile switch is done.
@@ -308,6 +311,10 @@ enum Msg {
     Resume(i32),
     /// The engine's service stopped while the connection numbered here ran, with what it said.
     Lost(i32, Option<String>),
+    /// Try again to connect after a loss ([`Session::lose`]): it was time, the network changed or the engine is back.
+    Reconnect,
+    /// The engine start numbered here runs low on stand-in addresses ([`fake_pool`]).
+    Rotate(i32),
     /// Tailscale's status while the connection numbered here runs.
     Tailscale(i32, Box<TailscaleEndpointStatus>),
     /// A step of the connection's work done elsewhere ([`locked`]).
@@ -355,6 +362,35 @@ struct Pending {
     accounts: IndexMap<String, String>,
     generation: i32,
 }
+
+/// How a start of what already ran ended ([`Session::run_last`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Ran,
+    /// It failed before the engine let go of what runs.
+    Kept,
+    Failed,
+}
+
+/// Why nothing the user set up runs, while connecting is tried again ([`Session::lose`]).
+struct Hold {
+    why: String,
+    state: Held,
+}
+
+/// Where apps go meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// Nowhere: the engine refuses all but Direct ones.
+    Offline,
+    /// Over the normal connection: the engine started nothing, not even that.
+    Broken,
+    /// Over the normal connection: there is no engine.
+    Missing,
+}
+
+/// How long an engine start must have run for its end not to count as one more failed try (ms).
+const STEADY: i64 = 60_000;
 
 /// Tunnels that stopped answering, to replace: the tunnels to keep, servers to avoid, the install they are about,
 /// their providers, and whether any route can move (or try another port).
@@ -432,6 +468,7 @@ struct Session {
     ts: Option<JoinHandle<()>>,
     resume: Option<JoinHandle<()>>,
     engine_watch: Option<JoinHandle<()>>,
+    pool: Option<JoinHandle<()>>,
     retry: Option<JoinHandle<()>>,
     /// The engine reports its service running; kept by [`Session::watch_engine`].
     engine_up: Arc<AtomicBool>,
@@ -457,6 +494,12 @@ struct Session {
     table_open: bool,
     /// The fake-IP block of the open or last table; the store only carries it across restarts of the app.
     last_block: Option<i32>,
+    /// When the engine last came up, each time on a new block (elapsed-realtime ms).
+    started: i64,
+    /// Set while the connection is lost and tried again.
+    hold: Option<Hold>,
+    /// Tries that failed or ended soon since the connection last held for [`STEADY`].
+    losses: usize,
     /// Tunnels the engine runs now, per route id.
     links: IndexMap<String, Link>,
     retries: usize,
@@ -493,6 +536,7 @@ impl Session {
             ts: None,
             resume: None,
             engine_watch: None,
+            pool: None,
             retry: None,
             engine_up: Arc::new(AtomicBool::new(false)),
             starts: 0,
@@ -507,6 +551,9 @@ impl Session {
             last_input: None,
             table_open: false,
             last_block: None,
+            started: 0,
+            hold: None,
+            losses: 0,
             links: IndexMap::new(),
             retries: 0,
             retrying: IndexMap::new(),
@@ -576,6 +623,8 @@ impl Session {
                 }
             }
             Msg::Lost(mine, error) => self.lost(mine, error).await,
+            Msg::Reconnect => self.reconnect().await,
+            Msg::Rotate(start) => self.rotate(start).await,
             Msg::Tailscale(mine, ep) => {
                 if mine == self.session {
                     self.tailscale(&ep).await;
@@ -604,11 +653,15 @@ impl Session {
     }
 
     async fn connect(&mut self) {
+        if self.hold.is_some() {
+            return self.reconnect().await;
+        }
         // A repeated start (tray, command line).
         if self.phase() == Phase::On {
             return self.notify(&self.store.current());
         }
         cancel(&mut self.resume);
+        self.live.summary.send_replace(String::new());
         self.live.state.send_replace(VpnState { phase: Phase::Connecting, ..VpnState::default() });
         if let Err(e) = self.connecting().await {
             log::e(TAG, &format!("connect: {}", redact::log(&e)));
@@ -629,8 +682,12 @@ impl Session {
         let accounts = self.store.current_accounts();
         // The app's own tests get a fresh way in with each engine start (see apply); none until it runs.
         self.live.set_probe(None);
-        let picked = self.pick_links(&setup, IndexMap::new(), &accounts, IndexSet::new(), false).await;
+        // After a loss, first with the tunnels there are: the user waits for apps to work again, not for the providers.
+        let again = self.hold.is_some();
+        let keep = if again { self.links.clone() } else { IndexMap::new() };
+        let picked = self.pick_links(&setup, keep, &accounts, IndexSet::new(), again).await;
         self.apply(&setup, &picked, &accounts).await?;
+        self.hold = None;
         self.live.state.send_replace(VpnState {
             phase: Phase::On,
             since: now_ms(),
@@ -648,9 +705,37 @@ impl Session {
         }
         // Anything edited while connecting is picked up here: only the applied setup is skipped. Setup edits and
         // sign-ins and sign-outs both change what the engine must run.
-        self.health =
-            Some(tokio::spawn(watch_health(self.me.clone(), self.live, self.net.clone(), self.store.clone())));
-        self.watch = Some(tokio::spawn(watch_edits(self.store.clone(), self.me.clone())));
+        replace(&mut self.health, watch_health(self.me.clone(), self.live, self.net.clone(), self.store.clone()));
+        replace(&mut self.watch, watch_edits(self.store.clone(), self.me.clone()));
+        replace(&mut self.pool, watch_pool(self.me.clone(), self.engine));
+        if again && waits(&picked) {
+            self.reload(Reload::default()).await;
+        }
+        Ok(())
+    }
+
+    /// Stops what the engine runs and starts `json` in its place, on stand-in addresses from `block`. While it fails with
+    /// `restarting` unset, what ran still does.
+    async fn launch(&mut self, json: String, block: i32) -> Result<()> {
+        // The block is spent before the engine can hand out any of it, also if the start fails or the app dies now: a new
+        // table that couldn't be noted down doesn't start, or the next process would hand it out again.
+        if self.last_block != Some(block) {
+            let store = self.store.clone();
+            engine(
+                blocking(move || store.set_fake_block(block)).await,
+                &format!("{APP} couldn't save its state. Try again."),
+            )?;
+        }
+        self.last_block = Some(block);
+        self.restarting = true;
+        self.table_open = true;
+        self.last_good = None;
+        engine(self.engine.start(&json).await, "The connection engine couldn't start.")?;
+        self.restarting = false;
+        self.started = clock::elapsed_realtime();
+        self.starts += 1;
+        self.engine_up.store(true, Ordering::SeqCst);
+        self.last_good = Some(json);
         Ok(())
     }
 
@@ -673,30 +758,15 @@ impl Session {
             input = self.input(setup, links, &blocked, Some(next.clone()), true);
             json = compile(&input, &self.own).await?;
             engine(self.engine.check(&json).await, "The connection engine rejected this setup.")?;
-            // The block is spent before the engine can hand out any of it, also if the start fails or the app dies now:
-            // a new table that couldn't be noted down doesn't start, or the next process would hand it out again.
-            if self.last_block != Some(input.fake_block) {
-                let (store, block) = (self.store.clone(), input.fake_block);
-                engine(
-                    blocking(move || store.set_fake_block(block)).await,
-                    &format!("{APP} couldn't save its state. Try again."),
-                )?;
-            }
-            self.last_block = Some(input.fake_block);
-            self.restarting = true;
-            self.table_open = true;
             // A node is kept in the engine from now on: Settings offers to sign it out even once Tailscale is off.
             if setup.tailscale() && !self.store.ts_stored() {
                 self.store.set_ts_stored(true);
             }
-            engine(self.engine.start(&json).await, "The connection engine couldn't start.")?;
-            self.restarting = false;
-            self.starts += 1;
+            self.launch(json.clone(), input.fake_block).await?;
             self.live.set_probe(Some(next));
             self.last_input = Some(input);
         }
         *self.live.tunnel_dns.write().unwrap() = compiler::probe_dns(&json).unwrap_or_default();
-        self.last_good = Some(json);
         let mut tags = compiler::shared(setup, &link_picker::ported(setup, links, &self.port_step), &blocked)?;
         tags.extend(
             setup
@@ -794,17 +864,15 @@ impl Session {
         })));
     }
 
-    /// What ran before a failed reload, back on the engine exactly as it was compiled, with a fresh probe pair; false if
-    /// it won't start. Until then the app's own tests have no way in.
-    async fn restore_last_good(&mut self) -> bool {
-        self.live.set_probe(None);
-        let Some(last) = self.last_input.clone() else { return false };
-        let Ok(next) = new_probe() else { return false };
+    /// What the engine runs, or ran before a failed reload or its own end, started again exactly as it was compiled, with
+    /// a fresh probe pair and in the next fake-IP block: the last start's may have answered lookups before it failed.
+    /// Until it runs the app's own tests have no way in.
+    async fn run_last(&mut self) -> Outcome {
+        let failed = |s: &Session| if s.restarting { Outcome::Failed } else { Outcome::Kept };
+        let (Some(last), Ok(next)) = (self.last_input.clone(), new_probe()) else { return failed(self) };
         // What ran, but never with tailnet DNS authority or a sign-in way around the exit that was taken back since.
         let mut setup = last.setup.clone();
         setup.home.ts_suffix_allowed = self.store.current().home.ts_suffix_allowed;
-        // A restarted engine is a new domain table: the next block after the failed start's (which may have answered
-        // lookups before it failed), noted down before the engine can hand any of it out.
         let fake_block = compiler::next_block(self.last_block.unwrap_or(last.fake_block), false);
         let ts_login_pending = last.ts_login_pending && self.ts_login_pending;
         let input = Input {
@@ -815,20 +883,149 @@ impl Session {
             ts_login_pending,
             ..last
         };
-        let Ok(json) = compile(&input, &self.own).await else { return false };
-        let store = self.store.clone();
-        if blocking(move || store.set_fake_block(fake_block)).await.is_err() || self.engine.start(&json).await.is_err()
-        {
-            return false;
+        let Ok(json) = compile(&input, &self.own).await else { return failed(self) };
+        let probe = self.live.probe();
+        self.live.set_probe(None);
+        if self.launch(json, fake_block).await.is_err() {
+            let outcome = failed(self);
+            if outcome == Outcome::Kept {
+                self.live.set_probe(probe);
+            }
+            return outcome;
         }
-        self.starts += 1;
         let starts = self.starts;
-        self.live.state.send_modify(|v| v.engine = starts);
-        self.last_block = Some(fake_block);
         self.live.set_probe(Some(next));
-        self.last_good = Some(json);
+        self.live.state.send_modify(|v| v.engine = starts);
         self.last_input = Some(input);
-        true
+        retime(); // a new engine, numbered afresh
+        Outcome::Ran
+    }
+
+    /// Moves the engine to the next block of stand-in addresses: what runs restarts on a new table. Open connections
+    /// close, and apps holding the old block's addresses are refused and look their names up again.
+    async fn rotate(&mut self, start: i32) {
+        if self.phase() != Phase::On || self.starts != start {
+            return;
+        }
+        let outcome = match self.run_last().await {
+            // The old engine is gone: once more, in the block after.
+            Outcome::Failed => self.run_last().await,
+            o => o,
+        };
+        match outcome {
+            Outcome::Ran => log::i(TAG, "stand-in addresses: moved to the next block"),
+            Outcome::Kept => log::w(TAG, "stand-in addresses: move not started, tried again at the next check"),
+            Outcome::Failed => self.lose("Connection lost.".into()).await,
+        }
+    }
+
+    /// Has the engine refuse everything but apps on Direct, as the setup is saved now ([`compiler::offline`]). False if
+    /// not even that starts.
+    async fn refuse_all(&mut self) -> bool {
+        let setup = self.store.current();
+        let input = |new| compiler::offline(self.input(&setup, &IndexMap::new(), &IndexSet::new(), None, new));
+        let (same, next) = (input(false), input(true));
+        if self.last_good.is_some() && compile(&same, &self.own).await.ok() == self.last_good {
+            return true;
+        }
+        let Ok(json) = compile(&next, &self.own).await else { return false };
+        engine(self.engine.check(&json).await, "").is_ok() && self.launch(json, next.fake_block).await.is_ok()
+    }
+
+    /// Nothing the user set up runs any more, and they didn't ask for that: neither the last change nor what ran before
+    /// started, or the engine ended. While the engine is there, apps stay offline, but for those on Direct, and never on
+    /// the normal connection; without one they are on it, as nothing else holds them back on Linux. Connecting is tried
+    /// again after a while ([`fake_pool::lost_wait`]), or at once when the setup, the sign-ins or the network change or
+    /// the engine comes back. Disconnect and Pause work as always. An engine that meanwhile is another user's ends the
+    /// connection: it is taken over only when asked, never by itself.
+    async fn lose(&mut self, why: String) {
+        let was = self.hold.take().map(|h| h.state);
+        if was.is_none() && self.steady() {
+            self.losses = 0;
+        }
+        self.generation += 1;
+        for job in [&mut self.health, &mut self.pool, &mut self.ts, &mut self.retry] {
+            cancel(job);
+        }
+        self.retries = 0;
+        self.retrying.clear();
+        self.rejected = None;
+        self.last_input = None;
+        self.forget_running();
+        let state = match self.engine.ours().await {
+            Ok(false) => return self.teardown(Some(why)).await,
+            Ok(true) if self.refuse_all().await => Held::Offline,
+            Err(e) if engine::missing(&e) => Held::Missing,
+            _ => Held::Broken,
+        };
+        self.restarting = false;
+        let (title, error) = match state {
+            Held::Offline => {
+                ("Apps are offline", format!("Apps on a route are offline while {APP} tries to connect again. {why}"))
+            }
+            Held::Broken => (
+                "Apps aren't protected",
+                format!("Apps use the normal connection while {APP} tries to connect again. {why}"),
+            ),
+            Held::Missing => (
+                "Apps aren't protected",
+                format!("Apps use the normal connection until the engine is back. {}", engine::MISSING),
+            ),
+        };
+        log::w(TAG, &format!("lost ({state:?}): {why}"));
+        self.live.state.send_replace(VpnState {
+            phase: Phase::Connecting,
+            error: Some(error.clone()),
+            offline: state == Held::Offline,
+            engine: self.starts,
+            ..VpnState::default()
+        });
+        self.live.summary.send_replace(title.into());
+        // Once, and again when apps go from offline to the normal connection.
+        if was.is_none_or(|w| w == Held::Offline && state != w) {
+            alert(&format!("{APP}: {title}"), &error);
+        }
+        self.hold = Some(Hold { why, state });
+        let (wait, me) = (fake_pool::lost_wait(self.losses), self.me.clone());
+        self.losses += 1;
+        replace(&mut self.retry, async move {
+            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+            let _ = me.send(Msg::Reconnect);
+        });
+        let me = self.me.clone();
+        self.net.set_on_change(Some(Arc::new(move || {
+            let _ = me.send(Msg::Reconnect);
+        })));
+    }
+
+    /// Connects again after a loss, with the setup as saved now.
+    async fn reconnect(&mut self) {
+        let Some(Hold { why, state }) = &self.hold else { return };
+        let (why, state) = (why.clone(), *state);
+        match self.engine.ours().await {
+            Ok(true) => {}
+            // Still gone: [`Session::watch_engine`] says when it is back.
+            Err(e) if engine::missing(&e) && state == Held::Missing => return,
+            _ => return self.lose(why).await,
+        }
+        cancel(&mut self.retry);
+        if let Err(e) = self.connecting().await {
+            log::e(TAG, &format!("reconnect: {}", redact::log(&e)));
+            self.lose(redact::message(&e, "Could not connect.")).await;
+        }
+    }
+
+    /// The last engine start has run long enough that its end isn't one more of its failures.
+    fn steady(&self) -> bool {
+        clock::elapsed_realtime() - self.started >= STEADY
+    }
+
+    /// Nothing of the user's runs: no tunnel to test, check or attribute traffic to.
+    fn forget_running(&self) {
+        self.live.set_probe(None);
+        *self.live.running.write().unwrap() = None;
+        self.live.tags.write().unwrap().clear();
+        self.live.tunnel_dns.write().unwrap().clear();
     }
 
     /// Applies the newest setup without dropping the tunnel; routes whose location is unchanged keep their server.
@@ -904,6 +1101,9 @@ impl Session {
 
     /// The setup or the accounts changed: reloaded, unless that is what runs or what the engine refused.
     async fn edited(&mut self, setup: Setup, accounts: IndexMap<String, String>) {
+        if self.hold.is_some() {
+            return self.reconnect().await;
+        }
         // Moved on from a refused setup (a switch put back): trying that one again later is a fresh attempt.
         if self.rejected.as_ref().is_some_and(|(s, _)| *s != setup) {
             self.rejected = None;
@@ -942,27 +1142,24 @@ impl Session {
         // The engine stops the old service before starting the new one: only then bring the last good config back. It
         // comes back with a new probe pair too: the old password may have been seen while the old engine's port was free.
         let restarted = self.restarting;
-        let restored = !restarted || self.restore_last_good().await;
-        self.restarting = false;
+        if restarted && self.run_last().await != Outcome::Ran {
+            self.lose(redact::message(&e, "Connection lost.")).await;
+            return false;
+        }
         // A retry of the running setup that failed before any engine restart is tried again later; one that restarted
         // every tunnel isn't, so a failing server never takes all apps offline every few minutes (a network change still
         // tries again). A refused edit is never retried this way: it waits for the next edit.
-        if restored && restarted {
+        if restarted {
             cancel(&mut self.retry);
-        } else if restored && self.applied.as_ref() == Some(setup) && *accounts == self.applied_accounts {
+        } else if self.applied.as_ref() == Some(setup) && *accounts == self.applied_accounts {
             let retrying = self.retrying.clone();
             self.retry_blocked(&retrying);
         }
-        if restored {
-            retime(); // a new engine, numbered afresh
-            let (error, refused) = (redact::message(&e, "Change not applied"), setup_hash(setup));
-            self.live.state.send_modify(|v| {
-                v.error = Some(error);
-                v.refused = refused;
-            });
-        } else {
-            self.teardown(Some(redact::message(&e, "Connection lost"))).await;
-        }
+        let (error, refused) = (redact::message(&e, "Change not applied"), setup_hash(setup));
+        self.live.state.send_modify(|v| {
+            v.error = Some(error);
+            v.refused = refused;
+        });
         false
     }
 
@@ -1267,8 +1464,9 @@ impl Session {
         }
     }
 
-    /// The engine's service: one that stops or fails while it runs ours (the system service restarted, a crash) is said
-    /// once it stays stopped, since every reload stops and starts it too.
+    /// The engine's service: one that stops or fails while it runs ours (the system service restarted, a crash) is acted on
+    /// once it stays stopped, since every reload stops and starts it too. An engine that was gone and is back is told at
+    /// once.
     fn watch_engine(&mut self) {
         cancel(&mut self.engine_watch);
         let (mine, up, e, me) = (self.session, self.engine_up.clone(), self.engine, self.me.clone());
@@ -1282,9 +1480,13 @@ impl Session {
                     let _ = me.send(Msg::Lost(mine, error));
                 });
             };
+            let mut gone = false;
             loop {
                 match e.service_status().await {
                     Ok(mut statuses) => loop {
+                        if std::mem::take(&mut gone) {
+                            let _ = me.send(Msg::Reconnect);
+                        }
                         match statuses.message().await {
                             Ok(Some(s)) => {
                                 let running = engine::running(&s);
@@ -1293,9 +1495,9 @@ impl Session {
                                     lost(Some(s.error_message));
                                 }
                             }
-                            Ok(None) => break,
-                            Err(_) => {
+                            Ok(None) | Err(_) => {
                                 up.store(false, Ordering::SeqCst);
+                                gone = true;
                                 lost(None);
                                 break;
                             }
@@ -1303,7 +1505,9 @@ impl Session {
                     },
                     Err(_) => {
                         up.store(false, Ordering::SeqCst);
-                        lost(None);
+                        if !std::mem::replace(&mut gone, true) {
+                            lost(None);
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1311,18 +1515,34 @@ impl Session {
         }));
     }
 
-    /// The engine stopped on its own while connection `mine` ran: said, like a failed connect, unless it came back, is
-    /// being restarted, or that connection already ended.
+    /// The engine stopped on its own while connection `mine` ran (a crash, or its package was updated), unless it came
+    /// back or that connection already ended: what ran starts again, or is lost ([`Session::lose`]).
     async fn lost(&mut self, mine: i32, error: Option<String>) {
-        if self.engine_up.load(Ordering::SeqCst) || self.restarting || self.session != mine || self.phase() != Phase::On
-        {
+        if self.engine_up.load(Ordering::SeqCst) || self.session != mine || matches!(self.phase(), Phase::Off) {
             return;
         }
         let why = match error.filter(|e| !e.trim().is_empty()) {
             Some(e) => format!("The unbraid engine stopped: {}", redact::clean(&e)),
-            None => format!("The unbraid engine stopped, so {APP}'s connection ended."),
+            None => "The unbraid engine stopped.".into(),
         };
-        self.teardown(Some(why)).await;
+        // One that ended soon after its start isn't started again at once: it would only end again.
+        let steady = self.steady();
+        self.last_good = None;
+        match &self.hold {
+            Some(Hold { state: Held::Offline, .. }) if steady => self.reconnect().await,
+            Some(Hold { state: Held::Offline, .. }) => self.lose(why).await,
+            // Nothing ran: tried again in a while, or once the engine is back.
+            Some(_) => {}
+            None => {
+                self.restarting = true; // nothing to give up any more
+                let again = steady && self.engine.ours().await.unwrap_or(false);
+                if again && self.run_last().await == Outcome::Ran {
+                    log::w(TAG, &format!("{why} Connected again."));
+                } else {
+                    self.lose(why).await;
+                }
+            }
+        }
     }
 
     /// Stops the engine and the tunnel; the connection's task stays. When the engine may still run them (its stop
@@ -1331,25 +1551,28 @@ impl Session {
     async fn stop_engine(&mut self, keep: bool) -> bool {
         if let Err(e) = self.engine.stop().await {
             log::e(TAG, &format!("stop: {}", redact::log(&e)));
-            if keep && self.phase() == Phase::On {
+            if keep && (self.phase() == Phase::On || self.live.state.borrow().offline) {
                 self.live.state.send_modify(|v| v.error = Some(NOT_STOPPED.into()));
                 alert(&format!("{APP} is still on"), NOT_STOPPED);
                 return false;
             }
         }
-        cancel(&mut self.watch);
-        cancel(&mut self.health);
+        for job in
+            [&mut self.watch, &mut self.health, &mut self.pool, &mut self.retry, &mut self.ts, &mut self.engine_watch]
+        {
+            cancel(job);
+        }
         self.generation += 1;
         self.session += 1;
-        cancel(&mut self.retry);
+        self.hold = None;
+        self.losses = 0;
+        self.restarting = false;
         self.retries = 0;
         self.retrying.clear();
         self.net.set_on_change(None);
         self.refusals.clear();
         self.gone.clear();
         self.live.failing.write().unwrap().clear();
-        cancel(&mut self.ts);
-        cancel(&mut self.engine_watch);
         self.ts_login_pending = false;
         self.table_open = false;
         self.net.stop();
@@ -1357,12 +1580,9 @@ impl Session {
         self.rejected = None;
         self.last_good = None;
         self.last_input = None;
-        self.live.set_probe(None);
         self.links.clear();
         self.applied_accounts.clear();
-        *self.live.running.write().unwrap() = None;
-        self.live.tags.write().unwrap().clear();
-        self.live.tunnel_dns.write().unwrap().clear();
+        self.forget_running();
         true
     }
 
@@ -1383,7 +1603,7 @@ impl Session {
 
     /// Traffic leaves without the VPN until resumed, by hand or after `minutes`.
     async fn pause_now(&mut self, minutes: i32) {
-        if self.phase() != Phase::On || !self.stop_engine(true).await {
+        if (self.phase() != Phase::On && self.hold.is_none()) || !self.stop_engine(true).await {
             return;
         }
         self.pauses += 1;
@@ -1415,6 +1635,33 @@ impl Session {
     /// What the tray and the command line show of the running connection.
     fn notify(&self, setup: &Setup) {
         self.live.summary.send_replace(summary(setup));
+    }
+}
+
+/// Asks the engine how many stand-in addresses it can still give, and has it move to the next block in time
+/// ([`fake_pool`]).
+async fn watch_pool(me: Inbox, engine: &'static Engine) {
+    let (mut wait, mut said) = (fake_pool::EVERY, None);
+    loop {
+        tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+        // Counted before the time is taken: a start in between makes an old block's count look too fresh to act on, never
+        // the new one's look overdue.
+        let left = engine.fake_ip_remaining().await.unwrap_or(-1);
+        let Some((start, started)) = locked(&me, |s| (s.starts, s.started)).await else { return };
+        let since = Some(clock::elapsed_realtime() - started);
+        let step = fake_pool::step(left, since);
+        wait = fake_pool::next_check(step, since);
+        match step {
+            Step::Nothing | Step::Wait => {}
+            Step::Rotate => {
+                let _ = me.send(Msg::Rotate(start));
+            }
+            Step::Exhausted => {
+                if said.replace(start) != Some(start) {
+                    log::w(TAG, "stand-in addresses: used up before the next move is due, new lookups fail until then");
+                }
+            }
+        }
     }
 }
 
@@ -1614,6 +1861,12 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     }
 }
 
+/// `f` as `job`, on a task of its own, instead of what was.
+fn replace(job: &mut Option<JoinHandle<()>>, f: impl Future<Output = ()> + Send + 'static) {
+    cancel(job);
+    *job = Some(tokio::spawn(f));
+}
+
 fn cancel(job: &mut Option<JoinHandle<()>>) {
     if let Some(j) = job.take() {
         j.abort();
@@ -1798,8 +2051,8 @@ pub mod profiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DIRECT, Location, Profile, Route, WgPeer};
-    use std::path::Path;
+    use crate::model::{DIRECT, Location, Profile, Route, SsProfile, WgPeer};
+    use std::path::{Path, PathBuf};
 
     fn base() -> Setup {
         Setup {
@@ -1872,9 +2125,12 @@ mod tests {
     /// A connection with its own store and published state, and an engine that isn't there: nothing listens on its
     /// socket and its program is missing, so starts fail as they would without one.
     fn session(dir: &Path) -> Session {
-        let engine = Box::leak(Box::new(Engine::new(&dir.join("engine.sock"), &dir.join("unbraid-engine"), dir)));
-        let (me, _) = mpsc::unbounded_channel();
-        Session::new(Box::leak(Box::default()), test_store(dir), engine, me)
+        session_on(dir, Engine::new(&dir.join("engine.sock"), &dir.join("unbraid-engine"), dir)).0
+    }
+
+    fn session_on(dir: &Path, engine: Engine) -> (Session, mpsc::UnboundedReceiver<Msg>) {
+        let (me, inbox) = mpsc::unbounded_channel();
+        (Session::new(Box::leak(Box::default()), test_store(dir), Box::leak(Box::new(engine)), me), inbox)
     }
 
     /// As if `setup` had connected.
@@ -2053,10 +2309,9 @@ mod tests {
         assert_eq!(IndexMap::from([("nord".to_string(), true)]), stuck(&s, &b));
     }
 
-    /// Engine failures show a fixed text, or how to start a missing engine. An engine that stops on its own ends the
-    /// connection with what it said, unless it came back or that connection already ended.
-    #[tokio::test]
-    async fn engine_failures_and_losses() {
+    /// Engine failures show a fixed text, or how to start a missing engine.
+    #[test]
+    fn engine_failures() {
         let failed = |e: tonic::Status| {
             engine::<(), _>(Err(e), "The connection engine couldn't start.").unwrap_err().to_string()
         };
@@ -2065,6 +2320,14 @@ mod tests {
             "The connection engine couldn't start.",
             failed(tonic::Status::invalid_argument("private_key: \"aGVsbG8=\""))
         );
+    }
+
+    /// An engine that is gone (none is on the socket here) loses the connection, unless it came back or that connection
+    /// already ended: apps are on the normal connection, which the window says with how to start the engine, and it
+    /// stays so until the engine is back. Edits, sign-ins and a repeated start change nothing meanwhile; Pause and
+    /// Disconnect work as always.
+    #[tokio::test]
+    async fn an_engine_that_is_gone_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = session(dir.path());
         connected(&mut s, &base());
@@ -2072,12 +2335,67 @@ mod tests {
         s.lost(s.session, None).await;
         s.engine_up.store(false, Ordering::SeqCst);
         s.lost(s.session - 1, None).await;
-        assert_eq!(Phase::On, s.phase());
+        assert_eq!((Phase::On, false), (s.phase(), s.hold.is_some()));
+        s.losses = 3; // of a connection that has held since
+        let generation = s.generation;
         s.lost(s.session, Some(" ".into())).await;
-        assert_eq!(Some(format!("The unbraid engine stopped, so {APP}'s connection ended.")), s.live.state().error);
+        let v = s.live.state();
+        let error = v.error.clone().unwrap();
+        assert!(error.starts_with("Apps use the normal connection") && error.ends_with(engine::MISSING), "{error}");
+        assert_eq!((Phase::Connecting, false, 1), (v.phase, v.offline, s.losses));
+        assert_eq!((Held::Missing, "The unbraid engine stopped."), {
+            let h = s.hold.as_ref().unwrap();
+            (h.state, h.why.as_str())
+        });
+        // Nothing runs, and what a provider or a health check still had to say is about nothing.
+        assert!(s.live.running().is_none() && s.live.tags().is_empty() && s.live.probe().is_none());
+        assert!(s.retry.is_some() && s.health.is_none() && s.pool.is_none() && s.generation > generation);
+        s.store.update(|_| Setup { default_route: "us".into(), ..base() });
+        let edit = Msg::Edited(Box::new((s.store.current(), IndexMap::new())));
+        for m in [edit, Msg::Reconnect, Msg::NetChanged, Msg::Reload(Reload::default()), Msg::Rotate(s.starts)] {
+            s.on(m).await;
+            assert_eq!(v, s.live.state());
+        }
+        s.connect().await;
+        s.lost(s.session, None).await;
+        assert_eq!((v, 1), (s.live.state(), s.losses));
+        // A pause resumes as always; a disconnect ends it all.
+        s.handle(Cmd::Pause(1, 0)).await;
+        assert_eq!((Phase::Paused, true, true), (s.phase(), s.hold.is_none(), s.retry.is_none()));
         connected(&mut s, &base());
         s.lost(s.session, Some("start tun: operation not permitted".into())).await;
-        assert_eq!(Some("The unbraid engine stopped: start tun: operation not permitted".into()), s.live.state().error);
+        assert_eq!("The unbraid engine stopped: start tun: operation not permitted", s.hold.as_ref().unwrap().why);
+        s.handle(Cmd::Stop(2)).await;
+        assert_eq!((VpnState::default(), true, true), (s.live.state(), s.hold.is_none(), s.retry.is_none()));
+        s.on(Msg::Reconnect).await;
+        assert_eq!(Phase::Off, s.phase());
+    }
+
+    /// A move to the next stand-in addresses that fails before the engine lets go of what runs (here: the block can't be
+    /// noted down) changes nothing and is tried again. Once the old engine is gone it is tried once more, each time in
+    /// the next block, never back in one whose addresses apps may hold; then the connection is lost.
+    #[tokio::test]
+    async fn a_move_gives_nothing_up_before_its_block_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        connected(&mut s, &base());
+        s.store.set_fake_block(3).unwrap();
+        (s.last_block, s.table_open) = (Some(3), true);
+        let blocked = ["nl", "us"].map(String::from).into_iter().collect();
+        s.last_input = Some(s.input(&base(), &IndexMap::new(), &blocked, None, false));
+        let probe = Some((40_000, "pw".to_string()));
+        s.live.set_probe(probe.clone());
+        let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        s.on(Msg::Rotate(s.starts + 1)).await; // about another start
+        s.on(Msg::Rotate(s.starts)).await;
+        mode(0o700);
+        assert_eq!((Phase::On, false, Some(3), 3), (s.phase(), s.restarting, s.last_block, s.store.fake_block()));
+        assert_eq!((probe, true), (s.live.probe(), s.live.running().is_some()));
+        s.on(Msg::Rotate(s.starts)).await;
+        assert_eq!((Some(5), 5), (s.last_block, s.store.fake_block()));
+        assert_eq!((Some(Held::Missing), false), (s.hold.as_ref().map(|h| h.state), s.restarting));
     }
 
     /// An edit the engine refuses leaves what runs, says why and marks that setup refused; the same edit isn't tried
@@ -2318,5 +2636,192 @@ mod tests {
         );
         started("Home");
         assert_eq!(None, *refused().borrow());
+    }
+
+    // ---- on the real engine ------------------------------------------------------------------------------------------
+
+    /// The engine's service, run as this user, ended with the test.
+    struct Daemon(std::process::Child);
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The real engine on `dir`'s socket, with its files in `dir`; None while it isn't built (`UNBRAID_ENGINE_BIN`).
+    fn daemon(dir: &Path) -> Option<(Daemon, PathBuf)> {
+        let built = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/out/unbraid-engine"));
+        let bin = std::env::var_os("UNBRAID_ENGINE_BIN").map_or(built, PathBuf::from);
+        if !bin.is_file() || !Path::new("/usr/bin/curl").exists() {
+            eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+            return None;
+        }
+        std::fs::create_dir_all(dir).unwrap();
+        let log = std::fs::File::options().create(true).append(true).open(dir.join("log")).unwrap();
+        let mut run = std::process::Command::new(&bin);
+        run.args(["run", "--working-directory"]).arg(dir).arg("--socket").arg(dir.join("engine.sock"));
+        let daemon = Daemon(run.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+        for _ in 0..200 {
+            if std::os::unix::net::UnixStream::connect(dir.join("engine.sock")).is_ok() {
+                return Some((daemon, bin));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the engine didn't start: {}", std::fs::read_to_string(dir.join("log")).unwrap_or_default());
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// The published state once `f` holds of it, within half a minute.
+    async fn until(live: &Live, what: &str, f: impl FnMut(&VpnState) -> bool) -> VpnState {
+        let mut state = live.state.subscribe();
+        match tokio::time::timeout(Duration::from_secs(30), state.wait_for(f)).await {
+            Ok(v) => v.unwrap().clone(),
+            Err(_) => panic!("{what}: {:?}", live.state()),
+        }
+    }
+
+    /// The engine restarted under connected apps, as an update of its package does, gone for longer, unable to start any
+    /// setup, and handed to another user. Two programs (copies of curl) fetch the address a web server sees them come
+    /// from: one on the default route, a Shadowsocks exit leaving from 127.0.0.2, one on Direct, from 127.0.0.1. A local
+    /// proxy stands in for the TUN.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restarted_engine_is_connected_again() {
+        use std::io::{Read, Write};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |n: &str| tmp.path().join(n);
+        let Some((_exit, bin)) = daemon(&dir("exit")) else { return };
+        let (exit_port, proxy) = (free_port(), free_port());
+        let exit = Engine::new(&dir("exit").join("engine.sock"), &bin, &dir("exit"));
+        let routing = serde_json::json!({
+            "inbounds": [{"type": "shadowsocks", "listen": "127.0.0.1", "listen_port": exit_port, "method": "aes-128-gcm", "password": "one"}],
+            "outbounds": [{"type": "direct", "inet4_bind_address": "127.0.0.2"}],
+        });
+        exit.start(&routing.to_string()).await.unwrap();
+        let web = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", web.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut s in web.incoming().flatten() {
+                let _ = s.read(&mut [0; 4096]);
+                let ip = s.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ip}", ip.len());
+            }
+        });
+        let [routed, direct] = ["routed", "direct"].map(dir);
+        for c in [&routed, &direct] {
+            std::fs::copy("/usr/bin/curl", c).unwrap();
+        }
+        // Where the server sees both come from, off this thread: "" when refused.
+        let seen = async || {
+            let (url, curls) = (url.clone(), [routed.clone(), direct.clone()]);
+            blocking(move || {
+                curls.map(|curl| {
+                    let args = ["-s", "--max-time", "5", "--proxy", &format!("socks5://127.0.0.1:{proxy}"), &url];
+                    let out = std::process::Command::new(curl).args(args).output().unwrap();
+                    String::from_utf8_lossy(&out.stdout).into_owned()
+                })
+            })
+            .await
+        };
+        let both = ["127.0.0.2".to_string(), "127.0.0.1".to_string()];
+
+        let mut service = daemon(&dir("engine")).unwrap().0;
+        let restart = |service: &mut Daemon, meanwhile: &dyn Fn()| {
+            let _ = service.0.kill();
+            let _ = service.0.wait();
+            meanwhile();
+            *service = daemon(&dir("engine")).unwrap().0;
+        };
+        // While `broken`, a config with the exit in it starts nothing: it wants an address this computer doesn't have.
+        let broken: &'static AtomicBool = Box::leak(Box::default());
+        let mut engine = Engine::new(&dir("engine").join("engine.sock"), &bin, &dir("engine"));
+        engine.adapt = Some(Box::new(move |config| {
+            let mut c: serde_json::Value = serde_json::from_str(config).unwrap();
+            let has_exit = c["outbounds"].as_array().unwrap().iter().any(|o| o["type"] == "shadowsocks");
+            let listen = if has_exit && broken.load(Ordering::SeqCst) { "192.0.2.1" } else { "127.0.0.1" };
+            for i in c["inbounds"].as_array_mut().unwrap().iter_mut().filter(|i| i["type"] == "tun") {
+                *i = serde_json::json!({"type": "mixed", "tag": "tun", "listen": listen, "listen_port": proxy});
+            }
+            c.to_string()
+        }));
+        let store = tmp.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let (mut s, inbox) = session_on(&store, engine);
+        let ss = SsProfile {
+            name: "Exit".into(),
+            server: "127.0.0.1".into(),
+            port: exit_port.into(),
+            method: "aes-128-gcm".into(),
+            password: "one".into(),
+            plugin: None,
+            plugin_opts: None,
+        };
+        let setup = Setup {
+            routes: vec![Route { ss: Some(ss), ..Route::new("a", Location::default()) }],
+            default_route: "a".into(),
+            apps: [(direct.to_string_lossy().into_owned(), DIRECT.to_string())].into_iter().collect(),
+            ..Setup::default()
+        };
+        s.store.update(|_| setup.clone());
+        let (live, me, store) = (s.live, s.me.clone(), s.store.clone());
+        s.connect().await;
+        assert_eq!((Phase::On, None, 1), (s.phase(), live.state().error, live.state().engine));
+        assert_eq!(both, seen().await);
+        let block = store.fake_block();
+        tokio::spawn(s.run(inbox));
+        // As if it had been up for more than a minute.
+        let long = || locked(&me, |s| s.started -= STEADY);
+
+        // Restarted: what ran runs again, on fresh stand-in addresses. So does a move to fresh ones.
+        long().await;
+        restart(&mut service, &|| ());
+        let v = until(live, "restarted", |v| v.engine == 2).await;
+        assert_eq!((Phase::On, None, both.clone()), (v.phase, v.error, seen().await));
+        me.send(Msg::Rotate(2)).unwrap();
+        until(live, "moved to the next block", |v| v.engine == 3).await;
+        assert_eq!((both.clone(), (block + 2) % 8), (seen().await, store.fake_block()));
+
+        // Gone for longer: said, and connected again once it is back.
+        long().await;
+        restart(&mut service, &|| {
+            let gone = waited(live, |v| v.phase == Phase::Connecting && v.error.is_some());
+            assert!(gone.error.unwrap().ends_with(engine::MISSING));
+        });
+        let v = until(live, "back", |v| v.phase == Phase::On).await;
+        assert_eq!((None, both.clone()), (v.error, seen().await));
+
+        // Neither an edit nor what ran before it starts: apps are offline, but for those on Direct.
+        broken.store(true, Ordering::SeqCst);
+        store.update(|s| Setup { prefs: crate::model::Prefs { lan: !s.prefs.lan, ..s.prefs.clone() }, ..s.clone() });
+        let v = until(live, "offline", |v| v.offline).await;
+        assert!(v.phase == Phase::Connecting && v.error.unwrap().starts_with("Apps on a route are offline"));
+        assert_eq!([String::new(), both[1].clone()], seen().await);
+        assert!(live.running().is_none());
+        broken.store(false, Ordering::SeqCst);
+        let v = until(live, "tried again by itself", |v| v.phase == Phase::On).await;
+        assert_eq!((None, both.clone()), (v.error, seen().await));
+        assert_eq!(Some(store.current()), live.running());
+
+        // Another user's by the time it is back: left to them.
+        long().await;
+        restart(&mut service, &|| {
+            let owner = dir("engine").join("owner.json");
+            let text = std::fs::read_to_string(&owner).unwrap();
+            // SAFETY: getuid has no preconditions and always succeeds.
+            let theirs = text.replace(&unsafe { libc::getuid() }.to_string(), "54321");
+            assert_ne!(text, theirs);
+            std::fs::write(&owner, theirs).unwrap();
+        });
+        let v = until(live, "another user's", |v| v.phase == Phase::Off).await;
+        assert_eq!(Some("The unbraid engine stopped."), v.error.as_deref());
+    }
+
+    /// [`until`], from code that isn't async.
+    fn waited(live: &Live, f: impl FnMut(&VpnState) -> bool) -> VpnState {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(until(live, "gone", f)))
     }
 }

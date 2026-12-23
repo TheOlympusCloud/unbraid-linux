@@ -13,6 +13,7 @@ pub mod desktop_settings;
 pub mod engine;
 pub mod error;
 pub mod exit_check;
+pub mod fake_pool;
 pub mod fortinet;
 pub mod health;
 pub mod http;

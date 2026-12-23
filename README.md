@@ -121,8 +121,8 @@ other apps reach it through their own exit, like any other server. Turn off your
 takes all traffic with two half routes (OpenVPN's `redirect-gateway def1`, openfortivpn's `--half-internet-routes`):
 those routes come before unbraid's, so no app would reach its exit.
 
-Upgrading the package restarts the engine, which ends the connection (it never keeps your configuration to bring it
-back by itself): apps use your normal connection until you connect again.
+Upgrading the package restarts the engine, which ends the connection. unbraid, if it is open, connects again a few
+seconds later; until then apps use your normal connection.
 
 ## Use
 

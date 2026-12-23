@@ -1,0 +1,248 @@
+{
+    "dns": {
+        "cache_capacity": 4096,
+        "final": "local",
+        "optimistic": {
+            "enabled": true,
+            "timeout": "1h"
+        },
+        "rules": [
+            {
+                "preferred_by": [
+                    "local"
+                ],
+                "server": "local"
+            },
+            {
+                "query_type": [
+                    "A",
+                    "AAAA"
+                ],
+                "rewrite_ttl": 1,
+                "server": "fake"
+            },
+            {
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/spotify/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "spotify"
+                        ]
+                    }
+                ],
+                "server": "local",
+                "type": "logical"
+            },
+            {
+                "action": "reject",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "reject",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "reject"
+            }
+        ],
+        "servers": [
+            {
+                "inet4_range": "198.18.0.0/18",
+                "tag": "fake",
+                "type": "fakeip"
+            },
+            {
+                "tag": "local",
+                "type": "local"
+            }
+        ],
+        "strategy": "ipv4_only",
+        "timeout": "5s"
+    },
+    "endpoints": [],
+    "inbounds": [
+        {
+            "address": [
+                "172.19.0.1/30"
+            ],
+            "auto_route": true,
+            "mtu": 9000,
+            "stack": "gvisor",
+            "strict_route": true,
+            "tag": "tun",
+            "type": "tun",
+            "udp_timeout": "30m"
+        }
+    ],
+    "log": {
+        "level": "warn",
+        "timestamp": false
+    },
+    "outbounds": [
+        {
+            "tag": "direct",
+            "type": "direct"
+        }
+    ],
+    "route": {
+        "auto_detect_interface": true,
+        "default_domain_resolver": "local",
+        "final": "direct",
+        "find_process": true,
+        "rules": [
+            {
+                "action": "hijack-dns",
+                "inbound": [
+                    "tun"
+                ],
+                "protocol": "dns"
+            },
+            {
+                "action": "hijack-dns",
+                "inbound": [
+                    "tun"
+                ],
+                "network": "udp",
+                "port": 53
+            },
+            {
+                "action": "reject",
+                "ip_cidr": [
+                    "198.18.64.0/18",
+                    "198.18.128.0/18",
+                    "198.18.192.0/18",
+                    "198.19.0.0/18",
+                    "198.19.64.0/18",
+                    "198.19.128.0/18",
+                    "198.19.192.0/18"
+                ],
+                "no_drop": true
+            },
+            {
+                "action": "resolve",
+                "inbound": [
+                    "tun"
+                ],
+                "process_path": [
+                    "/usr/lib/unbraid/bin/unbraid"
+                ],
+                "server": "local"
+            },
+            {
+                "inbound": [
+                    "tun"
+                ],
+                "outbound": "direct",
+                "process_path": [
+                    "/usr/lib/unbraid/bin/unbraid"
+                ]
+            },
+            {
+                "action": "resolve",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/spotify/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "spotify"
+                        ]
+                    }
+                ],
+                "server": "local",
+                "type": "logical"
+            },
+            {
+                "mode": "or",
+                "outbound": "direct",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/spotify/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "spotify"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "reject",
+                "mode": "or",
+                "no_drop": true,
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "reject",
+                "mode": "or",
+                "no_drop": true,
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "reject",
+                "no_drop": true
+            }
+        ]
+    }
+}

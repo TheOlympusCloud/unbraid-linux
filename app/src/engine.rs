@@ -80,11 +80,17 @@ pub fn running(s: &ServiceStatus) -> bool {
     s.status == service_status::Type::Started as i32 || s.status == service_status::Type::Starting as i32
 }
 
+/// What tests make of each config to run it: the TUN, for one, needs a real machine.
+#[cfg(test)]
+pub type Adapt = Box<dyn Fn(&str) -> String + Send + Sync>;
+
 pub struct Engine {
     channel: Channel,
     engine_binary: PathBuf,
     runtime_dir: PathBuf,
     worker: Mutex<Option<(Child, Channel)>>,
+    #[cfg(test)]
+    pub adapt: Option<Adapt>,
 }
 
 impl Engine {
@@ -95,6 +101,8 @@ impl Engine {
             engine_binary: engine_binary.into(),
             runtime_dir: runtime_dir.into(),
             worker: Mutex::new(None),
+            #[cfg(test)]
+            adapt: None,
         }
     }
 
@@ -139,6 +147,8 @@ impl Engine {
     /// Runs `config` in place of whatever runs. A service another user on this computer started is taken over first,
     /// which polkit lets the user allow.
     pub async fn start(&self, config: &str) -> Result<(), Status> {
+        #[cfg(test)]
+        let config = &self.adapt.as_ref().map_or_else(|| config.into(), |f| f(config));
         let request = StartServiceRequest { config_content: config.into(), options: None };
         // 120 s: with nobody owning it the engine asks polkit first, which away from the session at the screen is a password.
         // The calls own their clients and request, so a start can run on any of the runtime's threads (it is Send).
@@ -162,6 +172,13 @@ impl Engine {
             },
         )
         .await
+    }
+
+    /// Whether the engine is this user's, as it stays over its own restarts. What starts it without being asked to looks
+    /// first: it never takes the engine from another user, or has polkit ask for a password.
+    pub async fn ours(&self) -> Result<bool, Status> {
+        let info = deadline(5, self.desktop().get_daemon_info(timed((), 5))).await?.into_inner();
+        Ok(info.ownership == DaemonOwnership::Caller as i32)
     }
 
     /// Stops this user's service; an error means it may still run.
