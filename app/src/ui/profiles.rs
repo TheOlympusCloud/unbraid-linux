@@ -41,7 +41,8 @@ fn delete_text(s: &Setup, name: &str) -> String {
     }
 }
 
-/// What a profile keeps, in words: "Netherlands · 3 apps elsewhere" (apps on a route other than its default).
+/// What a profile keeps, in words: "Netherlands · 3 apps elsewhere · 1 website" (apps on a route other than its
+/// default).
 pub fn summary(s: &Setup, p: &Profile) -> String {
     if !p.ready() {
         return "Empty · no default route yet".into();
@@ -51,7 +52,12 @@ pub fn summary(s: &Setup, p: &Profile) -> String {
         1 => "1 app elsewhere".into(),
         n => format!("{n} apps elsewhere"),
     };
-    format!("{} · {elsewhere}", s.route_name(&p.default_route))
+    let websites = match p.sites.len() {
+        0 => String::new(),
+        1 => " · 1 website".into(),
+        n => format!(" · {n} websites"),
+    };
+    format!("{} · {elsewhere}{websites}", s.route_name(&p.default_route))
 }
 
 /// Under Routes' header while a profile is shown but not in use: what is in use, Back to it (Close with none), and Use,

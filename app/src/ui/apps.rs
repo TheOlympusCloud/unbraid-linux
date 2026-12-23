@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::APP;
-use crate::model::{DIRECT, Prefs, Route, Setup, take_graphemes};
+use crate::model::{BLOCK, DIRECT, Prefs, Route, Setup, take_graphemes};
 
 /// An app the Apps page lists, by `pkg`: the key the setup routes it by (a desktop entry's id, or a program's path).
 /// `routable`: the engine can tell its traffic apart (not a script, an interpreter or an AppImage,
@@ -447,6 +447,7 @@ pub fn view(
             default_only: follows.is_none() && !a.routable,
             today: match today.get(&a.pkg) {
                 _ if !stats => String::new(),
+                Some(b) if current == BLOCK => bytes_text(*b),
                 Some(b) => {
                     let to = setup.route(Some(&current)).map_or_else(
                         || if current == DIRECT { "your own connection".into() } else { "the default route".into() },

@@ -19,6 +19,7 @@ pub mod sign_in;
 pub mod stats;
 pub mod status;
 pub mod tour;
+pub mod websites;
 pub mod welcome;
 
 use crate::error::{Challenge, Error};
@@ -102,8 +103,8 @@ pub fn route_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
     s.refuses_removing(&IndexSet::from([id.to_string()]), name.as_deref().unwrap_or("This route"))
 }
 
-/// `s` without routes `gone`; the store then puts their apps back on the default ([`Setup::tidy`]). Check
-/// [`Setup::refuses_removing`] first: the default itself never moves.
+/// `s` without routes `gone`; the store then puts their apps back on the default and drops their websites
+/// ([`Setup::tidy`]). Check [`Setup::refuses_removing`] first: the default itself never moves.
 fn without(s: &Setup, gone: &IndexSet<String>) -> Setup {
     Setup { routes: s.routes.iter().filter(|r| !gone.contains(&r.id)).cloned().collect(), ..s.clone() }
 }
@@ -112,6 +113,7 @@ fn without(s: &Setup, gone: &IndexSet<String>) -> Setup {
 fn dropped(s: &Setup, d: &str, id: &str) -> Setup {
     s.editing(Some(d), |mut p| {
         p.apps.retain(|_, v| v != id);
+        p.sites.retain(|_, v| v != id);
         p.added.retain(|a| a != id);
         p
     })
@@ -1598,7 +1600,8 @@ impl Ui {
         }
     }
 
-    /// Removes route `id`; its apps follow the default. Refused, changing nothing, while it is a default.
+    /// Removes route `id`; its apps follow the default, its websites their app. Refused, changing nothing, while it is a
+    /// default.
     pub fn remove_route(&self, id: &str) -> Option<CarriesDefault> {
         let mut refused = None;
         self.store.edit(|s| {
@@ -1656,7 +1659,7 @@ impl Ui {
                 if p.default_route == id {
                     p.default_route = copy.clone();
                 }
-                p.apps.values_mut().filter(|v| *v == id).for_each(|v| *v = copy.clone());
+                p.apps.values_mut().chain(p.sites.values_mut()).filter(|v| *v == id).for_each(|v| *v = copy.clone());
                 p.added.iter_mut().filter(|a| *a == id).for_each(|a| *a = copy.clone());
                 p
             })
@@ -2499,6 +2502,7 @@ pub(crate) mod tests {
     fn a_draft_owns_and_drops_its_routes() {
         let mut s = base();
         s.apps = apps(&[("firefox", "us")]);
+        s.sites = apps(&[("example.com", "us")]);
         let w = world(s.save_as("Home").add("Travel", false), &[("nord", "{}")]);
         assert_eq!("us", w.ui.own_route("us"), "the profile in use changes the route itself");
         w.ui.view(Some("Travel"));
@@ -2507,9 +2511,11 @@ pub(crate) mod tests {
         let s = w.setup();
         let travel = profile(&s, "Travel");
         assert_eq!((nl2.as_str(), Some(&us2)), (travel.default_route.as_str(), travel.apps.get("firefox")));
+        assert_eq!(Some(&us2), travel.sites.get("example.com"));
+        let live = "us".to_string();
         assert_eq!(
-            ("nl", Some(&"us".to_string())),
-            (s.default_route.as_str(), s.apps.get("firefox")),
+            ("nl", Some(&live), Some(&live)),
+            (s.default_route.as_str(), s.apps.get("firefox"), s.sites.get("example.com")),
             "the live setup keeps its own"
         );
         assert_eq!(
@@ -2523,7 +2529,7 @@ pub(crate) mod tests {
         assert_eq!(us2, w.ui.own_route(&us2), "its own already");
         w.ui.drop_route(&us2);
         let s = w.setup();
-        assert!(profile(&s, "Travel").apps.is_empty());
+        assert!(profile(&s, "Travel").apps.is_empty() && profile(&s, "Travel").sites.is_empty());
         assert!(s.route(Some(&us2)).is_none(), "no other profile lists the copy: it goes");
         assert!(s.route(Some("us")).is_some());
         w.ui.view(None);
