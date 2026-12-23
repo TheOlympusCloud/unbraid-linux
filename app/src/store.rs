@@ -658,7 +658,7 @@ impl Store {
         ok
     }
 
-    fn seal(&self, name: &str, value: &str) -> bool {
+    pub(crate) fn seal(&self, name: &str, value: &str) -> bool {
         let Ok(key) = self.key() else { return false };
         let cipher = Aes256Gcm::new(&key.into());
         let iv: [u8; 12] = rand::random();
@@ -669,7 +669,7 @@ impl Store {
     }
 
     /// What the sealed file `name` holds; none when there is no such file.
-    fn unseal(&self, name: &'static str) -> std::result::Result<Option<String>, Trouble> {
+    pub(crate) fn unseal(&self, name: &'static str) -> std::result::Result<Option<String>, Trouble> {
         let b = match fs::read(self.dir.join(name)) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

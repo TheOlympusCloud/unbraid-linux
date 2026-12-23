@@ -169,7 +169,7 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_open_url(|u| desktop::open(&u));
     p.on_dismiss_notice(|| {
-        with(|win| win.ui.notice.send_replace(None));
+        with(|win| win.ui.dismiss_notice());
     });
     p.on_set_tailscale(|on| edit(|s| logic::set_tailscale(s, on)));
     p.on_ts_login(|u| {

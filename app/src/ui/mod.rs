@@ -12,6 +12,7 @@ pub mod picker;
 pub mod profiles;
 pub mod qr;
 pub mod recovery;
+mod releases;
 pub mod routes;
 pub mod settings;
 pub mod sign_in;
@@ -170,7 +171,9 @@ pub struct Ui {
     pub exits: watch::Sender<IndexMap<String, ExitReport>>,
     /// Engine start and attempts asked of it: four at most, also when Routes is opened again.
     tried: Mutex<(i32, i32)>,
-    /// Something sign-out couldn't finish and the user must do by hand; shown in Settings, cleared by setting none.
+    /// The device slots of the providers signed out of.
+    slots: releases::Slots,
+    /// Something sign-out couldn't finish and the user must do by hand; shown in Settings until it is dismissed.
     pub notice: watch::Sender<Option<String>>,
     pub forms: watch::Sender<Forms>,
     pending: Mutex<Pending>,
@@ -214,11 +217,6 @@ fn clear_clip_if(secret: &str) {
     if !secret.trim().is_empty() && desktop::clip_text().is_some_and(|c| c.trim() == secret.trim()) {
         desktop::clear_clip();
     }
-}
-
-/// True if the provider released this computer's slot (or has nothing to release).
-fn release(id: &str, blob: &str) -> bool {
-    providers::get(id).is_none_or(|p| p.sign_out(blob))
 }
 
 fn provider_name(id: &str) -> String {
@@ -311,6 +309,7 @@ impl Ui {
     ) -> Arc<Ui> {
         let disclosed = ui_prefs.is_some_and(|p| p.get_boolean("disclosure_accepted", false));
         let ui = Arc::new(Ui {
+            slots: releases::Slots::new(store.clone()),
             store,
             rt,
             live,
@@ -339,6 +338,7 @@ impl Ui {
         });
         ui.opened();
         ui.follow_exits();
+        ui.follow_releases();
         ui
     }
 
@@ -371,6 +371,7 @@ impl Ui {
             u.catalogs_read.send_replace(true);
         });
         self.save_imported_servers();
+        self.slots.ask();
     }
 
     /// The setup as it stands, and its changes to come.
@@ -591,6 +592,8 @@ impl Ui {
                     } else {
                         f.challenges.shift_remove(id);
                     }
+                } else if let (Some(Error::DeviceLeft(_)), Some(e)) = (&failure, &error) {
+                    ui.warn(e); // no form to show it in, but the device still has to be removed by hand
                 }
             });
             ui.signing.send_modify(|s| {
@@ -617,8 +620,14 @@ impl Ui {
             })
             .collect();
         clean.extend(asked.map(|c| c.keep.clone()).unwrap_or_default());
-        let blob = p.sign_in(&clean)?;
-        let saved = self.store.account(id, Some(&blob));
+        // No release of this provider runs meanwhile: it could remove the device this sign-in uses.
+        let turn = self.slots.turn(id);
+        let saved = {
+            let _turn = held(&turn);
+            let blob = p.sign_in(&clean)?;
+            self.store.account(id, Some(&blob))
+        };
+        self.slots.ask();
         held(&providers::SIGNED_IN_AT).insert(id.into(), now_ms());
         // First provider on a fresh install: its placeholder route goes there. Nothing else moves.
         let before: Vec<String> = self.store.current_accounts().into_keys().filter(|k| k != id).collect();
@@ -687,32 +696,25 @@ impl Ui {
         self.rt.spawn_blocking(move || clear_clip_if(&secret));
     }
 
+    /// Adds `text` to the notice, once.
     fn warn(&self, text: &str) {
         self.notice.send_modify(|n| {
             *n = Some(match n.take() {
+                Some(old) if old.lines().any(|l| l == text) => old,
                 Some(old) => format!("{old}\n{text}"),
                 None => text.into(),
             })
         });
     }
 
-    fn unreleased(&self, names: &[String]) {
-        let all = names.join(", ");
-        self.warn(&format!(
-            "Couldn't release this computer's device slot at {all}. Remove it in your {all} account{}.",
-            if names.len() > 1 { "s" } else { "" }
-        ));
-    }
-
+    /// Signs out of `provider`: the account goes at once, and its device slot is released, now or later.
     pub fn sign_out(self: &Arc<Self>, provider: &str) {
         let (ui, provider) = (self.clone(), provider.to_string());
         self.rt.spawn_blocking(move || {
-            let blob = ui.store.current_accounts().get(&provider).cloned();
-            ui.store.account(&provider, None); // a failed save shows the unsaved banner; the account is out of memory either way
+            // A failed save shows the unsaved banner; the account is out of memory either way.
+            ui.slots.list.sign_out(&provider, now_ms());
             ui.reset_if_empty();
-            if blob.is_some_and(|b| !release(&provider, &b)) {
-                ui.unreleased(&[provider_name(&provider)]);
-            }
+            ui.slots.ask();
         });
     }
 
@@ -836,21 +838,15 @@ impl Ui {
 
     /// Signs out of everything: back to the first-run screen.
     pub fn sign_out_all(self: &Arc<Self>) {
-        let accounts = self.store.current_accounts();
         let tailscale = self.store.current().tailscale();
         let ui = self.clone();
         self.rt.spawn(async move {
             let logged_out = ui.stop_vpn(tailscale).await;
-            let store = ui.store.clone();
-            if ui.while_stopped("sign out", async move { blocking(move || store.sign_out_all()).await }).await.is_none()
-            {
+            let list = ui.slots.list.clone();
+            let out = async move { blocking(move || list.sign_out_all(now_ms())).await };
+            if ui.while_stopped("sign out", out).await.is_none() {
                 return;
             }
-            // Released only now: a running tunnel would lose its key while still carrying traffic.
-            let revoked: Vec<_> = accounts
-                .into_iter()
-                .map(|(id, blob)| (provider_name(&id), tokio::task::spawn_blocking(move || release(&id, &blob))))
-                .collect();
             // Nothing a provider asked or linked to outlives signing out of everything.
             ui.forms.send_modify(|f| {
                 f.form.clear();
@@ -861,15 +857,8 @@ impl Ui {
             ui.import_draft.send_modify(Draft::clear);
             ui.signed_in.send_replace(false);
             ui.tailscale_left(logged_out);
-            let mut kept = vec![];
-            for (name, released) in revoked {
-                if !released.await.unwrap_or(false) {
-                    kept.push(name);
-                }
-            }
-            if !kept.is_empty() {
-                ui.unreleased(&kept);
-            }
+            // Released only now: a running tunnel would lose its key while still carrying traffic.
+            ui.slots.ask();
         });
     }
 
@@ -1943,8 +1932,13 @@ pub(crate) mod tests {
             let setup = self.dir.path().join("setup.bin");
             let good = std::fs::read(&setup).unwrap();
             std::fs::write(&setup, "garbage, and long enough").unwrap();
-            self.ui = start(open_store(self.dir.path()), &self.rt, self.live);
+            self.restart();
             good
+        }
+
+        /// Starts again on what is saved.
+        pub(crate) fn restart(&mut self) {
+            self.ui = start(open_store(self.dir.path()), &self.rt, self.live);
         }
     }
 

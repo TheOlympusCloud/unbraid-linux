@@ -214,6 +214,23 @@ pub(super) fn wait_for(ui: &Arc<Ui>, what: &str, done: impl Fn() -> bool) -> Rep
     }
 }
 
+/// Waits for a sign-out that `out` tells of, then for its device slots' first try: what couldn't be released is said
+/// here too.
+pub(super) fn signed_out(ui: &Arc<Ui>, out: impl Fn() -> bool) -> Reply {
+    let before = ui.notice.borrow().clone();
+    let r = wait_for(ui, "Signing out", &out);
+    if !out() {
+        return r;
+    }
+    let tried = until(WAIT, || ui.slots_tried());
+    let said = ui.notice.borrow().clone().filter(|_| *ui.notice.borrow() != before);
+    Reply::ok(match said {
+        Some(n) => n,
+        None if tried => String::new(),
+        None => "Signed out. The device slot is still being released; the window says if that fails".into(),
+    })
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;

@@ -1,7 +1,7 @@
 //! `unbraid provider`: signing in and out, and each provider's settings.
 
 use super::place::{countries, signed_in};
-use super::serve::{table, until, wait_for};
+use super::serve::{signed_out, table, until};
 use super::*;
 use crate::limits::LIMIT_OPT;
 use crate::providers::Provider;
@@ -187,7 +187,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 return Reply::ok(format!("Not signed in to {}", p.name()));
             }
             ui.sign_out(p.id());
-            wait_for(ui, "Signing out", || !ui.store().current_accounts().contains_key(p.id()))
+            signed_out(ui, || !ui.store().current_accounts().contains_key(p.id()))
         }
         ProviderCmd::Set { provider: id, key, value } => {
             let (p, account) = match signed_in(ui, id) {
