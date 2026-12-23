@@ -17,6 +17,9 @@ pub enum Error {
     /// A saved server's address is one no server can have ([`crate::addr`]): final too, and the user is told.
     #[error("{0} has a saved address that can't be used. Pick the server again")]
     BadAddress(String),
+    /// The route asks for something this account can't do (a protocol it has no sign-in for): final too.
+    #[error("{0}")]
+    Unsupported(String),
     /// A failure with a message meant for the user ([`crate::redact`] keeps secrets out of it).
     #[error("{0}")]
     Fail(String),

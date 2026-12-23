@@ -40,7 +40,8 @@ pub fn message(e: &(dyn std::error::Error + 'static), fallback: &str) -> String 
             | Error::Fail(_)
             | Error::DeviceLeft(_)
             | Error::NoLongerOffered(_)
-            | Error::BadAddress(_),
+            | Error::BadAddress(_)
+            | Error::Unsupported(_),
         ) => own(),
         None if e.is::<serde_json::Error>() => fallback.into(),
         Some(Error::Invalid(_) | Error::State(_)) => own(),
@@ -59,6 +60,7 @@ pub fn log(e: &(dyn std::error::Error + 'static)) -> String {
         Some(Error::Challenge(_)) => "Challenge",
         Some(Error::NoLongerOffered(_)) => "NoLongerOffered",
         Some(Error::BadAddress(_)) => "BadAddress",
+        Some(Error::Unsupported(_)) => "Unsupported",
         Some(Error::Fail(_)) => "Fail",
         Some(Error::DeviceLeft(_)) => "DeviceLeft",
         Some(Error::Status { .. }) => "Status",

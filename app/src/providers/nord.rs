@@ -1,7 +1,7 @@
 //! NordVPN: NordLynx (WireGuard), or OpenVPN UDP/TCP, which Double VPN and Onion over VPN need.
 
 use super::nord_api::{self, Place};
-use super::{Field, Limit, Opt, PROTECT, Provider, encode};
+use super::{Field, Limit, Opt, PROTECT, Protocol, Provider, encode};
 use crate::error::{Error, Result};
 use crate::manual::{self, require};
 use crate::model::{Country, Link, Location, Server, WgPeer, eq_ignore_case};
@@ -53,6 +53,14 @@ impl Provider for Nord {
 
     fn help(&self) -> String {
         "Nord Account → NordVPN → Manual setup → Generate new token.".into()
+    }
+
+    fn protocols(&self) -> &'static [Protocol] {
+        &[
+            (None, "NordLynx", "Fastest. Built on WireGuard"),
+            (Some("openvpn_udp"), "OpenVPN UDP", "Wider compatibility"),
+            (Some("openvpn_tcp"), "OpenVPN TCP", "For networks that block VPNs. Much slower than the others"),
+        ]
     }
 
     fn protection(&self) -> Option<Opt> {

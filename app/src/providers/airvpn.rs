@@ -1,4 +1,4 @@
-//! AirVPN over WireGuard. AirVPN issues the key per *device* (Client Area → Devices), together with a device-specific
+//! AirVPN over WireGuard, or OpenVPN with an API key. AirVPN issues the key per *device* (Client Area → Devices), together with a device-specific
 //! tunnel address and a preshared key; one device's key, address and preshared key serve every server, and every
 //! server shares one [Peer] key (kept in the account and used for every server).
 //!
@@ -19,17 +19,21 @@
 //! configs; a pasted .conf overrides it and the port). Every plan allows 5 connections at once, each to a different
 //! server: two tunnels to the *same* server need two devices' keys.
 //!
+//! OpenVPN runs on a profile AirVPN's generator makes for this device when a route connects: UDP 443 on the standard
+//! entry (tls-auth), TCP 443 on the alternative one (tls-crypt, which hides even the OpenVPN start).
+//!
 //! The device unbraid made can be given a new key now and then ([`Provider::rotate`]).
 
 use super::key_provider::{self, Account, KeyProvider};
 use super::mullvad::wg_keys;
 use super::surfshark::Source;
 use super::{
-    AUTO, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Provider, ROTATE_CHOICES, ROTATE_OPT, encode, is_io, plans,
+    AUTO, Device, ENTRY_OPT, Field, Limit, Opt, PORT_OPT, Protocol, Provider, ROTATE_CHOICES, ROTATE_OPT, encode,
+    is_io, plans,
 };
 use crate::catalog::{self, Entry};
 use crate::error::{Challenge, Error, Result};
-use crate::manual::require;
+use crate::manual::{parse_ovpn, reaches_only, require};
 use crate::model::{Country, Link, Location, Server, eq_ignore_case};
 use crate::wg_conf::valid_wg_key;
 use crate::{APP, addr, http};
@@ -122,6 +126,23 @@ static API_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[0-9a-fA-F]{64}$
 static AMNEZIA: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?imR)^[[:space:]]*(jc|jmin|jmax|s[1-4]|h[1-4]|i[1-5])[[:space:]]*=").unwrap());
 
+/// An OpenVPN protocol: the generator's name for it, the number of the entry it answers at (1 standard, 2 alternative, as
+/// in a WireGuard tunnel's `entries`), and what its profile must say.
+struct OpenVpn {
+    protocol: &'static str,
+    generator: &'static str,
+    entry: usize,
+    net: &'static str,
+    wrap: &'static str,
+}
+const OPEN_VPN: [OpenVpn; 2] = [
+    OpenVpn { protocol: "openvpn_udp", generator: "openvpn_1_udp_443", entry: 1, net: "udp", wrap: "tls-auth" },
+    OpenVpn { protocol: "openvpn_tcp", generator: "openvpn_3_tcp_443", entry: 2, net: "tcp", wrap: "tls-crypt" },
+];
+const NO_KEY: &str =
+    "AirVPN's OpenVPN needs a sign-in with an API key. Sign in again with one, or choose WireGuard for this route";
+const STILL_MAKING: &str = "AirVPN is still making the new key. It is tried again";
+
 fn device_field() -> Field {
     Field { secret: false, hint: "As listed in the Client Area".into(), ..Field::new(DEVICE, "Device name") }
 }
@@ -186,6 +207,18 @@ impl Provider for AirVpn {
         format!(
             "Easiest: in the AirVPN Client Area open API (airvpn.org/apisettings), add an API key and paste it here. {APP} then adds a device of its own to your account, which takes about half a minute, and removes it when you sign out. Or open Config Generator, choose WireGuard, a device and any server, then generate the .conf and paste the whole file."
         )
+    }
+
+    fn protocols(&self) -> &'static [Protocol] {
+        &[
+            (None, "WireGuard", "Fastest"),
+            (Some("openvpn_udp"), "OpenVPN UDP", "Wider compatibility. Needs the API key sign-in"),
+            (
+                Some("openvpn_tcp"),
+                "OpenVPN TCP",
+                "For networks that block VPNs. Much slower than the others. Needs the API key sign-in",
+            ),
+        ]
     }
 
     /// `currentload` of the status API is the server's load in percent.
@@ -290,8 +323,7 @@ impl Provider for AirVpn {
                 if a.renewing > 0 {
                     return a.device_id.as_ref() == Some(&d.id) && d.status != "deleted";
                 }
-                a.device_id.as_ref().map_or(Some(&d.name) == a.device.as_ref(), |id| d.id == *id)
-                    && d.key == a.device_key
+                same_device(&a, d)
             };
             Ok(!devices(key)?.iter().any(mine))
         };
@@ -375,7 +407,7 @@ impl Provider for AirVpn {
                 pause(2_000);
             }
         }
-        Err(Error::Fail("AirVPN is still making the new key. It is tried again".into()))
+        Err(Error::Fail(STILL_MAKING.into()))
     }
 
     /// Removes the device unbraid made; one of the user's own stays. A device already gone counts as removed.
@@ -425,8 +457,13 @@ impl Provider for AirVpn {
         key_provider::countries(self, account)
     }
 
+    /// A WireGuard route as any key provider's; an OpenVPN one takes the same server.
     fn connect(&self, loc: &Location, account: &str) -> Result<Link> {
-        key_provider::connect(self, loc, account)
+        let Some(protocol) = &loc.protocol else { return key_provider::connect(self, loc, account) };
+        let Some(o) = OPEN_VPN.iter().find(|o| o.protocol == protocol) else {
+            return Err(Error::Unsupported("AirVPN doesn't offer that protocol. Choose another in the route".into()));
+        };
+        open_vpn(o, loc, account)
     }
 
     fn servers(&self, loc: &Location, account: &str, limit: usize) -> Result<Vec<Server>> {
@@ -494,6 +531,69 @@ impl KeyProvider for AirVpn {
     fn peer_key(&self, sv: &Server, a: &Account) -> String {
         a.public_key.clone().unwrap_or_else(|| sv.public_key.clone())
     }
+}
+
+/// `loc`'s server over `o`, with a profile made for this device and checked to reach only that server.
+fn open_vpn(o: &OpenVpn, loc: &Location, blob: &str) -> Result<Link> {
+    let a = key_provider::account(blob)?;
+    let Some(key) = a.api_key.as_ref().filter(|_| a.device.is_some()) else {
+        return Err(Error::Unsupported(NO_KEY.into()));
+    };
+    // Its name as listed now: the generator falls back to the Default device for one it doesn't know.
+    let device = devices(key)?.into_iter().find(|d| same_device(&a, d)).ok_or_else(|| {
+        if a.renewing > 0 {
+            return Error::Fail(STILL_MAKING.into());
+        }
+        Error::Auth {
+            message: format!("{APP}'s AirVPN device is gone or was renewed. Sign in to AirVPN again"),
+            url: Some(DEVICES.into()),
+        }
+    })?;
+    let wire_guard = key_provider::connect(&AirVpn, loc, blob)?;
+    let server = wire_guard.server().clone();
+    let entries = if let Link::Wg { entries, .. } = wire_guard { entries } else { vec![] };
+    let at = match entries.into_iter().nth(o.entry - 1) {
+        Some(ip) => ip,
+        None if o.entry == 1 => server.ip.clone(),
+        None => {
+            return Err(Error::Fail(format!(
+                "AirVPN's server list can't be read right now, and OpenVPN TCP needs it to check {}. Try again later",
+                server.name
+            )));
+        }
+    };
+    let made = generate(key, o.generator, &server.name, &device.name)?.ok_or_else(|| {
+        Error::Fail(format!("AirVPN didn't make an OpenVPN profile for {}. Try again later", server.name))
+    })?;
+    let profile = parse_ovpn(&made, &server.name, "", "")?;
+    if !reaches_only(&profile, &at, 443, o.net, o.wrap) {
+        return Err(Error::Fail(format!("AirVPN's OpenVPN profile doesn't match {}. Try again", server.name)));
+    }
+    Ok(Link::Ovpn { server, profile })
+}
+
+/// Whether `d` is the device of `a`, with the key `a` has.
+fn same_device(a: &Account, d: &DeviceInfo) -> bool {
+    a.device_id.as_ref().map_or(Some(&d.name) == a.device.as_ref(), |id| d.id == *id) && d.key == a.device_key
+}
+
+/// `device`'s config for `server` over the generator's `protocol`; none when AirVPN answers something else.
+fn generate(key: &str, protocol: &str, server: &str, device: &str) -> Result<Option<String>> {
+    let query: [(&str, &str); 7] = [
+        ("protocols", protocol),
+        ("servers", server),
+        ("device", device),
+        ("system", "linux"),
+        ("resolve", "on"),
+        ("iplayer_entry", "ipv4"),
+        ("iplayer_exit", "ipv4"),
+    ];
+    let made = api("generator", key, &query)?;
+    if made.trim_start().starts_with('{') {
+        failed(&made)?;
+        return Ok(None);
+    }
+    Ok(Some(made))
 }
 
 /// The API key and id of the device unbraid made; none for one of the user's own or a pasted config.
@@ -636,21 +736,9 @@ fn signed(key: &str, d: &DeviceInfo, own: bool, outgoing: Option<&Account>) -> R
         .min_by_key(|e| e.load)
         .and_then(|e| e.server_name.clone())
         .ok_or_else(|| Error::Io("Empty AirVPN server list".into()))?;
-    let protocols = format!("wireguard_1_udp_{}", AirVpn.default_port());
-    let query: [(&str, &str); 7] = [
-        ("protocols", &protocols),
-        ("servers", &server),
-        ("device", &d.name),
-        ("system", "linux"),
-        ("resolve", "on"),
-        ("iplayer_entry", "ipv4"),
-        ("iplayer_exit", "ipv4"),
-    ];
-    let conf = api("generator", key, &query)?;
-    if conf.trim_start().starts_with('{') {
-        failed(&conf)?;
-        return Err(Error::Fail(format!("AirVPN didn't make a config for {}. Try again later", d.name)));
-    }
+    let protocol = format!("wireguard_1_udp_{}", AirVpn.default_port());
+    let conf = generate(key, &protocol, &server, &d.name)?
+        .ok_or_else(|| Error::Fail(format!("AirVPN didn't make a config for {}. Try again later", d.name)))?;
     let a = key_provider::account(&key_provider::sign_in(&AirVpn, &IndexMap::from([("key".to_string(), conf)]))?)?;
     let listed = d.key.as_deref().map(str::trim).filter(|k| !k.is_empty());
     let made = wg_keys::public_of(&a.private_key);

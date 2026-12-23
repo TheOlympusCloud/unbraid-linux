@@ -46,10 +46,7 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
         };
         list.retain(|c| allowed.iter().any(|x| same(x, &c.code)));
         if list.is_empty() {
-            return Reply::fail(
-                FAILED,
-                format!("No country offers {} right now", picker::nord_labels(Some(&group), None).0),
-            );
+            return Reply::fail(FAILED, format!("No country offers {} right now", picker::group_label(Some(&group))));
         }
     }
     if list.is_empty() {

@@ -1399,6 +1399,154 @@ mod tests {
             assert_eq!(None, AirVpn.in_use(&signed(&AirVpn, &conf("10.164.20.6/32", 1637))));
         }
 
+        /// An AirVPN generator's OpenVPN profile, reaching `remote`.
+        fn air_ovpn(remote: &str, tcp: bool) -> String {
+            let (proto, exit, wrap) = if tcp {
+                ("tcp", "", "<tls-crypt>")
+            } else {
+                ("udp", "explicit-exit-notify 5", "key-direction 1\n<tls-auth>")
+            };
+            let end = if tcp { "</tls-crypt>" } else { "</tls-auth>" };
+            let cert = "-----BEGIN CERTIFICATE-----\nMIIBhTCCASugAwIBAgIUQ1Q7fFb2Y9bqMUZkO9X0m2lC1c0wCgYIKoZIzj0EAwIw\n-----END CERTIFICATE-----";
+            format!(
+                "client\ndev tun\nremote {remote}\nproto {proto}\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nauth-nocache\nverb 3\n{exit}\nkeepalive 10 60\nreneg-sec 3600\npush-peer-info\nsetenv UV_IPV6 yes\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM:AES-256-CBC:AES-192-GCM:AES-192-CBC:AES-128-GCM:AES-128-CBC:CHACHA20-POLY1305\ndata-ciphers-fallback AES-256-CBC\nauth SHA512\n<ca>\n{cert}\n</ca>\n<cert>\n{cert}\n</cert>\n<key>\n-----BEGIN TEST KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA\n-----END TEST KEY-----\n</key>\n{wrap}\n-----BEGIN OpenVPN Static key V1-----\n00000000000000000000000000000000\n-----END OpenVPN Static key V1-----\n{end}"
+            )
+        }
+
+        /// Where a server's profile says to connect: its entry, unless a test says otherwise.
+        type Remote = Arc<dyn Fn(&Entry, bool) -> String + Send + Sync>;
+
+        /// The fake AirVPN also makes OpenVPN profiles, for `remote`. The generator's last query for one is kept.
+        fn makes_profiles(remote: Remote) -> Arc<Mutex<IndexMap<String, String>>> {
+            let status = airvpn::parse(&fixture("providers/airvpn_status.json"), "").unwrap();
+            let (asked, real) = (Arc::new(Mutex::new(IndexMap::new())), airvpn::API_CALL.read().unwrap().clone());
+            let last = asked.clone();
+            *airvpn::API_CALL.write().unwrap() = Arc::new(move |service, key, query| {
+                let q: IndexMap<String, String> = query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                if service != "generator" || !q["protocols"].starts_with("openvpn") {
+                    return real(service, key, query);
+                }
+                let tcp = q["protocols"].contains("tcp");
+                let server = status.iter().find(|e| e.server_name.as_ref() == q.get("servers")).unwrap();
+                *last.lock().unwrap() = q;
+                Ok(air_ovpn(&remote(server, tcp), tcp))
+            });
+            asked
+        }
+
+        fn over(protocol: &str) -> Location {
+            Location { protocol: Some(protocol.into()), ..by_country("airvpn", "Netherlands") }
+        }
+
+        #[track_caller]
+        fn refused(text: &str, r: Result<Link>) -> Error {
+            let e = r.err().unwrap_or_else(|| panic!("connected, expected: {text}"));
+            assert!(e.to_string().contains(text), "{e}");
+            e
+        }
+
+        /// An OpenVPN route takes the server WireGuard would, with a profile the generator makes for this device; checked
+        /// to reach that server only.
+        #[test]
+        fn airvpn_open_vpn_routes_use_a_profile_made_for_the_device() {
+            let _held = offline();
+            let air = fake_air(&["Default"]);
+            let blob = air_sign_in(None).unwrap();
+            let real = airvpn::API_CALL.read().unwrap().clone();
+            let own: Remote = Arc::new(|e, tcp| format!("{} 443", e.ips[usize::from(tcp)]));
+            let asked = makes_profiles(own.clone());
+            let get = |k: &str| asked.lock().unwrap()[k].clone();
+            let profile = |l: Link| match l {
+                Link::Ovpn { server, profile } => (server, profile.config),
+                other => panic!("{other:?}"),
+            };
+            let (server, config) = profile(AirVpn.connect(&over("openvpn_tcp"), &blob).unwrap());
+            assert_eq!(
+                ["openvpn_3_tcp_443", &server.name, "unbraid"].map(String::from),
+                [get("protocols"), get("servers"), get("device")]
+            );
+            assert!(config.contains("<tls-crypt>") && server.country == "NL", "{server:?}");
+            let (_, config) = profile(AirVpn.connect(&over("openvpn_udp"), &blob).unwrap());
+            assert!(config.contains("<tls-auth>") && get("protocols") == "openvpn_1_udp_443");
+            // A device renamed on the website: the profile is asked for under its new name, found by its id.
+            air.lock().unwrap().last().name = "Renamed".into();
+            AirVpn.connect(&over("openvpn_udp"), &blob).unwrap();
+            assert_eq!("Renamed", get("device"));
+            // WireGuard stays as it was: no OpenVPN profile asked for.
+            asked.lock().unwrap().clear();
+            assert!(matches!(AirVpn.connect(&by_country("airvpn", "Netherlands"), &blob), Ok(Link::Wg { .. })));
+            assert!(asked.lock().unwrap().is_empty());
+
+            // A profile that would dial anything else is refused: another address, the other entry, another port or
+            // transport, a second remote.
+            type Says = fn(&Entry) -> String;
+            let wrong: [(&str, Says); 9] = [
+                ("openvpn_tcp", |_| "203.0.113.99 443".into()),
+                ("openvpn_tcp", |e| format!("{} 443", e.ips[0])),
+                ("openvpn_udp", |e| format!("{} 443", e.ips[1])),
+                ("openvpn_tcp", |e| format!("{} 443\nremote 203.0.113.99 443", e.ips[1])),
+                ("openvpn_tcp", |e| format!("{} 443\n--remote 203.0.113.99 443", e.ips[1])),
+                ("openvpn_tcp", |e| format!("{} 1194", e.ips[1])),
+                // No port given: OpenVPN would use 1194.
+                ("openvpn_tcp", |e| e.ips[1].clone()),
+                ("openvpn_tcp", |e| format!("{} 443 udp", e.ips[1])),
+                ("openvpn_udp", |e| format!("{} 443 tcp", e.ips[0])),
+            ];
+            for (protocol, remote) in wrong {
+                *airvpn::API_CALL.write().unwrap() = real.clone();
+                makes_profiles(Arc::new(move |e, _| remote(e)));
+                refused("doesn't match", AirVpn.connect(&over(protocol), &blob));
+            }
+            *airvpn::API_CALL.write().unwrap() = real.clone();
+            makes_profiles(Arc::new(|e, _| {
+                format!("{} 443\n<connection>\nremote 203.0.113.99 443\n</connection>", e.ips[1])
+            }));
+            refused("", AirVpn.connect(&over("openvpn_tcp"), &blob));
+
+            *airvpn::API_CALL.write().unwrap() = real.clone();
+            let devices = real.clone();
+            *airvpn::API_CALL.write().unwrap() =
+                Arc::new(
+                    move |s, k, q| {
+                        if s == "generator" { Ok(r#"{"error":"Server unknown"}"#.into()) } else { devices(s, k, q) }
+                    },
+                );
+            refused("couldn't answer", AirVpn.connect(&over("openvpn_tcp"), &blob));
+            assert!(matches!(
+                refused("doesn't offer", AirVpn.connect(&over("openvpn_xyz"), &blob)),
+                Error::Unsupported(_)
+            ));
+            // The device is gone: sign in again, no profile asked for. Its key only being renewed is no such thing.
+            *airvpn::API_CALL.write().unwrap() = real;
+            air.lock().unwrap().last().key = String::new();
+            let renewing = Account { renewing: 1, ..account(&blob).unwrap() };
+            assert!(matches!(
+                refused("still making", AirVpn.connect(&over("openvpn_udp"), &encode(&renewing).unwrap())),
+                Error::Fail(_)
+            ));
+            assert!(matches!(
+                refused("Sign in to AirVPN again", AirVpn.connect(&over("openvpn_udp"), &blob)),
+                Error::Auth { .. }
+            ));
+            // A pasted config has no API key: it says so, final (no cached tunnel stands in), and asks AirVPN nothing.
+            *airvpn::API_CALL.write().unwrap() = Arc::new(|_, _, _| panic!("asked"));
+            let pasted = signed(&AirVpn, &conf("10.164.20.6/32", 1637));
+            assert!(matches!(refused("API key", AirVpn.connect(&over("openvpn_udp"), &pasted)), Error::Unsupported(_)));
+        }
+
+        /// OpenVPN TCP checks the server's alternative entry: with only the catalogue (no entries), it says so instead of
+        /// guessing.
+        #[test]
+        fn airvpn_open_vpn_tcp_needs_the_status_list() {
+            let _held = offline();
+            fake_air(&["Default"]);
+            let blob = air_sign_in(None).unwrap();
+            *airvpn::STATUS.write().unwrap() = Arc::new(|| Err(Error::Io("offline".into())));
+            let listed = catalogue("airvpn");
+            *airvpn::CATALOGUE.write().unwrap() = Arc::new(move || Ok(listed.clone()));
+            refused("can't be read right now", AirVpn.connect(&over("openvpn_tcp"), &blob));
+        }
+
         /// New keys for unbraid's own AirVPN device.
         mod renewal {
             use super::*;
