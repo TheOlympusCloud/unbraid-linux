@@ -6,7 +6,7 @@ use super::*;
 use crate::taildrop;
 use crate::ts_login::{self, SignIn};
 use crate::ui::{Ui, server_change_text, settings as logic, tailscale_refused, tailscale_text};
-use crate::vpn::{Phase, TsNode};
+use crate::vpn::TsNode;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -108,7 +108,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             let signed_in = ts_login::signed_in(node).filter(|_| s.tailscale());
             let text = format!(
                 "{}\n{}{}{}{}",
-                logic::tailscale_sub(h.tailscale, v.phase == Phase::On, v.ts_state.as_deref()),
+                logic::tailscale_sub(h, &v),
                 h.ts_control_url
                     .as_deref()
                     .map_or_else(|| "Tailscale's control server".into(), |u| format!("Control server: {u}")),

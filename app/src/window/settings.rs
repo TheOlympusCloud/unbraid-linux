@@ -18,7 +18,7 @@ use crate::{app, desktop, keyring, paths, stats, taildrop, vpn};
 use indexmap::IndexMap;
 use slint::Global;
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Glue {
@@ -38,6 +38,8 @@ pub struct Glue {
     /// Why the home tunnel's config couldn't be imported; why the last file picked couldn't be.
     wg_error: Option<String>,
     import_error: Option<String>,
+    /// Since when a Tailscale auth key hasn't signed in ([`logic::ts_key_waits`]).
+    key_waits: Option<Instant>,
     /// Every 5 s while a provider's new key is being set up.
     tick: Option<slint::Timer>,
     prompt: Option<PromptView>,
@@ -52,7 +54,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -170,8 +172,8 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| win.ui.dismiss_notice());
     });
     p.on_set_tailscale(|on| edit(|s| logic::set_tailscale(s, on)));
-    p.on_ts_login(|u| {
-        with(|win| win.ts_login(&u));
+    p.on_ts_login(|| {
+        with(Win::ts_browser);
     });
     p.on_allow_suffix(|d, on| edit(|s| logic::allow_suffix(s, &d, on)));
     p.on_set_lan(|on| edit(|s| logic::set_lan(s, on)));
@@ -267,12 +269,19 @@ pub(super) fn wire(w: &AppWindow) {
             }
         });
     });
-    p.on_set_tailscale_server(|url, key| {
+    // Another server is refused as signing out is; what went wrong once asked, the notice says.
+    p.on_set_tailscale_server(|url| {
         with(|win| {
-            let some = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
-            if let Err(r) = win.ui.set_tailscale_server(some(&url), some(&key)) {
+            let url = Some(url.trim().to_string()).filter(|u| !u.is_empty());
+            if let Err(r) = win.ui.set_tailscale_server(url, None) {
                 win.ui.notice.send_replace(Some(r.text()));
             }
+        });
+    });
+    p.on_set_tailscale_key(|key| {
+        with(|win| {
+            let url = win.ui.setup().borrow().home.ts_control_url.clone();
+            let _ = win.ui.set_tailscale_server(url, Some(key.trim().into())); // the same server: never refused
         });
     });
     // The files are picked first, for the device clicked; its name is the one the page shows.
@@ -392,6 +401,14 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let notice = ui.notice.borrow().clone();
     let sending = taildrop::sending().borrow().clone();
     let key_file = paths::data().ok().filter(|d| keyring::in_file(d)).map(paths::shown);
+    let waits = logic::ts_key_waits(*vpn::live().ts_try.borrow(), vpn);
+    if !waits {
+        g.key_waits = None;
+    } else if g.key_waits.is_none() {
+        g.key_waits = Some(Instant::now());
+        super::poke_after(logic::KEY_SLOW);
+    }
+    let ts_key_slow = g.key_waits.is_some_and(|since| since.elapsed() >= logic::KEY_SLOW);
     let v = logic::view(&logic::Inputs {
         setup,
         vpn,
@@ -407,6 +424,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         device: g.device.as_ref(),
         plan: g.plan.as_deref(),
         ts_node: *app::store().ts_node.borrow(),
+        ts_waiting: win.s.borrow().ts_link.is_some(),
+        ts_key_slow,
         sending: sending.as_ref(),
         login: g.login.unwrap_or_default(),
         theme: *ds::theme().borrow(),

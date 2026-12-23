@@ -18,6 +18,7 @@ use unbraid::desktop_settings::Theme;
 use unbraid::model::{Location, OwnServer, Route, Setup, WgPeer};
 use unbraid::providers::{self, Opt};
 use unbraid::taildrop::Sending;
+use unbraid::ts_login::SignIn;
 use unbraid::ui::importer::{self as ilogic, Draft};
 use unbraid::ui::settings::{self as logic, Act, End, Glyph};
 use unbraid::ui::status::Tone;
@@ -70,7 +71,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -172,6 +173,7 @@ struct World {
     login: (bool, bool, bool),
     theme: Theme,
     sending: Option<Sending>,
+    ts_node: Option<SignIn>,
 }
 
 impl World {
@@ -215,6 +217,7 @@ impl World {
             login: (false, true, true),
             theme: Theme::System,
             sending: None,
+            ts_node: None,
         }
     }
 
@@ -243,7 +246,9 @@ impl World {
             opts: &self.opts,
             device: None,
             plan: None,
-            ts_node: None,
+            ts_node: self.ts_node,
+            ts_waiting: false,
+            ts_key_slow: false,
             sending: self.sending.as_ref(),
             login: self.login,
             theme: self.theme,
@@ -409,6 +414,46 @@ fn advanced_settings_open() {
     assert!(shoot(&shot, 1280, 800, Duration::from_secs(20)) == closed, "a second click closes it");
 }
 
+/// Tailscale's page before signing in: its server, and both ways to sign in side by side. A key is hidden as it is typed,
+/// goes to the sign-in once, and the next time the dialog opens it is empty. Signed in, one line says how.
+#[test]
+fn tailscale_sign_in() {
+    headless();
+    let mut world = World::new().at(&["tailscale"]);
+    world.setup.home.tailscale = true;
+    let shot = world.shot(false, true);
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let p = SettingsPage::get(&shot);
+    let (a, b, c) = (calls.clone(), calls.clone(), calls.clone());
+    p.on_ts_login(move || a.borrow_mut().push("browser".into()));
+    p.on_set_tailscale_key(move |k| b.borrow_mut().push(format!("key {k}")));
+    p.on_set_tailscale_server(move |u| c.borrow_mut().push(format!("server {u}")));
+    render(&shot, 1280, 800, &shots_dir().join("settings-tailscale.png"));
+    let groups = world.view().groups;
+    let press = |i: usize| p.invoke_run(row(&groups[0].rows[i]), "".into());
+    press(2);
+    for typed in ["tskey-1", "tskey-2"] {
+        press(3);
+        shoot(&shot, 1280, 800, Duration::from_secs(1));
+        assert_eq!("tskey", p.get_dialog().as_str());
+        click(&shot, 600.0, 414.0);
+        for c in typed.chars() {
+            shot.window().dispatch_event(WindowEvent::KeyPressed { text: c.into() });
+            shot.window().dispatch_event(WindowEvent::KeyReleased { text: c.into() });
+        }
+        render(&shot, 1280, 800, &shots_dir().join("settings-tailscale-key.png"));
+        click(&shot, 845.0, 525.0);
+        assert_eq!("", p.get_dialog().as_str(), "Save key");
+    }
+    press(1);
+    render(&shot, 1280, 800, &shots_dir().join("settings-tailscale-server.png"));
+    click(&shot, 860.0, 485.0);
+    assert_eq!(vec!["browser", "key tskey-1", "key tskey-2", "server "], *calls.borrow());
+    drop(shot);
+    world.ts_node = Some(SignIn::Key);
+    render(&world.shot(true, true), 1280, 800, &shots_dir().join("settings-tailscale-signed-in.png"));
+}
+
 /// Tailscale's page on a tailnet that allows sending files: the devices that take them, the send under way and its
 /// Cancel. A device's row asks for its files, by its Tailscale ID.
 #[test]
@@ -435,8 +480,8 @@ fn send_files() {
     let a = asked.clone();
     let p = SettingsPage::get(&shot);
     p.on_send_files(move |id| a.borrow_mut().push(id.into()));
-    p.invoke_run(row(&files.rows[1]), "".into(), "".into());
-    p.invoke_run(row(&files.rows[2]), "".into(), "".into());
+    p.invoke_run(row(&files.rows[1]), "".into());
+    p.invoke_run(row(&files.rows[2]), "".into());
     assert_eq!(vec!["nLaptop"], *asked.borrow(), "the offline nas takes no files");
 }
 

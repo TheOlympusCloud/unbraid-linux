@@ -11,11 +11,7 @@ pub const PICK_HOME_CONFIG: &str = "Choose your router's WireGuard config";
 pub(super) fn local_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let s = i.setup;
     let h = &s.home;
-    let status = if h.tailscale {
-        tailscale_sub(h.tailscale, i.vpn.phase == Phase::On, i.vpn.ts_state.as_deref())
-    } else {
-        "Off".into()
-    };
+    let status = if h.tailscale { tailscale_sub(h, i.vpn) } else { "Off".into() };
     let wg = match &h.wg {
         Some(w) => {
             row("Home WireGuard tunnel", format!("{} · {}", w.name, w.endpoint)).end(End::Remove).value("wgremove")
