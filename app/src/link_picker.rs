@@ -3,8 +3,9 @@
 use crate::addr;
 use crate::compiler::{CLASH, clashes};
 use crate::error::{Error, Result};
-use crate::model::{DIRECT, Link, Location, Route, Server, Setup, WgPeer};
+use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, WgPeer};
 use crate::providers::{ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu};
+use crate::sites::applied;
 use indexmap::{IndexMap, IndexSet};
 
 /// What an offline pick's route that needs its provider for a tunnel fails with; see [`waiting`].
@@ -293,9 +294,20 @@ fn ported_one(
     }
 }
 
-/// True if an app that went Direct under `old` goes to one of `routes` under `new` (explicitly or by default).
+/// True if an app that went Direct under `old` goes to one of `routes` under `new` (explicitly or by default), if a
+/// website that did, or may have with its app, no longer does, or if an app or website is newly blocked.
 pub fn leaves_direct(old: Option<&Setup>, new: &Setup, routes: &IndexSet<String>) -> bool {
     let Some(old) = old else { return false };
+    let blocked = |k: &String| new.apps[k] == BLOCK && old.apps.get(k) != new.apps.get(k);
+    let (was, now) = (applied(old, None), applied(new, None));
+    let site = |k: &&str| match (was.get(k).copied(), now.get(k).copied()) {
+        (a, b) if a == b => false,
+        (_, Some(BLOCK)) => true,
+        (a, b) => a.is_none_or(|a| a == DIRECT) && b != Some(DIRECT),
+    };
+    if new.apps.keys().any(blocked) || was.keys().chain(now.keys()).any(site) {
+        return true;
+    }
     routes.iter().any(|id| {
         old.apps.keys().chain(new.apps.keys()).any(|k| new.route_of(k) == *id && old.route_of(k) == DIRECT)
             || (new.default_route == *id && old.default_route == DIRECT)
@@ -807,6 +819,30 @@ mod tests {
         // Already on the route, or another route waits: nothing leaves Direct for it.
         assert!(!leaves_direct(Some(&direct_default), &direct_default, &v));
         assert!(!leaves_direct(None, &direct_default, &v));
+    }
+
+    /// A block holds at once, and so does a website's route when the website may have gone Direct with its app.
+    #[test]
+    fn a_block_and_a_website_leaving_direct_are_seen() {
+        let vpn = Route::new("v", Location::of("fake"));
+        let old = Setup {
+            routes: vec![vpn],
+            default_route: "v".into(),
+            sites: pairs(&[("a.com", "v"), ("b.com", DIRECT)]),
+            ..Setup::default()
+        };
+        let urgent = |change: fn(&mut Setup)| {
+            let mut new = old.clone();
+            change(&mut new);
+            leaves_direct(Some(&old), &new, &IndexSet::new())
+        };
+        assert!(!urgent(|_| {}));
+        assert!(urgent(|s| drop(s.apps.insert("mail".into(), BLOCK.into()))));
+        assert!(urgent(|s| drop(s.sites.insert("a.com".into(), BLOCK.into()))));
+        assert!(urgent(|s| drop(s.sites.insert("c.com".into(), "v".into()))));
+        assert!(urgent(|s| drop(s.sites.shift_remove("b.com"))), "it goes with its app again");
+        assert!(!urgent(|s| drop(s.sites.shift_remove("a.com"))));
+        assert!(!urgent(|s| drop(s.sites.insert("c.com".into(), DIRECT.into()))));
     }
 
     /// Two imports of one key on one server with other settings: the second is blocked, the first runs.

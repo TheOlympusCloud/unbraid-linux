@@ -1,8 +1,11 @@
-//! Websites with a route of their own: how an address is written, and which names can have a rule.
+//! Websites with a route of their own ([`Setup::sites`]): how an address is written, which names can have a rule, and
+//! whether a website's rule applies now.
 
-use crate::compiler::is_domain;
+use crate::compiler::{LOCAL_NAMES, ipv4, is_domain, official_ts, ts_domains};
+use crate::model::{BLOCK, Setup};
+use indexmap::IndexMap;
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 use std::sync::LazyLock;
 use url::{Host, ParseError, Url, quirks};
@@ -95,10 +98,71 @@ pub fn shown(name: &str) -> String {
     if own != name && quirks::domain_to_ascii(&own) == name { format!("{own} ({name})") } else { name.into() }
 }
 
+/// What answers or carries names before any website's rule does, in one setup.
+pub struct Answered<'a> {
+    s: &'a Setup,
+    /// The domains sent through the tailnet or a route, and who carries each.
+    carried: HashMap<&'a str, String>,
+    tailnet: Vec<String>,
+}
+
+impl<'a> Answered<'a> {
+    /// `reported`: the tailnet's domain as Tailscale gave it, which a Headscale tailnet's own names need.
+    pub fn new(s: &'a Setup, reported: Option<&str>) -> Self {
+        let mut carried = HashMap::new();
+        for d in s.home.domains.iter().filter(|_| s.home.tailscale) {
+            carried.insert(d.as_str(), "Tailscale carries this name (Home subnets and domains)".to_string());
+        }
+        for r in s.active_routes() {
+            for d in r.destinations.iter().filter(|d| ipv4(d).is_none()) {
+                carried.entry(d).or_insert_with(|| format!("{} carries this name (Domains and networks)", r.name()));
+            }
+        }
+        let tailnet = if s.home.tailscale { ts_domains(&s.home, reported) } else { vec![] };
+        Answered { s, carried, tailnet }
+    }
+
+    /// Why the rule of website `name`, set to route `id`, doesn't apply now: something else carries that very name or
+    /// answers its lookup first, so that no connection carries it. None when it applies.
+    pub fn why(&self, name: &str, id: &str) -> Option<String> {
+        if let Some(why) = self.carried.get(name) {
+            return Some(why.clone());
+        }
+        // A block refuses the lookup before anyone answers it.
+        if id == BLOCK {
+            return None;
+        }
+        if self.tailnet.iter().any(|d| under(name, d)) {
+            let who = if official_ts(&self.s.home) {
+                "Tailscale answers ts.net names"
+            } else {
+                "your tailnet answers this name"
+            };
+            return Some(format!("{who} while Reach your tailnet is on"));
+        }
+        (self.s.prefs.lan && LOCAL_NAMES.iter().any(|d| under(name, d)))
+            .then(|| "your network answers this name while Local network bypasses the VPN is on".into())
+    }
+}
+
+/// The websites of `s` whose rule applies now ([`Answered`]), and their routes.
+pub fn applied<'a>(s: &'a Setup, reported: Option<&str>) -> IndexMap<&'a str, &'a str> {
+    if s.sites.is_empty() {
+        return IndexMap::new();
+    }
+    let answered = Answered::new(s, reported);
+    let sites = s.sites.iter().map(|(name, id)| (name.as_str(), id.as_str()));
+    sites.filter(|(name, id)| answered.why(name, id).is_none()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::Input;
+    use crate::compiler::tests::{forti, has, input, pairs, raw, strings, strs};
+    use crate::model::{DIRECT, Filter, Home, Location, Prefs, Route};
     use rand::prelude::*;
+    use serde_json::Value;
     use std::io::Read;
 
     const ENDING: &str = "is a shared ending: many unrelated websites end in it, so one rule would cover them all. Add one website under it instead";
@@ -478,5 +542,422 @@ mod tests {
         for n in ["example.com", "xn--a.com", "xn--zz-.com", "xn--9999999999.com"] {
             assert_eq!(n, shown(n));
         }
+    }
+
+    // ---- where the compiled config sends things ----------------------------------------------------------------------
+
+    /// One lookup or connection, as the engine's rules see it.
+    #[derive(Clone, Copy)]
+    struct Asked<'a> {
+        /// The program behind it; "" = the engine knows none.
+        app: &'a str,
+        name: Option<&'a str>,
+        /// The record type looked up, or the network of a connection.
+        kind: &'a str,
+        ip: &'a str,
+    }
+
+    /// Whether rule `r` matches `a`: all its fields do. One this doesn't know fails the test.
+    fn matches(r: &Value, a: Asked) -> bool {
+        let list = |v: &Value| v.as_array().map_or_else(|| vec![v.as_str().unwrap().into()], |_| strings(v));
+        let hit = r.as_object().unwrap().iter().all(|(k, v)| match k.as_str() {
+            "rules" => {
+                let mut parts = v.as_array().unwrap().iter().map(|p| matches(p, a));
+                if r["mode"] == "and" { parts.all(|m| m) } else { parts.any(|m| m) }
+            }
+            "domain_suffix" => a.name.is_some_and(|n| list(v).iter().any(|s| under(n, s))),
+            "package_name" => has(v, a.app),
+            "package_name_regex" => !a.app.is_empty(),
+            "query_type" => has(v, a.kind),
+            "network" => *v == a.kind,
+            "inbound" => list(v).iter().any(|i| i == "tun"),
+            "ip_cidr" => list(v).iter().any(|c| {
+                let ((net, len), (ip, _)) = (ipv4(c).unwrap(), ipv4(a.ip).unwrap());
+                (net ^ ip) >> (32 - len) == 0
+            }),
+            "auth_user" | "protocol" | "port" => false,
+            "type" | "mode" | "invert" | "action" | "server" | "outbound" | "no_drop" | "rcode" | "rewrite_ttl" => true,
+            other => panic!("a field this can't read: {other}"),
+        });
+        hit != (r["invert"] == true)
+    }
+
+    /// A setup compiled for Linux's way (no app left out), read as the engine reads it: the first rule that matches.
+    struct Compiled(Value);
+
+    impl Compiled {
+        fn of(s: &Setup, reported: Option<&str>, blocked: &[&str]) -> Compiled {
+            let mut i = input(s);
+            (i.lockdown, i.ts_suffix) = (true, reported.map(String::from));
+            i.blocked = blocked.iter().map(|b| b.to_string()).collect();
+            Compiled(serde_json::from_str(&raw(&i)).unwrap())
+        }
+
+        fn new(s: &Setup) -> Compiled {
+            Compiled::of(s, None, &[])
+        }
+
+        /// Who answers `app`'s lookup of `name`: a server's tag, "reject", or "empty".
+        fn lookup(&self, app: &str, name: &str, kind: &str) -> String {
+            let asked = Asked { app, name: Some(name), kind, ip: "0.0.0.0" };
+            let rule = self.0["dns"]["rules"].as_array().unwrap().iter().find(|r| matches(r, asked));
+            match rule.map(|r| (r["action"].as_str(), r)) {
+                None => self.0["dns"]["final"].as_str().unwrap().into(),
+                Some((None, r)) => r["server"].as_str().unwrap().into(),
+                Some((Some("predefined"), _)) => "empty".into(),
+                Some((Some(action), _)) => action.into(),
+            }
+        }
+
+        /// Where a connection goes: an outbound's tag, or "reject". `real`: what the engine finds for a stand-in's name.
+        fn dial(&self, mut a: Asked, real: &'static str) -> String {
+            for r in self.0["route"]["rules"].as_array().unwrap() {
+                match r["action"].as_str() {
+                    _ if !matches(r, a) => {}
+                    None => return r["outbound"].as_str().unwrap().into(),
+                    Some("resolve") if a.name.is_some() => a.ip = real,
+                    Some("resolve") => {}
+                    Some(action) => return action.into(),
+                }
+            }
+            self.0["route"]["final"].as_str().unwrap().into()
+        }
+
+        /// Where `app`'s connection to `name` goes; "none": its lookup was refused, so there is none.
+        fn go(&self, app: &str, name: &str) -> String {
+            let asked = Asked { app, name: Some(name), kind: "tcp", ip: "198.18.0.5" };
+            match self.lookup(app, name, "A").as_str() {
+                "reject" => "none".into(),
+                // Only a stand-in address carries the name.
+                "fake" => self.dial(asked, "93.184.215.14"),
+                "dns-tailnet" => self.dial(Asked { name: None, ip: "100.100.1.1", ..asked }, ""),
+                _ => self.dial(Asked { name: None, ip: "192.168.1.20", ..asked }, ""),
+            }
+        }
+    }
+
+    fn italy() -> Route {
+        Route::new("it", Location::country("nord", 106, "IT", "Italy"))
+    }
+
+    fn us() -> Route {
+        Route::new("us", Location::country("nord", 228, "US", "United States"))
+    }
+
+    /// A work FortiGate that carries `domains`.
+    fn work(domains: &[&str]) -> Route {
+        Route { forti: Some(forti()), destinations: strs(domains), ..Route::new("fg", Location::default()) }
+    }
+
+    /// Direct by default, no local network rule, Italy, the US and a FortiGate that carries `domains` listed.
+    fn base(domains: &[&str], sites: &[(&str, &str)]) -> Setup {
+        Setup {
+            routes: vec![italy(), us(), work(domains)],
+            default_route: DIRECT.into(),
+            added: strs(&["fg"]),
+            sites: pairs(sites),
+            prefs: Prefs { lan: false, ..Prefs::default() },
+            ..Setup::default()
+        }
+    }
+
+    fn why(s: &Setup, name: &str, reported: Option<&str>) -> Option<String> {
+        Answered::new(s, reported).why(name, &s.sites[name])
+    }
+
+    const TAILNET: Option<&str> = Some("Tailscale answers ts.net names while Reach your tailnet is on");
+    const OWN_TAILNET: Option<&str> = Some("your tailnet answers this name while Reach your tailnet is on");
+    const LAN: Option<&str> = Some("your network answers this name while Local network bypasses the VPN is on");
+
+    /// A website goes its own way whichever app opens it, one on a route of its own included; its other lookups go to its
+    /// exit, and those that can carry a real address are answered empty.
+    #[test]
+    fn a_websites_route_beats_its_apps() {
+        let sites = [("example.com", "it"), ("api.example.com", "us"), ("bank.example", DIRECT)];
+        let s =
+            Setup { default_route: "us".into(), apps: pairs(&[("mail", "it"), ("chat", DIRECT)]), ..base(&[], &sites) };
+        assert_eq!(vec!["it", "us"], s.active_routes().iter().map(|r| r.id.as_str()).collect::<Vec<_>>());
+        let c = Compiled::new(&s);
+        for app in ["mail", "chat", "other", ""] {
+            assert_eq!("r-it", c.go(app, "example.com"));
+            assert_eq!("r-it", c.go(app, "www.example.com"));
+            assert_eq!("r-us", c.go(app, "v2.api.example.com"), "the name under it has its own");
+            assert_eq!("direct", c.go(app, "bank.example"));
+            for (name, dns) in [("example.com", "dns-r-it"), ("api.example.com", "dns-r-us"), ("bank.example", "local")]
+            {
+                assert_eq!(["empty", "empty", dns], ["HTTPS", "SVCB", "TXT"].map(|kind| c.lookup(app, name, kind)));
+            }
+        }
+        // Not a name that only ends the same: that one goes with its app.
+        assert_eq!(["r-it", "direct", "r-us"], ["mail", "chat", "other"].map(|app| c.go(app, "notexample.com")));
+        assert_eq!("dns-r-it", c.lookup("mail", "example.org", "HTTPS"));
+        // A website that turns out to be on the local network or at home is reached there, as with an app's route.
+        let home = Home { tailscale: true, subnets: strs(&["192.168.7.0/24"]), ..Home::default() };
+        let c = Compiled::new(&Setup { prefs: Prefs::default(), home, ..s });
+        let site = Asked { app: "mail", name: Some("example.com"), kind: "tcp", ip: "198.18.0.5" };
+        assert_eq!(["direct", "home-ts"], ["192.168.1.9", "192.168.7.9"].map(|ip| c.dial(site, ip)));
+    }
+
+    /// Without a tunnel, or on a route that is gone, a website is refused: never sent on with its app or the default.
+    #[test]
+    fn a_website_without_a_tunnel_is_refused() {
+        let s = base(&[], &[("example.com", "it")]);
+        let gone = Setup { routes: vec![us()], ..s.clone() };
+        assert_eq!(vec!["example.com"], gone.sites_on_missing());
+        for c in [Compiled::of(&s, None, &["it"]), Compiled::new(&gone)] {
+            assert_eq!("reject", c.go("mail", "www.example.com"));
+            assert_eq!(["reject", "reject"], ["HTTPS", "TXT"].map(|kind| c.lookup("mail", "example.com", kind)));
+        }
+    }
+
+    /// A website on a Tailscale exit that is itself a sign-in page goes Direct while Tailscale waits for the sign-in.
+    #[test]
+    fn a_website_on_a_tailscale_exit_leaves_the_sign_in_pages_out() {
+        let ts = Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) };
+        let s = Setup { routes: vec![ts], ..base(&[], &[("tailscale.com", "ts"), ("example.com", "ts")]) };
+        let go = |login: bool, name: &str| {
+            let i = Input { lockdown: true, ts_login_pending: login, ..input(&s) };
+            Compiled(serde_json::from_str(&raw(&i)).unwrap()).go("mail", name)
+        };
+        assert_eq!(["direct", "home-ts"], ["login.tailscale.com", "example.com"].map(|name| go(true, name)));
+        assert_eq!("home-ts", go(false, "login.tailscale.com"));
+    }
+
+    /// A blocked website resolves for no one, on any name under it but one with a route or Direct of its own: the most
+    /// specific rule wins, Block included.
+    #[test]
+    fn the_most_specific_website_wins() {
+        let c = Compiled::new(&base(
+            &[],
+            &[
+                ("example.com", BLOCK),
+                ("api.example.com", "it"),
+                ("ads.api.example.com", BLOCK),
+                ("cdn.example.com", DIRECT),
+            ],
+        ));
+        for (name, goes) in [
+            ("example.com", "none"),
+            ("www.example.com", "none"),
+            ("api.example.com", "r-it"),
+            ("v2.api.example.com", "r-it"),
+            ("ads.api.example.com", "none"),
+            ("x.ads.api.example.com", "none"),
+            ("cdn.example.com", "direct"),
+            ("notexample.com", "direct"),
+        ] {
+            assert_eq!(goes, c.go("mail", name), "{name}");
+            // Nor by an address handed out for the name before.
+            let kept = c.dial(Asked { app: "mail", name: Some(name), kind: "tcp", ip: "198.18.0.5" }, "93.184.215.14");
+            assert_eq!(if goes == "none" { "reject" } else { goes }, kept, "{name}");
+        }
+        assert_eq!("reject", c.lookup("mail", "www.example.com", "HTTPS"));
+    }
+
+    /// A blocked website stays blocked whatever would answer its name: the local network or the tailnet.
+    #[test]
+    fn a_block_comes_before_everyone_who_answers_names() {
+        let names = ["x.fritz.box", "nas.tail1.ts.net", "box.corp.example"];
+        let headscale = Home {
+            tailscale: true,
+            ts_control_url: Some("https://hs.example.org".into()),
+            ts_suffix_allowed: Some("corp.example".into()),
+            ..Home::default()
+        };
+        let tailnet = Home { tailscale: true, ..Home::default() };
+        for (home, reported) in [(tailnet, Some("tail1.ts.net")), (headscale, Some("corp.example"))] {
+            let s = Setup { home, prefs: Prefs::default(), ..base(&[], &names.map(|n| (n, BLOCK))) };
+            let c = Compiled::of(&s, reported, &[]);
+            for n in names {
+                assert_eq!(["none", "none"], [n.to_string(), format!("a.{n}")].map(|n| c.go("mail", &n)));
+                assert_eq!(None, why(&s, n, reported));
+            }
+        }
+    }
+
+    /// A route for a name the local network or the tailnet answers first doesn't apply, exactly while it does, and the
+    /// reason says so; its route stays connected. The website above such a name leaves it to them.
+    #[test]
+    fn a_name_answered_earlier_does_not_apply() {
+        let headscale = Home {
+            tailscale: true,
+            ts_control_url: Some("https://hs.example.org".into()),
+            ts_suffix_allowed: Some("corp.example".into()),
+            ..Home::default()
+        };
+        let tailnet = Home { tailscale: true, ..Home::default() };
+        let lan = |on: bool| Prefs { lan: on, ..Prefs::default() };
+        let hs = Some("corp.example");
+        for (name, home, lan, reported, reason, goes) in [
+            ("x.fritz.box", Home::default(), lan(true), None, LAN, "direct"),
+            ("x.fritz.box", Home::default(), lan(false), None, None, "r-it"),
+            ("nas.tail1.ts.net", tailnet.clone(), lan(false), None, TAILNET, "home-ts"),
+            ("nas.tail1.ts.net", Home::default(), lan(false), None, None, "r-it"),
+            ("nas.tail1.ts.net", headscale.clone(), lan(false), hs, None, "r-it"),
+            ("box.corp.example", headscale.clone(), lan(false), hs, OWN_TAILNET, "home-ts"),
+            ("box.corp.example", headscale.clone(), lan(false), None, None, "r-it"),
+            ("box.corp.example", headscale.clone(), lan(false), Some("other.example"), None, "r-it"),
+        ] {
+            let s = Setup { home, prefs: lan, ..base(&[], &[(name, "it")]) };
+            assert_eq!(reason.map(String::from), why(&s, name, reported), "{name}");
+            assert_eq!(reason.is_none(), applied(&s, reported).contains_key(name), "{name}");
+            assert_eq!(goes, Compiled::of(&s, reported, &[]).go("mail", name), "{name}");
+            assert!(s.active_routes().iter().any(|r| r.id == "it"));
+        }
+        let above = Setup { home: headscale, ..base(&[], &[("example", "it")]) };
+        let c = Compiled::of(&above, hs, &[]);
+        assert_eq!(["home-ts", "r-it"], ["box.corp.example", "www.example"].map(|n| c.go("mail", n)));
+    }
+
+    /// The same name in both lists: Domains and networks wins, Block included, and the website says which route carries
+    /// it. Where neither applies the other does.
+    #[test]
+    fn a_routes_own_domain_beats_the_same_website() {
+        for id in ["it", DIRECT, BLOCK] {
+            let s = base(&["corp.example.com"], &[("corp.example.com", id)]);
+            assert_eq!(Some("Work carries this name (Domains and networks)".into()), why(&s, "corp.example.com", None));
+            assert!(applied(&s, None).is_empty());
+            assert_eq!("r-fg", Compiled::new(&s).go("mail", "git.corp.example.com"), "{id}");
+            // The FortiGate has no tunnel: refused, never sent the website's way.
+            let down = Compiled::of(&s, None, &["fg"]);
+            assert_eq!("reject", down.go("mail", "corp.example.com"), "{id}");
+            // A profile that doesn't list the FortiGate: the website applies.
+            let unlisted = Setup { added: vec![], ..s };
+            assert_eq!(None, why(&unlisted, "corp.example.com", None));
+            assert_ne!("r-fg", Compiled::new(&unlisted).go("mail", "corp.example.com"), "{id}");
+        }
+        let home = Home { tailscale: true, domains: strs(&["corp.example.com"]), ..Home::default() };
+        let s = Setup { home, ..base(&[], &[("corp.example.com", "it")]) };
+        assert_eq!(
+            Some("Tailscale carries this name (Home subnets and domains)".into()),
+            why(&s, "corp.example.com", None)
+        );
+        assert_eq!("home-ts", Compiled::new(&s).go("mail", "corp.example.com"));
+    }
+
+    /// A more specific name wins either way round, on a FortiGate and on the tailnet, over Block and under it; the
+    /// networks of a route are untouched by any website.
+    #[test]
+    fn the_more_specific_of_a_domain_and_a_website_wins() {
+        let home = Home { tailscale: true, domains: strs(&["lab.example.org"]), ..Home::default() };
+        let s = Setup {
+            home,
+            ..base(
+                &["git.corp.example.com", "example.net", "10.20.0.0/16"],
+                &[
+                    ("corp.example.com", BLOCK),
+                    ("example.com", "it"),
+                    ("www.example.net", "it"),
+                    ("ads.example.net", BLOCK),
+                    ("example.org", BLOCK),
+                    ("wiki.lab.example.org", DIRECT),
+                ],
+            )
+        };
+        let c = Compiled::new(&s);
+        for (name, goes) in [
+            ("git.corp.example.com", "r-fg"), // a route's domain under a blocked website still works
+            ("ci.git.corp.example.com", "r-fg"),
+            ("corp.example.com", "none"),
+            ("www.corp.example.com", "none"),
+            ("www.example.com", "r-it"),
+            ("example.net", "r-fg"),
+            ("www.example.net", "r-it"), // a website under a route's domain goes its own way
+            ("ads.example.net", "none"),
+            ("lab.example.org", "home-ts"),
+            ("wiki.lab.example.org", "direct"),
+            ("example.org", "none"),
+        ] {
+            assert_eq!(goes, c.go("mail", name), "{name}");
+        }
+        for name in ["git.corp.example.com", "example.net", "www.example.net", "lab.example.org"] {
+            assert_eq!(["empty", "empty"], ["HTTPS", "SVCB"].map(|kind| c.lookup("mail", name, kind)), "{name}");
+        }
+        assert_eq!("dns-oc-r-fg", c.lookup("mail", "git.corp.example.com", "TXT"));
+        let network = |app| c.dial(Asked { app, name: None, kind: "tcp", ip: "10.20.1.1" }, "");
+        assert_eq!(["r-fg", "r-fg"], ["mail", ""].map(network));
+        // A website whose address turns out to be in a route's network goes through that route, as an app's does.
+        let site = Asked { app: "mail", name: Some("www.example.com"), kind: "tcp", ip: "198.18.0.5" };
+        assert_eq!("r-fg", c.dial(site, "10.20.1.1"));
+    }
+
+    /// A blocked app gets nothing: no name of its own, no route, website, home or local network. Nor does what can't be
+    /// told apart from it, pings and connections without a known program, while everyone else goes on as before.
+    #[test]
+    fn a_blocked_app_goes_nowhere() {
+        let home = Home { tailscale: true, ..Home::default() };
+        let apps = pairs(&[("mail", BLOCK), ("chat", "us")]);
+        let s = Setup {
+            home,
+            apps,
+            prefs: Prefs::default(),
+            ..base(&["corp.example.com", "10.20.0.0/16"], &[("example.com", "it")])
+        };
+        let c = Compiled::new(&s);
+        for name in ["example.com", "corp.example.com", "example.org", "nas.lan", "nas.tail1.ts.net"] {
+            assert_eq!(
+                ["reject", "none"].map(String::from),
+                [c.lookup("mail", name, "TXT"), c.go("mail", name)],
+                "{name}"
+            );
+            // systemd-resolved asked for it, so it has an address all the same: refused when it is used.
+            assert_eq!(
+                "reject",
+                c.dial(Asked { app: "mail", name: Some(name), kind: "tcp", ip: "198.18.0.5" }, "9.9.9.9")
+            );
+        }
+        let to = |app, kind, ip| c.dial(Asked { app, name: None, kind, ip }, "");
+        for ip in ["93.184.215.14", "192.168.1.20", "100.100.1.1", "10.20.1.1"] {
+            assert_eq!(["reject"; 3], ["tcp", "udp", "icmp"].map(|kind| to("mail", kind, ip)), "{ip}");
+            assert_eq!(["reject"; 3], ["tcp", "udp", "icmp"].map(|kind| to("", kind, ip)), "{ip}");
+        }
+        assert_eq!(["r-us", "direct"], ["chat", "other"].map(|app| to(app, "tcp", "93.184.215.14")));
+        assert_eq!(["r-it", "r-fg"], ["example.com", "corp.example.com"].map(|name| c.go("chat", name)));
+        assert_eq!(["direct", "direct"], ["nas.lan", "printer.local"].map(|name| c.go("other", name)));
+        // With only Direct and Block there is still something to run.
+        assert!(
+            !Setup { home: Home::default(), sites: pairs(&[]), apps: pairs(&[("mail", BLOCK)]), ..s }.direct_only()
+        );
+    }
+
+    /// Block is a choice, not a route: it needs no tunnel, isn't a route that is gone, and can't be a default.
+    #[test]
+    fn block_is_a_choice_not_a_route() {
+        let s = Setup { apps: pairs(&[("mail", BLOCK)]), ..base(&[], &[("example.com", BLOCK)]) };
+        assert!(s.apps_on_missing().is_empty() && s.sites_on_missing().is_empty() && s.active_routes().is_empty());
+        assert_eq!("Block", s.route_name(BLOCK));
+        assert!(Setup { default_route: BLOCK.into(), ..s }.default_missing());
+    }
+
+    /// A name that asks for the filter: a Direct website asks it when any Direct app does, a routed one when routes do.
+    #[test]
+    fn a_website_asks_the_filter_as_its_exit_does() {
+        let filter = |direct_apps: bool, routes: bool| Filter {
+            id: Some("quad9".into()),
+            direct_apps,
+            routes,
+            ..Filter::default()
+        };
+        let lookup = |f: Filter, name: &str| {
+            let s = base(&[], &[("bank.example", DIRECT), ("example.com", "it")]);
+            let s = Setup { apps: pairs(&[("mail", DIRECT)]), prefs: Prefs { filter: f, ..s.prefs.clone() }, ..s };
+            Compiled::new(&s).lookup("other", name, "TXT")
+        };
+        assert_eq!(["dns-filter", "local"], [true, false].map(|on| lookup(filter(on, false), "bank.example")));
+        assert_eq!("dns-r-it", lookup(filter(false, true), "example.com"));
+    }
+
+    /// 5,000 websites with every other one blocked, each under one that isn't, still compile at once.
+    #[test]
+    fn a_full_profile_compiles() {
+        let names: Vec<String> =
+            (0..MAX / 2).flat_map(|i| [format!("s{i}.example"), format!("a.s{i}.example")]).collect();
+        let sites =
+            names.iter().enumerate().map(|(i, n)| (n.clone(), if i % 2 == 0 { BLOCK } else { "it" }.to_string()));
+        let s = Setup { sites: sites.collect(), ..base(&[], &[]) };
+        let start = std::time::Instant::now();
+        let c = Compiled::new(&s);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(["none", "r-it"], ["www.s7.example", "x.a.s7.example"].map(|n| c.go("mail", n)));
     }
 }

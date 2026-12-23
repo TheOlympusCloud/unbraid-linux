@@ -1,13 +1,14 @@
 //! The engine's config for a setup: one tunnel per exit, apps routed by their program, DNS through each exit.
 //!
-//! Order of decisions for every connection: DNS → the routes' own networks → home networks → LAN → the routes' own
-//! domains → the app's route → default route. Written as for Android, where apps on Direct are left out of the VPN by
-//! the system; under lockdown (no app left out, as on Linux) they are routed through `direct` instead. [`crate::linux_pass`] then makes it the config the Linux engine runs.
+//! Order of decisions for every connection: a blocked app → DNS → the routes' own networks → home networks → LAN → the
+//! routes' own domains and the websites, the most specific name first → the app's route → default route. Written as for
+//! Android, where apps on Direct are left out of the VPN by the system; under lockdown (no app left out, as on Linux)
+//! they are routed through `direct` instead. [`crate::linux_pass`] then makes it the config the Linux engine runs.
 
 use crate::error::{Error, Result};
 use crate::fortinet;
 use crate::manual::{self, require};
-use crate::model::{DIRECT, Dns, Home, Link, Location, Route, Setup, WgPeer, by_name};
+use crate::model::{BLOCK, DIRECT, Dns, Home, Link, Location, Route, Setup, WgPeer, by_name};
 use crate::providers::{MTU_MAX, MTU_MIN};
 use crate::wg_conf::valid_wg_key;
 use indexmap::{IndexMap, IndexSet};
@@ -30,6 +31,8 @@ const FILTERED: &str = "direct+filter";
 const LAN: [&str; 6] =
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"];
 pub const TAILNET: &str = "100.64.0.0/10";
+/// Names the local network answers while it bypasses the VPN, before any website's rule.
+pub const LOCAL_NAMES: [&str; 4] = ["local", "lan", "home.arpa", "fritz.box"];
 /// Private ranges only: a home tunnel must never capture public traffic meant for an exit.
 const PRIVATE: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"];
 const OPENVPN_ROUTING: [&str; 7] = [
@@ -154,7 +157,7 @@ pub fn compile(i: &Input) -> Result<String> {
         return Err(Error::Fail(MISSING_DEFAULT.into()));
     }
     // Blocked routes get no tunnel, DNS server or probe; their apps still match, to be refused. So do apps on a route
-    // that no longer exists.
+    // that no longer exists, and what is set to Block.
     let refused = |id: &str| i.blocked.contains(id) || (id != DIRECT && id != FILTERED && s.route(Some(id)).is_none());
     let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| !i.blocked.contains(&r.id)).collect();
     let default_blocked = i.blocked.contains(&s.default_route);
@@ -176,13 +179,7 @@ pub fn compile(i: &Input) -> Result<String> {
             shared.get(id).cloned().unwrap_or_else(|| format!("r-{id}"))
         }
     };
-    let ts_domains: Vec<String> = ["ts.net".to_string()]
-        .into_iter()
-        .filter(|_| official_ts(&s.home))
-        .chain(trusted_suffix(i.ts_suffix.as_deref(), &s.home))
-        .collect::<IndexSet<_>>()
-        .into_iter()
-        .collect();
+    let ts_domains = ts_domains(&s.home, i.ts_suffix.as_deref());
     // unbraid's filter, when set: on VPN routes (through each route's tunnel) it replaces their own DNS and blocking.
     let filter = s.prefs.filter.servers();
     let filter_routes = !filter.is_empty() && s.prefs.filter.routes;
@@ -245,6 +242,7 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     };
     let direct_filtered = !filter.is_empty() && s.prefs.filter.direct && s.default_route == DIRECT;
+    let direct_asks_filter = direct_filtered || !through.is_empty();
     let default_dns = if direct_filtered && !default_blocked {
         "dns-filter".to_string()
     } else if s.default_route == DIRECT || default_blocked || active.is_empty() {
@@ -263,7 +261,9 @@ pub fn compile(i: &Input) -> Result<String> {
     // Apps with their own route, grouped. Direct only appears here under lockdown (otherwise left out by the system); also
     // on the Direct default while that asks the filter, as those apps' lookups go to the computer's DNS.
     let mut per_app: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (pkg, route) in &s.apps {
+    let mut barred: Vec<&String> = s.apps.iter().filter(|(_, v)| *v == BLOCK).map(|(k, _)| k).collect();
+    barred.sort();
+    for (pkg, route) in s.apps.iter().filter(|(_, v)| *v != BLOCK) {
         per_app
             .entry(if through.contains(pkg) { FILTERED.into() } else { route.clone() })
             .or_default()
@@ -273,7 +273,8 @@ pub fn compile(i: &Input) -> Result<String> {
         .retain(|id, _| (*id != s.default_route || (id == DIRECT && direct_filtered)) && (id != DIRECT || i.lockdown));
     // A connection whose app isn't known may be one of an app kept on another VPN route, or on one that is refused. An
     // app on Direct isn't put at risk by going out through the default.
-    let unnamed_refused = per_app.keys().any(|id| id != DIRECT && id != FILTERED);
+    // With an app on Block they are refused sooner.
+    let unnamed_refused = barred.is_empty() && per_app.keys().any(|id| id != DIRECT && id != FILTERED);
     per_app.values_mut().for_each(|p| p.sort());
     // Domains and networks the user sends through a route, or the tailnet, whichever app reaches them. A route without
     // a tunnel now refuses them rather than let another route carry them; the tailnet's domains apply only while it can
@@ -285,13 +286,25 @@ pub fn compile(i: &Input) -> Result<String> {
             cidrs: vec![],
             dns: "dns-tailnet".into(),
             out: Some(TS_TAG.into()),
+            site: None,
         });
     }
     for r in s.active_routes().into_iter().filter(|r| !r.destinations.is_empty()) {
         let (cidrs, domains) = r.destinations.iter().cloned().partition(|d| ipv4(d).is_some());
         let out = (!i.blocked.contains(&r.id)).then(|| tag(&r.id));
         let dns = if keeps_dns(r) { vpn_dns(r)["tag"].clone() } else { dns_for(&r.id).into() };
-        carried.push(Carried { domains, cidrs, dns, out });
+        carried.push(Carried { domains, cidrs, dns, out, site: None });
+    }
+    // The websites, by route: each is looked up at its own exit (on Direct, by the filter when any Direct app asks it).
+    let mut sites: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (name, id) in crate::sites::applied(s, i.ts_suffix.as_deref()) {
+        sites.entry(id).or_default().push(name.into());
+    }
+    for (id, mut domains) in sites {
+        domains.sort();
+        let dns = if id == DIRECT && direct_asks_filter { "dns-filter".into() } else { dns_for(id) };
+        let out = (!refused(id)).then(|| tag(id));
+        carried.push(Carried { domains, cidrs: vec![], dns: dns.into(), out, site: Some(id.into()) });
     }
     // Destination rules that beat any app rule. Repeated after every resolve, because fake-IP connections only get a
     // real address there.
@@ -336,7 +349,7 @@ pub fn compile(i: &Input) -> Result<String> {
         servers.extend(filter_dns(&filter, &own_tag, &t, &boot, tcp_only(&r.id)));
     }
     // Direct traffic the filter applies to goes to it straight, not through a tunnel.
-    if direct_filtered || !through.is_empty() {
+    if direct_asks_filter {
         servers.extend(filter_dns(&filter, "dns-filter", "direct", "local", false));
     }
     for t in active.iter().filter(|r| ovpn_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
@@ -363,21 +376,42 @@ pub fn compile(i: &Input) -> Result<String> {
         servers.push(tailnet);
     }
 
+    // Blocked apps and websites come first: nobody answers them.
     let mut dns_rules = vec![];
+    if !barred.is_empty() {
+        dns_rules.push(json!({"package_name": barred, "action": "reject"}));
+    }
+    for (domains, _) in by_domain.iter().filter(|(_, c)| c.blocked()) {
+        // A name under one keeps the route it has of its own.
+        let own = |d: &&String| d.match_indices('.').any(|(i, _)| domains.iter().any(|b| *b == d[i + 1..]));
+        let kept: Vec<&String> =
+            by_domain.iter().filter(|(_, c)| !c.blocked()).flat_map(|(list, _)| list).filter(own).collect();
+        dns_rules.push(if kept.is_empty() {
+            json!({"domain_suffix": domains, "action": "reject"})
+        } else {
+            json!({"type": "logical", "mode": "and", "action": "reject", "rules": [
+                {"domain_suffix": domains},
+                {"domain_suffix": kept, "invert": true},
+            ]})
+        });
+    }
     if home_ts && !ts_domains.is_empty() {
         dns_rules.push(json!({"domain_suffix": ts_domains, "server": "dns-tailnet"}));
     }
     if s.prefs.lan {
-        dns_rules.push(json!({"domain_suffix": ["local", "lan", "home.arpa", "fritz.box"], "server": "local"}));
+        dns_rules.push(json!({"domain_suffix": LOCAL_NAMES, "server": "local"}));
     }
     dns_rules.push(json!({"query_type": ["A", "AAAA"], "server": "fake", "rewrite_ttl": 1}));
-    // Their addresses are fake ones too, so each connection still names its domain; its other lookups (HTTPS, SRV, TXT…)
-    // go to the DNS of the route that carries it, whichever app asks.
-    for (domains, Carried { dns, out, .. }) in &by_domain {
-        dns_rules.push(match out {
-            Some(_) => json!({"domain_suffix": domains, "server": dns}),
-            None => json!({"domain_suffix": domains, "action": "reject"}),
-        });
+    // Their addresses are fake ones too, so each connection still names its domain; its other lookups (SRV, TXT…) go to
+    // the DNS of the route that carries it, whichever app asks. HTTPS and SVCB answers can hold real addresses, which
+    // would name no domain: those are empty, and the app asks for the address.
+    for (domains, Carried { dns, out, .. }) in by_domain.iter().filter(|(_, c)| !c.blocked()) {
+        if out.is_some() {
+            dns_rules.push(json!({"domain_suffix": domains, "query_type": ["HTTPS", "SVCB"], "action": "predefined", "rcode": "NOERROR"}));
+            dns_rules.push(json!({"domain_suffix": domains, "server": dns}));
+        } else {
+            dns_rules.push(json!({"domain_suffix": domains, "action": "reject"}));
+        }
     }
     // Other query types (HTTPS, SVCB, TXT…) go to the asking app's own exit, never the ISP.
     for (id, pkgs) in &per_app {
@@ -496,10 +530,22 @@ pub fn compile(i: &Input) -> Result<String> {
     if !tunnels.is_empty() {
         rules.push(json!({"inbound": tunnels, "action": "reject"}));
     }
+    if !barred.is_empty() {
+        rules.push(json!({"package_name": barred, "action": "reject", "no_drop": true}));
+    }
     rules.push(json!({"inbound": ["tun"], "protocol": "dns", "action": "hijack-dns"}));
     // UDP only: the engine never completes a hijacked TCP connection, and apps test "am I online?" by opening TCP to
     // 8.8.8.8:53. That TCP goes out through the app's own exit like any other connection.
     rules.push(json!({"inbound": ["tun"], "port": 53, "network": "udp", "action": "hijack-dns"}));
+    let unnamed = json!({"package_name_regex": ["."], "invert": true});
+    // What can't be told apart from a blocked app's traffic is refused too, before the networks around the computer: a
+    // ping never has an app, and a connection may not have one the engine knows.
+    if !barred.is_empty() {
+        rules.push(json!({"inbound": ["tun"], "network": "icmp", "action": "reject"}));
+        rules.push(
+            json!({"type": "logical", "mode": "and", "rules": [{"inbound": ["tun"]}, unnamed], "action": "reject"}),
+        );
+    }
     // Fake IPs an app kept from the previous domain table name nothing now: refused at once, so the app looks the name
     // up again instead of waiting on a dead address.
     rules.push(json!({"ip_cidr": fake.iter().filter(|r| *r != block).collect::<Vec<_>>(), "action": "reject", "no_drop": true}));
@@ -511,16 +557,6 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     }
     rules.extend(network.iter().cloned());
-    // The user's domains beat any app's route: looked up on their route's DNS, then out through it.
-    for (domains, Carried { dns, out, .. }) in &by_domain {
-        match out {
-            Some(t) => {
-                rules.push(json!({"domain_suffix": domains, "action": "resolve", "server": dns}));
-                rules.push(json!({"domain_suffix": domains, "outbound": t}));
-            }
-            None => rules.push(json!({"domain_suffix": domains, "action": "reject", "no_drop": true})),
-        }
-    }
     // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
     // can't carry them before the sign-in. Other apps keep their own exits, and once signed in these sites follow the
     // exit too (the engine's own control traffic never needs the rule).
@@ -551,6 +587,24 @@ pub fn compile(i: &Input) -> Result<String> {
             o
         })
     };
+    // The user's domains and websites beat any app's route: looked up on their route's DNS, then out through it.
+    for (domains, Carried { dns, out, site, .. }) in &by_domain {
+        let Some(t) = out else {
+            rules.push(json!({"domain_suffix": domains, "action": "reject", "no_drop": true}));
+            continue;
+        };
+        if site.as_ref().is_some_and(|id| on_ts(id)) {
+            for (k, v) in &ts_login {
+                rules.push(json!({"type": "logical", "mode": "and", "outbound": "direct", "rules": [{"domain_suffix": domains}, {(*k): v}]}));
+            }
+        }
+        rules.push(json!({"domain_suffix": domains, "action": "resolve", "server": dns}));
+        // A website may turn out to be at home or on the local network; a route's own domain never leaves its route.
+        if site.is_some() {
+            rules.extend(network.iter().cloned());
+        }
+        rules.push(json!({"domain_suffix": domains, "outbound": t}));
+    }
     for (id, p) in &per_app {
         if refused(id) {
             rules.push(json!({"package_name": p, "action": "reject", "no_drop": true}));
@@ -571,7 +625,6 @@ pub fn compile(i: &Input) -> Result<String> {
         // Refused before the default's sign-in exception and its lookup, so the name isn't asked there either; after the
         // LAN and home rules for addresses. A ping never has an app: it follows a VPN default, and with Direct as the
         // default it is refused too, unless the user lets it out.
-        let unnamed = json!({"package_name_regex": ["."], "invert": true});
         if unnamed_refused && (s.default_route != DIRECT || s.prefs.direct_ping) {
             let not_ping = json!({"network": "icmp", "invert": true});
             rules.push(json!({"type": "logical", "mode": "and", "rules": [unnamed, not_ping], "action": "reject"}));
@@ -654,13 +707,21 @@ pub fn canonical(cidr: &str) -> Option<String> {
     Some(format!("{}.{}.{}.{}/{len}", v >> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255))
 }
 
-/// Domains and networks a route (or the tailnet) carries for every app: the DNS that answers for them, and its tunnel's
-/// tag, none while it has no tunnel.
+/// Domains and networks a route (or the tailnet) carries for every app, or the websites of one route: the DNS that
+/// answers for them, and its tunnel's tag, none while it has no tunnel.
 struct Carried {
     domains: Vec<String>,
     cidrs: Vec<String>,
     dns: Value, // its tag
     out: Option<String>,
+    /// The websites' route, as chosen (Direct and Block too); none for domains and networks.
+    site: Option<String>,
+}
+
+impl Carried {
+    fn blocked(&self) -> bool {
+        self.site.as_deref() == Some(BLOCK)
+    }
 }
 
 /// The entries `pick` takes from each of `carried`, most specific first (`rank` larger: more labels, a longer prefix),
@@ -865,6 +926,13 @@ pub fn official_ts(h: &Home) -> bool {
         .flatten()
         .map(str::to_lowercase)
         .is_some_and(|h| h == "tailscale.com" || h.ends_with(".tailscale.com"))
+}
+
+/// The domains whose names the tailnet's DNS answers for every app: all of ts.net on Tailscale's own server, and the
+/// tailnet's own ([`trusted_suffix`]).
+pub fn ts_domains(h: &Home, reported: Option<&str>) -> Vec<String> {
+    let all = official_ts(h).then(|| "ts.net".to_string());
+    all.into_iter().chain(trusted_suffix(reported, h)).collect::<IndexSet<_>>().into_iter().collect()
 }
 
 /// The suffix the tailnet's DNS may answer for every app: a tailnet's own under ts.net on Tailscale's server; on Headscale
@@ -1131,9 +1199,10 @@ PersistentKeepalive = 25
         s.active_routes()
             .iter()
             .map(|r| {
-                let l = match (&r.wg, &r.ts_exit) {
-                    (Some(w), _) => wg_link(sv(&r.id), w.clone()),
-                    (None, Some(_)) => Link::Ts { server: sv(&r.id) },
+                let l = match (&r.wg, &r.ts_exit, &r.forti) {
+                    (Some(w), ..) => wg_link(sv(&r.id), w.clone()),
+                    (_, Some(_), _) => Link::Ts { server: sv(&r.id) },
+                    (.., Some(f)) => Link::Forti { server: sv(&r.id), profile: f.clone() },
                     _ => wg_link(sv(&r.id), nord::peer(&sv(&r.id), KEY)),
                 };
                 (r.id.clone(), l)
@@ -1141,7 +1210,7 @@ PersistentKeepalive = 25
             .collect()
     }
 
-    fn input(s: &Setup) -> Input {
+    pub(crate) fn input(s: &Setup) -> Input {
         Input::new(s.clone(), links(s), "app.unbraid", false, "/tmp/ts", "/tmp/cache.db")
     }
 
@@ -3049,7 +3118,10 @@ PersistentKeepalive = 25
         assert_eq!("dns-r-wk", route[resolve]["server"]);
         assert_eq!(json!({"domain_suffix": ["corp.example.com"], "outbound": "r-wk"}), route[resolve + 1]);
         let fake = dns.iter().position(|r| r["server"] == "fake").unwrap();
-        assert_eq!(json!({"domain_suffix": ["corp.example.com"], "server": "dns-r-wk"}), dns[fake + 1]);
+        // Answers that can carry a real address are empty: the connection would name no domain.
+        let hints = json!({"domain_suffix": ["corp.example.com"], "query_type": ["HTTPS", "SVCB"], "action": "predefined", "rcode": "NOERROR"});
+        assert_eq!(hints, dns[fake + 1]);
+        assert_eq!(json!({"domain_suffix": ["corp.example.com"], "server": "dns-r-wk"}), dns[fake + 2]);
         // Repeated after each app's lookup, as the home networks are.
         let after = route.iter().rposition(|r| r["ip_cidr"] == json!(["10.20.0.0/16"])).unwrap();
         assert!(after > app);
@@ -3134,6 +3206,25 @@ PersistentKeepalive = 25
         let home = Home { tailscale: true, domains: strs(&["nas.home.example"]), ..Home::default() };
         let s = Setup { home, added: strs(&["fg"]), ..g_setup(vec![g_nl(), fg, se], "nl", &[("firefox", "se")]) };
         golden("destinations", Golden { ts_suffix: Some("tail1234.ts.net"), ..g(s) });
+    }
+
+    /// Websites and blocked apps beside domains and networks, the names of the two in one order.
+    #[test]
+    fn golden_websites() {
+        let fg = Route { destinations: strs(&["corp.example.com", "10.20.0.0/16"]), ..g_fg() };
+        let sites = pairs(&[
+            ("example.com", BLOCK),
+            ("example.org", "se"),
+            ("bank.example", DIRECT),
+            ("wiki.corp.example.com", "se"),
+            ("corp.example.com", "se"), // the FortiGate's
+            ("printer.lan", "se"),      // the local network's
+            ("gone.example", "gone"),
+        ]);
+        let home = Home { tailscale: true, domains: strs(&["nas.home.example"]), ..Home::default() };
+        let apps = [("firefox", "se"), ("steam", BLOCK), ("spotify", DIRECT)];
+        let s = Setup { home, sites, added: strs(&["fg"]), ..g_setup(vec![g_nl(), fg, g_se()], "nl", &apps) };
+        golden("websites", Golden { ts_suffix: Some("tail1234.ts.net"), ..g(s) });
     }
 
     #[test]

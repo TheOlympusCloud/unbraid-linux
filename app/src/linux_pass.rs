@@ -14,7 +14,7 @@
 //! - Every connection is matched to its process, so statistics can name the app.
 //! - A name under a domain one of the computer's networks gives (a work VPN's, through systemd-resolved or
 //!   resolv.conf) gets its real address from that network, asked through it: the engine's `local` server knows them.
-//!   A domain the user sends through a route stays on that route.
+//!   A domain or website the user gave a route, or blocked, keeps it.
 
 use crate::apps::Matchers;
 use indexmap::IndexSet;

@@ -43,17 +43,17 @@ connects to, and why.
   from. It is never made for Direct.
 - **Name lookups:**
   - An app on a VPN route has its names looked up inside that route's tunnel, by the resolver its server or provider
-    gives, or else by Quad9 (`9.9.9.9`).
+    gives, or else by Quad9 (`9.9.9.9`). A website with a route of its own is looked up that way for every app.
   - Apps set to Direct, and the VPN servers' own names, are looked up with your computer's own resolver.
   - A DNS filter you set in unbraid, or your own DNS servers, replaces these where you apply it, except for the domains
     of a route you keep on its VPN's DNS. Of several servers of your own, the next one is asked for a name when the one
     before it can't resolve it, can't be reached or is slow. In the last two cases it is also asked first for up to 30
     seconds, so it sees the other names you look up in that time.
   - A name under a domain one of your networks gives (your router's own, a work VPN's) is looked up by that network's
-    resolver, through that network, for every app and whatever the filter: no other resolver knows it. Those domains
-    are systemd-resolved's for each network, or else the `search` line of `/etc/resolv.conf`, which without one is the
-    domain of the computer's own name. A domain of one label never counts, so no network can take a whole top-level
-    domain such as `com`.
+    resolver, through that network, for every app and whatever the filter: no other resolver knows it. A name you gave a
+    route of its own, or blocked, is not. Those domains are systemd-resolved's for each network, or else the `search`
+    line of `/etc/resolv.conf`, which without one is the domain of the computer's own name. A domain of one label never
+    counts, so no network can take a whole top-level domain such as `com`.
 - **Speed tests**, only when you start one, after you agree to M-Lab's terms. The test uses M-Lab's Locate service
   (`locate.measurementlab.net`) and the M-Lab server it names, through the exit being tested. M-Lab publishes every
   result with the address it came from, which is that exit's: see
