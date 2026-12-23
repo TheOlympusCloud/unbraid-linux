@@ -44,7 +44,7 @@ const OPENVPN_ROUTING: [&str; 7] = [
 
 static IPV4: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:/(\d{1,2}))?$").unwrap());
-/// Two or more DNS labels: letters, digits and inner hyphens, 63 characters each at most (and 253 in all, see `ts_suffix`).
+/// Two or more DNS labels: letters, digits and inner hyphens, 63 characters each at most (253 in all: [`is_domain`]).
 static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$").unwrap()
 });
@@ -694,6 +694,11 @@ fn overlaps(a: &str, b: &str) -> bool {
     n == 0 || (x ^ y) >> (32 - n) == 0
 }
 
+/// Whether `d` is a domain of two labels or more in ASCII, lower case.
+pub fn is_domain(d: &str) -> bool {
+    d.len() <= 253 && DOMAIN.is_match(d)
+}
+
 /// The domains and networks typed for a route (commas or spaces between them), as they're saved: a domain in lower
 /// case without "*." or a final dot, covering the names under it; a network as its start ("10.1.2.3/16" is
 /// "10.1.0.0/16", an address alone a /32); each once. None while one is neither a domain of two labels or more nor an
@@ -710,7 +715,7 @@ pub fn destinations(text: &str) -> Option<Vec<String>> {
             out.insert(c);
         } else {
             let d = t.strip_prefix("*.").unwrap_or(&t).trim_end_matches('.');
-            if d.len() > 253 || !DOMAIN.is_match(d) {
+            if !is_domain(d) {
                 return None;
             }
             out.insert(d.to_string());

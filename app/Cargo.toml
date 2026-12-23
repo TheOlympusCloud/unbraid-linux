@@ -61,6 +61,7 @@ tempfile = "3"
 # A paused clock: the tests reach the engine calls' deadlines at once.
 tokio = { version = "1.54.1", features = ["test-util"] }
 rcgen = "0.14"
+flate2 = "1"
 
 [profile.release]
 strip = true

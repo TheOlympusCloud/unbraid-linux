@@ -39,6 +39,7 @@ regenerates that file after an engine build.
 | [Big Shoulders Display](https://github.com/xotypeco/big_shoulders) | Font | SIL Open Font License 1.1 |
 | [Onest](https://github.com/googlefonts/onest) | Font | SIL Open Font License 1.1 |
 | [Martian Mono](https://github.com/evilmartians/mono) | Font | SIL Open Font License 1.1 |
+| [Public Suffix List](https://publicsuffix.org), the rules of two labels or more of its ICANN section (`app/assets/shared_suffixes.txt`, as the Android app makes it) | Refusing a website name that many websites share, such as co.uk | MPL-2.0; the extract keeps the list's notice |
 | [gluetun](https://github.com/qdm12/gluetun) | ExpressVPN OpenVPN profile and provider notes | MIT |
 | [PIA manual-connections](https://github.com/pia-foss/manual-connections) | Sign-in and region steps for Private Internet Access | MIT |
 | PIA certificate authority (`pia_ca_rsa_4096.crt`) | Pinning TLS to PIA's WireGuard servers | MIT, from PIA manual-connections |

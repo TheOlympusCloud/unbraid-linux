@@ -11,7 +11,7 @@ pub const PRIVACY: &str = "https://github.com/TheOlympusCloud/unbraid-linux/blob
 const GPL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 
 /// What the app re-uses, by name, licence and holder; the full texts are `notices.txt`.
-const CREDITS: [(&str, &str); 16] = [
+const CREDITS: [(&str, &str); 17] = [
     ("sing-box 1.14.7", "GPL-3.0-or-later · nekohasekai (SagerNet). The engine (its Linux daemon), with patches"),
     ("Tailscale", "BSD-3-Clause · Tailscale Inc. and contributors"),
     ("wireguard-go", "MIT · WireGuard LLC"),
@@ -32,6 +32,7 @@ const CREDITS: [(&str, &str); 16] = [
     ("rqrr", "MIT and ISC · Moritz Wanzenböck, Daniel Beer. Reads QR codes at sign-in"),
     ("Material Symbols", "Apache-2.0 · Google"),
     ("Big Shoulders Display, Onest, Martian Mono", "SIL Open Font License 1.1 · their project authors"),
+    ("Public Suffix List", "MPL-2.0 · Mozilla and contributors. Says which name endings many websites share"),
     ("gluetun", "MIT · Quentin McGaw. Server lists, and the ExpressVPN profile"),
     ("PIA manual-connections", "MIT · Private Internet Access, Inc."),
 ];
