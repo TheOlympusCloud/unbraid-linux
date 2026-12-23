@@ -259,8 +259,17 @@ pub fn default_label(total: Option<usize>, chosen: usize) -> String {
     }
 }
 
-/// Who loses a choice when routes `gone` are removed: how many apps chose one in the setup in use, and the saved
-/// profiles that list one.
+/// What becomes of `n` websites on a route that is removed.
+fn sites_text(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1 => " 1 website on it goes with its app again.".into(),
+        n => format!(" {n} websites on it go with their app again."),
+    }
+}
+
+/// Who loses a choice when routes `gone` are removed: how many apps and websites are on one in the setup in use, and
+/// the saved profiles that list one.
 fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
     let (it, goes) = if gone.len() == 1 { ("it", "It also goes") } else { ("one of them", "They also go") };
     let mut t = match s.apps.values().filter(|r| gone.contains(*r)).count() {
@@ -268,6 +277,7 @@ fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
         1 => format!("1 app chose {it} and follows the default route from now on."),
         n => format!("{n} apps chose {it} and follow the default route from now on."),
     };
+    t += &sites_text(s.sites.values().filter(|r| gone.contains(*r)).count());
     let others = also_in(s, gone);
     if !others.is_empty() {
         t += &format!(" {goes} from {}.", others.join(", "));
@@ -288,14 +298,14 @@ pub fn gone_text(s: &Setup, gone: &IndexSet<String>) -> Option<String> {
 /// Asked before removing route `id`, said once a command did it.
 pub fn remove_text(s: &Setup, id: &str) -> String {
     let gone = IndexSet::from([id.to_string()]);
-    let lost = s.apps.values().any(|r| r == id) || !also_in(s, &gone).is_empty();
+    let lost = s.apps.values().chain(s.sites.values()).any(|r| r == id) || !also_in(s, &gone).is_empty();
     let again = if lost { " You can add the route again, but not those choices." } else { "" };
     affected(s, &gone) + again
 }
 
-/// Asked before taking a route out of profile `draft`, not in use, where `chose` apps chose it; `removes`: no other
-/// profile and not the setup in use lists it, so it goes altogether.
-pub fn drop_text(draft: &str, chose: usize, removes: bool) -> String {
+/// Asked before taking a route out of profile `draft`, not in use, where `chose` apps and `sites` websites are on it;
+/// `removes`: no other profile and not the setup in use lists it, so it goes altogether.
+pub fn drop_text(draft: &str, chose: usize, sites: usize, removes: bool) -> String {
     let apps = match chose {
         0 => format!("No app in {draft} chose it."),
         1 => format!("In {draft}, 1 app that chose it follows {draft}'s default route from now on."),
@@ -306,7 +316,7 @@ pub fn drop_text(draft: &str, chose: usize, removes: bool) -> String {
     } else {
         "The route stays for other profiles."
     };
-    format!("{apps} {route}")
+    format!("{apps}{} {route}", sites_text(sites))
 }
 
 /// The action that takes a route out of profile `draft`: the route itself goes when no other profile lists it.
@@ -551,11 +561,11 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
     };
     if let Some(d) = draft {
         if id != shown.default_route {
-            let chose = shown.apps.values().filter(|r| *r == id).count();
+            let on = |m: &IndexMap<String, String>| m.values().filter(|r| *r == id).count();
             let removes = drop_removes(s, d, id);
             let title = if removes { format!("Remove {name}?") } else { format!("Remove {name} from {d}?") };
             let drop = RouteAction {
-                ask: Some(removal(title, drop_text(d, chose, removes), Act::Drop)),
+                ask: Some(removal(title, drop_text(d, on(&shown.apps), on(&shown.sites), removes), Act::Drop)),
                 ..action(Act::Drop, drop_label(d, removes))
             };
             menu.extend([make_default.clone(), drop.clone()]);
@@ -1215,6 +1225,20 @@ mod tests {
             us.text
         );
         assert_eq!("No app chose it.", remove_text(&set_up(), "nowhere"));
+        let mut s = Setup { apps: IndexMap::new(), profiles: vec![], ..set_up() };
+        for (name, said) in
+            [("a.com", "1 website on it goes with its app"), ("b.com", "2 websites on it go with their app")]
+        {
+            s.sites.insert(name.into(), "us".into());
+            assert_eq!(
+                format!("No app chose it. {said} again. You can add the route again, but not those choices."),
+                remove_text(&s, "us")
+            );
+        }
+        assert_eq!(
+            "No app in Trip chose it. 1 website on it goes with its app again. The route stays for other profiles.",
+            drop_text("Trip", 0, 1, false)
+        );
         let new = ask(&v.exceptions[0], Act::MakeDefault).unwrap();
         assert_eq!("Make United States the default?", new.title);
         assert_eq!(
