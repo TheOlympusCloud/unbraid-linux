@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::releases::{PendingRelease, Releases};
+use crate::rotation;
 use tokio::sync::Notify;
 
 const UNREADABLE: &str = "Couldn't open the list of device slots unbraid still has to release. If your VPN accounts list old devices for this computer, remove them there.";
@@ -12,8 +13,6 @@ pub(super) struct Slots {
     pub(super) list: Arc<Releases>,
     /// Rung when there may be one to release now, before the next one's time.
     asked: Arc<Notify>,
-    /// By provider: a release never runs beside a sign-in, which may adopt the very device it would remove.
-    turns: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     told: Mutex<Told>,
 }
 
@@ -29,16 +28,7 @@ struct Told {
 
 impl Slots {
     pub(super) fn new(store: Arc<Store>) -> Slots {
-        Slots {
-            list: Arc::new(Releases::new(store)),
-            asked: Arc::default(),
-            turns: Mutex::default(),
-            told: Mutex::default(),
-        }
-    }
-
-    pub(super) fn turn(&self, provider: &str) -> Arc<Mutex<()>> {
-        held(&self.turns).entry(provider.into()).or_default().clone()
+        Slots { list: Arc::new(Releases::new(store)), asked: Arc::default(), told: Mutex::default() }
     }
 
     /// Has the slots looked at now.
@@ -113,7 +103,7 @@ impl Ui {
 
     /// False when `r` is to be tried again.
     fn let_go(&self, r: &PendingRelease, now: i64) -> bool {
-        let turn = self.slots.turn(&r.provider);
+        let turn = rotation::turn(&r.provider);
         let _turn = held(&turn);
         // Signed in there again: this release could remove the device now in use, unless the provider shows it is another.
         let current = self.store.current_accounts().get(&r.provider).cloned();
@@ -241,7 +231,7 @@ mod tests {
         let list = &w.ui.slots.list;
         // As a sign-in does: no release runs between the two.
         let again = |blob: String| {
-            let turn = w.ui.slots.turn("airvpn");
+            let turn = rotation::turn("airvpn");
             let _turn = held(&turn);
             list.sign_out("airvpn", 0);
             w.ui.store.account("airvpn", Some(&blob));

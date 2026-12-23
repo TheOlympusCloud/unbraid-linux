@@ -35,6 +35,7 @@ pub mod probe;
 pub mod providers;
 pub mod redact;
 pub mod releases;
+pub mod rotation;
 pub mod sites;
 pub mod snapshot;
 pub mod speed_test;

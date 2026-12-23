@@ -30,6 +30,16 @@ pub const MTU_MIN: i32 = 1280;
 pub const MTU_MAX: i32 = 1420;
 /// Key of a provider's entry address setting: the number of one of a server's entries, from 1.
 pub const ENTRY_OPT: &str = "entry";
+/// Key of a provider's new key setting ([`Provider::rotate`]): days between new keys, or "off".
+pub const ROTATE_OPT: &str = "rotate";
+pub const ROTATE_CHOICES: [(&str, &str); 6] = [
+    ("1", "Every day"),
+    ("3", "Every 3 days"),
+    ("7", "Every week"),
+    ("14", "Every 2 weeks"),
+    ("30", "Every month"),
+    ("off", "Never"),
+];
 
 /// Settings every provider page has, with their defaults.
 pub fn common_default(key: &str) -> Option<String> {
@@ -212,6 +222,19 @@ pub trait Provider: Send + Sync {
     fn counts_in_use(&self, _account: &str) -> bool {
         false
     }
+    /// Gives `account` a new key when its last is `days` old at `now` (ms; none: never), and finishes one cut short;
+    /// with `finish_only` nothing else. `save` keeps each step, and is false when the account changed meanwhile. True
+    /// when a new key was saved.
+    fn rotate(
+        &self,
+        _account: &str,
+        _days: Option<i64>,
+        _now: i64,
+        _finish_only: bool,
+        _save: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn limit(&self, _account: &str) -> Limit {
         Limit { unit: "connection".into(), per_tunnel: true, value: None }
     }
@@ -265,7 +288,7 @@ pub const IMPORTS: &[ImportGuide] = &[
     },
 ];
 
-/// Provider id → when it was last signed in to (ms), in this process: its new key may still be spreading
+/// Provider id → when it was last signed in to or given a new key (ms), in this process: that key may still be spreading
 /// ([`Provider::key_setup_ms`]).
 pub static SIGNED_IN_AT: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
 
