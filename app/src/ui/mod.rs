@@ -2406,7 +2406,7 @@ pub(crate) mod tests {
         until("Mullvad's slot", || notice().is_some());
         assert_eq!(
             Some(
-                "Couldn't release this computer's device slot at Mullvad yet. unbraid will try again, or you can remove it in your Mullvad account."
+                "Couldn't release this computer's device slot at Mullvad yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your Mullvad account."
             ),
             notice().as_deref()
         );
@@ -2436,7 +2436,7 @@ pub(crate) mod tests {
         ctl::LOGS_OUT.store(true, Ordering::SeqCst);
         assert_eq!(
             Some(
-                "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at IVPN yet. unbraid will try again, or you can remove it in your IVPN account.\nCouldn't release this computer's device slot at AirVPN yet. unbraid will try again, or you can remove it in your AirVPN account."
+                "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.\nCouldn't release this computer's device slot at IVPN yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your IVPN account.\nCouldn't release this computer's device slot at AirVPN yet. unbraid keeps trying until you dismiss this notice, or you can remove it in your AirVPN account."
             ),
             notice().as_deref()
         );
