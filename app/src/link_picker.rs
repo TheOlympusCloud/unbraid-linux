@@ -419,7 +419,7 @@ fn again(
 mod tests {
     use super::*;
     use crate::compiler::tests::{opts, pairs, strs};
-    use crate::model::Country;
+    use crate::model::{Country, Prefs};
     use crate::providers::Field;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -843,6 +843,10 @@ mod tests {
         assert!(urgent(|s| drop(s.sites.shift_remove("b.com"))), "it goes with its app again");
         assert!(!urgent(|s| drop(s.sites.shift_remove("a.com"))));
         assert!(!urgent(|s| drop(s.sites.insert("c.com".into(), DIRECT.into()))));
+        // So does one the local network answered until now.
+        let on = Setup { sites: pairs(&[("x.fritz.box", "v")]), ..old };
+        let off = Setup { prefs: Prefs { lan: false, ..on.prefs.clone() }, ..on.clone() };
+        assert!(on.prefs.lan && leaves_direct(Some(&on), &off, &IndexSet::new()));
     }
 
     /// Two imports of one key on one server with other settings: the second is blocked, the first runs.
