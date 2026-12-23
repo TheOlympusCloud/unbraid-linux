@@ -1001,11 +1001,13 @@ impl Session {
     /// connection: it is taken over only when asked, never by itself.
     async fn lose(&mut self, why: String) {
         let was = self.hold.take().map(|h| h.state);
+        // What kept apps offline ended, not a try to connect again: the next one stays due when it was.
+        let due = was.is_some() && self.retry.is_some();
         if was.is_none() && self.steady() {
             self.losses = 0;
         }
         self.generation += 1;
-        for job in [&mut self.health, &mut self.pool, &mut self.ts, &mut self.retry] {
+        for job in [&mut self.health, &mut self.pool, &mut self.ts] {
             cancel(job);
         }
         self.retries = 0;
@@ -1047,12 +1049,14 @@ impl Session {
             alert(&format!("{APP}: {title}"), &error);
         }
         self.hold = Some(Hold { why, state });
-        let (wait, me) = (lost_wait(self.losses), self.me.clone());
-        self.losses += 1;
-        replace(&mut self.retry, async move {
-            tokio::time::sleep(Duration::from_millis(wait as u64)).await;
-            let _ = me.send(Msg::Reconnect);
-        });
+        if !due {
+            let (wait, me) = (lost_wait(self.losses), self.me.clone());
+            self.losses += 1;
+            replace(&mut self.retry, async move {
+                tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+                let _ = me.send(Msg::Reconnect);
+            });
+        }
         let me = self.me.clone();
         self.net.set_on_change(Some(Arc::new(move || {
             let _ = me.send(Msg::Reconnect);
@@ -1067,7 +1071,10 @@ impl Session {
             Ok(true) => {}
             // Still gone: [`Session::watch_engine`] says when it is back.
             Err(e) if engine::missing(&e) && state == Held::Missing => return,
-            _ => return self.lose(why).await,
+            _ => {
+                cancel(&mut self.retry);
+                return self.lose(why).await;
+            }
         }
         cancel(&mut self.retry);
         if let Err(e) = self.connecting().await {
@@ -2529,6 +2536,27 @@ mod tests {
         assert_eq!((VpnState::default(), true, true), (s.live.state(), s.hold.is_none(), s.retry.is_none()));
         s.on(Msg::Reconnect).await;
         assert_eq!(Phase::Off, s.phase());
+    }
+
+    /// What keeps apps offline ending again and again doesn't put off the next try; a try that fails has the next one wait
+    /// longer.
+    #[tokio::test]
+    async fn the_next_try_stays_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        connected(&mut s, &base());
+        s.lost(s.session, None).await;
+        let offline = |s: &mut Session| {
+            s.hold.as_mut().unwrap().state = Held::Offline;
+            s.started = clock::elapsed_realtime(); // a moment ago
+        };
+        offline(&mut s);
+        let due = s.retry.as_ref().unwrap().id();
+        s.lost(s.session, None).await;
+        assert_eq!((due, 1), (s.retry.as_ref().unwrap().id(), s.losses));
+        offline(&mut s);
+        s.on(Msg::Reconnect).await;
+        assert!(due != s.retry.as_ref().unwrap().id() && s.losses == 2);
     }
 
     /// A move to the next stand-in addresses that fails before the engine lets go of what runs (here: the block can't be
