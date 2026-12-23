@@ -70,7 +70,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -356,6 +356,21 @@ fn smallest_window() {
     assert_eq!([0x13, 0x17, 0x1a], at(&px, 880, 30, 400), "the rail's bar");
     assert_eq!(ACCENT_CONTAINER, at(&px, 880, 300, 166), "Providers & servers, picked");
     assert_eq!(SURFACE, at(&px, 880, 700, 140), "NordVPN's row");
+}
+
+/// VPN behaviour in the smallest window: the ping switch says all of what it does, and a click asks for the change.
+#[test]
+fn ping_switch() {
+    headless();
+    let mut world = World::new().at(&["behaviour"]);
+    world.setup.prefs.direct_ping = true;
+    let shot = world.shot(false, false);
+    let asked = Rc::new(RefCell::new(None));
+    let a = asked.clone();
+    SettingsPage::get(&shot).on_set_direct_ping(move |on| *a.borrow_mut() = Some(on));
+    render(&shot, 880, 600, &shots_dir().join("settings-ping.png"));
+    click(&shot, 600.0, 380.0);
+    assert_eq!(Some(false), *asked.borrow());
 }
 
 /// NordVPN's page: its account, limit and settings, the routes on it and the sign-out; Esc goes back.

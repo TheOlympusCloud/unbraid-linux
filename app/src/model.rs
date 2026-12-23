@@ -394,6 +394,9 @@ pub struct Prefs {
     /// unbraid's own DNS filter and where it applies.
     #[serde(skip_serializing_if = "is_default")]
     pub filter: Filter,
+    /// With Direct as the default, ping goes out on the normal connection even while an app is on a VPN.
+    #[serde(skip_serializing_if = "is_default")]
+    pub direct_ping: bool,
 }
 
 fn is_true(b: &bool) -> bool {
@@ -402,7 +405,14 @@ fn is_true(b: &bool) -> bool {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { threat_protection: true, custom_dns: vec![], lan: true, stats: false, filter: Filter::default() }
+        Prefs {
+            threat_protection: true,
+            custom_dns: vec![],
+            lan: true,
+            stats: false,
+            filter: Filter::default(),
+            direct_ping: false,
+        }
     }
 }
 
