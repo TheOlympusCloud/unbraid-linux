@@ -95,9 +95,26 @@ pub(super) fn status(ui: &Arc<Ui>) -> Reply {
         "dropping": v.dropping,
         "stalled": v.stalled,
         "not_answering": v.not_answering,
+        "on_tcp": v.on_tcp,
         "offline": v.offline,
         "tailscale": { "state": v.ts_state, "login_url": v.ts_login_url },
         "unreadable": recovery::reason(ui.store()),
         "unsaved": *ui.store().unsaved.borrow(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::serve::tests::ask;
+    use crate::ui::tests::{base, world};
+
+    /// `route list` shows Automatic as it was chosen, so `status` says which of those routes went over to OpenVPN TCP.
+    #[test]
+    fn status_names_the_routes_on_openvpn_tcp() {
+        let w = world(base(), &[]);
+        assert_eq!(json!([]), ask(&w, Cmd::Status).data["on_tcp"]);
+        w.live.state.send_modify(|v| v.on_tcp = ["nl".to_string()].into());
+        assert_eq!(json!(["nl"]), ask(&w, Cmd::Status).data["on_tcp"]);
+    }
 }
