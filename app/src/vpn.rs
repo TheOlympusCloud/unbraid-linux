@@ -1503,16 +1503,12 @@ impl Session {
         // On the Automatic protocol, WireGuard that failed on its server's last port gives way to OpenVPN TCP, pinned or not;
         // an account that can't use that goes on through the ports.
         let accounts = self.store.current_accounts();
-        let falls_back = |r: &Route| {
-            let p = providers::get(&r.loc.provider).zip(accounts.get(&r.loc.provider));
-            link_picker::automatic(r) && p.is_some_and(|(p, account)| p.falls_back(account))
-        };
         let to_tcp = |id: &String| {
             let (Some(r), Some(l @ Link::Wg { ports, .. })) = (s.route(Some(id)), self.links.get(id)) else {
                 return false;
             };
             let step = || link_picker::step_of(&self.port_step, r, l, link_picker::alone(&s, &self.links, id));
-            falls_back(r) && (!self.steps(&s, id) || step() + 1 >= ports.len())
+            link_picker::falls_back(r, &accounts, &providers::get) && (!self.steps(&s, id) || step() + 1 >= ports.len())
         };
         let movable: Vec<&String> =
             moving.iter().copied().filter(|id| s.route(Some(id)).is_some_and(health::movable) || to_tcp(id)).collect();
@@ -2404,7 +2400,8 @@ mod tests {
             let mut s = session(dir.path());
             s.store.update(|_| setup.clone());
             assert!(s.store.account("airvpn", Some(&providers::encode(&asked).unwrap())));
-            s.port_step = IndexMap::from([("tcp|1".to_string(), 1), ("airvpn|1.2.3.4".to_string(), 1)]);
+            let tcp = link_picker::tcp_key(&setup.routes[0]);
+            s.port_step = IndexMap::from([(tcp.clone(), 1), ("airvpn|1.2.3.4".to_string(), 1)]);
             if lost {
                 connected(&mut s, &setup);
                 rt.block_on(s.lost(s.session, None));
@@ -2416,10 +2413,7 @@ mod tests {
             let now = key_provider::account(&s.store.current_accounts()["airvpn"]).unwrap();
             assert_eq!(settled, now.renewing == 0, "lost: {lost}");
             // The Automatic protocol starts with WireGuard again too, on the port that was reached.
-            assert_eq!(
-                (!settled, true),
-                (s.port_step.contains_key("tcp|1"), s.port_step.contains_key("airvpn|1.2.3.4"))
-            );
+            assert_eq!((!settled, true), (s.port_step.contains_key(&tcp), s.port_step.contains_key("airvpn|1.2.3.4")));
         }
     }
 
@@ -2914,8 +2908,10 @@ mod tests {
         };
         assert!(s.store.account("airvpn", Some(&account(Some("key")))));
         *s.live.tags.write().unwrap() = all.iter().map(|(id, _)| (id.to_string(), format!("r-{id}"))).collect();
+        let keys: Vec<(String, String)> =
+            setup.routes.iter().map(|r| (link_picker::tcp_key(r), r.id.clone())).collect();
         let tcp = |s: &Session| -> Vec<String> {
-            s.port_step.keys().filter_map(|k| k.strip_prefix("tcp|")).map(String::from).collect()
+            keys.iter().filter(|(k, _)| s.port_step.contains_key(k)).map(|(_, id)| id.clone()).collect()
         };
         let (mut c, mut now) = (Checks { slow: 1, ..Checks::default() }, 10_000_000);
         let mut dead = |s: &mut Session| {
