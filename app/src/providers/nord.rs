@@ -115,7 +115,7 @@ impl Provider for Nord {
             None if dedicated_ip => dedicated(&a, loc, &tech)?
                 .into_iter()
                 .next()
-                .ok_or_else(|| Error::Io(format!("Your Dedicated IP isn't in {}", loc.label())))?,
+                .ok_or_else(|| Error::Fail(format!("Your Dedicated IP isn't in {}", loc.label())))?,
             // One of the three least loaded, not always the first: Nord gives an account one WireGuard key for every
             // device, and two devices with one key on one server knock each other off. Every device at the same place
             // (and Nord's own apps) is told the same first choice.
@@ -185,7 +185,7 @@ fn refreshed(p: &Server, place: Place) -> Result<Server> {
     match place.servers.into_iter().find(|s| s.host == p.host) {
         Some(s) => Ok(s),
         None if place.named.contains(&p.host) => {
-            Err(Error::Io(format!("NordVPN sent details for {} this computer can't use. Try again later.", p.name)))
+            Err(Error::Fail(format!("NordVPN sent details for {} this computer can't use. Try again later.", p.name)))
         }
         None => Err(Error::NoLongerOffered(p.name.clone())),
     }
@@ -200,13 +200,13 @@ pub fn group_countries(group: &str) -> Result<IndexSet<String>> {
 /// whose servers this computer can't use is told that instead, never to add what it already owns.
 fn dedicated(a: &Account, loc: &Location, tech: &str) -> Result<Vec<Server>> {
     let Some(Place { servers: mine, .. }) = nord_api::dedicated(&a.token, tech)? else {
-        return Err(Error::Io(
+        return Err(Error::Fail(
             "This NordVPN account has no Dedicated IP. Add one in your Nord Account, or pick another server group."
                 .into(),
         ));
     };
     if mine.is_empty() {
-        return Err(Error::Io("NordVPN sent details for your Dedicated IP this computer can't use. Try again later, or pick another server group.".into()));
+        return Err(Error::Fail("NordVPN sent details for your Dedicated IP this computer can't use. Try again later, or pick another server group.".into()));
     }
     Ok(mine.into_iter().filter(|s| loc.country_code.as_ref().is_none_or(|c| eq_ignore_case(&s.country, c))).collect())
 }

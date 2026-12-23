@@ -760,6 +760,14 @@ pub(crate) mod tests {
             (link, paths)
         }
 
+        /// What the user reads of a failure, the same on a route and in the server list.
+        fn shown(r: Result<Link>) -> String {
+            let e = r.unwrap_err();
+            let on_a_route = crate::redact::message(&e, "fallback");
+            assert_eq!(on_a_route, crate::http::explain_list(&e, "NordVPN"));
+            on_a_route
+        }
+
         fn dedicated_ip() -> Location {
             Location { group: Some("legacy_dedicated_ip".into()), ..by_code("nord", "US") }
         }
@@ -768,7 +776,7 @@ pub(crate) mod tests {
         /// the user owns one, so it must not be told to add one, and must know NordVPN's answer was unusable.
         #[test]
         fn nord_dedicated_server_dropped_for_its_key_says_its_details_are_unusable() {
-            let why = nord_dedicated(r#"{"id":947235}"#, "", dedicated_ip()).0.unwrap_err().to_string();
+            let why = shown(nord_dedicated(r#"{"id":947235}"#, "", dedicated_ip()).0);
             assert!(why.contains("can't use") && why.contains("Try again later"), "{why}");
             assert!(!why.contains("no Dedicated IP") && !why.contains("Add one in your Nord Account"), "{why}");
         }
@@ -777,9 +785,17 @@ pub(crate) mod tests {
         #[test]
         fn nord_dedicated_account_without_one_is_still_told_to_add_one() {
             let (link, paths) = nord_dedicated("", KEY1, dedicated_ip());
-            let why = link.unwrap_err().to_string();
+            let why = shown(link);
             assert!(why.contains("no Dedicated IP") && why.contains("Add one in your Nord Account"), "{why}");
             assert_eq!(vec!["/v1/users/services"], paths);
+        }
+
+        /// One in another country than the route's says so.
+        #[test]
+        fn nord_dedicated_ip_elsewhere_says_where_it_isnt() {
+            let germany = Location { group: Some("legacy_dedicated_ip".into()), ..by_code("nord", "DE") };
+            let why = shown(nord_dedicated(r#"{"id":947235}"#, KEY1, germany).0);
+            assert!(why.starts_with("Your Dedicated IP isn't in "), "{why}");
         }
 
         /// A pinned Dedicated IP server the account's own list lacks is gone, as any other pin; one it names with a key
@@ -800,7 +816,7 @@ pub(crate) mod tests {
             let gone = nord_dedicated(r#"{"id":947235}"#, KEY1, pin("us9.nordvpn.com")).0;
             assert!(matches!(gone, Err(Error::NoLongerOffered(_))), "{gone:?}");
             let unusable = nord_dedicated(r#"{"id":947235}"#, "", pin("us2943.nordvpn.com")).0;
-            assert!(unusable.is_err_and(|e| e.to_string().contains("can't use")));
+            assert!(shown(unusable).contains("this computer can't use"));
         }
 
         /// A pin made from Fastest anywhere has no country; saved without its address, its server's country finds it in
