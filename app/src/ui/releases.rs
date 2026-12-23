@@ -50,6 +50,15 @@ fn stale_notice(name: &str) -> String {
     format!("An old device of this computer may still be listed at {name}. You can remove it on the {name} website.")
 }
 
+/// The notice's line for `r`'s slot: still to be tried `again`, or given up.
+fn unreleased(r: &PendingRelease, again: bool) -> String {
+    let name = provider_name(&r.provider);
+    let device = providers::get(&r.provider).and_then(|p| p.device_name(&r.blob));
+    let device = device.map(|n| format!(" ({n})")).unwrap_or_default();
+    let then = if again { " yet. unbraid will try again, or you can remove it" } else { ". Remove it" };
+    format!("Couldn't release this computer's device slot at {name}{device}{then} in your {name} account.")
+}
+
 /// True if the provider released this computer's slot (or has nothing to release).
 fn release(r: &PendingRelease) -> bool {
     providers::get(&r.provider).is_none_or(|p| p.sign_out(&r.blob))
@@ -61,7 +70,7 @@ impl Ui {
         let (me, asked) = (Arc::downgrade(self), self.slots.asked.clone());
         self.rt.spawn(async move {
             while let Some(ui) = me.upgrade() {
-                let next = tokio::task::spawn_blocking(move || ui.release_due()).await.ok().flatten();
+                let next = tokio::task::spawn_blocking(move || ui.release_due(now_ms())).await.ok().flatten();
                 match next {
                     Some(wait) => drop(tokio::time::timeout(wait, asked.notified()).await),
                     None => asked.notified().await,
@@ -72,22 +81,26 @@ impl Ui {
 
     /// Asks each provider with a release due to let go of its slot, all at the same time, and names those that failed
     /// in the notice. How long until the next one is due.
-    fn release_due(&self) -> Option<Duration> {
+    fn release_due(&self, now: i64) -> Option<Duration> {
         let list = &self.slots.list;
         if list.unreadable() && !std::mem::replace(&mut held(&self.slots.told).unreadable, true) {
             self.warn(UNREADABLE);
         }
-        let now = now_ms();
         let again = |r: &PendingRelease| self.store.accounts().borrow().contains_key(&r.provider);
         let due: Vec<_> = list.pending().into_iter().filter(|r| r.next <= now || again(r)).collect();
         let failed: Vec<PendingRelease> = std::thread::scope(|s| {
             let asked: Vec<_> = due.into_iter().map(|r| (r.clone(), s.spawn(move || self.let_go(&r, now)))).collect();
             asked.into_iter().filter_map(|(r, done)| (!done.join().unwrap_or(false)).then_some(r)).collect()
         });
-        if !failed.is_empty() {
-            held(&self.slots.told).failed.extend(failed.iter().cloned());
-            self.unreleased(&failed);
-            failed.iter().for_each(|r| list.failed(r, now));
+        // One no longer due was dismissed meanwhile.
+        for r in failed.iter().filter(|r| list.due(r, now)) {
+            let again = list.failed(r, now);
+            if again {
+                held(&self.slots.told).failed.push(r.clone());
+            } else {
+                self.settled(r);
+            }
+            self.warn(&unreleased(r, again));
         }
         let next = list.pending().iter().map(|r| r.next).min()?;
         Some(Duration::from_millis((next - now_ms()).max(1_000) as u64))
@@ -103,30 +116,34 @@ impl Ui {
             if held(&self.slots.told).stale.insert(r.provider.clone()) {
                 self.warn(&stale_notice(&provider_name(&r.provider)));
             }
-            self.slots.list.released(r);
+            self.settled(r);
             return true;
         }
         if self.slots.list.due(r, now) {
             if !release(r) {
                 return false;
             }
-            self.slots.list.released(r);
+            self.settled(r);
         }
         true
     }
 
-    fn unreleased(&self, failed: &[PendingRelease]) {
-        let device = |r: &PendingRelease| {
-            let name = providers::get(&r.provider).and_then(|p| p.device_name(&r.blob));
-            provider_name(&r.provider) + &name.map(|n| format!(" ({n})")).unwrap_or_default()
-        };
-        let joined = |all: IndexSet<String>| (all.len(), all.into_iter().collect::<Vec<_>>().join(", "));
-        let (_, at) = joined(failed.iter().map(device).collect());
-        let (n, accounts) = joined(failed.iter().map(|r| provider_name(&r.provider)).collect());
-        self.warn(&format!(
-            "Couldn't release this computer's device slot at {at}. Remove it in your {accounts} account{}.",
-            if n > 1 { "s" } else { "" }
-        ));
+    /// `r` is no longer tried: its line leaves the notice, unless another slot's reads the same.
+    fn settled(&self, r: &PendingRelease) {
+        self.slots.list.released(r);
+        let line = unreleased(r, true);
+        let mut told = held(&self.slots.told);
+        told.failed.retain(|x| !x.same(r));
+        if !told.failed.iter().any(|x| unreleased(x, true) == line) {
+            self.unwarn(&line);
+        }
+    }
+
+    /// What the notice says of the slots at `providers` that are still to be released.
+    pub fn unreleased(&self, providers: &[String]) -> Vec<String> {
+        let pending = self.slots.list.pending();
+        let tried = pending.iter().filter(|r| r.tries > 0 && providers.contains(&r.provider));
+        tried.map(|r| unreleased(r, true)).collect()
     }
 
     /// Every slot signed out of was asked for at least once: released, or named in the notice.
@@ -231,12 +248,54 @@ mod tests {
         assert!(w.ui.store.current_accounts().contains_key("airvpn"));
     }
 
+    /// Each slot has a line of its own: a later try that works takes it out of the notice, unless another device of that
+    /// name still waits, and the last one that doesn't leaves it to the user.
+    #[test]
+    fn the_notice_follows_every_try() {
+        let _held = offline();
+        let mut w = world(Setup::default(), &[]);
+        // Reads the list now: the first run's own loop, late, would else use up a try of the one sealed below.
+        assert!(w.ui.slots.list.pending().is_empty());
+        let left = json!([{ "provider": "airvpn", "blob": air(Some("d-1"), true), "since": now_ms() },
+            { "provider": "airvpn", "blob": air(Some("d-2"), true), "since": now_ms() },
+            { "provider": "mullvad", "blob": "not an account", "since": now_ms() }]);
+        assert!(w.ui.store.seal("releases.bin", &left.to_string()));
+        w.restart();
+        let lines = || w.ui.notice.borrow().iter().flat_map(|n| n.lines()).map(String::from).collect::<Vec<_>>();
+        until("told", || lines().len() == 2);
+        let mullvad = "Couldn't release this computer's device slot at Mullvad yet. unbraid will try again, or you can remove it in your Mullvad account.";
+        assert!(lines()[0].contains("AirVPN (unbraid)") && lines()[1] == mullvad, "{:?}", lines());
+
+        let day = 1_440 * 60_000;
+        // The second device is still listed, and its removal refused; then neither is listed.
+        for (listed, days, said) in [(r#"{"id":"d-2","name":"unbraid","status":"ok"}"#, 1, 2), ("", 3, 1)] {
+            *airvpn::API_CALL.write().unwrap() = Arc::new(move |_, _, q| {
+                if q.iter().any(|(k, _)| *k == "id") {
+                    return Err(Error::Io("down".into()));
+                }
+                Ok(format!(r#"{{"devices":[{listed}]}}"#))
+            });
+            w.ui.release_due(now_ms() + days * day);
+            assert_eq!((said, said), (lines().len(), w.ui.slots.list.pending().len()), "{:?}", lines());
+        }
+        assert_eq!(vec![mullvad], lines());
+
+        w.ui.release_due(now_ms() + 20 * day);
+        assert!(w.ui.slots.list.pending().is_empty());
+        assert_eq!(
+            vec!["Couldn't release this computer's device slot at Mullvad. Remove it in your Mullvad account."],
+            lines()
+        );
+    }
+
     /// One left from an earlier run is tried at the start; the notice names its device, and dismissing it ends the
     /// tries.
     #[test]
     fn a_failed_release_names_the_device_until_dismissed() {
         let _held = offline();
         let mut w = world(Setup::default(), &[]);
+        // Reads the list now: the first run's own loop, late, would else use up a try of the one sealed below.
+        assert!(w.ui.slots.list.pending().is_empty());
         let left = air(Some("d-1"), true);
         assert!(
             w.ui.store
@@ -245,7 +304,9 @@ mod tests {
         w.restart();
         until("told", || w.ui.slots_tried() && w.ui.notice.borrow().is_some());
         assert_eq!(
-            Some("Couldn't release this computer's device slot at AirVPN (unbraid). Remove it in your AirVPN account."),
+            Some(
+                "Couldn't release this computer's device slot at AirVPN (unbraid) yet. unbraid will try again, or you can remove it in your AirVPN account."
+            ),
             w.ui.notice.borrow().as_deref()
         );
         assert_eq!(1, w.ui.slots.list.pending().len());
@@ -255,7 +316,7 @@ mod tests {
         // A list that won't open is said, and deleted once dismissed.
         std::fs::write(w.ui.store.dir().join("releases.bin"), "garbage, and long enough").unwrap();
         w.restart();
-        until("told", || w.ui.notice.borrow().as_deref() == Some(UNREADABLE));
+        until("told of the list", || w.ui.notice.borrow().as_deref() == Some(UNREADABLE));
         w.ui.dismiss_notice();
         until("deleted", || !w.ui.slots.list.unreadable());
     }

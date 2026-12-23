@@ -52,7 +52,7 @@ struct List {
     /// The list kept aside didn't open.
     unreadable: bool,
     /// Neither did the one after it: nothing is written until the user was told ([`Releases::forget_unreadable`]).
-    both: bool,
+    read_only: bool,
 }
 
 /// The list. What a failed write leaves out of the file stays here and is tried all the same while unbraid runs.
@@ -94,7 +94,7 @@ impl Releases {
             }
             None => {
                 log::e("Unbraid", "releases: the list of pending releases won't open, kept aside");
-                l.both = l.unreadable || std::fs::rename(path(FILE), path(ASIDE)).is_err();
+                l.read_only = l.unreadable || std::fs::rename(path(FILE), path(ASIDE)).is_err();
                 l.unreadable = true;
             }
         }
@@ -118,7 +118,7 @@ impl Releases {
             l.all.retain(|r| !r.done);
         }
         let file = self.store.dir().join(FILE);
-        let ok = !l.both
+        let ok = !l.read_only
             && if l.all.is_empty() {
                 std::fs::remove_file(&file).is_ok() || !file.exists()
             } else {
@@ -178,8 +178,8 @@ impl Releases {
         self.change(r, |x| x.done = true);
     }
 
-    /// `r`'s release failed at `now`: tried later, or given up after the last try, its account erased.
-    pub fn failed(&self, r: &PendingRelease, now: i64) {
+    /// `r`'s release failed at `now`: tried later (true), or given up after the last try, its account erased.
+    pub fn failed(&self, r: &PendingRelease, now: i64) -> bool {
         self.change(r, |x| {
             match WAITS.get(x.tries).filter(|_| now - x.since < GIVE_UP) {
                 Some(wait) => x.next = now + wait,
@@ -187,6 +187,7 @@ impl Releases {
             }
             x.tries += 1;
         });
+        self.pending().iter().any(|x| x.same(r))
     }
 
     fn change(&self, r: &PendingRelease, f: impl Fn(&mut PendingRelease)) {
@@ -199,7 +200,7 @@ impl Releases {
     pub fn forget_unreadable(&self) {
         let mut l = self.list();
         let _ = std::fs::remove_file(self.store.dir().join(ASIDE));
-        (l.unreadable, l.both) = (false, false);
+        (l.unreadable, l.read_only) = (false, false);
         self.write(&mut l);
     }
 

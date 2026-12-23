@@ -139,7 +139,7 @@ or the provider's blocking changed there waits for the location you click; closi
 
 Signing out of a provider also gives back the device slot this computer uses there. If the provider doesn't release it,
 unbraid tries again over the next days, and the notice in Settings names the device in case you want to remove it
-yourself.
+yourself. Dismissing that notice ends the tries.
 
 | | |
 |---|---|
