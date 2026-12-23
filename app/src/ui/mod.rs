@@ -641,7 +641,7 @@ impl Ui {
         let saved = {
             let _turn = held(&turn);
             let blob = p.sign_in(&clean)?;
-            self.store.account(id, Some(&blob))
+            self.slots.list.sign_in(id, &blob)
         };
         self.slots.ask();
         held(&providers::SIGNED_IN_AT).insert(id.into(), now_ms());
