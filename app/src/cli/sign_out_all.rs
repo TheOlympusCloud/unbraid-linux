@@ -1,6 +1,6 @@
 //! `unbraid sign-out-all`: back to the first run.
 
-use super::serve::wait_for;
+use super::serve::signed_out;
 use super::*;
 use crate::ui::Ui;
 use std::sync::Arc;
@@ -11,5 +11,5 @@ pub(super) fn sign_out_all(ui: &Arc<Ui>, yes: bool) -> Reply {
     }
     ui.sign_out_all();
     let store = ui.store().clone();
-    wait_for(ui, "Signing out", move || store.current_accounts().is_empty() && !store.current().tailscale())
+    signed_out(ui, move || store.current_accounts().is_empty() && !store.current().tailscale())
 }

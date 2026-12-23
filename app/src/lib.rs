@@ -33,6 +33,7 @@ pub mod prefs;
 pub mod probe;
 pub mod providers;
 pub mod redact;
+pub mod releases;
 pub mod snapshot;
 pub mod speed_test;
 pub mod sqlite;
