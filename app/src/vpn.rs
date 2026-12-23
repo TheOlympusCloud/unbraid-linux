@@ -2504,9 +2504,9 @@ mod tests {
         s.live.set_probe(probe.clone());
         let mode = |m| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
         mode(0o500);
-        s.on(Msg::Rotate(s.starts + 1)).await; // about another start
         s.on(Msg::Rotate(s.starts)).await;
         mode(0o700);
+        s.on(Msg::Rotate(s.starts - 1)).await; // about an earlier start
         assert_eq!((Phase::On, false, Some(3), 3), (s.phase(), s.restarting, s.last_block, s.store.fake_block()));
         assert_eq!((probe, true), (s.live.probe(), s.live.running().is_some()));
         s.on(Msg::Rotate(s.starts)).await;
@@ -3071,11 +3071,17 @@ mod tests {
         until(live, "moved to the next block", |v| v.engine == 3).await;
         assert_eq!((both.clone(), (block + 2) % 8), (seen().await, store.fake_block()));
 
-        // Gone for longer: said, and connected again once it is back.
+        // Ended soon after that start: not started again at once, with apps offline until it is.
+        restart(&mut service, &|| ());
+        until(live, "ended soon", |v| v.offline).await;
+        until(live, "tried again after a while", |v| v.phase == Phase::On).await;
+
+        // Gone for longer: said, and connected again as soon as it is back, not only when the next try is due.
         long().await;
         restart(&mut service, &|| {
             let gone = waited(live, |v| v.phase == Phase::Connecting && v.error.is_some());
             assert!(gone.error.unwrap().ends_with(engine::MISSING));
+            me.send(Msg::Locked(Box::new(|s| cancel(&mut s.retry)))).unwrap();
         });
         let v = until(live, "back", |v| v.phase == Phase::On).await;
         assert_eq!((None, both.clone()), (v.error, seen().await));
