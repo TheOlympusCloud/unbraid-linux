@@ -117,6 +117,7 @@ impl Location {
                 load: -1,
                 city: String::new(),
                 country: String::new(),
+                note: Note::default(),
             }),
             ..self.clone()
         }
@@ -140,6 +141,29 @@ pub struct Server {
     pub city: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub country: String,
+    #[serde(skip)]
+    pub note: Note,
+}
+
+/// What a provider says about one of its servers ("Low packet loss", the hosting company), for the server list only:
+/// never saved, and two servers are the same whatever their notes say.
+#[derive(Clone, Debug, Default)]
+pub struct Note {
+    pub text: String,
+    /// The text names a problem, so the server is listed after the others.
+    pub problem: bool,
+}
+
+impl PartialEq for Note {
+    fn eq(&self, _: &Note) -> bool {
+        true
+    }
+}
+
+impl Eq for Note {}
+
+impl std::hash::Hash for Note {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 /// A plain WireGuard peer, e.g. a FRITZ!Box export.

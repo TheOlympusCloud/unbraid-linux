@@ -16,10 +16,10 @@
 
 use super::{Field, Provider, encode};
 use crate::error::{Error, Result};
-use crate::http;
 use crate::manual::{invalid, require};
 use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
 use crate::wg_conf::{self, valid_wg_key};
+use crate::{addr, http};
 use indexmap::IndexMap;
 use rand::Rng;
 use rand::seq::SliceRandom;
@@ -205,7 +205,7 @@ pub(crate) fn account(blob: &str) -> Result<Account> {
 }
 
 fn list() -> Result<ServerList> {
-    parse(&http::get(&format!("{LIST}{}", chrono::Utc::now().timestamp()), &[], None, None)?)
+    parse(&http::get(&format!("{LIST}{}", chrono::Utc::now().timestamp()), &[])?)
 }
 
 fn fetch() -> Result<Vec<Row>> {
@@ -223,7 +223,7 @@ pub(crate) fn rows(l: &ServerList) -> Vec<Row> {
         .filter(|r| r.status == 1 && !r.name.trim().is_empty())
         .flat_map(|r| {
             r.groups.iter().filter(|g| valid_wg_key(&g.public_key) && !g.city.trim().is_empty()).flat_map(move |g| {
-                g.nodes.iter().filter(|n| IPV4.is_match(&n.ip3) && !n.hostname.trim().is_empty()).map(move |n| Row {
+                g.nodes.iter().filter(|n| addr::server(&n.ip3) && !n.hostname.trim().is_empty()).map(move |n| Row {
                     region: r.name.clone(),
                     code: r.code.to_uppercase(),
                     city: g.city.clone(),
@@ -296,6 +296,7 @@ pub(crate) fn link(rows: Option<&[Row]>, loc: &Location, a: &Account, rnd: &mut 
             rs.into_iter().min_by_key(|r| r.node.health).map(server).ok_or_else(|| Error::State(String::new()))?
         }
     };
+    addr::usable(&sv)?;
     let peer = WgPeer {
         preshared_key: Some(a.preshared_key.clone()),
         dns: a.dns.clone(),
@@ -321,5 +322,6 @@ fn server(r: &Row) -> Server {
         load: r.node.health,
         city: r.city.clone(),
         country: r.code.clone(),
+        ..Server::default()
     }
 }

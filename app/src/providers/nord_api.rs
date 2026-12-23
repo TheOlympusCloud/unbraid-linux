@@ -1,8 +1,9 @@
 //! The handful of NordVPN endpoints unbraid needs. Every call blocks; run them off the window's thread.
 
 use crate::error::{Error, Result};
-use crate::http;
 use crate::model::{Country, Location, Server};
+use crate::wg_conf::valid_wg_key;
+use crate::{addr, http};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::NaiveDateTime;
@@ -16,7 +17,8 @@ const DEDICATED_IP_SERVICE: i64 = 11;
 fn get(path: &str, token: Option<&str>) -> Result<String> {
     let auth = token.map(|t| format!("Basic {}", STANDARD.encode(format!("token:{t}"))));
     let headers: Vec<(&str, &str)> = auth.iter().map(|a| ("Authorization", a.as_str())).collect();
-    http::get(&format!("{BASE}{path}"), &headers, None, None).map_err(|e| match e {
+    // Only a request that carried the token can have it refused ([`http::get`]).
+    http::get(&format!("{BASE}{path}"), &headers).map_err(|e| match e {
         Error::Auth { .. } => Error::Auth { message: "NordVPN rejected the token. Sign in again.".into(), url: None },
         e => e,
     })
@@ -34,8 +36,8 @@ pub fn credentials(token: &str) -> Result<(String, String, String)> {
     let body = get("/users/services/credentials", Some(token))?;
     let c: Credentials = http::parsed("NordVPN", || serde_json::from_str(&body))?;
     match (c.nordlynx_private_key, c.username, c.password) {
-        (Some(key), Some(user), Some(pass)) => Ok((key, user, pass)),
-        _ => Err(Error::Fail("Unexpected reply from NordVPN. Try again later".into())),
+        (Some(key), Some(user), Some(pass)) if valid_wg_key(&key) => Ok((key, user, pass)),
+        _ => Err(addr::unexpected("NordVPN")),
     }
 }
 
@@ -52,7 +54,7 @@ pub fn recommend(loc: &Location, limit: usize, tech: &str) -> Result<Vec<Server>
     q.extend(loc.group.clone().map(|g| ("filters[servers_groups][identifier]", g)));
     q.push(("limit", limit.to_string()));
     let q = q.iter().map(|(k, v)| http::enc(k) + "=" + v).collect::<Vec<_>>().join("&");
-    parse_servers(&get(&format!("/servers/recommendations?{q}"), None)?, tech == "wireguard_udp")
+    Ok(parse_servers(&get(&format!("/servers/recommendations?{q}"), None)?, tech == "wireguard_udp")?.servers)
 }
 
 fn query(pairs: &[(&str, Option<&str>)]) -> String {
@@ -63,29 +65,36 @@ fn query(pairs: &[(&str, Option<&str>)]) -> String {
         .join("&")
 }
 
-/// The `/servers` list of `place` for `tech`, cut down to the given response `fields`.
-fn servers(place: (&str, &str), tech: &str, fields: &[&str]) -> Result<String> {
+/// The `/servers` list of `place` (all of it without one) for `tech`, cut down to the given response `fields`.
+fn servers(place: Option<(&str, &str)>, tech: &str, fields: &[&str]) -> Result<String> {
     let fields: Vec<String> = fields.iter().map(|f| format!("fields[servers.{f}]")).collect();
-    let mut pairs = vec![
-        (place.0, Some(place.1)),
-        ("filters[servers_technologies][identifier]", Some(tech)),
-        ("limit", Some("20000")),
-    ];
+    let mut pairs: Vec<(&str, Option<&str>)> = place.iter().map(|(k, v)| (*k, Some(*v))).collect();
+    pairs.extend([("filters[servers_technologies][identifier]", Some(tech)), ("limit", Some("20000"))]);
     pairs.extend(fields.iter().map(|f| (f.as_str(), None)));
     get(&format!("/servers?{}", query(&pairs)), None)
 }
 
 /// The whole `/servers` list of a specialty `group` for `tech`, cut down to the given response `fields`.
 fn group_servers(group: &str, tech: &str, fields: &[&str]) -> Result<String> {
-    servers(("filters[servers_groups][identifier]", group), tech, fields)
+    servers(Some(("filters[servers_groups][identifier]", group)), tech, fields)
+}
+
+/// The servers of a reply this computer can use, and every host name the reply carried: a pin must tell a server left
+/// out for its key or address from one the list no longer has.
+#[derive(Default)]
+pub struct Place {
+    pub servers: Vec<Server>,
+    pub named: HashSet<String>,
 }
 
 /// A city's servers for `tech`, or a country's without a city (the API can't look one up by host name), cut down to
-/// what a [`Server`] needs: a few hundred at most per city, some thousands for a whole large country.
-pub fn in_place(country_id: i32, city_id: Option<i32>, tech: &str) -> Result<Vec<Server>> {
-    let place = match city_id {
-        Some(city) => ("filters[country_city_id]", city.to_string()),
-        None => ("filters[country_id]", country_id.to_string()),
+/// what a [`Server`] needs: a few hundred at most per city, some thousands for a whole large country. Without either,
+/// every server: only for a pinned server whose country isn't known.
+pub fn in_place(country_id: Option<i32>, city_id: Option<i32>, tech: &str) -> Result<Place> {
+    let place = match (city_id, country_id) {
+        (Some(city), _) => Some(("filters[country_city_id]", city.to_string())),
+        (None, Some(country)) => Some(("filters[country_id]", country.to_string())),
+        (None, None) => None,
     };
     let fields = [
         "name",
@@ -97,7 +106,8 @@ pub fn in_place(country_id: i32, city_id: Option<i32>, tech: &str) -> Result<Vec
         "technologies.identifier",
         "technologies.metadata",
     ];
-    parse_servers(&servers((place.0, &place.1), tech, &fields)?, tech == "wireguard_udp")
+    let place = place.as_ref().map(|(k, v)| (*k, v.as_str()));
+    parse_servers(&servers(place, tech, &fields)?, tech == "wireguard_udp")
 }
 
 /// Country codes with servers in a specialty `group`. `/servers/recommendations` is distance-sorted and cuts a long
@@ -109,12 +119,12 @@ pub fn group_countries(group: &str, tech: &str) -> Result<IndexSet<String>> {
 #[derive(Deserialize)]
 struct Located {
     #[serde(default)]
-    locations: Vec<Place>,
+    locations: Vec<Site>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Place {
+struct Site {
     country: Option<Where>,
 }
 
@@ -138,10 +148,11 @@ pub(crate) fn country_codes(body: &str) -> Result<IndexSet<String>> {
 
 /// The servers of the account's active Dedicated IP services, as nordvpn-linux does it (daemon/serverpicker/dip.go):
 /// `/users/services` lists them (service id 11, `details.servers[].id`), and the ids are looked up in the Dedicated IP group.
-pub fn dedicated(token: &str, tech: &str) -> Result<Vec<Server>> {
+/// None for an account without one; an account that has one can still be left no server this computer can use.
+pub fn dedicated(token: &str, tech: &str) -> Result<Option<Place>> {
     let ids = dedicated_ids(&get("/users/services", Some(token))?, chrono::Utc::now().naive_utc())?;
     if ids.is_empty() {
-        return Ok(vec![]);
+        return Ok(None);
     }
     let fields = [
         "id",
@@ -154,16 +165,13 @@ pub fn dedicated(token: &str, tech: &str) -> Result<Vec<Server>> {
         "technologies.identifier",
         "technologies.metadata",
     ];
-    with_ids(&group_servers("legacy_dedicated_ip", tech, &fields)?, &ids, tech == "wireguard_udp")
+    with_ids(&group_servers("legacy_dedicated_ip", tech, &fields)?, &ids, tech == "wireguard_udp").map(Some)
 }
 
-pub(crate) fn with_ids(body: &str, ids: &HashSet<i64>, need_key: bool) -> Result<Vec<Server>> {
-    let all: Vec<Listed> = http::parsed("NordVPN", || serde_json::from_str(body))?;
-    Ok(all
-        .into_iter()
-        .filter(|s| s.id.is_some_and(|id| ids.contains(&id)))
-        .filter_map(|s| s.server(need_key))
-        .collect())
+pub(crate) fn with_ids(body: &str, ids: &HashSet<i64>, need_key: bool) -> Result<Place> {
+    let mut all: Vec<Listed> = http::parsed("NordVPN", || serde_json::from_str(body))?;
+    all.retain(|s| s.id.is_some_and(|id| ids.contains(&id)));
+    Ok(place(all, need_key))
 }
 
 #[derive(Deserialize)]
@@ -213,7 +221,7 @@ struct Listed {
     #[serde(default)]
     load: Option<i32>,
     #[serde(default)]
-    locations: Vec<Place>,
+    locations: Vec<Site>,
     #[serde(default)]
     technologies: Vec<Tech>,
 }
@@ -235,7 +243,8 @@ struct Meta {
 }
 
 impl Listed {
-    /// As a [`Server`]; none without a WireGuard key when `need_key`.
+    /// As a [`Server`]; none at an address no server can have, or without a usable WireGuard key when `need_key`: the
+    /// compiler requires a valid key for the whole config, so one bad server would stop every route from starting.
     fn server(self, need_key: bool) -> Option<Server> {
         let key = self
             .technologies
@@ -243,11 +252,10 @@ impl Listed {
             .find(|t| t.identifier.as_deref() == Some("wireguard_udp"))
             .and_then(|t| t.metadata.iter().find(|m| m.name.as_deref() == Some("public_key")))
             .and_then(|m| m.value.clone());
-        let key = match key {
-            Some(k) => k,
-            None if need_key => return None,
-            None => String::new(),
-        };
+        let key = key.unwrap_or_default();
+        if !addr::server(&self.station) || need_key && !valid_wg_key(&key) {
+            return None;
+        }
         let place = self.locations.into_iter().next().and_then(|p| p.country);
         Some(Server {
             name: self.name,
@@ -257,11 +265,18 @@ impl Listed {
             load: self.load.unwrap_or(0),
             city: place.as_ref().and_then(|p| p.city.as_ref()?.name.clone()).unwrap_or_default(),
             country: place.and_then(|p| p.code).unwrap_or_default(),
+            ..Server::default()
         })
     }
 }
 
-pub(crate) fn parse_servers(body: &str, need_key: bool) -> Result<Vec<Server>> {
-    let all: Vec<Listed> = http::parsed("NordVPN", || serde_json::from_str(body))?;
-    Ok(all.into_iter().filter_map(|s| s.server(need_key)).collect())
+pub(crate) fn parse_servers(body: &str, need_key: bool) -> Result<Place> {
+    Ok(place(http::parsed("NordVPN", || serde_json::from_str(body))?, need_key))
+}
+
+fn place(all: Vec<Listed>, need_key: bool) -> Place {
+    Place {
+        named: all.iter().map(|s| s.hostname.clone()).collect(),
+        servers: all.into_iter().filter_map(|s| s.server(need_key)).collect(),
+    }
 }

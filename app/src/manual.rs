@@ -4,15 +4,16 @@
 //! used fails with [`Error::Invalid`] and a readable reason.
 
 use crate::error::{Error, Result};
-use crate::model::{OvpnProfile, SsProfile, eq_ignore_case};
+use crate::model::{OvpnProfile, SsProfile, eq_ignore_case, take_graphemes};
 use base64::Engine;
 use base64::alphabet::URL_SAFE;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::LazyLock;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Fails with [`Error::Invalid`] and the formatted reason unless `ok`.
 macro_rules! require {
@@ -33,6 +34,33 @@ pub(crate) fn length(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
+/// Whether `c` could disguise a name or break it over two lines: a control or text-direction character.
+fn disguises(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}' | '\u{2028}' | '\u{2029}')
+}
+
+/// `raw` without the characters that [`disguises`] names, trimmed.
+fn plain(raw: &str) -> String {
+    raw.chars().filter(|c| !disguises(*c)).collect::<String>().trim().into()
+}
+
+/// A name typed or read from a file, cleaned and cut to at most `max` characters people see, never inside one.
+pub fn clean_name(raw: &str, max: usize) -> String {
+    take_graphemes(&plain(raw), max)
+}
+
+/// `name` cut to at most `max` UTF-16 units, the measure a saved Shadowsocks name is held to ([`length`]), never inside
+/// a character people see.
+fn fit_name(name: &str, max: usize) -> &str {
+    let mut used = 0;
+    let end = name.grapheme_indices(true).find(|(_, g)| {
+        used += length(g);
+        used > max
+    });
+    end.map_or(name, |(i, _)| &name[..i])
+}
+
 static LINE_BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\r\n|\n|\r").unwrap());
 
 /// The lines of `s`, broken at "\r\n", "\n" or "\r"; a text that ends with a line break ends with an empty line.
@@ -46,7 +74,7 @@ static CIPHERS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:AES-(128|192|256)-(CBC|GCM)|CHACHA20-POLY1305|(CAMELLIA|ARIA)-(128|192|256)-CBC)$").unwrap()
 });
 const DIGESTS: &[&str] = &["SHA1", "SHA224", "SHA256", "SHA384", "SHA512"];
-static PEM_BEGIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-----BEGIN ([A-Za-z0-9 ]+)-----").unwrap());
+static PEM_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-----(BEGIN|END) ([A-Za-z0-9 ]+)-----").unwrap());
 const TLS_VERSIONS: &[&str] = &["1.0", "1.1", "1.2", "1.3"];
 const PROFILES: &[&str] = &["legacy", "preferred", "insecure", "suiteb"];
 const MAX_SS_LINK: usize = 8 * 1024;
@@ -144,12 +172,14 @@ static COMPAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]{1,3})\.([
 static FINGERPRINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9a-f]{64}$").unwrap());
 static KU: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(0x)?[0-9a-fA-F]+$").unwrap());
 
-/// `seq` keeps every directive in file order, for options where a later one overrides an earlier one of another name.
+/// `seq` keeps every directive in file order, for options where a later one overrides an earlier one of another name;
+/// `line` the line each directive, or block as "<name>", first appears on.
 #[derive(Default)]
 struct Cfg {
     d: IndexMap<String, Vec<Vec<String>>>,
     blocks: IndexMap<String, String>,
     seq: Vec<(String, Vec<String>)>,
+    line: HashMap<String, usize>,
 }
 
 impl Cfg {
@@ -165,6 +195,11 @@ impl Cfg {
     /// The last of every `k` directive, all names together.
     fn last(&self, k: &[&str]) -> Option<&(String, Vec<String>)> {
         self.seq.iter().rev().find(|(name, _)| k.contains(&name.as_str()))
+    }
+    /// Where an unsupported line is, by its number: the line itself is never quoted, since a stray line of a key or a
+    /// password can look just like an option name.
+    fn at(&self, name: &str) -> String {
+        self.line.get(name).map(|n| format!(" at line {n}")).unwrap_or_default()
     }
     fn all(&self, k: &str) -> impl Iterator<Item = &Vec<String>> {
         self.d.get(k).into_iter().flatten()
@@ -213,8 +248,9 @@ fn tokens(line: &str) -> Vec<String> {
 fn read(text: &str) -> Result<Cfg> {
     let mut c = Cfg::default();
     let mut open: Option<String> = None;
+    let mut opened = 0;
     let mut buf = String::new();
-    for raw in lines(text.strip_prefix('\u{FEFF}').unwrap_or(text)) {
+    for (n, raw) in lines(text.strip_prefix('\u{FEFF}').unwrap_or(text)).enumerate() {
         let line = raw.trim();
         if let Some(o) = &open {
             if line == format!("</{o}>") {
@@ -232,32 +268,47 @@ fn read(text: &str) -> Result<Cfg> {
         }
         if t.len() == 1 && t[0].starts_with('<') && t[0].ends_with('>') && !t[0].starts_with("</") {
             open = Some(t[0][1..t[0].len() - 1].to_string());
+            opened = n + 1;
+            c.line.entry(t[0].clone()).or_insert(opened);
             continue;
         }
         let name = t[0].strip_prefix("--").unwrap_or(&t[0]).to_string();
         let args = t[1..].to_vec();
+        c.line.entry(name.clone()).or_insert(n + 1);
         c.d.entry(name.clone()).or_default().push(args.clone());
         c.seq.push((name, args));
     }
-    if let Some(o) = open {
-        return Err(invalid(format!("Unterminated <{o}> block")));
-    }
+    require!(open.is_none(), "Unterminated block at line {opened}");
     Ok(c)
 }
 
-/// The PEM sections of `block`, each from its BEGIN line to the first END line of the same label.
+/// The PEM sections of `block`, each from its BEGIN line to the first END line of the same label, none overlapping. The
+/// END lines are found once and each BEGIN only moves forward through them, so a hostile block of thousands of BEGIN
+/// lines that never close costs no more than an ordinary one.
 fn pem_sections(block: &str) -> Vec<&str> {
-    let mut found = Vec::new();
+    let mut begins = Vec::new();
+    let mut ends: HashMap<&str, VecDeque<regex::Match>> = HashMap::new();
     let mut at = 0;
-    while let Some(m) = PEM_BEGIN.captures_at(block, at) {
-        let begin = m.get(0).unwrap();
-        let end = format!("-----END {}-----", &m[1]);
-        match block[begin.end()..].find(&end) {
-            Some(i) => {
-                at = begin.end() + i + end.len();
-                found.push(&block[begin.start()..at]);
-            }
-            None => at = begin.start() + 1,
+    while let Some(c) = PEM_MARK.captures_at(block, at) {
+        let (mark, label) = (c.get(0).unwrap(), c.get(2).unwrap().as_str());
+        if &c[1] == "END" {
+            ends.entry(label).or_default().push_back(mark);
+        } else {
+            begins.push((mark, label));
+        }
+        // Two markers may share their dashes.
+        at = mark.end() - 5;
+    }
+    let mut found = Vec::new();
+    let mut done = 0;
+    for (begin, label) in begins {
+        let Some(ends) = ends.get_mut(label).filter(|_| begin.start() >= done) else { continue };
+        while ends.front().is_some_and(|e| e.start() < begin.end()) {
+            ends.pop_front();
+        }
+        if let Some(end) = ends.front() {
+            done = end.end();
+            found.push(&block[begin.start()..done]);
         }
     }
     found
@@ -274,7 +325,7 @@ fn pems(name: &str, block: &str) -> Result<String> {
 fn network(s: &str) -> Result<String> {
     let n = s.to_lowercase();
     let n = n.strip_suffix("-client").unwrap_or(&n);
-    require!(["udp", "udp4", "udp6", "tcp", "tcp4", "tcp6"].contains(&n), "Unsupported protocol: {s}");
+    require!(["udp", "udp4", "udp6", "tcp", "tcp4", "tcp6"].contains(&n), "Unsupported protocol (use udp or tcp)");
     Ok(n.to_string())
 }
 
@@ -292,7 +343,7 @@ fn ciphers(k: &str, v: &str) -> Result<Vec<String>> {
         .map(|c| {
             require!(
                 CIPHERS.is_match(c),
-                "Unsupported cipher in {k}: {c} (use AES-GCM, ChaCha20 or an AES/Camellia/ARIA CBC cipher)"
+                "Unsupported cipher in {k} (use AES-GCM, ChaCha20 or an AES/Camellia/ARIA CBC cipher)"
             );
             Ok(c.to_string())
         })
@@ -359,6 +410,12 @@ pub fn ovpn_endpoint(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
     build(tag, p)
 }
 
+/// The hosts of a profile's remotes, as parsed (inline blocks never count).
+pub fn ovpn_hosts(p: &OvpnProfile) -> Vec<String> {
+    let Ok(c) = read(&p.config) else { return vec![] };
+    c.all("remote").map(|a| a.first().cloned().unwrap_or_default()).collect()
+}
+
 /// Where a profile connects: its remotes plus the default port and protocol, as parsed (inline blocks never count).
 pub fn ovpn_servers(p: &OvpnProfile) -> Vec<String> {
     let Ok(c) = read(&p.config) else { return vec![] };
@@ -384,13 +441,13 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
         if let Some(why) = rejected(k) {
             return Err(invalid(why));
         }
-        require!(USED.contains(&k.as_str()) || IGNORED.contains(&k.as_str()), "Unsupported OpenVPN option: {k}");
+        require!(USED.contains(&k.as_str()) || IGNORED.contains(&k.as_str()), "Unsupported OpenVPN option{}", c.at(k));
     }
     for k in c.blocks.keys() {
         if let Some(why) = rejected(k) {
             return Err(invalid(why));
         }
-        require!(BLOCKS.contains(&k.as_str()), "Unsupported OpenVPN block: <{k}>");
+        require!(BLOCKS.contains(&k.as_str()), "Unsupported OpenVPN block{}", c.at(&format!("<{k}>")));
     }
     require!(c.has("client") || (c.has("tls-client") && c.has("pull")), "Not a client profile (no 'client' line)");
     let dev = c.arg("dev");
@@ -402,7 +459,7 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
     require!(matches!(c.arg("key-method"), None | Some("2")), "Unsupported key-method");
 
     let default_port = match c.last(&["port", "rport"]).and_then(|(_, a)| a.first()) {
-        Some(it) => it.parse::<i32>().map_err(|_| invalid(format!("Invalid port: {it}")))?,
+        Some(it) => it.parse::<i32>().map_err(|_| invalid("Invalid port"))?,
         None => 1194,
     };
     let default_net = network(c.arg("proto").unwrap_or("udp"))?;
@@ -411,10 +468,10 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
         let host = a.first().map_or("", String::as_str);
         require!(!host.trim().is_empty(), "Empty remote host");
         let port = match a.get(1) {
-            Some(it) => it.parse::<i32>().map_err(|_| invalid(format!("Invalid remote port: {it}")))?,
+            Some(it) => it.parse::<i32>().map_err(|_| invalid("Invalid remote port"))?,
             None => default_port,
         };
-        require!((1..=65535).contains(&port), "Remote port out of range: {port}");
+        require!((1..=65535).contains(&port), "Remote port out of range");
         let net = match a.get(2) {
             Some(n) => network(n)?,
             None => default_net.clone(),
@@ -461,7 +518,7 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
                 let n = |i: usize| m[i].parse::<i32>().unwrap_or(0);
                 n(1) * 10000 + n(2) * 100 + n(3)
             }
-            None => return Err(invalid(format!("Invalid compat-mode: {v}"))),
+            None => return Err(invalid("Invalid compat-mode")),
         },
         None => 0,
     };
@@ -509,26 +566,25 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
         }
     };
     let tls_cipher = c.arg("tls-cipher");
-    if let Some(bad) = tls_cipher.and_then(|v| v.split(':').find(|s| !TLS_CIPHERS.split(' ').any(|t| t == *s))) {
-        return Err(invalid(format!(
-            "Unsupported tls-cipher: {bad} (only the TLS 1.2 suites sing-box implements, by OpenSSL or IANA name)"
-        )));
-    }
+    require!(
+        tls_cipher.is_none_or(|v| v.split(':').all(|s| TLS_CIPHERS.split(' ').any(|t| t == s))),
+        "Unsupported tls-cipher (only the TLS 1.2 suites sing-box implements, by OpenSSL or IANA name)"
+    );
     let auth = c.arg("auth").map(str::to_uppercase);
     if let Some(a) = &auth {
-        require!(DIGESTS.contains(&a.as_str()), "Unsupported auth digest: {a}");
+        require!(DIGESTS.contains(&a.as_str()), "Unsupported auth digest");
     }
 
     let lzo = if c.has("comp-lzo") {
         let v = c.arg("comp-lzo").unwrap_or("adaptive").to_lowercase();
-        require!(["yes", "no", "adaptive", "asym"].contains(&v.as_str()), "Unsupported comp-lzo value: {v}");
+        require!(["yes", "no", "adaptive", "asym"].contains(&v.as_str()), "Unsupported comp-lzo value");
         Some(v)
     } else {
         None
     };
     let compress = if c.has("compress") {
         let v = c.arg("compress").unwrap_or("stub").to_lowercase();
-        require!(["stub", "stub-v2", "lz4", "lz4-v2"].contains(&v.as_str()), "Unsupported compression: compress {v}");
+        require!(["stub", "stub-v2", "lz4", "lz4-v2"].contains(&v.as_str()), "Unsupported compression");
         Some(v)
     } else {
         None
@@ -590,15 +646,14 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
     if let Some(a) = c.d.get("verify-x509-name").and_then(|v| v.last()) {
         put(&mut t, "server_name", a.first().ok_or_else(|| invalid("Invalid verify-x509-name"))?.as_str());
         let kind = a.get(1).map_or("subject", String::as_str);
-        require!(["subject", "name", "name-prefix"].contains(&kind), "Invalid verify-x509-name type: {kind}");
+        require!(["subject", "name", "name-prefix"].contains(&kind), "Invalid verify-x509-name type");
         put(&mut t, "server_name_type", kind);
         // The engine compares a name with the certificate's CN only: a profile asking for another field would
         // pass certificates it means to refuse.
         if let Some(f) = c.d.get("x509-username-field").and_then(|v| v.last()) {
             require!(
                 kind == "subject" || matches!(&f[..], [one] if eq_ignore_case(one, "CN")),
-                "verify-x509-name with x509-username-field {} isn't supported: only the certificate's CN can be checked",
-                f.join(" ")
+                "verify-x509-name with this x509-username-field isn't supported: only the certificate's CN can be checked"
             );
         }
     }
@@ -655,9 +710,9 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
                 put(&mut t, "remote_certificate_tls", s);
             }
             None if needs_ku && no_ku => {
-                return Err(invalid(format!(
-                    "remote-cert-eku {v} can't be combined with remote-cert-tls or a bare remote-cert-ku (which require a key-usage extension); list the key usages (remote-cert-ku a0 88) or drop one"
-                )));
+                return Err(invalid(
+                    "This remote-cert-eku can't be combined with remote-cert-tls or a bare remote-cert-ku (which require a key-usage extension); list the key usages (remote-cert-ku a0 88) or drop one",
+                ));
             }
             None => put(&mut t, "remote_certificate_eku", v.as_str()),
         }
@@ -684,7 +739,7 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
         put(&mut t, "cipher", v);
     }
     if let Some(v) = c.arg("tls-cert-profile") {
-        require!(PROFILES.contains(&v), "Unsupported tls-cert-profile: {v}");
+        require!(PROFILES.contains(&v), "Unsupported tls-cert-profile");
         put(&mut t, "certificate_profile", v);
     }
     if let [w] = wraps[..] {
@@ -697,7 +752,7 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
             let direction = match d {
                 "0" => "server",
                 "1" => "client",
-                _ => return Err(invalid(format!("Invalid key-direction: {d}"))),
+                _ => return Err(invalid("Invalid key-direction")),
             };
             put(&mut wrap, "direction", direction);
         }
@@ -873,7 +928,7 @@ pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
     require!(!starts_with_ignore_case(s, "ssconf://"), "Dynamic ssconf:// keys aren't supported; use the ss:// key");
     require!(starts_with_ignore_case(s, "ss://"), "Not a Shadowsocks link (expected ss://…)");
     let rest = &s[s.char_indices().nth(5).map_or(s.len(), |(i, _)| i)..];
-    let tag = unpercent(rest.split_once('#').map_or("", |(_, t)| t))?.trim().to_string();
+    let tag = plain(&unpercent(rest.split_once('#').map_or("", |(_, t)| t))?);
     let no_frag = rest.split_once('#').map_or(rest, |(r, _)| r);
     let query = no_frag.split_once('?').map_or("", |(_, q)| q);
     let body = no_frag.split_once('?').map_or(no_frag, |(b, _)| b).trim_end_matches('/');
@@ -901,7 +956,7 @@ pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
         return Err(invalid("The link has no method or password"));
     };
     let method = method.to_lowercase();
-    require!(SS_METHODS.contains(&method.as_str()), "Unsupported Shadowsocks cipher: {method}");
+    require!(SS_METHODS.contains(&method.as_str()), "Unsupported Shadowsocks cipher");
     require!(!password.is_empty(), "The link has an empty password");
 
     let host = match host_port.strip_prefix('[') {
@@ -909,9 +964,11 @@ pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
         None => host_port.rsplit_once(':').map_or(host_port.as_str(), |(h, _)| h),
     };
     let port = host_port.rsplit_once(':').map_or("", |(_, p)| p).parse::<i32>().ok();
+    require!(!host.trim().is_empty(), "The link has no server host");
+    // Control and direction characters have no place in a host name and would carry into the name shown for it.
     require!(
-        !host.trim().is_empty() && !host.chars().any(|c| c.is_whitespace() || c == '/'),
-        "The link has no server host"
+        !host.chars().any(|c| c.is_whitespace() || c == '/' || disguises(c)),
+        "The link has an invalid server host"
     );
     require!(length(host) <= MAX_HOST, "The link's server host is too long");
     let Some(port) = port.filter(|p| (1..=65535).contains(p)) else {
@@ -928,17 +985,20 @@ pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
     let plugin = match spec {
         Some(s) => {
             let n = s.split_once(';').map_or(s.as_str(), |(n, _)| n);
-            Some(ss_plugin(n).ok_or_else(|| {
-                invalid(format!("Unsupported Shadowsocks plugin: {n} (only obfs-local and v2ray-plugin)"))
-            })?)
+            let known = ss_plugin(n);
+            Some(known.ok_or_else(|| invalid("Unsupported Shadowsocks plugin (only obfs-local and v2ray-plugin)"))?)
         }
         None => None,
     };
-    let label = [name, tag.as_str()].into_iter().find(|l| !l.trim().is_empty()).unwrap_or(host);
+    // A name given for the server is refused when it is too long, unless it is only the host itself: a server is saved
+    // under its own long host name when nothing else names it. The link's own name is shortened instead, so the link
+    // still imports.
+    let given = plain(name);
     require!(
-        length(label) <= MAX_SS_NAME || label == host,
+        length(&given) <= MAX_SS_NAME || given == host,
         "The server name is too long (at most {MAX_SS_NAME} characters)"
     );
+    let label = [given.as_str(), fit_name(&tag, MAX_SS_NAME).trim()].into_iter().find(|l| !l.is_empty());
     let opts = spec.and_then(|s| s.split_once(';')).map(|(_, o)| o).filter(|o| !o.is_empty());
     // v2ray-plugin's cert= names a file on this computer, which the engine would read: only an inline certificate is
     // taken. SIP003 escapes with backslashes; they're dropped first so "c\ert=" can't slip past.
@@ -950,7 +1010,7 @@ pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
         "The plugin's cert= option reads a file on this computer; paste the certificate as certRaw= instead"
     );
     Ok(SsProfile {
-        name: label.into(),
+        name: label.unwrap_or(host).into(),
         server: host.into(),
         port,
         method,
@@ -1138,11 +1198,11 @@ mod tests {
             "both <cert> and <key>",
             parse(&with("<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</cert>")),
         );
-        rejects("compress lzo", parse(&with("compress lzo")));
+        rejects("Unsupported compression", parse(&with("compress lzo")));
         rejects("proxy", parse(&with("http-proxy 10.0.0.1 8080")));
         rejects("2FA", parse(&with("static-challenge \"Code\" 1")));
         rejects("fragment only works over UDP", parse(&ex.replace("proto udp", "proto tcp")));
-        rejects("Unsupported OpenVPN option: frobnicate", parse(&with("frobnicate 1")));
+        rejects("Unsupported OpenVPN option at line", parse(&with("frobnicate 1")));
         rejects(
             "Encrypted private key",
             parse(&with(
@@ -1537,6 +1597,118 @@ mod tests {
     }
 
     #[test]
+    fn pem_scan_is_linear() {
+        let quick = |what: &str, blocks: &str, sections: usize| {
+            let started = std::time::Instant::now();
+            assert_eq!(sections, pem_sections(blocks).len(), "{what}");
+            assert!(started.elapsed().as_millis() < 500, "{what} took {:?}", started.elapsed());
+        };
+        // 250 KB of BEGIN lines that never close, then one real certificate.
+        let noise = "-----BEGIN CERTIFICATE-----\n".repeat(250 * 1024 / 28);
+        let real = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----";
+        quick("one that closes", &format!("{noise}{real}"), 1);
+        let started = std::time::Instant::now();
+        let ovpn = format!("client\ndev tun\nremote h 1\n<ca>\n{noise}</ca>\n");
+        rejects("The <ca> block is empty or malformed", parse_ovpn(&ovpn, "x", "u", "p"));
+        assert!(started.elapsed().as_millis() < 500, "parse took {:?}", started.elapsed());
+        // Many different labels, and many closed pairs, stay fast too.
+        let labels: String = (1..=2000).map(|i| format!("-----BEGIN L{i}-----\n")).collect();
+        quick("labels", &(labels.clone() + &labels.replace("BEGIN", "END")), 1);
+        quick("pairs", &"-----BEGIN A-----\nx\n-----END A-----\n".repeat(2000), 2000);
+    }
+
+    #[test]
+    fn pem_sections_pair_each_begin_with_its_first_end() {
+        let whole = |t: &str| pem_sections(t) == [t];
+        assert!(whole("-----BEGIN A-----\nx\n-----END A-----"));
+        for (text, expected) in [
+            ("-----BEGIN A-----\n-----BEGIN B-----\nx\n-----END B-----", vec!["-----BEGIN B-----\nx\n-----END B-----"]),
+            ("-----BEGIN A-----\nx\n-----END B-----", vec![]),
+            (
+                "-----BEGIN A-----\n-----BEGIN A-----\nx\n-----END A-----\n-----END A-----",
+                vec!["-----BEGIN A-----\n-----BEGIN A-----\nx\n-----END A-----"],
+            ),
+            (
+                "-----BEGIN A B-----x-----END A B-----junk-----BEGIN C-----y-----END C-----",
+                vec!["-----BEGIN A B-----x-----END A B-----", "-----BEGIN C-----y-----END C-----"],
+            ),
+            ("-----BEGIN A-----END A-----", vec![]),
+            ("-----BEGIN -----\n-----END -----", vec![]),
+            ("-----BEGIN A----\n-----END A-----", vec![]),
+            ("", vec![]),
+        ] {
+            assert_eq!(expected, pem_sections(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn server_names_are_cleaned() {
+        assert_eq!("ab", clean_name("\u{202E}a\nb\u{200F} ", 40));
+        // 39 letters, then a family emoji (several code points), then more: the cut is never inside it.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let letters = "a".repeat(39);
+        assert_eq!(format!("{letters}{family}"), clean_name(&format!("{letters}{family}bcd"), 40));
+        let ss = parse_ss("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwdw@h.example:8388#%E2%80%AEevil%0Aname", "").unwrap();
+        assert_eq!("evilname", ss.name);
+        let plain = "ss://aes-256-gcm:pw@host.invalid:8388";
+        assert_eq!("host.invalid", parse_ss(plain, "").unwrap().name);
+        assert_eq!("evil", parse_ss(plain, "\u{202E}evil").unwrap().name);
+        // A name taken from the host can't carry a direction-override character: such a host is refused.
+        let disguised = parse_ss("ss://aes-256-gcm:pw@\u{202E}host.invalid:8388", "").unwrap_err();
+        assert_eq!("The link has an invalid server host", disguised.to_string());
+    }
+
+    #[test]
+    fn import_messages_never_quote_the_file() {
+        let secret = "hunter2hunter2hunter2";
+        let msg =
+            |rest: &str| parse_ovpn(&format!("client\ndev tun\n{rest}\n"), "x", "u", "p").unwrap_err().to_string();
+        assert_eq!("Invalid remote port", msg(&format!("remote h {secret}")));
+        assert_eq!("Unsupported protocol (use udp or tcp)", msg(&format!("proto {secret}\nremote h 1")));
+        assert_eq!("Invalid port", msg(&format!("port {secret}\nremote h")));
+        // A lowercase password or recovery word on a line of its own looks like an option name: it is never shown.
+        for word in ["Pass1234Word abc", "frobnicate", "rosebud", "correct-horse-battery"] {
+            assert_eq!("Unsupported OpenVPN option at line 4", msg(&format!("remote h 1\n{word}")));
+        }
+        assert_eq!("Unterminated block at line 4", msg("remote h 1\n<rosebud>\nabc"));
+        assert_eq!("Unsupported OpenVPN block at line 4", msg("remote h 1\n<rosebud>\nabc\n</rosebud>"));
+        let ca = "remote h 1\n<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n";
+        for option in [
+            "cipher",
+            "data-ciphers",
+            "auth",
+            "tls-cipher",
+            "comp-lzo",
+            "compress",
+            "compat-mode",
+            "verify-x509-name x",
+            "tls-cert-profile",
+            "allow-compression",
+            "tun-mtu",
+            "remote-cert-tls",
+            "remote-cert-ku",
+            "ns-cert-type",
+            "remote-cert-tls server\nremote-cert-eku",
+            "verify-x509-name x name\nx509-username-field",
+            "mssfix",
+            "peer-fingerprint",
+            "pull-filter",
+            "reneg-sec",
+            "tls-version-min",
+            "auth-retry",
+        ] {
+            let why = msg(&format!("{ca}{option} {secret}"));
+            assert!(!why.to_lowercase().contains(secret), "{option}: {why}");
+        }
+        for link in
+            [format!("ss://{secret}:pw@h.example:8388"), format!("ss://aes-256-gcm:pw@h.example:8388/?plugin={secret}")]
+        {
+            let why = parse_ss(&link, "").unwrap_err().to_string();
+            assert!(!why.contains(secret), "{why}");
+        }
+    }
+
+    #[test]
     fn ss_size_limits() {
         let ok = STANDARD.encode("aes-256-gcm:pw");
         rejects("too long", parse_ss(&format!("ss://{ok}@h.example:1/?plugin={}", "a".repeat(9000)), ""));
@@ -1546,10 +1718,18 @@ mod tests {
             "credentials are too long",
             parse_ss(&format!("ss://aes-256-gcm:{}@h.example:1", "p".repeat(2000)), ""),
         );
-        rejects("name is too long", parse_ss(&format!("ss://{ok}@h.example:1#{}", "n".repeat(200)), ""));
         rejects("name is too long", parse_ss(&format!("ss://{ok}@h.example:1"), &"n".repeat(200)));
         rejects("host is too long", parse_ss(&format!("ss://{ok}@{}:1", "h".repeat(300)), ""));
-        assert_eq!(128, parse_ss(&format!("ss://{ok}@h.example:1#{}", "n".repeat(128)), "").unwrap().name.len());
+        // The link's own name is shortened instead of refused, never inside a character; its host never is.
+        let named = |tag: &str| parse_ss(&format!("ss://{ok}@h.example:1#{tag}"), "").unwrap().name;
+        assert_eq!("n".repeat(128), named(&"n".repeat(128)));
+        assert_eq!("n".repeat(128), named(&"n".repeat(200)));
+        assert_eq!("n".repeat(127), named(&format!("{}%20more", "n".repeat(127))));
+        assert_eq!("n".repeat(127), named(&format!("{}😀", "n".repeat(127))));
+        assert_eq!("h.example", named(&format!("{}more", "%F0%9F%91%A8%E2%80%8D".repeat(60))));
+        let host = "h".repeat(200);
+        assert_eq!(host, parse_ss(&format!("ss://{ok}@{host}:1"), "").unwrap().name);
+        assert_eq!(host, parse_ss(&format!("ss://{ok}@{host}:1#other"), &host).unwrap().name);
     }
 
     /// A profile that only trusts its CA (which signs every customer's certificate too) gets the warning; a server check clears it.

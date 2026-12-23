@@ -4,8 +4,9 @@
 //! MIT-licensed data: https://github.com/qdm12/gluetun-servers
 
 use crate::error::{Error, Result};
-use crate::http;
-use crate::model::{City, Country, Location, Server, stable_id};
+use crate::model::{City, Country, Location, Note, Server, stable_id};
+use crate::wg_conf::valid_wg_key;
+use crate::{addr, http};
 use indexmap::IndexMap;
 use rand::seq::SliceRandom;
 use serde::Deserialize;
@@ -31,6 +32,8 @@ pub struct Entry {
     pub free: bool,
     /// Live load in percent from a provider's own list; -1 = none (the gluetun catalogue has no load figures).
     pub load: i32,
+    /// The provider says this server works but has a problem, and names it ("Low packet loss"); none otherwise.
+    pub warning: Option<String>,
 }
 
 impl Default for Entry {
@@ -48,6 +51,7 @@ impl Default for Entry {
             tcp: false,
             free: false,
             load: -1,
+            warning: None,
         }
     }
 }
@@ -81,7 +85,7 @@ pub fn set_published(f: impl Fn(&str, i64) + Send + Sync + 'static) {
 
 /// `name` is the gluetun file name, e.g. "protonvpn". `vpn` keeps "wireguard" or "openvpn" servers with an IPv4.
 pub fn fetch(name: &str, vpn: &str) -> Result<Vec<Entry>> {
-    let f = file(&http::get(&format!("{BASE}{}.json", http::enc(name)), &[], None, None)?)?;
+    let f = file(&http::get(&format!("{BASE}{}.json", http::enc(name)), &[])?)?;
     // Only a time that can be true is kept: after 2020, before tomorrow.
     if (1_577_836_800..=chrono::Utc::now().timestamp() + 86_400).contains(&f.timestamp)
         && let Some(published) = PUBLISHED.read().unwrap_or_else(PoisonError::into_inner).as_ref()
@@ -103,14 +107,20 @@ fn file(body: &str) -> Result<File> {
     http::parsed("the server catalogue", || serde_json::from_str(body))
 }
 
+/// Only addresses a server on the internet can have are kept ([`addr::server`]); an entry left with none is dropped, and
+/// so is a WireGuard one whose key can't be used.
 fn usable(entries: Vec<Entry>, vpn: &str) -> Vec<Entry> {
     entries
         .into_iter()
+        .map(|mut e| {
+            e.ips.retain(|ip| addr::server(ip));
+            e
+        })
         .filter(|e| {
             e.vpn == vpn
                 && e.ipv4().is_some()
                 && !e.place().is_empty()
-                && (vpn != "wireguard" || e.wgpubkey.as_deref().is_some_and(|k| !k.is_empty()))
+                && (vpn != "wireguard" || e.wgpubkey.as_deref().is_some_and(valid_wg_key))
         })
         .collect()
 }
@@ -142,7 +152,8 @@ pub fn countries(entries: &[Entry]) -> Vec<Country> {
         .collect()
 }
 
-/// Servers for a location, shuffled so equals share the traffic; entries that carry a live [`Entry::load`] come lowest load first.
+/// Servers for a location, shuffled so equals share the traffic: those without a warning first, and in each group the
+/// ones that carry a live [`Entry::load`] by lowest load.
 pub fn pick(entries: &[Entry], loc: &Location) -> Vec<Entry> {
     let mut picked: Vec<Entry> = entries
         .iter()
@@ -155,7 +166,7 @@ pub fn pick(entries: &[Entry], loc: &Location) -> Vec<Entry> {
         .cloned()
         .collect();
     picked.shuffle(&mut rand::rng());
-    picked.sort_by_key(|e| if e.load < 0 { i32::MAX } else { e.load });
+    picked.sort_by_key(|e| (e.warning.is_some(), if e.load < 0 { i32::MAX } else { e.load }));
     picked
 }
 
@@ -214,6 +225,7 @@ pub fn server(e: &Entry, name: Option<&str>) -> Result<Server> {
         load: e.load,
         city: e.city.clone().unwrap_or_default(),
         country: code(e.place()),
+        note: e.warning.as_ref().map(|w| Note { text: w.clone(), problem: true }).unwrap_or_default(),
     })
 }
 
@@ -332,5 +344,33 @@ mod tests {
     fn publication_time() {
         assert_eq!(1785990858, timestamp(&fixture("catalog_protonvpn.json")).unwrap());
         assert_eq!(0, timestamp(r#"{"servers":[]}"#).unwrap());
+    }
+
+    /// Only internet addresses are kept: a local, malformed or IPv6 address is dropped, and so is a server left with none.
+    #[test]
+    fn only_server_addresses_are_kept() {
+        let key = "vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI=";
+        let e = |host: &str, key: &str, ips: &[&str]| {
+            format!(
+                r#"{{"vpn":"wireguard","country":"Netherlands","hostname":"{host}","wgpubkey":"{key}","ips":{ips:?}}}"#
+            )
+        };
+        let all = [
+            e("mixed", key, &["192.168.1.1", "2001:db8::1", "185.65.135.9", "010.1.2.3"]),
+            e("local", key, &["10.0.0.9", "127.0.0.1", "100.64.0.1"]),
+            e("named", key, &["vpn.example.com"]),
+            e("prefix", key, &["185.65.135.10/32"]),
+            e("keyless", "k", &["185.65.135.11"]),
+        ];
+        let entries = parse(&format!(r#"{{"servers":[{}]}}"#, all.join(",")), "wireguard").unwrap();
+        assert_eq!(
+            vec![("mixed", &vec!["185.65.135.9".to_string()])],
+            entries.iter().map(|e| (e.hostname.as_str(), &e.ips)).collect::<Vec<_>>()
+        );
+        for p in ["protonvpn", "surfshark", "airvpn", "expressvpn"] {
+            let vpn = if p == "expressvpn" { "openvpn" } else { "wireguard" };
+            let all = parse(&fixture(&format!("catalog_{p}.json")), vpn).unwrap();
+            assert!(!all.is_empty() && all.iter().flat_map(|e| &e.ips).all(|ip| crate::addr::server(ip)), "{p}");
+        }
     }
 }
