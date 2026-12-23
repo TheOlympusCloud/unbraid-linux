@@ -990,9 +990,7 @@ pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
         }
         None => None,
     };
-    // A name given for the server is refused when it is too long, unless it is only the host itself: a server is saved
-    // under its own long host name when nothing else names it. The link's own name is shortened instead, so the link
-    // still imports.
+    // Only the link's own name is shortened, so the link still imports. A long host name can be the server's own name.
     let given = plain(name);
     require!(
         length(&given) <= MAX_SS_NAME || given == host,

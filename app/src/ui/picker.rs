@@ -71,16 +71,16 @@ fn sorted(mut list: Vec<Server>) -> Vec<Server> {
 }
 
 /// What a click on `l` hands on: a Nord server found over OpenVPN may have no NordLynx key, so under NordLynx its
-/// country is picked instead. A restored pin has no address or key yet and stays: Nord's list finds it, or refuses it
-/// for NordLynx.
+/// country is picked instead. A pin without an address wasn't looked up yet and stays: Nord's list finds it, or refuses
+/// it for NordLynx.
 pub fn picked(l: &Location) -> Location {
     let usable =
         |p: &Server| l.provider != "nord" || l.protocol.is_some() || !p.public_key.is_empty() || p.ip.is_empty();
     Location { pinned: l.pinned.clone().filter(usable), ..l.clone() }
 }
 
-/// The Nord server type and protocol the picker opens on for `l`. A restored file may name the standard servers and
-/// NordLynx as Nord's API does, which these lists say as none.
+/// The Nord server type and protocol the picker opens on for `l`. It may name the standard servers and NordLynx as
+/// Nord's API does, which these lists say as none.
 pub fn nord_opening(l: Option<&Location>) -> (Option<String>, Option<String>) {
     let other = |v: Option<&String>, default: &str| v.filter(|v| *v != default).cloned();
     (
@@ -89,8 +89,7 @@ pub fn nord_opening(l: Option<&Location>) -> (Option<String>, Option<String>) {
     )
 }
 
-/// The labels of Nord's `group` and `protocol`: one a restored file names that these lists lack is Other, kept until
-/// another is picked.
+/// The labels of Nord's `group` and `protocol`: one these lists lack is Other, kept until another is picked.
 pub fn nord_labels(group: Option<&str>, protocol: Option<&str>) -> (&'static str, &'static str) {
     (
         NORD_GROUPS.iter().find(|(k, _)| *k == group).map_or("Other", |(_, label)| label),
@@ -99,7 +98,7 @@ pub fn nord_labels(group: Option<&str>, protocol: Option<&str>) -> (&'static str
 }
 
 /// Whether the picker ticks `l` for the route's `current` place: whatever protocol is pending, the standard servers
-/// however a file names them.
+/// however they are named.
 fn ticked(current: Option<&Location>, l: &Location) -> bool {
     let place = |l: &Location| Location { protocol: None, group: nord_opening(Some(l)).0, ..l.ident() };
     current.is_some_and(|c| !stale(l) && place(c) == place(l))
@@ -1263,8 +1262,8 @@ mod tests {
         assert_eq!("", w.view("nl", &p).pending);
     }
 
-    /// A restored Nord route naming NordLynx or the standard servers as Nord's API does opens on them; anything else
-    /// shows as Other.
+    /// A Nord route naming NordLynx or the standard servers as Nord's API does opens on them; one these lists lack shows
+    /// as Other.
     #[test]
     fn picker_opens_on_restored_nord_choices() {
         let nl = |group: Option<&str>, protocol: Option<&str>| Location {
@@ -1279,7 +1278,7 @@ mod tests {
         assert_eq!((p2p.group.clone(), p2p.protocol.clone()), nord_opening(Some(&p2p)));
         assert_eq!(("Other", "Other"), nord_labels(Some("legacy_obfuscated_servers"), Some("openvpn_xor_udp")));
         assert_eq!((None, None), nord_opening(None));
-        // The place stays ticked however the file names the standard servers.
+        // The place stays ticked however the standard servers are named.
         assert!(ticked(Some(&api), &nl(None, None)));
         assert!(!ticked(Some(&p2p), &nl(None, None)));
     }
@@ -1302,9 +1301,9 @@ mod tests {
         assert!(picked(&pinned("nord", Some("openvpn_udp"), "")).pinned.is_some());
         assert!(picked(&pinned("nord", None, KEY)).pinned.is_some());
         assert!(picked(&pinned("mullvad", None, "")).pinned.is_some());
-        let restored = pinned("nord", None, "");
-        let restored = Location { pinned: restored.pinned.map(|p| Server { ip: String::new(), ..p }), ..restored };
-        assert_eq!(restored, picked(&restored), "no address yet: Nord's list finds it");
+        let named = pinned("nord", None, "");
+        let named = Location { pinned: named.pinned.map(|p| Server { ip: String::new(), ..p }), ..named };
+        assert_eq!(named, picked(&named), "no address yet: Nord's list finds it");
     }
 
     /// My servers: the tailnet's devices, online first, the saved servers, and where both are set up.
