@@ -4,9 +4,10 @@
 //!
 //! - `package_name` becomes the process the app runs as ([`Matchers`]); an app no process is known for matches nothing.
 //! - A connection without an app, which Android's compiler tells by `package_name_regex`, is one of this user's sockets
-//!   whose program isn't known (it quit at once, or can't be read). Never one no socket here belongs to: a container's
-//!   or a virtual machine's, which keep the default route. Its address wouldn't tell them apart, as Docker and libvirt
-//!   give theirs the tunnel's own address.
+//!   whose program isn't known (it quit, or can't be read). Never one no socket here belongs to: a container's or a
+//!   virtual machine's, which keep the default route. Its address wouldn't tell them apart, as Docker and libvirt give
+//!   theirs the tunnel's own address. A program that sends one UDP packet and quits can leave no socket either, so that
+//!   packet follows the default route as well.
 //! - The TUN loses the package lists; the app's own process (`own`) goes out directly, as if left out of the VPN.
 //! - The engine's cache file goes: it would keep every name looked up on disk, where only root could delete it. Each
 //!   engine start is a new domain table ([`crate::compiler::next_block`]).

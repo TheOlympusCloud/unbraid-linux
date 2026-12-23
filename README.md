@@ -65,11 +65,12 @@ accounts); that part follows the default route.
 An app follows the default route until you choose one for it, and what you choose stays when the default changes, also
 when it is the default's own route. A route that carries a default can't be removed until another is chosen; if a route
 an app was on is gone, the app is blocked rather than moved, and without its default route unbraid doesn't connect.
-While an app is on a VPN route other than the default, a connection of yours whose program the engine can't find (one
-that quit as soon as it had sent, for example) is refused rather than sent through the default route. Connections from
-containers, virtual machines and other users have no program of yours behind them and keep the default route. Ping never
-says which program sent it: with Direct as the default route and apps on a VPN it is refused too, unless you turn on
-*Ping over your normal connection* (Settings, VPN behaviour).
+While an app is on a VPN route other than the default, a connection the engine knows is yours but can't tie to a program
+is refused rather than sent through the default route. That isn't every one: a program that sends one UDP packet and
+quits can leave no trace of whose it was, and that packet follows the default route, with your real address if that is
+Direct. Connections from containers, virtual machines and other users have no program of yours behind them and keep the
+default route too. Ping never says which program sent it: with Direct as the default route and apps on a VPN it is
+refused, unless you turn on *Ping over your normal connection* (Settings, VPN behaviour).
 
 DNS is answered with fake addresses and looked up again on the exit the app really uses, so a site sees the country you
 picked for that app, and the lookups your router would have seen go through the engine too. A name under a domain one of
