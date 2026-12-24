@@ -536,14 +536,14 @@ pub fn valid(key: &str, a: &str) -> bool {
 }
 
 /// What a dialog's field keeps of what's typed: a limit's digits (three at most), a server's name (40 characters), a
-/// filter's profile or addresses (600). A local name (64) and its server's address (40) keep more than either can have,
-/// so what's pasted is refused rather than cut to something that happens to be valid.
+/// filter's profile or addresses (600). A local name (255: 253, a final dot and one more) and its server's address (40)
+/// keep more than either can have, so what's pasted is refused rather than cut to something that happens to be valid.
 pub fn clean(key: &str, text: &str) -> String {
     match key {
         k if k.starts_with("limit:") => text.chars().filter(char::is_ascii_digit).take(3).collect(),
         k if k.starts_with("server:") => take_graphemes(text, NAME), // cleaned once saved: a space may be typed
         k if k.starts_with("filter:") => text.chars().take(600).collect(),
-        "names" => text.chars().take(64).collect(),
+        "names" => text.chars().take(255).collect(),
         "address" => text.chars().take(40).collect(),
         _ => text.into(),
     }
@@ -552,6 +552,7 @@ pub fn clean(key: &str, text: &str) -> String {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::dns_rules::canonical;
     use crate::model::{Location, OwnServer, WgPeer};
 
     pub(super) struct World {
@@ -678,6 +679,12 @@ pub(super) mod tests {
         assert_eq!(40, clean("server:s1", &"x".repeat(50)).len());
         assert!(!valid("server:s1", "\u{202E} \u{200F}"), "nothing left to show");
         assert_eq!("My ", clean("server:s1", "My "), "a name still being typed");
+        // A local name is kept whole, or stays too long to be one, also when it would be cut at a dot.
+        let long = "printers.third-floor.north-building.barcelona-campus.corp.example-company.com";
+        assert_eq!(long, clean("names", long));
+        let labels = [63, 63, 63, 61].map(|n| "a".repeat(n)).join(".");
+        assert_eq!(Some(labels.clone()), canonical(&clean("names", &format!("{labels}."))));
+        assert_eq!(None, canonical(&clean("names", &format!("{labels}.b.example"))));
     }
 
     /// The page's own changes: Tailscale, LAN, the home tunnel, the device-name suffix and the filter's choices.

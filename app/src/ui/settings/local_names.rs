@@ -432,7 +432,10 @@ pub(super) fn local_names_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         let choice = |via: &&str| row(via_name(via), "").value(*via);
         Dialog {
             inputs: vec![
-                Input { hint: "Covers printer.lan and nas.lan".into(), ..input("Names ending in", "lan", names) },
+                Input {
+                    hint: "Covers every name under it, as lan does printer.lan".into(),
+                    ..input("Names ending in", "lan", names)
+                },
                 Input {
                     hint: "A server on your home network".into(),
                     ..input("Answered by", "192.168.1.1", editing.map_or("", |r| &r.server))
