@@ -808,7 +808,7 @@ fn a_servers_measurements() {
     };
     shown(None, false, "stats-server-ask.png");
     shown(Some(None), true, "stats-server-no-answer.png");
-    let wave = |base: f32, k: f32| (0..168).map(|i| base + (i as f32 / k).sin().abs() * base).collect::<Vec<f32>>();
+    let wave = |base: f64, k: f64| (0..168).map(|i| base + (f64::from(i) / k).sin().abs() * base).collect::<Vec<f64>>();
     let q = Quality { delay: wave(2.0, 9.0), loss: wave(0.2, 23.0), days: 7 };
     let px = shown(Some(Some(q)), true, "stats-server-measured.png");
     let bad = px.iter().filter(|p| [p.r, p.g, p.b] == [0xFF, 0x8A, 0x80]).count();

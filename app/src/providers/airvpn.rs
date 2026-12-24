@@ -156,9 +156,9 @@ fn device_field() -> Field {
 /// The history's two series, oldest first; a sample that is missing or no number is a gap, not zero.
 pub(crate) fn parse_quality(body: &str) -> Option<Quality> {
     let h: Value = serde_json::from_str(body).ok()?;
-    let values = |panel: &str| -> Vec<f32> {
+    let values = |panel: &str| -> Vec<f64> {
         let samples = h["panels"][panel]["series"][panel].as_array().into_iter().flatten();
-        samples.map(|s| s[1].as_f64().filter(|v| *v >= 0.0).map_or(f32::NAN, |v| v as f32)).collect()
+        samples.map(|s| s[1].as_f64().filter(|v| *v >= 0.0).unwrap_or(f64::NAN)).collect()
     };
     let q = Quality { delay: values("rtt"), loss: values("ploss"), days: 7 };
     (h["error"].is_null() && !(q.delay.is_empty() && q.loss.is_empty())).then_some(q)

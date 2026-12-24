@@ -1454,7 +1454,7 @@ fn quality(i: &Inputs, id: &str, servers: &[(String, i64)]) -> QualityView {
             QualityView { ask, note: format!("{name} didn't say how {server} did. Try again later."), ..v }
         }
         Some(Some(Some(q))) => {
-            let known = |v: &[f32]| v.iter().copied().filter(|x| !x.is_nan()).collect();
+            let known = |v: &[f64]| v.iter().filter(|x| !x.is_nan()).map(|x| *x as f32).collect();
             QualityView {
                 label: format!("{server} as {name} measured it · last {} days", q.days),
                 delay: known(&q.delay),
@@ -2463,7 +2463,7 @@ mod tests {
             ("Ask AirVPN about Chara", "", "AirVPN didn't say how Chara did. Try again later."),
             (&*v.ask, &*v.offer, &*v.note)
         );
-        let q = Quality { delay: vec![2.0, f32::NAN, 4.0], loss: vec![0.0], days: 7 };
+        let q = Quality { delay: vec![2.0, f64::NAN, 4.0], loss: vec![0.0], days: 7 };
         asked.answer = Some(Some(q));
         let v = quality(&f, &nl, Some(&asked));
         assert_eq!(("", "", "Chara as AirVPN measured it · last 7 days"), (&*v.ask, &*v.note, &*v.label));

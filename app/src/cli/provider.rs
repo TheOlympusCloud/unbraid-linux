@@ -381,11 +381,12 @@ mod tests {
             said(server("airvpn", "Chara"))
         );
         *crate::providers::airvpn::HISTORY.write().unwrap() = Arc::new(|_| {
-            Ok(r#"{"panels":{"rtt":{"series":{"rtt":[[1,2],[2,null]]}},"ploss":{"series":{"ploss":[[1,0]]}}}}"#.into())
+            Ok(r#"{"panels":{"rtt":{"series":{"rtt":[[1,3.1],[2,null]]}},"ploss":{"series":{"ploss":[[1,0]]}}}}"#
+                .into())
         });
         let r = server("AirVPN", "Chara");
-        assert_eq!((json!([2.0, null]), json!([0.0])), (r.data["delay_ms"].clone(), r.data["loss_percent"].clone()));
-        assert_eq!((OK, "Chara, last 7 days: Delay 2 ms on average (2 to 2), packet loss 0%".into()), said(r));
+        assert_eq!((json!([3.1, null]), json!([0.0])), (r.data["delay_ms"].clone(), r.data["loss_percent"].clone()));
+        assert_eq!((OK, "Chara, last 7 days: Delay 3.1 ms on average (3.1 to 3.1), packet loss 0%".into()), said(r));
     }
 
     /// Signing out of everything keeps Tailscale's setting: it is done all the same, and names all that is left behind.

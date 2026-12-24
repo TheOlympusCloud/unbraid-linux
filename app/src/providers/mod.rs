@@ -263,8 +263,8 @@ pub trait Provider: Send + Sync {
 /// it has no sample.
 #[derive(Clone, Debug, Default)]
 pub struct Quality {
-    pub delay: Vec<f32>,
-    pub loss: Vec<f32>,
+    pub delay: Vec<f64>,
+    pub loss: Vec<f64>,
     pub days: i32,
 }
 
@@ -272,8 +272,8 @@ impl Quality {
     /// One plain line: "Delay 2.1 ms on average (1.8 to 4), packet loss 0% (at most 0.2%)".
     pub fn line(&self) -> String {
         // The average, the least and the most of the samples there are.
-        let of = |v: &[f32]| {
-            let known: Vec<f64> = v.iter().filter(|x| !x.is_nan()).map(|x| f64::from(*x)).collect();
+        let of = |v: &[f64]| {
+            let known: Vec<f64> = v.iter().copied().filter(|x| !x.is_nan()).collect();
             let (min, max) = (known.iter().copied().reduce(f64::min)?, known.iter().copied().reduce(f64::max)?);
             Some((known.iter().sum::<f64>() / known.len() as f64, min, max))
         };
@@ -561,11 +561,11 @@ pub(crate) mod tests {
     /// A server's measurements in words: whole numbers from 10 up, and nothing said of what wasn't measured.
     #[test]
     fn measurements_in_one_line() {
-        let line = |delay: &[f32], loss: &[f32]| Quality { delay: delay.into(), loss: loss.into(), days: 7 }.line();
+        let line = |delay: &[f64], loss: &[f64]| Quality { delay: delay.into(), loss: loss.into(), days: 7 }.line();
         assert_eq!("Delay 32 ms on average (9.5 to 54), packet loss 0%", line(&[9.5, 54.2], &[0.0, 0.0]));
-        assert_eq!("Packet loss 1.5% (at most 3%)", line(&[f32::NAN], &[0.0, 3.0]));
+        assert_eq!("Packet loss 1.5% (at most 3%)", line(&[f64::NAN], &[0.0, 3.0]));
         assert_eq!("Delay 2.1 ms on average (2.1 to 2.1)", line(&[2.1], &[]));
-        assert_eq!("No measurements in this period", line(&[f32::NAN], &[]));
+        assert_eq!("No measurements in this period", line(&[f64::NAN], &[]));
     }
 
     /// Fixes across providers: load shown only where it is real, pinned servers refreshed, NordVPN's groups, imports refused.
