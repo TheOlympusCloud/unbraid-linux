@@ -1,5 +1,6 @@
 //! Protection: unbraid's filter, where it applies, and the user's own servers.
 
+use super::local_names::local_names_row;
 use super::*;
 use crate::compiler::{TS_TAG, home_via, ts_domains};
 use crate::model::{DIRECT, Dns, filters};
@@ -80,6 +81,10 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             )
         });
     }
+    groups.push(Group {
+        caption: "Names that only your home network can answer, like printer.lan.".into(),
+        ..group("", vec![local_names_row(i)])
+    });
     let filter_prompt = |id: &str, title: &str, text: &str, label: &str, placeholder: &str| Dialog {
         inputs: vec![input(
             label,
@@ -207,7 +212,7 @@ mod tests {
         );
         let dns = w.at(&["dns"]).view();
         assert_eq!(
-            ["unbraid's filter", "Where it applies", "Apps set to Direct"],
+            ["unbraid's filter", "Where it applies", "Apps set to Direct", ""],
             dns.groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>()[..]
         );
         assert!(dns.groups[0].rows.iter().any(|r| r.title == "Quad9" && r.checked));
