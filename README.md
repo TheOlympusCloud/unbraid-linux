@@ -329,17 +329,21 @@ Names only your home network knows, such as `printer.lan`, are answered by a ser
 your home WireGuard tunnel: Settings, Protection (or Tailscale), Local names, or
 
 ```bash
-unbraid dns names set lan 192.168.1.1 --through tailscale # or home; without it, the first that reaches the server
+unbraid dns names set lan 192.168.1.1 --through tailscale # or home
 unbraid dns names list                                    # yours and your tailnet's, and whether each applies
 unbraid dns names remove lan
 unbraid dns tailnet-rules off                             # leave your tailnet's own DNS rules alone
 ```
 
 A rule covers the ending and every name under it; the longest ending wins. Its names go into that tunnel only. While
-the tunnel is off, or doesn't reach the server, they don't resolve: they are never asked anywhere else. They skip
-unbraid's filter, but a blocked website stays blocked. Your rule also comes before the names a work VPN beside unbraid
-gives. A name that a route already carries (Domains and networks), or Tailscale does, stays there: a rule for the same
-name is refused, and says which one has it.
+the tunnel is off, or doesn't reach the server, they don't resolve: unbraid asks no other server. They skip unbraid's
+filter, but a blocked website stays blocked. A name that a route already carries (Domains and networks), or Tailscale
+does, stays there: a rule for the same name is refused, and says which one has it. Without `--through`, a rule keeps the
+tunnel it has, and a new one takes the first that reaches the server.
+
+Your rule also comes before the names a work VPN beside unbraid gives, for the lookups that reach unbraid. With
+systemd-resolved some don't: a network that claims the ending itself, or a longer one (a Wi-Fi that announces `lan`, a
+work VPN's own domain), is asked directly. The page still says the rule is applied.
 
 Your tailnet's admin can set such rules too. Use your tailnet's rules applies them, after your own, your local network's
 names and those of a work VPN. One in your tailnet is asked through Tailscale, a public one through your default route,

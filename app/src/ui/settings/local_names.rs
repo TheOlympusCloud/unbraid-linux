@@ -25,8 +25,9 @@ const SIGN_IN_ROW: &str = "Refused until Tailscale signs in again";
 const SIGN_IN: &str = "Waiting for Tailscale to sign in again. Until then these names are refused.";
 const REVERSE: &str = "Not supported: reverse lookups for these addresses are refused";
 const NOTE: &str = "If you and your tailnet both have a rule for the same names, yours is used. When a tunnel is off, its \
-                    names don't resolve: they never go to another server. These names skip unbraid's filter; blocked \
-                    websites stay blocked. Apps set to Direct are outside unbraid and use the computer's DNS.";
+                    names don't resolve: unbraid asks no other server. A network you are on that claims the same ending, \
+                    such as a Wi-Fi that announces lan, can be asked before unbraid sees the lookup. These names skip \
+                    unbraid's filter; blocked websites stay blocked. Apps set to Direct get these names too.";
 
 /// How a tunnel is named in a row and in the dialogs.
 pub fn via_name(via: &str) -> &'static str {
