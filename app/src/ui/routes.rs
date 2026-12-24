@@ -557,7 +557,7 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
     let make_default = new_default(shown, apps, Act::MakeDefault, "Make default", id);
     if id == DIRECT {
         sheet.title = "Direct".into();
-        sheet.lead = "Apps here skip the VPN. Assign them in Apps.".into();
+        sheet.lead = "Apps and websites here skip the VPN. Assign them in Apps.".into();
         if shown.default_route != DIRECT {
             menu.push(make_default.clone());
             sheet.actions.push(make_default);
@@ -592,6 +592,10 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
     // A profile not in use edits its own copy of a shared route ([`crate::ui::Ui::set_destinations`]).
     menu.push(action(Act::Destinations, "Domains and networks…"));
     sheet.actions.push(action(Act::Destinations, "Domains and networks"));
+    let on = |m: &IndexMap<String, String>| m.values().filter(|r| *r == id).count();
+    let (chose, sites) = (on(&shown.apps), on(&shown.sites));
+    // Under Remove: where what is on it goes then.
+    let then = |apps: String| if chose > 0 { apps + &sites_text(sites) } else { sites_text(sites) };
     let removal = |title: String, text: String, act: Act| Question {
         title,
         text,
@@ -602,16 +606,15 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
     };
     if let Some(d) = draft {
         if id != shown.default_route {
-            let on = |m: &IndexMap<String, String>| m.values().filter(|r| *r == id).count();
             let removes = drop_removes(s, d, id);
             let title = if removes { format!("Remove {name}?") } else { format!("Remove {name} from {d}?") };
             let drop = RouteAction {
-                ask: Some(removal(title, drop_text(d, on(&shown.apps), on(&shown.sites), removes), Act::Drop)),
+                ask: Some(removal(title, drop_text(d, chose, sites, removes), Act::Drop)),
                 ..action(Act::Drop, drop_label(d, removes))
             };
             menu.extend([make_default.clone(), drop.clone()]);
             sheet.actions.extend([make_default, drop]);
-            sheet.note = format!("Its apps in {d} will use its default route.");
+            sheet.note = then(format!("Its apps in {d} will use its default route.")).trim_start().into();
         }
         return (menu, sheet);
     }
@@ -634,10 +637,8 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
         }));
         sheet.actions.push(make_default);
         sheet.actions.push(remove("Remove route".into()));
-        sheet.note = format!(
-            "Its apps will use the default route.{}",
-            if also.is_empty() { String::new() } else { format!(" It also goes from {also}.") }
-        );
+        let from = if also.is_empty() { String::new() } else { format!(" It also goes from {also}.") };
+        sheet.note = (then("Its apps will use the default route.".into()) + &from).trim_start().into();
     }
     (menu, sheet)
 }
@@ -1133,6 +1134,21 @@ mod tests {
         assert!(block.block && !block.direct && v.exceptions[2].direct);
         assert_eq!("Assign apps to Block in Apps", block.menu[0].text);
         assert!(block.sheet.lead.contains("names they ask the system for may still be looked up"));
+        assert_eq!(
+            [
+                "Its apps will use the default route. 1 website on it goes with its app again. It also goes from Home.",
+                "1 website on it goes with its app again. It also goes from Work, Home."
+            ],
+            [0, 1].map(|n| v.exceptions[n].sheet.note.as_str())
+        );
+        let trip = Fixture::new(s.save_as("Desk").add("Trip", false)).view(Some("Trip"));
+        assert_eq!(
+            [
+                "Its apps in Trip will use its default route. 1 website on it goes with its app again.",
+                "1 website on it goes with its app again."
+            ],
+            [0, 1].map(|n| trip.exceptions[n].sheet.note.as_str())
+        );
 
         s.apps.clear();
         s.sites = on(&[("a.example", BLOCK)]);
@@ -1194,7 +1210,7 @@ mod tests {
         assert_eq!("Its apps will use the default route. It also goes from Home.", v.exceptions[0].sheet.note);
         assert!(v.exceptions[0].menu[3].danger);
         assert_eq!(vec!["Make default"], texts(&v.exceptions[2].menu));
-        assert_eq!("Apps here skip the VPN. Assign them in Apps.", v.exceptions[2].sheet.lead);
+        assert_eq!("Apps and websites here skip the VPN. Assign them in Apps.", v.exceptions[2].sheet.lead);
         // An imported route can be renamed; Direct as the default sends its apps' choice to Apps.
         let mut s = set_up();
         s.apps.insert("steam".into(), "lab".into());
@@ -1215,6 +1231,7 @@ mod tests {
         s.routes.iter_mut().filter(|r| r.id == "lab").for_each(|r| r.destinations = vec!["corp.example.com".into()]);
         let lab = Fixture::new(s).view(None).exceptions.into_iter().find(|r| r.id == "lab").unwrap();
         assert_eq!(("For every app: corp.example.com", false), (lab.apps_label.as_str(), lab.no_apps));
+        assert_eq!("", lab.sheet.note, "nothing is on it");
     }
 
     /// A profile not in use is shown as a draft: its overline says so, the use bar offers Use, its routes are its own,

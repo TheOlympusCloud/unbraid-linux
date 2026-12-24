@@ -112,8 +112,8 @@ fn note(id: &str) -> &'static str {
              stays with that network; if it has a public address, it usually follows the app's route instead."
         }
         BLOCK => {
-            "Block: no app can look this website up through unbraid, or reach it by name, while unbraid is connected. A \
-             browser that uses its own secure DNS isn't covered. Paused or disconnected, unbraid blocks nothing."
+            "Block: no app can look up a blocked website through unbraid, or reach it by name, while unbraid is connected. \
+             A browser that uses its own secure DNS isn't covered. Paused or disconnected, unbraid blocks nothing."
         }
         _ => "",
     }
@@ -644,6 +644,7 @@ mod tests {
         assert_eq!("2 websites will be blocked · 1 already listed · 4 skipped", v.counts);
         assert_eq!("Line 4: ||x · Unsupported filter", v.skipped[0]);
         assert_eq!((3, "Block 2 websites", true), (v.skipped.len(), v.confirm.as_str(), v.ready));
+        assert!(v.note.starts_with("Block: no app can look up a blocked website"), "{}", v.note);
 
         assert_eq!("", v.long);
         let long = import_view(&s, Some("Home"), &Importing { lines: Some(5000), ..i.clone() });
