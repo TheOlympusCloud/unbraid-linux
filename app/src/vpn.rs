@@ -526,8 +526,6 @@ struct Session {
     engine_up: Arc<AtomicBool>,
     /// Counts engine starts in this process: each restarts every tunnel ([`VpnState::engine`]).
     starts: i32,
-    /// The start Tailscale was last seen running on ([`ts_dns::lost`]).
-    ts_ran: Option<i32>,
     /// The start the health checks last asked for.
     health_start: i32,
     /// Counts connections ended ([`Session::stop_engine`]): a stop from outside applies only to the one it was sent for.
@@ -596,7 +594,6 @@ impl Session {
             retry: None,
             engine_up: Arc::new(AtomicBool::new(false)),
             starts: 0,
-            ts_ran: None,
             health_start: 0,
             session: 0,
             pauses: 0,
@@ -1660,13 +1657,9 @@ impl Session {
             reload = true;
         }
         // The tailnet's DNS rules, as it reports them; the edit reaches the engine as any other.
-        let lost = ts_dns::lost(self.ts_ran, self.starts, &ep.backend_state);
-        if running {
-            self.ts_ran = Some(self.starts);
-        }
         let next = {
             let state = ep.backend_state.clone();
-            move |s: &Setup| ts_dns::publish(&s.home, rules.clone(), &state, lost)
+            move |s: &Setup| ts_dns::publish(&s.home, rules.clone(), &state)
         };
         if next(&self.store.current()).is_some() {
             let store = self.store.clone();

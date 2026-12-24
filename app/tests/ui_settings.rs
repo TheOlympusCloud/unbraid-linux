@@ -470,7 +470,7 @@ fn local_names() {
     home.wg = Some(WgPeer::new("Home", KEY, nets(), KEY, "203.0.113.7:51820", nets()));
     let theirs = |names: &str, server: &str, tailnet: bool| TsDnsRoute {
         names: names.into(),
-        servers: vec![TsDnsServer { addr: server.into(), tailnet, with_exit_node: false }],
+        servers: vec![TsDnsServer { addr: server.into(), tailnet }],
         applies: true,
     };
     home.ts_dns = Some(TailnetDns {

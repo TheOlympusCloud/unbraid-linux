@@ -581,7 +581,7 @@ async fn local_names_hold_in_the_real_engine() {
     setup.home.tailscale = true;
     let theirs = |names: &str| TsDnsRoute {
         names: names.into(),
-        servers: vec![TsDnsServer { addr: "8.8.8.8".into(), tailnet: false, with_exit_node: false }],
+        servers: vec![TsDnsServer { addr: "8.8.8.8".into(), tailnet: false }],
         applies: true,
     };
     setup.home.ts_dns = Some(TailnetDns {

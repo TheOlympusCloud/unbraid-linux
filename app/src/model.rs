@@ -460,14 +460,13 @@ pub struct TsDnsRoute {
     pub applies: bool,
 }
 
-/// One resolver as the tailnet gives it: `addr` as written ("" = a damaged entry, which no lookup may use), whether the
-/// engine reaches it through the tailnet, and whether the admin wants it used while an exit node is on.
+/// One resolver as the tailnet gives it: `addr` as written ("" = a damaged entry, which no lookup may use), and whether the
+/// engine reaches it through the tailnet.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TsDnsServer {
     pub addr: String,
     pub tailnet: bool,
-    pub with_exit_node: bool,
 }
 
 /// One of the user's *Local names*: names ending in `names` are answered by `server`, through `via` ("ts" = Tailscale,

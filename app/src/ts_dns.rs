@@ -46,7 +46,6 @@ struct Route {
 struct Resolver {
     addr: String,
     tailnet: bool,
-    use_with_exit_node: bool,
 }
 
 /// The copy the engine's report `text` gives; none when it is no answer (signed out, starting, damaged). A report without
@@ -71,7 +70,6 @@ pub fn parse(text: &str) -> Option<TailnetDns> {
             let server = |r: Resolver| TsDnsServer {
                 addr: Some(r.addr.trim().to_string()).filter(|a| a.len() <= MAX_ADDR).unwrap_or_default(),
                 tailnet: r.tailnet,
-                with_exit_node: r.use_with_exit_node,
             };
             let servers: Vec<_> = route.resolvers.into_iter().take(MAX_SERVERS).map(server).collect();
             let applies = !root && (servers.is_empty() || Some(&names) != magic.as_ref() && refusal(&names).is_none());
@@ -93,12 +91,12 @@ pub fn parse(text: &str) -> Option<TailnetDns> {
 
 /// The copy a status of the running engine leaves in place of `h`'s; none when it stays as it is.
 ///
-/// A sign-in or an admin's approval wanted (`lost`, or the status itself) leaves the copy unconfirmed, its names refused,
-/// until a running Tailscale reports it again: the user may sign in on the same server as another account. `parsed`, of a
-/// running Tailscale from the control server the app is set to, replaces it. An answer that can't tell never clears it;
-/// signing out and changing the server do.
-pub fn publish(h: &Home, parsed: Option<TailnetDns>, backend: &str, lost: bool) -> Option<TailnetDns> {
-    let next = if lost || wants_sign_in(backend) {
+/// A sign-in or an admin's approval wanted (the device was removed, its key expired) leaves the copy unconfirmed, its names
+/// refused, until a running Tailscale reports it again: the user may sign in on the same server as another account.
+/// `parsed`, of a running Tailscale from the control server the app is set to, replaces it. An answer that can't tell never
+/// clears it; signing out and changing the server do.
+pub fn publish(h: &Home, parsed: Option<TailnetDns>, backend: &str) -> Option<TailnetDns> {
+    let next = if matches!(backend, "NeedsLogin" | "NeedsMachineAuth") {
         TailnetDns { confirmed: false, ..h.ts_dns.clone()? }
     } else {
         let new = parsed
@@ -106,10 +104,6 @@ pub fn publish(h: &Home, parsed: Option<TailnetDns>, backend: &str, lost: bool) 
         sticky(h.ts_dns.as_ref(), new)
     };
     (h.ts_dns.as_ref() != Some(&next)).then_some(next)
-}
-
-fn wants_sign_in(backend: &str) -> bool {
-    matches!(backend, "NeedsLogin" | "NeedsMachineAuth")
 }
 
 /// `new` with each server `old` had reached through the tailnet still so, for the same names and address: a subnet route
@@ -130,12 +124,6 @@ fn sticky(old: Option<&TailnetDns>, mut new: TailnetDns) -> TailnetDns {
         }
     }
     new
-}
-
-/// Whether `backend` leaves the copy in doubt: Tailscale was running on this same engine start (`ran_on`; `starts` is the
-/// current one) and now wants a sign-in or an admin's approval (the device was removed, its key expired).
-pub fn lost(ran_on: Option<i32>, starts: i32, backend: &str) -> bool {
-    ran_on == Some(starts) && wants_sign_in(backend)
 }
 
 #[cfg(test)]
@@ -169,7 +157,7 @@ mod tests {
     }
 
     fn at(addr: &str, tailnet: bool) -> TsDnsServer {
-        TsDnsServer { addr: addr.into(), tailnet, with_exit_node: false }
+        TsDnsServer { addr: addr.into(), tailnet }
     }
 
     fn kept(names: &str, servers: &[TsDnsServer], applies: bool) -> TsDnsRoute {
@@ -186,7 +174,7 @@ mod tests {
 
     /// The copy that replaces `stored` on Tailscale's own server; none when it stays.
     fn next(stored: Option<&TailnetDns>, parsed: Option<TailnetDns>, state: &str) -> Option<TailnetDns> {
-        publish(&home(None, stored), parsed, state, false)
+        publish(&home(None, stored), parsed, state)
     }
 
     #[test]
@@ -207,14 +195,12 @@ mod tests {
 
     #[test]
     fn a_report_is_kept_with_its_identity_and_the_admins_order() {
-        let mut exit = res("100.64.0.2:53", true);
-        exit["useWithExitNode"] = json!(true);
         let t = read(&[
-            route("Corp.Example.", &[exit, res("192.0.2.53", false)]),
+            route("Corp.Example.", &[res("100.64.0.2:53", true), res("192.0.2.53", false)]),
             route("a.test", &[res("192.0.2.1", false)]),
         ]);
         assert_eq!([OFFICIAL, "example.com", "userid:42"], [&t.control_url, &t.tailnet, &t.user].map(String::as_str));
-        let corp = [TsDnsServer { with_exit_node: true, ..at("100.64.0.2:53", true) }, at("192.0.2.53", false)];
+        let corp = [at("100.64.0.2:53", true), at("192.0.2.53", false)];
         assert_eq!(vec![kept("a.test", &[at("192.0.2.1", false)], true), kept("corp.example", &corp, true)], t.routes);
         assert!(t.confirmed && read(&[]).routes.is_empty(), "an empty report is an answer too");
         // A damaged or endless resolver stays, unusable, so its route isn't left to the next one.
@@ -340,7 +326,7 @@ mod tests {
             (None, "https://controlplane.tailscale.com:8443/other", false),
             (None, "https://controlplane.tailscale.com/other", false),
         ] {
-            let new = publish(&home(set, None), Some(of(reported)), "Running", false);
+            let new = publish(&home(set, None), Some(of(reported)), "Running");
             assert_eq!(takes, new.is_some(), "{set:?} {reported}");
         }
     }
@@ -369,16 +355,15 @@ mod tests {
         assert_eq!(Some(withdrawn.clone()), next(Some(&nameless), Some(withdrawn), "Running"));
     }
 
-    /// In doubt only when Tailscale ran on the same engine start and then wants a sign-in, or while it wants one.
+    /// In doubt while Tailscale wants a sign-in or an admin's approval, and in no other state.
     #[test]
     fn a_sign_in_wanted_leaves_the_copy_in_doubt() {
+        let doubt = TailnetDns { confirmed: false, ..corp() };
         for state in ["NoState", "Starting", "NeedsLogin", "NeedsMachineAuth", "Running", "Stopped", ""] {
-            assert!(!lost(None, 1, state) && !lost(Some(1), 2, state));
-            assert_eq!(state.starts_with("Needs"), lost(Some(2), 2, state));
+            let want = state.starts_with("Needs").then(|| doubt.clone());
+            assert_eq!(want, publish(&home(None, Some(&corp())), None, state), "{state}");
+            assert_eq!(None, publish(&home(None, Some(&doubt)), None, state), "{state}: already in doubt");
         }
-        let doubt = publish(&home(None, Some(&corp())), None, "NeedsLogin", true).unwrap();
-        assert_eq!(TailnetDns { confirmed: false, ..corp() }, doubt);
-        assert_eq!(None, publish(&home(None, Some(&doubt)), None, "NeedsMachineAuth", true));
         // Read back as it is.
         assert_eq!(doubt, serde_json::from_str(&serde_json::to_string(&doubt).unwrap()).unwrap());
     }

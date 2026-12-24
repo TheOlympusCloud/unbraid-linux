@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn at(addr: &str, tailnet: bool) -> TsDnsServer {
-        TsDnsServer { addr: addr.into(), tailnet, with_exit_node: false }
+        TsDnsServer { addr: addr.into(), tailnet }
     }
 
     fn route(names: &str, servers: &[TsDnsServer]) -> TsDnsRoute {

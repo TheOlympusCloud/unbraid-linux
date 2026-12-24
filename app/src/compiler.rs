@@ -1901,7 +1901,7 @@ PersistentKeepalive = 25
     fn an_outside_server_on_a_tcp_only_default_is_asked_over_tcp() {
         for (plugin, want) in [(None, "udp"), (Some("obfs-local".to_string()), "tcp")] {
             let p = SsProfile { plugin, ..ss_plain() };
-            let server = TsDnsServer { addr: "8.8.8.8".into(), tailnet: false, with_exit_node: false };
+            let server = TsDnsServer { addr: "8.8.8.8".into(), tailnet: false };
             let routes = vec![TsDnsRoute { names: "corp.example".into(), servers: vec![server], applies: true }];
             let whose = |x: &str| x.to_string();
             let ts_dns = TailnetDns {
@@ -3510,7 +3510,7 @@ PersistentKeepalive = 25
     #[test]
     fn golden_local_names() {
         let fg = Route { destinations: strs(&["corp.example.com", "10.20.0.0/16"]), ..g_fg() };
-        let at = |addr: &str, tailnet: bool| TsDnsServer { addr: addr.into(), tailnet, with_exit_node: false };
+        let at = |addr: &str, tailnet: bool| TsDnsServer { addr: addr.into(), tailnet };
         let theirs = |names: &str, servers: &[TsDnsServer]| TsDnsRoute {
             names: names.into(),
             servers: servers.to_vec(),

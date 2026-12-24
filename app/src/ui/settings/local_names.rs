@@ -529,7 +529,7 @@ mod tests {
     }
 
     fn inside(addr: &str) -> TsDnsServer {
-        TsDnsServer { addr: addr.into(), tailnet: true, with_exit_node: false }
+        TsDnsServer { addr: addr.into(), tailnet: true }
     }
     fn outside(addr: &str) -> TsDnsServer {
         TsDnsServer { tailnet: false, ..inside(addr) }

@@ -1548,7 +1548,7 @@ mod tests {
         setup.prefs.dns_rules = vec![DnsRule { names: "lan".into(), server: "100.64.0.9".into(), via: "ts".into() }];
         let route = |names: &str, addr: &str, tailnet| TsDnsRoute {
             names: names.into(),
-            servers: vec![TsDnsServer { addr: addr.into(), tailnet, with_exit_node: false }],
+            servers: vec![TsDnsServer { addr: addr.into(), tailnet }],
             applies: true,
         };
         setup.home.ts_dns = Some(TailnetDns {
