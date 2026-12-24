@@ -906,6 +906,7 @@ impl Ui {
                     h.ts_auth_key = key.clone().or_else(|| h.ts_auth_key.clone().filter(|_| !moves));
                     h.ts_control_url = url;
                     h.ts_suffix_allowed = None;
+                    h.ts_dns = None;
                     s
                 })
             };
@@ -975,6 +976,7 @@ impl Ui {
                         let mut s = without(s, &ts_routes(s));
                         s.home.tailscale = false;
                         s.home.ts_auth_key = None;
+                        s.home.ts_dns = None;
                         s
                     })
                 })
@@ -2139,7 +2141,7 @@ pub(crate) mod tests {
     }
 
     use crate::limits::LIMIT_OPT;
-    use crate::model::Server;
+    use crate::model::{Server, TailnetDns};
     use crate::providers::{airvpn, tests::offline};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -2528,6 +2530,13 @@ pub(crate) mod tests {
         s.home.tailscale = true;
         s.home.ts_auth_key = Some("tskey-old".into());
         s.home.ts_suffix_allowed = Some("old.example".into());
+        s.home.ts_dns = Some(TailnetDns {
+            control_url: "https://controlplane.tailscale.com".into(),
+            tailnet: "old.example".into(),
+            user: "1".into(),
+            routes: vec![],
+            confirmed: true,
+        });
         s.routes.push(Route { ts_exit: Some("100.64.0.1".into()), ..Route::new("ts", Location::default()) });
         s.apps = apps(&[("firefox", "ts")]);
         let w = world(s, &[("nord", "{}")]);
@@ -2556,6 +2565,7 @@ pub(crate) mod tests {
         assert_eq!((vec!["nl", "us"], IndexMap::new()), (ids(&s), s.apps.clone()));
         let h = s.home;
         assert_eq!((hs, None, None, true), (h.ts_control_url, h.ts_auth_key, h.ts_suffix_allowed, h.tailscale));
+        assert_eq!(None, h.ts_dns, "nor its DNS rules");
         assert_eq!((None, None), (*w.ui.store.ts_node.borrow(), w.ui.store.ts_suffix()));
         assert_eq!((None, None), (*w.live.ts_try.borrow(), w.ui.notice.borrow().clone()));
 
@@ -2701,6 +2711,12 @@ pub(crate) mod tests {
         w.live.state.send_modify(|v| v.phase = Phase::Off);
         w.rt.block_on(w.ui.sign_out_all()).unwrap();
         assert_eq!((None, None), (*w.ui.store.ts_node.borrow(), w.ui.notice.borrow().clone()));
+        assert_eq!(None, w.setup().home.ts_dns);
+        // Out of Tailscale alone: its DNS rules go too.
+        let (w, _) = on_tailscale();
+        w.live.state.send_modify(|v| v.phase = Phase::Off);
+        assert_eq!(Ok(""), leave(&w));
+        assert_eq!((None, false), (w.setup().home.ts_dns, w.setup().home.tailscale));
 
         let w = world(base(), &[]);
         w.ui.store.set_ts_node(Some(SignIn::Unknown));
