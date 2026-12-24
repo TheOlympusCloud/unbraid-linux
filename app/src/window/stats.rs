@@ -270,6 +270,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             legend: list(h.legend.iter().map(|l| Legend { name: text(&l.name), hue: l.hue }).collect()),
             columns: columns(page, &h.columns),
             summary: text(&h.summary),
+            sites: h.sites,
             apps: list(
                 h.apps
                     .iter()

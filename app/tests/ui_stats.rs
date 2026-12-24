@@ -254,6 +254,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         legend: list(h.legend.iter().map(|l| Legend { name: s(&l.name), hue: l.hue }).collect()),
         columns: columns(&page, &h.columns),
         summary: s(&h.summary),
+        sites: h.sites,
         apps: list(
             h.apps
                 .iter()

@@ -84,6 +84,8 @@ export struct HubView {
     columns: [[ChartPart]],
     summary: string,
     apps: [AppBar],
+    // A website is among [apps].
+    sites: bool,
     exits: [ExitBar],
 }
 
@@ -1206,7 +1208,7 @@ component Hub inherits Rectangle {
                 cross-axis-alignment: start;
                 Card {
                     width: (cards.width - 14px) * 1.2 / 2.2;
-                    title: StatsPage.flows.sites ? "Apps and websites · by data" : "Apps · by data";
+                    title: StatsPage.hub.sites ? "Apps and websites · by data" : "Apps · by data";
                     more => {
                         StatsPage.go("flows");
                     }

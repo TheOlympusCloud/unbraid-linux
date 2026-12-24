@@ -652,6 +652,8 @@ pub struct HubView {
     pub columns: Vec<Vec<Part>>,
     pub summary: String,
     pub apps: Vec<AppBar>,
+    /// A website is among `apps`.
+    pub sites: bool,
     pub exits: Vec<ExitBar>,
 }
 
@@ -1082,6 +1084,7 @@ fn hub(i: &Inputs, d: &Data, v: &Loaded, div: f64) -> HubView {
     }
     let mut by_app: Vec<(&str, &str, i64)> = by_app.into_iter().map(|(a, (e, _, b))| (a, e, b)).collect();
     by_app.sort_by_key(|a| std::cmp::Reverse(a.2));
+    by_app.truncate(8);
     let most = by_app.first().map_or(1, |a| a.2.max(1));
     HubView {
         overline: if i.setup.prefs.stats {
@@ -1130,9 +1133,9 @@ fn hub(i: &Inputs, d: &Data, v: &Loaded, div: f64) -> HubView {
             "{} In the colours of the routes that carried it.",
             data_summary(if i.period == Period::Day { "hour" } else { "day" }, &column_totals(v), v.selected as usize)
         ),
+        sites: by_app.iter().any(|a| is_site(a.0)),
         apps: by_app
             .iter()
-            .take(8)
             .map(|(app, exit, b)| AppBar {
                 name: app_label(app, i.labels, &d.names),
                 code: v.code(exit),
@@ -2370,7 +2373,7 @@ mod tests {
             vec![("Firefox", "NL"), ("unbraid", "NL"), ("Unknown app", "US")],
             v.hub.apps.iter().map(|a| (a.name.as_str(), a.code.as_str())).collect::<Vec<_>>()
         );
-        assert_eq!("2 apps", v.hub.exits[0].apps);
+        assert_eq!(("2 apps", false), (v.hub.exits[0].apps.as_str(), v.hub.sites));
         // Only solo tests count, and each exit's best: Netherlands' combined run reads higher but is left out.
         assert_eq!(
             ("800".to_string(), "best test · Netherlands".to_string()),
@@ -2400,6 +2403,16 @@ mod tests {
         assert!(!v.flows.sites);
         // An exit with no data in the period filters nothing.
         assert_eq!(4, f.view("flows", Some("gone"), SpeedInputs::default()).flows.rows.len());
+    }
+
+    /// The hub lists what is on Direct too, which Flows leaves out: its card is named after its own rows.
+    #[test]
+    fn a_website_on_direct_is_in_the_hubs_list_alone() {
+        let mut f = fixture();
+        f.data.apps.push(("site:bank.example".into(), DIRECT.into(), 1_000));
+        let v = f.view("", None, SpeedInputs::default());
+        assert_eq!(Some("bank.example"), v.hub.apps.last().map(|a| a.name.as_str()));
+        assert_eq!((true, false), (v.hub.sites, v.flows.sites));
     }
 
     /// A website with a route of its own stands beside the apps under its name, and is counted apart from them.
