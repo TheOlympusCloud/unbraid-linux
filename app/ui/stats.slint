@@ -1,4 +1,4 @@
-// The Stats page: a hub of tiles, each opening its section (Usage, Live, App flows, Journal, Routes and one route),
+// The Stats page: a hub of tiles, each opening its section (Usage, Live, Flows, Journal, Routes and one route),
 // and the speed tests' History. Route colours mark exits and nothing else; every chart says what it shows.
 
 import { Ink, Type, Headline, Overline, Code, Small, Title, Body, Sub, Caption } from "theme.slint";
@@ -84,6 +84,8 @@ export struct HubView {
     columns: [[ChartPart]],
     summary: string,
     apps: [AppBar],
+    // A website is among [apps].
+    sites: bool,
     exits: [ExitBar],
 }
 
@@ -133,7 +135,8 @@ export struct Segment {
     alpha: float,
 }
 
-// One exit of App flows as a lane: its data and share, its apps, a bar as long as its data split by its biggest apps.
+// One exit of Flows as a lane: its data and share, its apps and websites, a bar as long as its data split by the
+// biggest of them.
 export struct Lane {
     id: string,
     code: string,
@@ -149,7 +152,7 @@ export struct Lane {
     selected: bool,
 }
 
-// A filter pill over App flows' list: an exit ("" for All), its words and whether it's on.
+// A filter pill over Flows' list: an exit ("" for All), its words and whether it's on.
 export struct Pill {
     id: string,
     code: string,
@@ -158,9 +161,10 @@ export struct Pill {
     on: bool,
 }
 
-// An app in App flows' list.
+// An app in Flows' list, or a website with a route of its own ([site]).
 export struct FlowRow {
     pkg: string,
+    site: bool,
     letter: string,
     name: string,
     code: string,
@@ -171,6 +175,8 @@ export struct FlowRow {
 
 export struct FlowsView {
     sub: string,
+    // Websites with a route of their own are among the apps.
+    sites: bool,
     empty: bool,
     share: [Part],
     lanes: [Lane],
@@ -484,7 +490,7 @@ export global StatsPage {
     // Opens [section]: "" for the hub.
     callback go(section: string);
     callback pick-period(period: int);
-    // App flows' list: for exit [id] only ("" for all), then all of it or its first twelve.
+    // Flows' list: for exit [id] only ("" for all), then all of it or its first twelve.
     callback filter-flows(id: string);
     callback toggle-all-flows();
     // Asks the open tunnel's provider how its server did (TunnelView.quality).
@@ -1056,7 +1062,7 @@ component Hub inherits Rectangle {
                             font-size: 12px;
                             overflow: elide;
                         }
-                        // Who carried it, by provider: neutral meters (exits and their colours are App flows' subject).
+                        // Who carried it, by provider: neutral meters (exits and their colours are Flows' subject).
                         for share in StatsPage.hub.providers: ProviderMeter {
                             share: share;
                         }
@@ -1202,7 +1208,7 @@ component Hub inherits Rectangle {
                 cross-axis-alignment: start;
                 Card {
                     width: (cards.width - 14px) * 1.2 / 2.2;
-                    title: "Apps · by data";
+                    title: StatsPage.hub.sites ? "Apps and websites · by data" : "Apps · by data";
                     more => {
                         StatsPage.go("flows");
                     }
@@ -1291,7 +1297,7 @@ component UsageSection inherits Section {
         parts: [StatsPage.usage.value];
         sub: StatsPage.usage.sub;
         trailing: StatsPage.usage.trailing;
-        // How much, when: neutral bars (which exit is App flows' subject, in the exits' colours).
+        // How much, when: neutral bars (which exit is Flows' subject, in the exits' colours).
         StackedBars {
             columns: StatsPage.usage.columns;
             labels: StatsPage.labels;
@@ -1327,12 +1333,12 @@ component UsageSection inherits Section {
         }
     }
     CaptionRow {
-        text: "Data that passes through unbraid. Apps you set to Direct skip it and aren't counted, unless connections without VPN are blocked or they pass through for the Protection filter. Apps that follow a Direct default route are counted. By route and app: App flows.";
+        text: "Data that passes through unbraid. Apps you set to Direct skip it and aren't counted, unless connections without VPN are blocked or they pass through for the Protection filter. Apps that follow a Direct default route are counted. By route and app: Flows.";
     }
     Links {
         LinkButton {
             icon: Icons.flows;
-            text: "App flows";
+            text: "Flows";
             clicked => {
                 StatsPage.go("flows");
             }
@@ -1439,7 +1445,7 @@ component LiveSection inherits Section {
     }
 }
 
-// One exit of App flows as a lane: tap to filter the list to it (again for all).
+// One exit of Flows as a lane: tap to filter the list to it (again for all).
 component LaneCard {
     in property <Lane> lane;
     in property <int> i;
@@ -1624,14 +1630,14 @@ component FilterPill inherits Rectangle {
 
 component FlowsSection inherits Section {
     overline: StatsPage.range;
-    title: "App flows";
+    title: "Flows";
     sub: StatsPage.flows.sub;
     picker: true;
     if StatsPage.flows.empty: Empty {
         text: StatsPage.missing("No data in this period yet.");
     }
     if !StatsPage.flows.empty: SectionLabel {
-        text: "Routes · data and their apps";
+        text: StatsPage.flows.sites ? "Routes · data, their apps and websites" : "Routes · data and their apps";
     }
     // The exits' shares of all data, as one thin bar.
     if !StatsPage.flows.empty: HorizontalLayout {
@@ -1652,7 +1658,7 @@ component FlowsSection inherits Section {
     }
     // The list: every app by data, filtered by exit; long lists open on request.
     if !StatsPage.flows.empty: SectionLabel {
-        text: "Apps · by data";
+        text: StatsPage.flows.sites ? "Apps and websites · by data" : "Apps · by data";
     }
     if !StatsPage.flows.empty: pills := Flickable {
         height: 36px + 10px;
@@ -1675,10 +1681,20 @@ component FlowsSection inherits Section {
         i: i;
         n: StatsPage.flows.rows.length;
         label: app.name;
-        AppIcon {
+        if !app.site: AppIcon {
             icon: StatsPage.icon(app.pkg);
             letter: app.letter;
             size: 32px;
+        }
+        if app.site: Rectangle {
+            width: 32px;
+            height: 32px;
+            border-radius: 10px;
+            background: Ink.surface-top;
+            Icon {
+                icon: Icons.link;
+                size: 18px;
+            }
         }
         RowText {
             title: app.name;
@@ -3328,7 +3344,7 @@ component OffPage inherits Screen {
             color: Ink.dim;
             wrap: word-wrap;
         }
-        for line in [{ icon: Icons.phone, text: "Kept only on this computer" }, { icon: Icons.block, text: "No browsing destinations" }, { icon: Icons.delete-forever, text: "Delete it any time in Settings" }]: HorizontalLayout {
+        for line in [{ icon: Icons.phone, text: "Kept only on this computer" }, { icon: Icons.block, text: "No browsing history" }, { icon: Icons.delete-forever, text: "Delete it any time in Settings" }]: HorizontalLayout {
             spacing: 12px;
             cross-axis-alignment: center;
             Icon {
@@ -3409,7 +3425,7 @@ export component StatsConsent inherits BottomSheet {
         for line in [
             { icon: Icons.phone, text: "Statistics stay on this computer. They are never uploaded." },
             { icon: Icons.clock, text: "Kept as hourly sums for today and the 8 days before, and as daily sums and time connected for 400 days (about 13 months). Your last 100 speed tests are kept, none older than 400 days. Apps are kept by their app ID or program path, with the name they show." },
-            { icon: Icons.block, text: "Only apps, routes, bytes, times, speeds and the public address each speed test went out from. No browsing destinations, ever." },
+            { icon: Icons.block, text: "Only apps, the websites you gave a route of their own, routes, bytes, times, speeds and the public address each speed test went out from. Nothing else of where you browse, ever." },
             { icon: Icons.delete-forever, text: "Turn off or delete everything in Settings at any time." },
         ]: SheetLine {
             icon: line.icon;

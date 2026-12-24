@@ -1,13 +1,16 @@
 //! The Stats page: what went where, how fast, and the speed tests.
 //!
-//! A hub of tiles, each opening its section (Usage, Live, App flows, Journal, Routes and one route); the speed test
+//! A hub of tiles, each opening its section (Usage, Live, Flows, Journal, Routes and one route); the speed test
 //! and its History hang off Live and Routes. Everything is read from the local stats file ([`read`]); nothing exists
 //! while statistics are off.
 
 use crate::model::{DIRECT, Route, Setup};
 use crate::providers::Quality;
+use crate::sites;
 use crate::speed_test::{self, ALL, All, Leg, Phase as Stage, Run};
 use crate::stats::{self, Bytes, Exit, Live, Test};
+use crate::ui::routes::used_by;
+use crate::ui::websites;
 use crate::vpn::{Phase, TsNode, VpnState};
 use crate::{APP, catalog, providers};
 use chrono::{Datelike, Local, Months, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike};
@@ -15,7 +18,7 @@ use indexmap::{IndexMap, IndexSet};
 
 const GB: f64 = 1e9;
 const HOUR_MS: f32 = 3_600_000.0;
-/// The app list of App flows shows this many until asked for all.
+/// The list of Flows shows this many until asked for all.
 const LIST: usize = 12;
 
 /// An exit's colour as rows give it: a route's hue (0 and up), or one of these inks.
@@ -157,10 +160,24 @@ fn share_pct(part: i64, total: i64) -> i64 {
     (part as f64 * 100.0 / total.max(1) as f64 + 0.5) as i64
 }
 
+/// Whether what is recorded as `pkg` is a website with a route of its own.
+fn is_site(pkg: &str) -> bool {
+    pkg.starts_with(stats::SITE)
+}
+
+/// How many of `pkgs` are apps, and how many websites.
+fn apps_and_sites<'a>(pkgs: impl IntoIterator<Item = &'a String>) -> (usize, usize) {
+    let (sites, apps): (Vec<&String>, Vec<&String>) = pkgs.into_iter().partition(|p| is_site(p));
+    (apps.len(), sites.len())
+}
+
 /// What an app is called: its current name; after it is removed, the name saved when it was first seen; a program that
 /// is no installed app by its file. `labels` are the installed apps' names, none until the first scan is in: until then
-/// no app is called removed.
+/// no app is called removed. A website with a route of its own goes by its name.
 pub fn app_label(pkg: &str, labels: &IndexMap<String, String>, saved: &IndexMap<String, String>) -> String {
+    if let Some(name) = pkg.strip_prefix(stats::SITE) {
+        return sites::shown(name);
+    }
     match pkg {
         "?" => return "Unknown app".into(),
         stats::OTHER => return "Other system traffic".into(),
@@ -344,7 +361,7 @@ pub struct Inputs<'a> {
     pub labels: &'a IndexMap<String, String>,
     /// The stats file holds something ([`stats::size`] above 0).
     pub has_data: bool,
-    /// App flows: the exit its list is filtered to, and whether the whole list is open.
+    /// Flows: the exit its list is filtered to, and whether the whole list is open.
     pub flows_exit: Option<&'a str>,
     pub flows_all: bool,
     /// What was asked of a route's provider from its page.
@@ -635,6 +652,8 @@ pub struct HubView {
     pub columns: Vec<Vec<Part>>,
     pub summary: String,
     pub apps: Vec<AppBar>,
+    /// A website is among `apps`.
+    pub sites: bool,
     pub exits: Vec<ExitBar>,
 }
 
@@ -647,7 +666,7 @@ pub struct UsageView {
     pub sub: String,
     /// "today 60 MB", or "now 60 MB" by hour.
     pub trailing: String,
-    /// Bars in one ink: how much, when (which exit is App flows' subject).
+    /// Bars in one ink: how much, when (which exit is Flows' subject).
     pub columns: Vec<Vec<Part>>,
     pub summary: String,
     pub label: String,
@@ -691,8 +710,8 @@ pub struct Named {
     pub bytes: String,
 }
 
-/// One exit as a lane of App flows: its data and share, how many apps use it, a bar as long as its data (against the
-/// biggest exit) split by its five biggest apps and the rest, and one line naming them.
+/// One exit as a lane of Flows: its data and share, how many apps and websites use it, a bar as long as its data
+/// (against the biggest exit) split by its five biggest and the rest, and one line naming them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lane {
     pub id: String,
@@ -729,10 +748,12 @@ pub struct Pill {
     pub on: bool,
 }
 
-/// One app in App flows: its key (for its icon), initial and name, its exit, its data and its share of the first.
+/// One app or website in Flows: its key (for its icon), initial and name, its exit, its data and its share of the first.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FlowRow {
     pub pkg: String,
+    /// A website with a route of its own.
+    pub site: bool,
     pub letter: String,
     pub name: String,
     pub code: String,
@@ -744,6 +765,8 @@ pub struct FlowRow {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FlowsView {
     pub sub: String,
+    /// Websites with a route of their own are among the apps.
+    pub sites: bool,
     /// No app used an exit in the period.
     pub empty: bool,
     /// The exits' shares of all data, as one thin bar.
@@ -1020,7 +1043,7 @@ fn off(saved: bool) -> OffView {
         text: if saved {
             "Nothing new is recorded. Statistics kept so far are still on this computer; delete them in Settings."
         } else {
-            "Data per app and per route, time connected and speeds. Statistics aren't uploaded, and no browsing destinations are recorded."
+            "Data per app and per route, time connected and speeds. Statistics aren't uploaded. Where you browse isn't recorded, except how much data goes to the websites you gave a route of their own."
         }
         .into(),
         button: if saved { "Turn back on" } else { "Turn on stats" }.into(),
@@ -1061,6 +1084,7 @@ fn hub(i: &Inputs, d: &Data, v: &Loaded, div: f64) -> HubView {
     }
     let mut by_app: Vec<(&str, &str, i64)> = by_app.into_iter().map(|(a, (e, _, b))| (a, e, b)).collect();
     by_app.sort_by_key(|a| std::cmp::Reverse(a.2));
+    by_app.truncate(8);
     let most = by_app.first().map_or(1, |a| a.2.max(1));
     HubView {
         overline: if i.setup.prefs.stats {
@@ -1109,9 +1133,9 @@ fn hub(i: &Inputs, d: &Data, v: &Loaded, div: f64) -> HubView {
             "{} In the colours of the routes that carried it.",
             data_summary(if i.period == Period::Day { "hour" } else { "day" }, &column_totals(v), v.selected as usize)
         ),
+        sites: by_app.iter().any(|a| is_site(a.0)),
         apps: by_app
             .iter()
-            .take(8)
             .map(|(app, exit, b)| AppBar {
                 name: app_label(app, i.labels, &d.names),
                 code: v.code(exit),
@@ -1125,12 +1149,13 @@ fn hub(i: &Inputs, d: &Data, v: &Loaded, div: f64) -> HubView {
             .iter()
             .take(8)
             .map(|(id, b)| {
-                let n = v.apps.iter().filter(|a| a.1 == *id).map(|a| &a.0).collect::<IndexSet<_>>().len();
+                let mine: IndexSet<&String> = v.apps.iter().filter(|a| a.1 == *id).map(|a| &a.0).collect();
+                let (n, sites) = apps_and_sites(mine);
                 ExitBar {
                     code: v.code(id),
                     hue: v.hue(id),
                     name: v.name(id),
-                    apps: plural(n, "app", "apps"),
+                    apps: used_by(n, sites),
                     bytes: bytes_text(b.total()),
                 }
             })
@@ -1213,7 +1238,8 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
     let biggest = exits.first().map_or(1, |e| e.1.total().max(1));
     // An exit with no data in this period filters nothing.
     let only = i.flows_exit.filter(|id| exits.iter().any(|e| e.0 == *id));
-    let distinct = |a: &[&(String, String, i64)]| a.iter().map(|a| &a.0).collect::<IndexSet<_>>().len();
+    let distinct: IndexSet<&String> = apps.iter().map(|a| &a.0).collect();
+    let (n, sites) = apps_and_sites(distinct.iter().copied());
     let shown: Vec<&&(String, String, i64)> = apps.iter().filter(|a| only.is_none_or(|o| a.1 == o)).collect();
     let first = shown.first().map_or(1, |a| a.2.max(1));
     let list = if i.flows_all { shown.len() } else { shown.len().min(LIST) };
@@ -1221,7 +1247,7 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
         id: String::new(),
         code: String::new(),
         hue: INK_ACCENT,
-        text: format!("All {}", distinct(&apps)),
+        text: format!("All {}", distinct.len()),
         on: only.is_none(),
     }];
     pills.extend(exits.iter().map(|(e, _)| Pill {
@@ -1233,10 +1259,12 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
     }));
     FlowsView {
         sub: format!(
-            "{} into {} · Direct traffic not shown",
-            plural(distinct(&apps), "app", "apps"),
+            "{}{} into {} · Direct traffic not shown",
+            plural(n, "app", "apps"),
+            if sites > 0 { format!(" and {}", websites::count(sites)) } else { String::new() },
             plural(exits.len(), "route", "routes")
         ),
+        sites: sites > 0,
         empty: apps.is_empty(),
         share: exits.iter().map(|(e, b)| Part { value: b.total().max(1) as f32, hue: v.hue(e) }).collect(),
         lanes: exits
@@ -1244,6 +1272,8 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
             .map(|(e, b)| {
                 let mine: Vec<&&(String, String, i64)> = apps.iter().filter(|a| a.1 == *e).collect();
                 let rest: i64 = mine.iter().skip(5).map(|a| a.2).sum();
+                let (n, sites) = apps_and_sites(mine.iter().map(|a| &a.0));
+                let (more, more_sites) = apps_and_sites(mine.iter().skip(5).map(|a| &a.0));
                 let mut segments: Vec<Segment> = mine
                     .iter()
                     .take(5)
@@ -1258,14 +1288,14 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
                     code: v.code(e),
                     hue: v.hue(e),
                     name: v.ex(e).map_or_else(|| "?".into(), |x| x.name.clone()),
-                    apps: plural(mine.len(), "app", "apps"),
+                    apps: used_by(n, sites),
                     bytes: bytes_text(b.total()),
                     pct: format!("{}%", share_pct(b.total(), total)),
                     frac: b.total() as f32 / biggest as f32,
                     segments,
                     names: mine.iter().take(5).map(|a| Named { name: name(&a.0), bytes: bytes_text(a.2) }).collect(),
                     rest: if mine.len() > 5 {
-                        format!("+{} {}", plural(mine.len() - 5, "app", "apps"), bytes_text(rest))
+                        format!("+{} {}", used_by(more, more_sites), bytes_text(rest))
                     } else {
                         String::new()
                     },
@@ -1281,6 +1311,7 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
                 let n = name(pkg);
                 FlowRow {
                     pkg: pkg.clone(),
+                    site: is_site(pkg),
                     letter: n.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default(),
                     name: n,
                     code: v.code(exit),
@@ -2342,7 +2373,7 @@ mod tests {
             vec![("Firefox", "NL"), ("unbraid", "NL"), ("Unknown app", "US")],
             v.hub.apps.iter().map(|a| (a.name.as_str(), a.code.as_str())).collect::<Vec<_>>()
         );
-        assert_eq!("2 apps", v.hub.exits[0].apps);
+        assert_eq!(("2 apps", false), (v.hub.exits[0].apps.as_str(), v.hub.sites));
         // Only solo tests count, and each exit's best: Netherlands' combined run reads higher but is left out.
         assert_eq!(
             ("800".to_string(), "best test · Netherlands".to_string()),
@@ -2369,8 +2400,48 @@ mod tests {
         // The app's own traffic is named after it.
         let v = f.view("flows", None, SpeedInputs::default());
         assert_eq!("unbraid", v.flows.rows[1].name);
+        assert!(!v.flows.sites);
         // An exit with no data in the period filters nothing.
         assert_eq!(4, f.view("flows", Some("gone"), SpeedInputs::default()).flows.rows.len());
+    }
+
+    /// The hub lists what is on Direct too, which Flows leaves out: its card is named after its own rows.
+    #[test]
+    fn a_website_on_direct_is_in_the_hubs_list_alone() {
+        let mut f = fixture();
+        f.data.apps.push(("site:bank.example".into(), DIRECT.into(), 1_000));
+        let v = f.view("", None, SpeedInputs::default());
+        assert_eq!(Some("bank.example"), v.hub.apps.last().map(|a| a.name.as_str()));
+        assert_eq!((true, false), (v.hub.sites, v.flows.sites));
+    }
+
+    /// A website with a route of its own stands beside the apps under its name, and is counted apart from them.
+    #[test]
+    fn websites_stand_beside_the_apps_in_flows() {
+        let mut f = fixture();
+        let us = id(&f.setup, "us");
+        f.data.apps.insert(2, ("site:xn--bcher-kva.example".into(), us.clone(), 700_000_000));
+        let v = f.view("flows", Some(&us), SpeedInputs::default()).flows;
+        assert_eq!("3 apps and 1 website into 2 routes · Direct traffic not shown", v.sub);
+        assert!(v.sites);
+        let rows: Vec<(&str, bool)> = v.rows.iter().map(|r| (r.name.as_str(), r.site)).collect();
+        assert_eq!(
+            vec![("bücher.example (xn--bcher-kva.example)", true), ("Firefox", false), ("Unknown app", false)],
+            rows
+        );
+        let lane = v.lanes.iter().find(|l| l.id == us).unwrap();
+        assert_eq!("2 apps · 1 website", lane.apps);
+        assert_eq!("bücher.example (xn--bcher-kva.example)", lane.names[0].name);
+        assert_eq!("All 4", v.pills[0].text);
+
+        // Past a lane's five biggest, apps and websites are counted apart too.
+        f.data.apps = (0..8)
+            .map(|n| (format!("{}{n}", if n % 2 == 0 { "/bin/a" } else { "site:w.example" }), us.clone(), 100 - n))
+            .collect();
+        let v = f.view("flows", None, SpeedInputs::default());
+        let lane = v.flows.lanes.iter().find(|l| l.id == us).unwrap();
+        assert!(lane.rest.starts_with("+1 app · 2 websites "), "{}", lane.rest);
+        assert_eq!("4 apps · 4 websites", v.hub.exits.iter().find(|e| e.code == "US").unwrap().apps);
     }
 
     #[test]

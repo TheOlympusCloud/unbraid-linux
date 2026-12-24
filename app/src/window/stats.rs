@@ -270,6 +270,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             legend: list(h.legend.iter().map(|l| Legend { name: text(&l.name), hue: l.hue }).collect()),
             columns: columns(page, &h.columns),
             summary: text(&h.summary),
+            sites: h.sites,
             apps: list(
                 h.apps
                     .iter()
@@ -342,6 +343,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
     if changed(&|o| o.flows == v.flows) {
         page.set_flows(FlowsView {
             sub: text(&f.sub),
+            sites: f.sites,
             empty: f.empty,
             share: list(f.share.iter().map(part).collect()),
             lanes: list(
@@ -378,6 +380,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                     .iter()
                     .map(|r| FlowRow {
                         pkg: text(&r.pkg),
+                        site: r.site,
                         letter: text(&r.letter),
                         name: text(&r.name),
                         code: text(&r.code),

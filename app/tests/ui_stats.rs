@@ -254,6 +254,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         legend: list(h.legend.iter().map(|l| Legend { name: s(&l.name), hue: l.hue }).collect()),
         columns: columns(&page, &h.columns),
         summary: s(&h.summary),
+        sites: h.sites,
         apps: list(
             h.apps
                 .iter()
@@ -308,6 +309,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
     let f = &v.flows;
     page.set_flows(FlowsView {
         sub: s(&f.sub),
+        sites: f.sites,
         empty: f.empty,
         share: list(f.share.iter().map(part).collect()),
         lanes: list(
@@ -340,6 +342,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
                 .iter()
                 .map(|r| FlowRow {
                     pkg: s(&r.pkg),
+                    site: r.site,
                     letter: s(&r.letter),
                     name: s(&r.name),
                     code: s(&r.code),
@@ -790,6 +793,23 @@ fn sections() {
             assert_eq!(3, v.history.rows[0].members.len(), "the combined run lists its exits");
         }
     }
+}
+
+/// Websites with a route of their own stand among the apps in Flows, with their own mark.
+#[test]
+fn websites_in_flows() {
+    headless();
+    let mut w = connected();
+    let exit = |id: &str| stats::id_of(w.setup.route(Some(id)).expect("a route"));
+    w.data.apps.extend([
+        ("site:video.example".into(), exit("it"), 900_000_000),
+        ("site:xn--bcher-kva.example".into(), exit("us"), 160_000_000),
+    ]);
+    w.data.apps.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let v = w.view(Period::Week, "flows", None);
+    assert_eq!("6 apps and 2 websites into 3 routes · Direct traffic not shown", v.flows.sub);
+    render(&shot_of(&v, false, true), 1280, 1300, &shots_dir().join("stats-flows-websites.png"));
+    render(&shot_of(&v, true, true), 1280, 1300, &shots_dir().join("stats-flows-websites-light.png"));
 }
 
 /// A route through AirVPN offers to ask how its main server did, and then shows it.
