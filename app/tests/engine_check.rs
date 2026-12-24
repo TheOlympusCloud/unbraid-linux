@@ -9,6 +9,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tonic::transport::Channel;
 use unbraid::apps::Matchers;
@@ -20,9 +21,12 @@ use unbraid::engine_api::desktop::StartServiceRequest;
 use unbraid::engine_api::desktop::desktop_service_client::DesktopServiceClient;
 use unbraid::linux_pass;
 use unbraid::model::{
-    BLOCK, DIRECT, Filter, FortiProfile, Link, Location, OWN, Prefs, Route, Server, Setup, SsProfile,
+    BLOCK, DIRECT, DnsRule, Filter, FortiProfile, Link, Location, OWN, Prefs, Route, Server, Setup, SsProfile,
+    TailnetDns, TsDnsRoute, TsDnsServer, WgPeer,
 };
 
+/// A WireGuard key, for tunnels never brought up.
+const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/target");
 
 /// The engine to run, if it is built: $UNBRAID_ENGINE_BIN, else the one engine/build.sh built.
@@ -115,19 +119,28 @@ fn echo() -> u16 {
 
 /// A DNS server that answers every question with 127.0.0.1: its port.
 fn resolver() -> u16 {
+    answering([127, 0, 0, 1]).0
+}
+
+/// A DNS server that answers every question with `ip`: its port, and the addresses it was asked from.
+fn answering(ip: [u8; 4]) -> (u16, Arc<Mutex<Vec<String>>>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
+    let asked = Arc::new(Mutex::new(vec![]));
+    let by = asked.clone();
     std::thread::spawn(move || {
         let mut b = [0; 512];
         while let Ok((n, from)) = socket.recv_from(&mut b) {
+            by.lock().unwrap().push(from.ip().to_string());
             // The question again (its type and class end 4 bytes after the name's 0), answered with 127.0.0.1.
             let end = 12 + b[12..n].iter().position(|x| *x == 0).unwrap() + 5;
             let mut r = [&b[..2], &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0], &b[12..end]].concat();
-            r.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            r.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+            r.extend(ip);
             let _ = socket.send_to(&r, from);
         }
     });
-    port
+    (port, asked)
 }
 
 /// The engine, run as this user: without a TUN it needs no root, and it then looks up processes as the system service
@@ -178,22 +191,27 @@ async fn start(d: &Daemon, config: String) {
         .unwrap();
 }
 
-/// Two Shadowsocks exits, run by an engine of their own: route "a" leaves from 127.0.0.2, route "b" from 127.0.0.3.
+/// Two Shadowsocks exits, run by an engine of their own: route "a" leaves from 127.0.0.2, route "b" from 127.0.0.3. A
+/// third one, `home`, stands in for a home tunnel: any address behind it is this computer, reached from 127.0.0.4.
 struct Exits {
     routes: Vec<Route>,
+    home: Value,
     _engine: Daemon,
 }
 
 impl Exits {
     async fn start(bin: &Path, dir: &Path, name: &str) -> Exits {
-        let (a, b) = (port(), port());
+        let (a, b, home) = (port(), port(), port());
         let engine = daemon(bin, dir, name);
         let routing = json!({
             "log": {"level": "warn"},
             "inbounds": [{"type": "shadowsocks", "tag": "ss1", "listen": "127.0.0.1", "listen_port": a, "method": "aes-128-gcm", "password": "one"},
-                         {"type": "shadowsocks", "tag": "ss2", "listen": "127.0.0.1", "listen_port": b, "method": "aes-128-gcm", "password": "two"}],
-            "outbounds": [{"type": "direct", "tag": "from2", "inet4_bind_address": "127.0.0.2"}, {"type": "direct", "tag": "from3", "inet4_bind_address": "127.0.0.3"}],
-            "route": {"rules": [{"inbound": ["ss1"], "outbound": "from2"}, {"inbound": ["ss2"], "outbound": "from3"}]},
+                         {"type": "shadowsocks", "tag": "ss2", "listen": "127.0.0.1", "listen_port": b, "method": "aes-128-gcm", "password": "two"},
+                         {"type": "shadowsocks", "tag": "ss3", "listen": "127.0.0.1", "listen_port": home, "method": "aes-128-gcm", "password": "three"}],
+            "outbounds": [{"type": "direct", "tag": "from2", "inet4_bind_address": "127.0.0.2"}, {"type": "direct", "tag": "from3", "inet4_bind_address": "127.0.0.3"},
+                          {"type": "direct", "tag": "from4", "inet4_bind_address": "127.0.0.4"}],
+            "route": {"rules": [{"inbound": ["ss1"], "outbound": "from2"}, {"inbound": ["ss2"], "outbound": "from3"},
+                                {"inbound": ["ss3"], "outbound": "from4", "override_address": "127.0.0.1"}]},
         });
         start(&engine, routing.to_string()).await;
         let ss = |name: &str, port: u16, password: &str| {
@@ -211,7 +229,8 @@ impl Exits {
             Route { ss: ss("Exit A", a, "one"), ..Route::new("a", Location::default()) },
             Route { ss: ss("Exit B", b, "two"), hue: 1, ..Route::new("b", Location::default()) },
         ];
-        Exits { routes, _engine: engine }
+        let home = json!({"type": "shadowsocks", "tag": "home-wg", "server": "127.0.0.1", "server_port": home, "method": "aes-128-gcm", "password": "three"});
+        Exits { routes, home, _engine: engine }
     }
 
     /// The Linux config for `default` and the programs in `apps`, as the app compiles it.
@@ -447,6 +466,27 @@ async fn the_next_dns_server_answers_for_a_silent_one() {
     assert_eq!(0, asked());
 }
 
+/// Lookups as they come in from the TUN, on `port`.
+fn lookups_at(port: u16) -> Value {
+    json!({"type": "direct", "tag": "tun", "listen": "127.0.0.1", "listen_port": port, "network": "udp",
+           "override_address": "9.9.9.9", "override_port": 53})
+}
+
+/// The answer to a lookup of `name`'s records of type `kind` at `dns`: its code in byte 3, how many records in byte 7.
+/// None when there is none once the engine has given up on the server asked (after 5 seconds).
+fn ask(dns: u16, name: &str, kind: u8) -> Option<Vec<u8>> {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(9))).unwrap();
+    let labels = name.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat());
+    let question = labels.chain([0, 0, kind, 0, 1]);
+    let query: Vec<u8> = [7, kind, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0].into_iter().chain(question).collect();
+    socket.send_to(&query, ("127.0.0.1", dns)).unwrap();
+    let mut b = [0; 512];
+    let n = socket.recv(&mut b).ok()?;
+    assert!(n > 12 && b[..2] == query[..2]);
+    Some(b[..n].to_vec())
+}
+
 /// Websites and Block through the real engine: a website leaves by its own route for two programs on different ones, a
 /// blocked program and a blocked website get nothing, and a FortiGate's domains are carried by it, under a blocked
 /// website and against the same website on another route. The FortiGate's tunnel is exit B's here, as no gateway is.
@@ -511,21 +551,10 @@ async fn websites_and_blocks_hold_in_the_real_engine() {
 
     // The lookups, as they come in from the TUN: a stand-in address, an empty HTTPS answer, a refusal.
     let app = daemon(&bin, tmp.path(), "websites-dns");
-    let lookups = json!({"type": "direct", "tag": "tun", "listen": "127.0.0.1", "listen_port": dns, "network": "udp",
-                         "override_address": "9.9.9.9", "override_port": 53});
-    start(&app, with(lookups)).await;
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    // The answer's code and how many records it holds, for `name`'s records of type `kind`.
+    start(&app, with(lookups_at(dns))).await;
     let ask = |name: &str, kind: u8| {
-        let labels = name.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat());
-        let question = labels.chain([0, 0, kind, 0, 1]);
-        let query: Vec<u8> = [7, kind, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0].into_iter().chain(question).collect();
-        socket.send_to(&query, ("127.0.0.1", dns)).unwrap();
-        let mut b = [0; 512];
-        let n = socket.recv(&mut b).unwrap_or_else(|e| panic!("no answer for {name}: {e}"));
-        assert!(n > 12 && b[..2] == query[..2]);
-        (b[3] & 15, b[7])
+        let r = ask(dns, name, kind).unwrap_or_else(|| panic!("no answer for {name}"));
+        (r[3] & 15, r[7])
     };
     let (a, https, noerror, refused) = (1, 65, 0, 5);
     for name in ["site.example", "www.site.example", "git.corp.example", "both.example"] {
@@ -565,4 +594,124 @@ async fn the_engine_runs_five_thousand_websites() {
     let answered = since.elapsed();
     assert_eq!(["127.0.0.3", "127.0.0.3", "", "127.0.0.2"], seen.each_ref().map(String::as_str));
     println!("5,000 websites: compiled in {compiled:?}, started in {started:?}, four requests in {answered:?}");
+}
+
+/// Local names in the real engine: the user's rule beats the name a work VPN gives, the tailnet's doesn't; a rule's names
+/// go only into its tunnel, and are refused when that is down or doesn't reach the server, never asked elsewhere; and of
+/// the user's own servers the one at home is asked first, through the home tunnel, a public one after it. The home tunnel
+/// is a stand-in ([`Exits`]), Tailscale one that never answers, and the work VPN's names are listed rather than read
+/// from the system.
+#[tokio::test]
+async fn local_names_hold_in_the_real_engine() {
+    let Some(bin) = engine().filter(|_| Path::new("/usr/bin/curl").exists()) else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (echo, proxy, dns, closed) = (echo(), port(), port(), port());
+    let exits = Exits::start(&bin, tmp.path(), "exits-names").await;
+    let rule =
+        |names: &str, server: &str, via: &str| DnsRule { names: names.into(), server: server.into(), via: via.into() };
+    let mut setup = exits.setup(&[]);
+    let home = vec!["192.168.1.0/24".to_string()];
+    setup.home.wg = Some(WgPeer::new("Home", KEY, home.clone(), KEY, "127.0.0.1:51820", home));
+    setup.home.tailscale = true;
+    let theirs = |names: &str| TsDnsRoute {
+        names: names.into(),
+        servers: vec![TsDnsServer { addr: "8.8.8.8".into(), tailnet: false }],
+        applies: true,
+    };
+    setup.home.ts_dns = Some(TailnetDns {
+        control_url: "https://controlplane.tailscale.com".into(),
+        tailnet: String::new(),
+        user: String::new(),
+        routes: vec![theirs("admin.example"), theirs("tail.example")],
+        confirmed: true,
+    });
+    setup.prefs.dns_rules = vec![
+        rule("corp.example", "192.168.1.1", "wg"),
+        rule("stopped.example", "100.64.0.1", "ts"),
+        rule("far.example", "10.9.9.9", "wg"),
+    ];
+    setup.prefs.filter =
+        Filter { id: Some(OWN.into()), value: "192.168.1.53, 9.9.9.9".into(), routes: true, ..Filter::default() };
+    let mut config = exits.compiled(setup);
+    // The stand-ins: the home tunnel, a Tailscale that is down, and per server one that answers here.
+    let mut down = exits.home.clone();
+    (down["tag"], down["server_port"]) = (json!("home-ts"), json!(closed));
+    config["endpoints"] = json!([]);
+    config["outbounds"].as_array_mut().unwrap().extend([exits.home.clone(), down]);
+    let (at_home, by_home) = answering([192, 168, 1, 20]);
+    let (public, by_public) = answering([203, 0, 113, 9]);
+    let (work, by_work) = answering([10, 0, 0, 9]);
+    let (first, by_first) = answering([127, 0, 0, 1]);
+    let (second, by_second) = answering([127, 0, 0, 1]);
+    let servers = config["dns"]["servers"].as_array_mut().unwrap();
+    for s in servers.iter_mut() {
+        let Some(exit) = s["detour"].as_str().or_else(|| s["endpoint"].as_str()).map(String::from) else { continue };
+        let port = match s["server"].as_str().unwrap_or_default() {
+            "192.168.1.53" => first,
+            "9.9.9.9" => second,
+            "8.8.8.8" => public,
+            _ => at_home,
+        };
+        *s = json!({"type": "udp", "tag": s["tag"], "server": "127.0.0.1", "server_port": port, "detour": exit});
+    }
+    servers.push(json!({"type": "udp", "tag": "work", "server": "127.0.0.1", "server_port": work}));
+    // The network's own names, as if a work VPN gave both.
+    let rules = config["dns"]["rules"].as_array_mut().unwrap();
+    let given = rules.iter_mut().find(|r| r.to_string().contains("preferred_by")).unwrap();
+    *given = json!({"domain_suffix": ["corp.example", "admin.example"], "server": "work"});
+    let with = |inbound: Value| {
+        let mut c = config.clone();
+        c["inbounds"] = json!([inbound]);
+        c.to_string()
+    };
+    let count = |by: &Mutex<Vec<String>>| by.lock().unwrap().len();
+
+    let app = daemon(&bin, tmp.path(), "names-dns");
+    start(&app, with(lookups_at(dns))).await;
+    // The code, and the address answered.
+    let address = |name: &str| {
+        let r = ask(dns, name, 1).unwrap_or_else(|| panic!("no answer for {name}"));
+        (r[3] & 15, if r[7] == 1 { r[r.len() - 4..].to_vec() } else { vec![] })
+    };
+    let (code, ip) = address("printer.corp.example");
+    assert_eq!((0, true), (code, [198, 18] == ip[..2] || [198, 19] == ip[..2]), "a stand-in: {ip:?}");
+    assert_eq!(
+        (vec!["127.0.0.4".to_string()], 0),
+        (by_home.lock().unwrap().clone(), count(&by_work)),
+        "asked at home only"
+    );
+    assert_eq!((0, vec![10, 0, 0, 9]), address("wiki.admin.example"), "the work network's own answer");
+    assert_eq!((1, 0), (count(&by_work), count(&by_public)));
+    assert_eq!(
+        (0, 198),
+        {
+            let (code, ip) = address("db.tail.example");
+            (code, ip[0])
+        },
+        "no network gives this one"
+    );
+    assert_eq!(vec!["127.0.0.2".to_string()], *by_public.lock().unwrap(), "through the default route");
+    let before = [&by_home, &by_public, &by_work, &by_first, &by_second].map(|b| count(b));
+    // Refused, and its other records too; those behind a tunnel that is down stay unanswered, as on any route.
+    let refused = |name: &'static str, kind| {
+        std::thread::spawn(move || (name, kind, ask(dns, name, kind).map(|r| (r[3] & 15, r[7]))))
+    };
+    let (stopped, far, no) = ("nas.stopped.example", "nas.far.example", Some((5, 0)));
+    let asked = [refused(stopped, 1), refused(stopped, 16), refused(far, 1), refused(far, 16)];
+    assert_eq!([(stopped, 1, no), (stopped, 16, None), (far, 1, no), (far, 16, no)], asked.map(|a| a.join().unwrap()));
+    assert_eq!(before, [&by_home, &by_public, &by_work, &by_first, &by_second].map(|b| count(b)), "and asked nowhere");
+    drop(app);
+
+    let app = daemon(&bin, tmp.path(), "names");
+    start(&app, with(json!({"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}))).await;
+    let get = |host: &str| seen_at(Path::new("/usr/bin/curl"), proxy, host, echo);
+    assert_eq!("127.0.0.4", get("printer.corp.example"), "into the home tunnel");
+    for host in ["nas.stopped.example", "nas.far.example"] {
+        assert_eq!("", get(host), "{host}");
+    }
+    assert_eq!("127.0.0.2", get("example.org"), "any other name takes the default route");
+    assert_eq!((vec!["127.0.0.4".to_string()], 0), (by_first.lock().unwrap().clone(), count(&by_second)), "home first");
 }

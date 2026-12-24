@@ -428,6 +428,55 @@ pub struct Home {
     /// go to the tailnet's DNS and their connections through Tailscale, whichever app makes them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
+    /// The tailnet's own DNS rules as last read from a running Tailscale ([`crate::ts_dns`]); none = none read yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts_dns: Option<TailnetDns>,
+}
+
+/// A tailnet's split DNS settings and whose they are: the control server, tailnet and user the engine reported them for.
+/// Forgotten when Tailscale is signed out or its server changes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailnetDns {
+    pub control_url: String,
+    pub tailnet: String,
+    pub user: String,
+    pub routes: Vec<TsDnsRoute>,
+    /// Whether a running Tailscale has reported these rules since the sign-in was last in doubt. A tailnet may report no
+    /// name and no user at all (Headscale often does), so whose they are can't be checked by name: until confirmed, their
+    /// names are refused rather than answered for a sign-in they may not belong to.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub confirmed: bool,
+}
+
+/// Names ending in `names` are answered by `servers`, in the admin's order; none = Tailscale answers them itself.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TsDnsRoute {
+    pub names: String,
+    pub servers: Vec<TsDnsServer>,
+    /// False: listed only, never applied (the root ".", a name no rule can have, the MagicDNS domain with resolvers).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub applies: bool,
+}
+
+/// One resolver as the tailnet gives it: `addr` as written ("" = a damaged entry, which no lookup may use), and whether the
+/// engine reaches it through the tailnet.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TsDnsServer {
+    pub addr: String,
+    pub tailnet: bool,
+}
+
+/// One of the user's *Local names*: names ending in `names` are answered by `server`, through `via` ("ts" = Tailscale,
+/// "wg" = the home WireGuard tunnel). [`crate::dns_rules`] says what a rule may hold.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsRule {
+    pub names: String,
+    pub server: String,
+    pub via: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -446,6 +495,12 @@ pub struct Prefs {
     /// unbraid's own DNS filter and where it applies.
     #[serde(skip_serializing_if = "is_default")]
     pub filter: Filter,
+    /// The user's *Local names*: names ending in a rule's own are answered by its server, through its tunnel.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns_rules: Vec<DnsRule>,
+    /// "Use your tailnet's rules": the tailnet's own DNS rules ([`Home::ts_dns`]) apply too, as Tailscale does by default.
+    #[serde(skip_serializing_if = "is_true")]
+    pub tailnet_dns: bool,
     /// With Direct as the default, ping goes out on the normal connection even while an app is on a VPN.
     #[serde(skip_serializing_if = "is_default")]
     pub direct_ping: bool,
@@ -453,6 +508,10 @@ pub struct Prefs {
 
 fn is_true(b: &bool) -> bool {
     *b
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Prefs {
@@ -463,6 +522,8 @@ impl Default for Prefs {
             lan: true,
             stats: false,
             filter: Filter::default(),
+            dns_rules: vec![],
+            tailnet_dns: true,
             direct_ping: false,
         }
     }
@@ -1182,7 +1243,9 @@ impl Setup {
 
     /// Brings an older save to [`VERSION`].
     pub fn migrated(&self) -> Setup {
-        let s = if self.version < 1 { self.carry_previews() } else { self.clone() };
+        let mut s = if self.version < 1 { self.carry_previews() } else { self.clone() };
+        // The tailnet's rules would change where some names of a setup from before them go: off until the user says so.
+        s.prefs.tailnet_dns &= self.version >= 2;
         Setup { version: VERSION, ..s }
     }
 
@@ -1983,9 +2046,27 @@ mod tests {
             ..base()
         };
         let now = old.migrated();
-        assert_eq!(Setup { version: VERSION, ..old }, now);
+        assert_eq!(Setup { version: VERSION, prefs: Prefs { tailnet_dns: false, ..Prefs::default() }, ..old }, now);
         assert!(!now.follows("odd") && now.follows("other"));
         assert_eq!(now, now.migrated());
+    }
+
+    /// The tailnet's rules are on for a new setup and off for one from before they existed; the choice made since stays.
+    #[test]
+    fn the_tailnets_rules_start_off_for_an_older_setup() {
+        assert!(Setup::fresh().prefs.tailnet_dns);
+        for version in [0, 1] {
+            let old: Setup = serde_json::from_str(&format!(r#"{{"version":{version}}}"#)).unwrap();
+            assert!(!old.migrated().prefs.tailnet_dns, "version {version}");
+        }
+        for on in [true, false] {
+            let s = Setup { prefs: Prefs { tailnet_dns: on, ..Prefs::default() }, ..Setup::fresh() };
+            let read: Setup = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(on, read.migrated().prefs.tailnet_dns);
+        }
+        let first = r#"{"controlUrl":"u","tailnet":"","user":"","routes":[{"names":"a.test","servers":[]}]}"#;
+        let first: TailnetDns = serde_json::from_str(first).unwrap();
+        assert!(first.confirmed && first.routes[0].applies);
     }
 
     /// Signing in points only a new install's placeholder at the provider; a route the user set up, and the default, stay.

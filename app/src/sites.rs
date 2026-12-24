@@ -2,8 +2,9 @@
 //! whether a website's rule applies now.
 
 use crate::compiler::{LOCAL_NAMES, ipv4, is_domain, official_ts, ts_domains};
+use crate::dns_rules::Rules;
 use crate::model::{BLOCK, Setup};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
@@ -98,28 +99,33 @@ pub fn shown(name: &str) -> String {
     if own != name && quirks::domain_to_ascii(&own) == name { format!("{own} ({name})") } else { name.into() }
 }
 
+/// The domains `s` sends through the tailnet or a route of their own, and who carries each.
+pub fn carried(s: &Setup) -> HashMap<&str, String> {
+    let mut carried = HashMap::new();
+    for d in s.home.domains.iter().filter(|_| s.home.tailscale) {
+        carried.insert(d.as_str(), "Tailscale carries this name (Home subnets and domains)".to_string());
+    }
+    for r in s.active_routes() {
+        for d in r.destinations.iter().filter(|d| ipv4(d).is_none()) {
+            carried.entry(d).or_insert_with(|| format!("{} carries this name (Domains and networks)", r.name()));
+        }
+    }
+    carried
+}
+
 /// What answers or carries names before any website's rule does, in one setup.
 pub struct Answered<'a> {
     s: &'a Setup,
-    /// The domains sent through the tailnet or a route, and who carries each.
     carried: HashMap<&'a str, String>,
     tailnet: Vec<String>,
+    rules: Rules,
 }
 
 impl<'a> Answered<'a> {
     /// `reported`: the tailnet's domain as Tailscale gave it, which a Headscale tailnet's own names need.
     pub fn new(s: &'a Setup, reported: Option<&str>) -> Self {
-        let mut carried = HashMap::new();
-        for d in s.home.domains.iter().filter(|_| s.home.tailscale) {
-            carried.insert(d.as_str(), "Tailscale carries this name (Home subnets and domains)".to_string());
-        }
-        for r in s.active_routes() {
-            for d in r.destinations.iter().filter(|d| ipv4(d).is_none()) {
-                carried.entry(d).or_insert_with(|| format!("{} carries this name (Domains and networks)", r.name()));
-            }
-        }
         let tailnet = if s.home.tailscale { ts_domains(&s.home, reported) } else { vec![] };
-        Answered { s, carried, tailnet }
+        Answered { s, carried: carried(s), tailnet, rules: Rules::new(s, reported, &IndexSet::new()) }
     }
 
     /// Why the rule of website `name`, set to route `id`, doesn't apply now: something else carries that very name or
@@ -140,6 +146,9 @@ impl<'a> Answered<'a> {
             };
             return Some(format!("{who} while Reach your tailnet is on"));
         }
+        if let Some(r) = self.rules.answer(name) {
+            return Some(format!("a DNS rule answers this name (names ending in {})", r.rule.names));
+        }
         (self.s.prefs.lan && LOCAL_NAMES.iter().any(|d| under(name, d)))
             .then(|| "your network answers this name while Local network bypasses the VPN is on".into())
     }
@@ -156,7 +165,7 @@ pub fn applied<'a>(s: &'a Setup, reported: Option<&str>) -> IndexMap<&'a str, &'
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::compiler::Input;
     use crate::compiler::tests::{forti, has, input, pairs, raw, strings, strs};
@@ -548,21 +557,32 @@ mod tests {
 
     /// One lookup or connection, as the engine's rules see it.
     #[derive(Clone, Copy)]
-    struct Asked<'a> {
+    pub(crate) struct Asked<'a> {
         /// The program behind it; "" = the engine knows none.
-        app: &'a str,
-        name: Option<&'a str>,
+        pub app: &'a str,
+        pub name: Option<&'a str>,
         /// The record type looked up, or the network of a connection.
-        kind: &'a str,
-        ip: &'a str,
+        pub kind: &'a str,
+        pub ip: &'a str,
     }
 
-    /// Whether rule `r` matches `a`: all its fields do. One this doesn't know fails the test.
-    fn matches(r: &Value, a: Asked) -> bool {
+    /// What a DNS rule's own server says to a lookup of an address.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Says {
+        Address,
+        /// No such name, no address, or an error.
+        NoAddress,
+        /// Nothing: its tunnel is down, or it can't be reached.
+        Nothing,
+    }
+
+    /// Whether rule `r` matches `a`: all its fields do. One this doesn't know fails the test. `said`: the answer an
+    /// earlier rule got.
+    fn matches(r: &Value, a: Asked, said: Says) -> bool {
         let list = |v: &Value| v.as_array().map_or_else(|| vec![v.as_str().unwrap().into()], |_| strings(v));
         let hit = r.as_object().unwrap().iter().all(|(k, v)| match k.as_str() {
             "rules" => {
-                let mut parts = v.as_array().unwrap().iter().map(|p| matches(p, a));
+                let mut parts = v.as_array().unwrap().iter().map(|p| matches(p, a, said));
                 if r["mode"] == "and" { parts.all(|m| m) } else { parts.any(|m| m) }
             }
             "domain_suffix" => a.name.is_some_and(|n| list(v).iter().any(|s| under(n, s))),
@@ -575,45 +595,74 @@ mod tests {
                 let ((net, len), (ip, _)) = (ipv4(c).unwrap(), ipv4(a.ip).unwrap());
                 (net ^ ip) >> (32 - len) == 0
             }),
-            "auth_user" | "protocol" | "port" => false,
-            "type" | "mode" | "invert" | "action" | "server" | "outbound" | "no_drop" | "rcode" | "rewrite_ttl" => true,
+            "match_response" => said != Says::Nothing,
+            "ip_accept_any" => said == Says::Address,
+            // The names a network of this computer gives: none here (see linux_pass.rs).
+            "auth_user" | "protocol" | "port" | "preferred_by" => false,
+            "type"
+            | "mode"
+            | "invert"
+            | "action"
+            | "server"
+            | "outbound"
+            | "no_drop"
+            | "rcode"
+            | "rewrite_ttl"
+            | "strategy"
+            | "disable_cache"
+            | "disable_optimistic_cache" => true,
             other => panic!("a field this can't read: {other}"),
         });
         hit != (r["invert"] == true)
     }
 
     /// A setup compiled for Linux's way (no app left out), read as the engine reads it: the first rule that matches.
-    struct Compiled(Value);
+    pub(crate) struct Compiled(pub Value);
 
     impl Compiled {
-        fn of(s: &Setup, reported: Option<&str>, blocked: &[&str]) -> Compiled {
+        pub fn of(s: &Setup, reported: Option<&str>, blocked: &[&str]) -> Compiled {
             let mut i = input(s);
             (i.lockdown, i.ts_suffix) = (true, reported.map(String::from));
             i.blocked = blocked.iter().map(|b| b.to_string()).collect();
             Compiled(serde_json::from_str(&raw(&i)).unwrap())
         }
 
-        fn new(s: &Setup) -> Compiled {
+        pub fn new(s: &Setup) -> Compiled {
             Compiled::of(s, None, &[])
         }
 
-        /// Who answers `app`'s lookup of `name`: a server's tag, "reject", or "empty".
-        fn lookup(&self, app: &str, name: &str, kind: &str) -> String {
+        /// Who answers `app`'s lookup of `name`: a server's tag, "reject", or "empty". A DNS rule's server that says
+        /// something first comes before it: "dns-rule-0 > fake".
+        pub fn lookup(&self, app: &str, name: &str, kind: &str) -> String {
+            self.asked(app, name, kind, Says::Address)
+        }
+
+        /// [`Compiled::lookup`] with what a DNS rule's server says.
+        pub fn asked(&self, app: &str, name: &str, kind: &str, says: Says) -> String {
             let asked = Asked { app, name: Some(name), kind, ip: "0.0.0.0" };
-            let rule = self.0["dns"]["rules"].as_array().unwrap().iter().find(|r| matches(r, asked));
-            match rule.map(|r| (r["action"].as_str(), r)) {
-                None => self.0["dns"]["final"].as_str().unwrap().into(),
-                Some((None, r)) => r["server"].as_str().unwrap().into(),
-                Some((Some("predefined"), _)) => "empty".into(),
-                Some((Some(action), _)) => action.into(),
+            let (mut said, mut trail) = (Says::Nothing, String::new());
+            for r in self.0["dns"]["rules"].as_array().unwrap() {
+                let to = match r["action"].as_str() {
+                    _ if !matches(r, asked, said) => continue,
+                    Some("evaluate") => {
+                        trail += &format!("{} > ", r["server"].as_str().unwrap());
+                        said = says;
+                        continue;
+                    }
+                    None => r["server"].as_str().unwrap(),
+                    Some("predefined") => "empty",
+                    Some(action) => action,
+                };
+                return trail + to;
             }
+            trail + self.0["dns"]["final"].as_str().unwrap()
         }
 
         /// Where a connection goes: an outbound's tag, or "reject". `real`: what the engine finds for a stand-in's name.
-        fn dial(&self, mut a: Asked, real: &'static str) -> String {
+        pub fn dial(&self, mut a: Asked, real: &'static str) -> String {
             for r in self.0["route"]["rules"].as_array().unwrap() {
                 match r["action"].as_str() {
-                    _ if !matches(r, a) => {}
+                    _ if !matches(r, a, Says::Nothing) => {}
                     None => return r["outbound"].as_str().unwrap().into(),
                     Some("resolve") if a.name.is_some() => a.ip = real,
                     Some("resolve") => {}
@@ -624,12 +673,17 @@ mod tests {
         }
 
         /// Where `app`'s connection to `name` goes; "none": its lookup was refused, so there is none.
-        fn go(&self, app: &str, name: &str) -> String {
+        pub fn go(&self, app: &str, name: &str) -> String {
+            self.go_to(app, name, "93.184.215.14")
+        }
+
+        /// [`Compiled::go`] to a name whose address is `real`.
+        pub fn go_to(&self, app: &str, name: &str, real: &'static str) -> String {
             let asked = Asked { app, name: Some(name), kind: "tcp", ip: "198.18.0.5" };
             match self.lookup(app, name, "A").as_str() {
                 "reject" => "none".into(),
                 // Only a stand-in address carries the name.
-                "fake" => self.dial(asked, "93.184.215.14"),
+                by if by.ends_with("fake") => self.dial(asked, real),
                 "dns-tailnet" => self.dial(Asked { name: None, ip: "100.100.1.1", ..asked }, ""),
                 _ => self.dial(Asked { name: None, ip: "192.168.1.20", ..asked }, ""),
             }

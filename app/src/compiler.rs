@@ -1,10 +1,12 @@
 //! The engine's config for a setup: one tunnel per exit, apps routed by their program, DNS through each exit.
 //!
 //! Order of decisions for every connection: a blocked app → DNS → the routes' own networks → home networks → LAN → the
-//! routes' own domains and the websites, the most specific name first → the app's route → default route. Written as for
+//! names a DNS rule answers ([`crate::dns_rules`]) → the routes' own domains and the websites, the most specific name
+//! first → the app's route → default route. Written as for
 //! Android, where apps on Direct are left out of the VPN by the system; under lockdown (no app left out, as on Linux)
 //! they are routed through `direct` instead. [`crate::linux_pass`] then makes it the config the Linux engine runs.
 
+use crate::dns_rules::{self, Rules, Running};
 use crate::error::{Error, Result};
 use crate::fortinet;
 use crate::manual::{self, require};
@@ -351,9 +353,26 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     let fake = fake_ranges();
     let block = &fake[i.fake_block as usize];
+    // The user's own DNS rules, then the tailnet's: the DNS server and tunnel of each, never another tunnel that happens
+    // to cover the same address.
+    let named = Rules::new(s, i.ts_suffix.as_deref(), &i.blocked).list;
+    let named_dns = |n: usize| match &named[n].rule {
+        r if r.via == dns_rules::VIA_TAILNET && r.server == dns_rules::TAILNET_DNS => "dns-tailnet".to_string(),
+        _ => format!("dns-rule-{n}"),
+    };
+    let named_out = |r: &Running| match r.rule.via.as_str() {
+        dns_rules::VIA_WG => "home-wg".to_string(),
+        dns_rules::VIA_EXIT => tag(&s.default_route),
+        _ => TS_TAG.to_string(),
+    };
+    let unnamed = json!({"package_name_regex": ["."], "invert": true});
 
     let mut servers =
         vec![json!({"type": "fakeip", "tag": "fake", "inet4_range": block}), json!({"type": "local", "tag": "local"})];
+    for (n, r) in named.iter().enumerate().filter(|(n, r)| r.placed && named_dns(*n) != "dns-tailnet") {
+        let tcp = r.rule.via == dns_rules::VIA_EXIT && tcp_only(&s.default_route); // as that route's own lookups go
+        servers.push(json!({"type": if tcp { "tcp" } else { "udp" }, "tag": named_dns(n), "server": r.rule.server, "detour": named_out(r)}));
+    }
     let mut boots = HashSet::new(); // one lookup server per tunnel: the engine allows one OpenVPN DNS server per endpoint
     for r in active.iter().filter(|r| !ovpn_dns(&r.id) && !forti_dns(&r.id)) {
         let (t, own_tag) = (tag(&r.id), format!("dns-r-{}", r.id));
@@ -401,25 +420,45 @@ pub fn compile(i: &Input) -> Result<String> {
     if !barred.is_empty() {
         dns_rules.push(json!({"package_name": barred, "action": "reject"}));
     }
-    for (domains, _) in by_domain.iter().filter(|(_, c)| c.blocked()) {
+    let banned = by_domain.iter().filter(|(_, c)| c.blocked()).map(|(domains, _)| {
         // A name under one keeps what was chosen for it.
         let own = |d: &&String| d.match_indices('.').any(|(i, _)| domains.iter().any(|b| *b == d[i + 1..]));
         let kept: Vec<&String> =
             by_domain.iter().filter(|(_, c)| !c.blocked()).flat_map(|(list, _)| list).filter(own).collect();
-        dns_rules.push(if kept.is_empty() {
+        if kept.is_empty() {
             json!({"domain_suffix": domains, "action": "reject"})
         } else {
             json!({"type": "logical", "mode": "and", "action": "reject", "rules": [
                 {"domain_suffix": domains},
                 {"domain_suffix": kept, "invert": true},
             ]})
-        });
-    }
+        }
+    });
+    let banned: Vec<Value> = banned.collect();
+    dns_rules.extend(banned.iter().cloned());
     if home_ts && !ts_domains.is_empty() {
         dns_rules.push(json!({"domain_suffix": ts_domains, "server": "dns-tailnet"}));
     }
+    // A lookup without a known app may be one of an app on Block: never asked of a rule's server.
+    let named_lookups = |n: usize| {
+        let held = (!barred.is_empty()).then(|| {
+            when(
+                [vec![json!({"inbound": ["tun"]}), unnamed.clone()], names_of(&named[n], json!({}))].concat(),
+                json!({"action": "reject"}),
+            )
+        });
+        held.into_iter().chain(lookups(&named[n], &named_dns(n)))
+    };
+    let (own, tailnets): (Vec<usize>, Vec<usize>) = (0..named.len()).partition(|n| !named[*n].tailnets);
+    dns_rules.extend(own.into_iter().flat_map(named_lookups));
     if s.prefs.lan {
         dns_rules.push(json!({"domain_suffix": LOCAL_NAMES, "server": "local"}));
+    }
+    if !tailnets.is_empty() {
+        // The networks this computer is on answer their own names before the tailnet's rules: where
+        // [`crate::linux_pass`] puts them.
+        dns_rules.push(network_names());
+        dns_rules.extend(tailnets.into_iter().flat_map(named_lookups));
     }
     dns_rules.push(json!({"query_type": ["A", "AAAA"], "server": "fake", "rewrite_ttl": 1}));
     // Their addresses are fake ones too, so each connection still names its domain; its other lookups (SRV, TXT…) go to
@@ -555,7 +594,6 @@ pub fn compile(i: &Input) -> Result<String> {
     // UDP only: the engine never completes a hijacked TCP connection, and apps test "am I online?" by opening TCP to
     // 8.8.8.8:53. That TCP goes out through the app's own exit like any other connection.
     rules.push(json!({"inbound": ["tun"], "port": 53, "network": "udp", "action": "hijack-dns"}));
-    let unnamed = json!({"package_name_regex": ["."], "invert": true});
     // What can't be told apart from a blocked app's traffic is refused too, before the networks around the computer: a
     // ping never has an app, and a connection may not have one the engine knows.
     if !barred.is_empty() {
@@ -567,6 +605,12 @@ pub fn compile(i: &Input) -> Result<String> {
     // Fake IPs an app kept from the previous domain table name nothing now: refused at once, so the app looks the name
     // up again instead of waiting on a dead address.
     rules.push(json!({"ip_cidr": fake.iter().filter(|r| *r != block).collect::<Vec<_>>(), "action": "reject", "no_drop": true}));
+    // The tunnel's own DNS address answers no TCP connection: with DNS rules, one there is refused rather than left waiting.
+    if !named.is_empty() {
+        rules.push(
+            json!({"ip_cidr": ["172.19.0.2/32"], "port": 53, "network": "tcp", "action": "reject", "no_drop": true}),
+        );
+    }
     // The app's own tests: each proxy user goes out through its exit only, names resolved there too.
     if i.probe.is_some() {
         for (t, dns) in &probe_tags {
@@ -575,6 +619,29 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     }
     rules.extend(network.iter().cloned());
+    if !named.is_empty() {
+        // Block, and the tailnet's own names (a stand-in address an app kept from before the tailnet answered one: refused,
+        // so the app looks it up again), come before the rules here as they do at the lookup.
+        let mut refused: Vec<Value> = banned;
+        if home_ts && !ts_domains.is_empty() {
+            refused.push(json!({"domain_suffix": ts_domains, "action": "reject"}));
+        }
+        for mut r in refused {
+            r["no_drop"] = json!(true);
+            rules.push(r);
+        }
+    }
+    for (n, r) in named.iter().enumerate() {
+        // The addresses the rule's tunnel carries; none = every one.
+        let carries = match (r.rule.via.as_str(), home_wg) {
+            (dns_rules::VIA_WG, Some(w)) => {
+                Some(w.allowed_ips.iter().filter_map(|c| canonical(c)).chain(home_cidrs(w)).collect::<IndexSet<_>>())
+            }
+            (dns_rules::VIA_EXIT, _) => None,
+            _ => ts_exit.is_none().then(|| PRIVATE.iter().map(|c| c.to_string()).collect()),
+        };
+        rules.extend(connections(r, &named_dns(n), &named_out(r), carries.filter(|c| !c.contains("0.0.0.0/0"))));
+    }
     // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
     // can't carry them before the sign-in. Other apps keep their own exits, and once signed in these sites follow the
     // exit too (the engine's own control traffic never needs the rule).
@@ -759,6 +826,77 @@ fn most_specific(
     out.into_iter().map(|(list, k)| (list, &carried[k])).collect()
 }
 
+/// A rule that does `then` for what meets every one of `all`.
+fn when(mut all: Vec<Value>, then: Value) -> Value {
+    let mut rule = if all.len() == 1 {
+        all.remove(0)
+    } else {
+        // Apart: beside names the engine reads other conditions, such as addresses, as "or".
+        json!({"type": "logical", "mode": "and", "rules": all})
+    };
+    let (Value::Object(r), Value::Object(then)) = (&mut rule, then) else { unreachable!("both are objects") };
+    r.extend(then);
+    rule
+}
+
+/// The names DNS rule `r` answers, with `also` beside them.
+fn names_of(r: &Running, also: Value) -> Vec<Value> {
+    let mut all = vec![when(vec![json!({"domain_suffix": [r.rule.names]})], also)];
+    if !r.except.is_empty() {
+        all.push(json!({"domain_suffix": r.except, "invert": true}));
+    }
+    all
+}
+
+/// Lookups of the names of DNS rule `r`, asked of its server `dns` and nowhere else.
+fn lookups(r: &Running, dns: &str) -> Vec<Value> {
+    if !r.placed {
+        return vec![when(names_of(r, json!({})), json!({"action": "reject"}))];
+    }
+    let address = || names_of(r, json!({"query_type": ["A", "AAAA"]}));
+    let answered = json!({"match_response": true, "ip_accept_any": true});
+    vec![
+        // These can hold addresses a program would connect to as they are: empty, so it goes by the name.
+        when(
+            names_of(r, json!({"query_type": ["HTTPS", "SVCB"]})),
+            json!({"action": "predefined", "rcode": "NOERROR"}),
+        ),
+        when(address(), json!({"action": "evaluate", "server": dns, "disable_optimistic_cache": true})),
+        // Answered with an address: a stand-in, which carries the name on to the rule's tunnel.
+        when([address(), vec![answered]].concat(), json!({"server": "fake", "rewrite_ttl": 1})),
+        // Answered without one (no such name, an error): the answer as it is.
+        when(names_of(r, json!({"query_type": ["A", "AAAA"], "match_response": true})), json!({"action": "respond"})),
+        // No answer at all (the tunnel is down, a timeout): the lookup fails.
+        when(address(), json!({"action": "reject"})),
+        when(names_of(r, json!({})), json!({"server": dns, "disable_cache": true})),
+    ]
+}
+
+/// Connections to the names of DNS rule `r`: resolved at its server `dns`, then only into its tunnel `out`, or refused when
+/// that doesn't carry the address (`carries`; none = it carries every one).
+fn connections(r: &Running, dns: &str, out: &str, carries: Option<IndexSet<String>>) -> Vec<Value> {
+    let refuse = when(names_of(r, json!({})), json!({"action": "reject", "no_drop": true}));
+    if !r.placed {
+        return vec![refuse];
+    }
+    let resolve =
+        json!({"action": "resolve", "server": dns, "strategy": "ipv4_only", "disable_optimistic_cache": true});
+    let mut rules = vec![when(names_of(r, json!({})), resolve)];
+    match carries {
+        Some(nets) => {
+            let inside = [names_of(r, json!({})), vec![json!({"ip_cidr": nets})]].concat();
+            rules.extend([when(inside, json!({"outbound": out})), refuse]);
+        }
+        None => rules.push(when(names_of(r, json!({})), json!({"outbound": out}))),
+    }
+    rules
+}
+
+/// The lookup rule for names a network of this computer gives (a work VPN's), answered by that network.
+pub fn network_names() -> Value {
+    json!({"preferred_by": ["local"], "server": "local"})
+}
+
 /// Networks no route may take: this computer, the engine's fake addresses, multicast and the reserved rest.
 const NEVER: [&str; 4] = ["0.0.0.0/8", "127.0.0.0/8", "198.18.0.0/15", "224.0.0.0/3"];
 
@@ -800,7 +938,7 @@ pub fn destinations(text: &str) -> Option<Vec<String>> {
 }
 
 /// Home subnets behind Tailscale, private only, as the system will route them.
-fn home_subnets(s: &Setup) -> Vec<String> {
+pub fn home_subnets(s: &Setup) -> Vec<String> {
     s.home
         .subnets
         .iter()
@@ -1076,7 +1214,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::manual::parse_ovpn;
     use crate::model::{
-        Filter, FortiProfile, Location, OWN, OvpnProfile, Prefs, Server, SsProfile, VERSION, own_dns, stable_id,
+        DnsRule, Filter, FortiProfile, Location, OWN, OvpnProfile, Prefs, Server, SsProfile, TailnetDns, TsDnsRoute,
+        TsDnsServer, VERSION, own_dns, stable_id,
     };
     use crate::providers::PROTECT;
     use crate::providers::nord;
@@ -1764,6 +1903,35 @@ PersistentKeepalive = 25
             );
         }
         assert!(tcp_only(&ss_compiled(&ss_plain(), Filter::default()).to_string()).is_empty());
+    }
+
+    /// A server of the tailnet outside it goes through the default route, over TCP when that carries nothing else.
+    #[test]
+    fn an_outside_server_on_a_tcp_only_default_is_asked_over_tcp() {
+        for (plugin, want) in [(None, "udp"), (Some("obfs-local".to_string()), "tcp")] {
+            let p = SsProfile { plugin, ..ss_plain() };
+            let server = TsDnsServer { addr: "8.8.8.8".into(), tailnet: false };
+            let routes = vec![TsDnsRoute { names: "corp.example".into(), servers: vec![server], applies: true }];
+            let whose = |x: &str| x.to_string();
+            let ts_dns = TailnetDns {
+                control_url: whose("https://controlplane.tailscale.com"),
+                tailnet: whose("example.com"),
+                user: whose("1"),
+                routes,
+                confirmed: true,
+            };
+            let s = Setup {
+                routes: vec![Route { ss: Some(p.clone()), ..Route::new("s", Location::default()) }],
+                default_route: "s".into(),
+                home: Home { tailscale: true, ts_dns: Some(ts_dns), ..Home::default() },
+                prefs: Prefs { lan: false, ..Prefs::default() },
+                ..Setup::default()
+            };
+            let links = [("s".to_string(), Link::Ss { server: sv("s"), profile: p })];
+            let c = json(&Input { links: links.into_iter().collect(), ..input(&s) });
+            let asked = servers(&c).iter().find(|x| x["server"] == "8.8.8.8").unwrap();
+            assert_eq!((want, "r-s"), (asked["type"].as_str().unwrap(), asked["detour"].as_str().unwrap()));
+        }
     }
 
     /// A blocked default refuses everything not sent elsewhere, after the home and LAN rules, and never resolves it locally.
@@ -3366,6 +3534,62 @@ PersistentKeepalive = 25
         let apps = [("firefox", "se"), ("steam", BLOCK), ("spotify", DIRECT)];
         let s = Setup { home, sites, added: strs(&["fg"]), ..g_setup(vec![g_nl(), fg, g_se()], "nl", &apps) };
         golden("websites", Golden { ts_suffix: Some("tail1234.ts.net"), ..g(s) });
+    }
+
+    /// The user's DNS rules through both home tunnels, the tailnet's in every shape, and own servers at home and not.
+    #[test]
+    fn golden_local_names() {
+        let fg = Route { destinations: strs(&["corp.example.com", "10.20.0.0/16"]), ..g_fg() };
+        let at = |addr: &str, tailnet: bool| TsDnsServer { addr: addr.into(), tailnet };
+        let theirs = |names: &str, servers: &[TsDnsServer]| TsDnsRoute {
+            names: names.into(),
+            servers: servers.to_vec(),
+            applies: true,
+        };
+        let routes = vec![
+            theirs("office.example", &[at("100.64.0.53", true)]),
+            theirs("self.example", &[]),
+            theirs("public.example", &[at("8.8.8.8", false)]),
+            theirs("odd.example", &[at("https://dns.example/dns-query", false)]),
+            theirs("printer.lan", &[at("100.64.0.53", true)]),
+        ];
+        let home = Home {
+            tailscale: true,
+            subnets: strs(&["192.168.1.0/24"]),
+            wg: Some(home_peer()),
+            ts_dns: Some(TailnetDns {
+                control_url: "https://controlplane.tailscale.com".into(),
+                tailnet: "example.com".into(),
+                user: "1".into(),
+                routes,
+                confirmed: true,
+            }),
+            ..Home::default()
+        };
+        let rule = |names: &str, server: &str, via: &str| DnsRule {
+            names: names.into(),
+            server: server.into(),
+            via: via.into(),
+        };
+        let filter = Filter {
+            id: Some(OWN.into()),
+            value: "192.168.1.53, tls://dns.example.org".into(),
+            routes: true,
+            ..Filter::default()
+        };
+        let prefs = Prefs {
+            dns_rules: vec![
+                rule("lan", "192.168.1.1", "ts"),
+                rule("example.com", "192.168.178.1", "wg"),
+                rule("gone.example", "172.31.0.1", "ts"),
+            ],
+            filter,
+            ..Prefs::default()
+        };
+        let sites = pairs(&[("ads.example.com", BLOCK), ("example.org", "se")]);
+        let apps = [("firefox", "se"), ("steam", BLOCK), ("spotify", DIRECT)];
+        let s = Setup { home, prefs, sites, added: strs(&["fg"]), ..g_setup(vec![g_nl(), fg, g_se()], "nl", &apps) };
+        golden("local-names", Golden { ts_suffix: Some("tail1234.ts.net"), ..g(s) });
     }
 
     #[test]
