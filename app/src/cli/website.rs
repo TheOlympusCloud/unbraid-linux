@@ -99,23 +99,23 @@ pub(super) fn website(ui: &Arc<Ui>, c: &WebsiteCmd, req: &Request) -> Reply {
                 skipped.push(format!("{} more skipped (--json lists them all)", list.skipped.len() - SKIPPED));
             }
             let said = |what: &str| [&[what.to_string()][..], &skipped].concat().join("\n");
+            // Refused or not, --json lists every line skipped.
+            let data = |blocked: usize| {
+                let lines = list.skipped.iter().map(|l| json!({ "line": l.line, "text": l.text, "why": l.reason }));
+                json!({ "blocked": blocked, "listed": list.listed.len(), "skipped": lines.collect::<Vec<_>>() })
+            };
             let room = sites::MAX.saturating_sub(s.sites.len());
             if list.names.len() > room {
-                return Reply::fail(FAILED, websites::no_room(room));
+                return Reply::fail(FAILED, websites::no_room(room)).with(data(0));
             }
             if list.names.is_empty() && list.listed.is_empty() {
-                return Reply::fail(FAILED, said("No website to block in this list"));
+                return Reply::fail(FAILED, said("No website to block in this list")).with(data(0));
             }
             change(ui, req, || {
                 if !list.names.is_empty() && !ui.block_sites(list.names.clone(), ui.list_target()) {
-                    return Reply::fail(FAILED, "Couldn't add these websites. Try again");
+                    return Reply::fail(FAILED, "Couldn't add these websites. Try again").with(data(0));
                 }
-                let lines = list.skipped.iter().map(|l| json!({ "line": l.line, "text": l.text, "why": l.reason }));
-                Reply::ok(said(&websites::summary(&list, "blocked"))).with(json!({
-                    "blocked": list.names.len(),
-                    "listed": list.listed.len(),
-                    "skipped": lines.collect::<Vec<_>>(),
-                }))
+                Reply::ok(said(&websites::summary(&list, "blocked"))).with(data(list.names.len()))
             })
         }
     }
@@ -249,8 +249,10 @@ mod tests {
         assert_eq!(FAILED, r.code);
         assert!(r.text.starts_with("No website to block in this list\nLine 1: bad0 · "), "{}", r.text);
         assert!(r.text.ends_with("\n5 more skipped (--json lists them all)"), "{}", r.text);
+        assert_eq!((json!(0), Some(25)), (r.data["blocked"].clone(), r.data["skipped"].as_array().map(Vec::len)));
         let many = (0..sites::MAX).map(|n| format!("w{n}.example\n")).collect::<String>();
-        let r = ask(&w, import(&many));
+        let r = ask(&w, import(&(many + "co.uk")));
+        assert_eq!((json!(0), json!("co.uk")), (r.data["blocked"].clone(), r.data["skipped"][0]["text"].clone()));
         assert_eq!(
             (FAILED, "You can add 4,998 websites. Shorten the list or remove websites first."),
             (r.code, r.text.as_str())
