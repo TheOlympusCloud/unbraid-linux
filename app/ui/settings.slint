@@ -14,7 +14,7 @@ export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, subnets,
-    delete-stats, limit, sign-out, rename-server, remove-server
+    delete-stats, limit, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules
 }
 
 // What ends a row.
@@ -70,17 +70,28 @@ export struct SettingsLicence {
     text: string,
 }
 
-// A dialog's text field.
+// A dialog's text field; [hint] the line under it in a dialog of several.
 export struct SettingsInput {
     label: string,
     placeholder: string,
     value: string,
     secret: bool,
+    hint: string,
+}
+
+// What's wrong with the local names typed and with their server's address ("" nothing), what to know before saving, and
+// whether they can be saved.
+export struct SettingsTyped {
+    names: string,
+    server: string,
+    note: string,
+    ready: bool,
 }
 
 // A dialog, by [key]: a prompt, or a bottom sheet ([sheet]) of rows. [confirm] is its confirm (a sheet's primary)
 // button and [other] a second one, their titles the text ("" none). Under the fields, [hint] while what's typed is
-// valid, [error] while it isn't. [stays]: a sheet that stays open after its buttons.
+// valid, [error] while it isn't. [stays]: a sheet that stays open after its buttons. A prompt of two fields is the one
+// for local names: the names, their server's address, and [rows] the tunnels to choose from, [confirm]'s value first.
 export struct SettingsDialog {
     key: string,
     sheet: bool,
@@ -174,6 +185,11 @@ export global SettingsPage {
     callback sign-out(provider: string);
     callback rename-server(id: string, name: string);
     callback remove-server(id: string);
+    // Local names: what's typed for the rule for [editing] ("" a new one), checked and saved, saying why it can't be.
+    pure callback check-names(editing: string, names: string, server: string, via: string) -> SettingsTyped;
+    callback save-names(editing: string, names: string, server: string, via: string) -> string;
+    callback remove-names(names: string);
+    callback set-tailnet-rules(on: bool);
 
     public pure function glyph(g: SettingsGlyph) -> string {
         return g == SettingsGlyph.vpn-key ? Icons.vpn-key : g == SettingsGlyph.hub ? Icons.hub : g == SettingsGlyph.home ? Icons.home
@@ -275,6 +291,10 @@ export global SettingsPage {
             self.rename-server(r.arg, a);
         } else if r.act == SettingsAct.remove-server {
             self.remove-server(r.arg);
+        } else if r.act == SettingsAct.remove-names {
+            self.remove-names(r.arg);
+        } else if r.act == SettingsAct.tailnet-rules {
+            self.set-tailnet-rules(!r.checked);
         }
     }
 }
@@ -779,8 +799,11 @@ export component SettingsScreen inherits Rectangle {
 
 // The dialog or sheet open, over the whole window: make it the window's last child.
 export component SettingsDialogs inherits Rectangle {
-    // What's typed in the open dialog's field.
+    // What's typed in the open dialog's field; for local names also their server, the tunnel picked and why saving failed.
     private property <string> a;
+    private property <string> server;
+    private property <string> via;
+    private property <string> failed;
 
     // A button or row of dialog [d]: it closes, unless it opens another or the sheet stays.
     function act(d: SettingsDialog, r: SettingsRow) {
@@ -794,7 +817,7 @@ export component SettingsDialogs inherits Rectangle {
     }
 
     for d in SettingsPage.dialogs: Rectangle {
-        if d.key == SettingsPage.dialog && !d.sheet: Prompt {
+        if d.key == SettingsPage.dialog && !d.sheet && d.inputs.length < 2: Prompt {
             title: d.title;
             confirm: d.confirm.title;
             danger: d.confirm.danger;
@@ -831,6 +854,118 @@ export component SettingsDialogs inherits Rectangle {
             }
             if d.error != "" && !SettingsPage.valid(d.key, root.a): Caption {
                 text: d.error;
+                color: Ink.bad;
+                wrap: word-wrap;
+            }
+            if d.other.title != "": HorizontalLayout {
+                alignment: start;
+                Secondary {
+                    text: d.other.title;
+                    color: d.other.danger ? Ink.bad : Ink.accent;
+                    clicked => {
+                        root.act(d, d.other);
+                    }
+                }
+            }
+        }
+        if d.key == SettingsPage.dialog && d.inputs.length == 2: form := Prompt {
+            private property <SettingsTyped> typed: SettingsPage.check-names(d.confirm.arg, root.a, root.server, root.via);
+            title: d.title;
+            confirm: d.confirm.title;
+            enabled: self.typed.ready;
+            init => {
+                if SettingsPage.fresh {
+                    root.a = d.inputs[0].value;
+                    root.server = d.inputs[1].value;
+                    root.via = d.confirm.value;
+                    root.failed = "";
+                    SettingsPage.fresh = false;
+                }
+            }
+            confirmed => {
+                root.failed = SettingsPage.save-names(d.confirm.arg, root.a, root.server, root.via);
+                if root.failed == "" {
+                    SettingsPage.dialog = "";
+                }
+            }
+            dismissed => {
+                SettingsPage.dialog = "";
+            }
+            Sub {
+                text: d.text;
+                wrap: word-wrap;
+            }
+            DialogField {
+                preferred-width: 512px; // a prompt's widest, so it keeps its width as the lines below change
+                label: d.inputs[0].label;
+                placeholder: d.inputs[0].placeholder;
+                value <=> root.a;
+                changed(text) => {
+                    root.a = SettingsPage.clean("names", text);
+                    root.failed = "";
+                }
+            }
+            Caption {
+                text: form.typed.names != "" ? form.typed.names : d.inputs[0].hint;
+                color: form.typed.names != "" ? Ink.bad : Ink.dim;
+                wrap: word-wrap;
+            }
+            DialogField {
+                label: d.inputs[1].label;
+                placeholder: d.inputs[1].placeholder;
+                value <=> root.server;
+                changed(text) => {
+                    root.server = SettingsPage.clean("address", text);
+                    root.failed = "";
+                }
+            }
+            Caption {
+                text: form.typed.server != "" ? form.typed.server : d.inputs[1].hint;
+                color: form.typed.server != "" ? Ink.bad : Ink.dim;
+                wrap: word-wrap;
+            }
+            Overline {
+                text: "THROUGH";
+            }
+            VerticalLayout {
+                for r in d.rows: Tappable {
+                    private property <bool> on: r.value == root.via;
+                    height: 44px;
+                    border-radius: 14px;
+                    accessible-role: radio-button;
+                    accessible-label: r.title;
+                    accessible-checkable: true;
+                    accessible-checked: self.on;
+                    accessible-action-default => {
+                        self.clicked();
+                    }
+                    clicked => {
+                        root.via = r.value;
+                        root.failed = "";
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 12px;
+                        cross-axis-alignment: center;
+                        RadioMark {
+                            on: r.value == root.via;
+                        }
+                        Body {
+                            horizontal-stretch: 1;
+                            text: r.title;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+            if form.typed.note != "": Caption {
+                text: form.typed.note;
+                color: Ink.accent;
+                wrap: word-wrap;
+            }
+            if root.failed != "": Caption {
+                text: root.failed;
                 color: Ink.bad;
                 wrap: word-wrap;
             }

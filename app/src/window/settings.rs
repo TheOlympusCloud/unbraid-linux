@@ -2,8 +2,8 @@
 
 use super::{
     AppWindow, ImportPrompt, ImporterPage, SettingsAct, SettingsDialog, SettingsEnd, SettingsGlyph, SettingsGroup,
-    SettingsInput, SettingsLicence, SettingsPage, SettingsRow, SettingsSubject, SettingsTone, Win, list, post, text,
-    with,
+    SettingsInput, SettingsLicence, SettingsPage, SettingsRow, SettingsSubject, SettingsTone, SettingsTyped, Win, list,
+    post, text, with,
 };
 use crate::autostart::Autostart;
 use crate::desktop_settings::{self as ds, Theme};
@@ -55,7 +55,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -104,6 +104,7 @@ fn dialog(d: &logic::Dialog) -> SettingsDialog {
                     placeholder: text(&i.placeholder),
                     value: text(&i.value),
                     secret: i.secret,
+                    hint: text(&i.hint),
                 })
                 .collect(),
         ),
@@ -303,6 +304,23 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_sign_out(|provider| {
         with(|win| win.ui.sign_out(&provider));
     });
+    p.on_check_names(|editing, names, server, via| {
+        let t = logic::check_names(&app::store().current(), &vpn::live().state(), &editing, &names, &server, &via);
+        SettingsTyped { names: text(&t.names), server: text(&t.server), note: text(&t.note), ready: t.ready }
+    });
+    // Checked again against what is saved now: what is in the way keeps the dialog open.
+    p.on_save_names(|editing, names, server, via| {
+        let mut failed = String::new();
+        app::store().edit(|s| {
+            logic::save_names(s, &editing, &names, &server, &via).unwrap_or_else(|why| {
+                failed = why;
+                s.clone()
+            })
+        });
+        failed.into()
+    });
+    p.on_remove_names(|names| edit(|s| logic::remove_names(s, &names)));
+    p.on_set_tailnet_rules(|on| edit(|s| logic::set_tailnet_rules(s, on)));
     p.on_rename_server(|id, name| {
         with(|win| win.ui.rename_server(&id, &name));
     });

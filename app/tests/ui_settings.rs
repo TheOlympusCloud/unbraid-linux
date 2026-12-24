@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, ModelRc, Rgb8Pixel, SharedString, VecModel};
 use unbraid::desktop_settings::Theme;
-use unbraid::model::{Location, OwnServer, Route, Setup, WgPeer};
+use unbraid::model::{DnsRule, Location, OwnServer, Route, Setup, TailnetDns, TsDnsRoute, TsDnsServer, WgPeer};
 use unbraid::providers::{self, Opt};
 use unbraid::taildrop::Sending;
 use unbraid::ts_login::SignIn;
@@ -30,7 +30,7 @@ slint::slint! {
     import { ImportDialogs, ImporterPage } from "../ui/importer.slint";
     import { Ink } from "../ui/theme.slint";
     export { SettingsPage, ImporterPage, Ink }
-    export { SettingsAct, SettingsEnd, SettingsGlyph, SettingsTone, SettingsRow, SettingsGroup, SettingsSubject, SettingsLicence, SettingsInput, SettingsDialog } from "../ui/settings.slint";
+    export { SettingsAct, SettingsEnd, SettingsGlyph, SettingsTone, SettingsRow, SettingsGroup, SettingsSubject, SettingsLicence, SettingsInput, SettingsTyped, SettingsDialog } from "../ui/settings.slint";
     export { ImportPrompt } from "../ui/importer.slint";
 
     // The window as it will be: the sidebar, then Settings; its dialogs and the import prompts over both.
@@ -71,7 +71,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -120,6 +120,7 @@ fn dialog(d: &logic::Dialog) -> SettingsDialog {
                     placeholder: text(&i.placeholder),
                     value: text(&i.value),
                     secret: i.secret,
+                    hint: text(&i.hint),
                 })
                 .collect(),
         ),
@@ -453,6 +454,98 @@ fn tailscale_sign_in() {
     drop(shot);
     world.ts_node = Some(SignIn::Key);
     render(&world.shot(true, true), 1280, 800, &shots_dir().join("settings-tailscale-signed-in.png"));
+}
+
+/// Local names: the user's rules and the tailnet's, and the dialog that adds one: what's wrong shows under each field as
+/// it's typed, the tunnel is picked there, and a rule that can't be saved keeps it open and says why.
+#[test]
+fn local_names() {
+    headless();
+    let mut world = World::new().at(&["dns", "names"]);
+    world.vpn = VpnState { phase: unbraid::vpn::Phase::On, ts_state: Some("Running".into()), ..VpnState::default() };
+    let home = &mut world.setup.home;
+    home.tailscale = true;
+    home.subnets = vec!["192.168.1.0/24".into()];
+    let nets = || vec!["192.168.1.0/24".to_string()];
+    home.wg = Some(WgPeer::new("Home", KEY, nets(), KEY, "203.0.113.7:51820", nets()));
+    let theirs = |names: &str, server: &str, tailnet: bool| TsDnsRoute {
+        names: names.into(),
+        servers: vec![TsDnsServer { addr: server.into(), tailnet, with_exit_node: false }],
+        applies: true,
+    };
+    home.ts_dns = Some(TailnetDns {
+        control_url: "https://controlplane.tailscale.com".into(),
+        tailnet: "example.com".into(),
+        user: "1".into(),
+        routes: vec![theirs("corp.example", "100.64.0.53", true), theirs("lan", "100.64.0.53", true)],
+        confirmed: true,
+    });
+    world.setup.prefs.dns_rules = vec![DnsRule { names: "lan".into(), server: "192.168.1.1".into(), via: "ts".into() }];
+    render(&world.shot(true, true), 1280, 800, &shots_dir().join("settings-names-light.png"));
+    let shot = world.shot(false, true);
+    let p = SettingsPage::get(&shot);
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let said = || std::mem::take(&mut *calls.borrow_mut());
+    let (s, v) = (world.setup.clone(), world.vpn.clone());
+    p.on_check_names(move |editing, names, server, via| {
+        let t = logic::check_names(&s, &v, &editing, &names, &server, &via);
+        SettingsTyped { names: text(&t.names), server: text(&t.server), note: text(&t.note), ready: t.ready }
+    });
+    let c = calls.clone();
+    p.on_save_names(move |editing, names, server, via| {
+        c.borrow_mut().push(format!("{editing}|{names}|{server}|{via}"));
+        if names == "lander" { "You can keep up to 32 rules.".into() } else { "".into() }
+    });
+    let c = calls.clone();
+    p.on_remove_names(move |names| c.borrow_mut().push(format!("remove {names}")));
+    let c = calls.clone();
+    p.on_set_tailnet_rules(move |on| c.borrow_mut().push(format!("tailnet {on}")));
+    let take = |name: &str| render(&shot, 1280, 800, &shots_dir().join(name));
+    let dialog = || p.get_dialog().to_string();
+    let type_in = |x: f32, y: f32, typed: &str| {
+        click(&shot, x, y);
+        for c in typed.chars() {
+            shot.window().dispatch_event(WindowEvent::KeyPressed { text: c.into() });
+            shot.window().dispatch_event(WindowEvent::KeyReleased { text: c.into() });
+        }
+    };
+    take("settings-names.png");
+    click(&shot, 1222.0, 349.0);
+    assert_eq!(["tailnet false"], said()[..]);
+
+    // Names that have a rule, and a server Tailscale doesn't reach: said under each, and Add does nothing.
+    click(&shot, 614.0, 231.0);
+    assert_eq!("names:", dialog());
+    take("settings-names-add.png");
+    type_in(700.0, 280.0, "lan");
+    type_in(700.0, 370.0, "8.8.8.8");
+    take("settings-names-wrong.png");
+    click(&shot, 864.0, 602.0);
+    assert_eq!(("names:".to_string(), vec![]), (dialog(), said()));
+    // Put right, through the other tunnel: what is refused at the save stays open and says why.
+    for _ in 0..7 {
+        key(&shot, slint::platform::Key::Backspace);
+    }
+    type_in(700.0, 360.0, "192.168.1.1");
+    type_in(700.0, 270.0, "der");
+    click(&shot, 500.0, 525.0);
+    click(&shot, 864.0, 594.0);
+    take("settings-names-refused.png");
+    assert_eq!(("names:".to_string(), vec!["|lander|192.168.1.1|wg".to_string()]), (dialog(), said()));
+    type_in(700.0, 265.0, "s");
+    take("settings-names-ready.png");
+    click(&shot, 864.0, 594.0);
+    assert_eq!((String::new(), vec!["|landers|192.168.1.1|wg".to_string()]), (dialog(), said()));
+
+    // A rule opens as it is, and is deleted once that is confirmed.
+    click(&shot, 614.0, 165.0);
+    assert_eq!("names:lan", dialog());
+    take("settings-names-edit.png");
+    click(&shot, 410.0, 545.0);
+    assert_eq!("unname:lan", dialog());
+    take("settings-names-delete.png");
+    click(&shot, 714.0, 430.0);
+    assert_eq!((String::new(), vec!["remove lan".to_string()]), (dialog(), said()));
 }
 
 /// Tailscale's page on a tailnet that allows sending files: the devices that take them, the send under way and its

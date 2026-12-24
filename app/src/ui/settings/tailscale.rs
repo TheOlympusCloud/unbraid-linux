@@ -166,6 +166,7 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     }
     if s.tailscale() {
         groups.push(caption("Pick an exit node for a route in Routes. Reaching your home network through Tailscale is under Local & home access."));
+        groups.push(group("", vec![super::local_names::local_names_row(i)]));
         // A Headscale server can name any domain: its devices' names answer apps only once the user allows that suffix.
         let suffix = i.vpn.ts_suffix.as_ref().filter(|_| h.tailscale && !official_ts(h)).map(|d| {
             let on = h.ts_suffix_allowed.as_ref() == Some(d);

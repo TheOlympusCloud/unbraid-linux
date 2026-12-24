@@ -6,6 +6,7 @@ mod behaviour;
 mod desktop;
 mod dns;
 mod local;
+mod local_names;
 mod provider;
 mod providers;
 mod stats;
@@ -15,6 +16,9 @@ pub use about::{PRIVACY, reflow};
 pub use behaviour::set_direct_ping;
 pub use dns::{filter_summary, save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
 pub use local::{PICK_HOME_CONFIG, home_subnets, remove_home_wg, set_lan, set_subnets};
+pub use local_names::{
+    Typed, check_names, home_tunnels, remove_names, rule_state, save_names, set_tailnet_rules, tailnet_lines, via_name,
+};
 pub use provider::provider_opts;
 pub use tailscale::{
     AwaitedLink, KEY_SLOW, allow_suffix, set_tailscale, tailscale_sub, ts_key_waits, ts_server_name, ts_signed_in,
@@ -25,6 +29,7 @@ use behaviour::behaviour_page;
 use desktop::desktop_page;
 use dns::dns_page;
 use local::local_page;
+use local_names::local_names_page;
 use provider::provider_page;
 use providers::providers_page;
 use stats::stats_page;
@@ -116,6 +121,12 @@ pub enum Act {
     SignOut,
     RenameServer,
     RemoveServer,
+    /// Saves the local names typed, in place of those of `arg` ("" for new ones).
+    SaveNames,
+    /// Deletes the rule for the names `arg`.
+    RemoveNames,
+    /// The tailnet's own DNS rules answer their names.
+    TailnetRules,
 }
 
 /// What ends a row.
@@ -307,23 +318,26 @@ pub struct Licence {
     pub text: String,
 }
 
-/// A dialog's text field: its name, the hint inside it, what it starts with, and whether it hides what's typed.
+/// A dialog's text field: its name, the hint inside it, what it starts with, whether it hides what's typed, and in a
+/// dialog of several fields the line under it while nothing is wrong.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Input {
     pub label: String,
     pub placeholder: String,
     pub value: String,
     pub secret: bool,
+    pub hint: String,
 }
 
 fn input(label: &str, placeholder: &str, value: impl Into<String>) -> Input {
-    Input { label: label.into(), placeholder: placeholder.into(), value: value.into(), secret: false }
+    Input { label: label.into(), placeholder: placeholder.into(), value: value.into(), ..Input::default() }
 }
 
 /// A dialog a page opens, by `key`: a prompt (its message, fields and confirm button), or a bottom sheet (`sheet`) of
 /// rows. `confirm` is the confirm button (a sheet's primary button), `other` a second one (title "" none): their title is
 /// the text. Under the fields, `hint` while what's typed is [`valid`], `error` while it isn't. `stays`: the sheet stays
-/// open after its buttons.
+/// open after its buttons. The dialog of several fields is the one for local names: its rows are the tunnels to choose
+/// from, and [`check_names`] says what's wrong as they're typed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dialog {
     pub key: String,
@@ -461,6 +475,8 @@ pub fn view(i: &Inputs) -> SettingsView {
             "Providers & servers".into(),
             crate::providers::get(&p[9..]).map_or_else(String::new, |pr| pr.name().into()),
         ),
+        // Over it, the page it was opened from: Protection or Tailscale.
+        "names" => (named(stack.iter().rev().nth(1).map_or("dns", String::as_str)), "Local names".into()),
         p => ("Settings".into(), named(p)),
     };
     let (groups, dialogs) = match page.as_str() {
@@ -470,6 +486,7 @@ pub fn view(i: &Inputs) -> SettingsView {
         "local" => local_page(i),
         "behaviour" => behaviour_page(i),
         "dns" => dns_page(i),
+        "names" => local_names_page(i),
         "stats" => stats_page(i),
         "legal" => (legal_page(), vec![]),
         "desktop" => (desktop_page(i), vec![]),
@@ -519,12 +536,15 @@ pub fn valid(key: &str, a: &str) -> bool {
 }
 
 /// What a dialog's field keeps of what's typed: a limit's digits (three at most), a server's name (40 characters), a
-/// filter's profile or addresses (600).
+/// filter's profile or addresses (600). A local name (64) and its server's address (40) keep more than either can have,
+/// so what's pasted is refused rather than cut to something that happens to be valid.
 pub fn clean(key: &str, text: &str) -> String {
     match key {
         k if k.starts_with("limit:") => text.chars().filter(char::is_ascii_digit).take(3).collect(),
         k if k.starts_with("server:") => take_graphemes(text, NAME), // cleaned once saved: a space may be typed
         k if k.starts_with("filter:") => text.chars().take(600).collect(),
+        "names" => text.chars().take(64).collect(),
+        "address" => text.chars().take(40).collect(),
         _ => text.into(),
     }
 }
