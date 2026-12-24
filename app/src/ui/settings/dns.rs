@@ -1,7 +1,8 @@
 //! Protection: unbraid's filter, where it applies, and the user's own servers.
 
 use super::*;
-use crate::model::filters;
+use crate::compiler::{TS_TAG, home_via, ts_domains};
+use crate::model::{DIRECT, Dns, filters};
 use crate::providers::PROTECT;
 
 pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
@@ -25,13 +26,7 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     }));
     let own = f.id.as_deref() == Some(OWN);
     let own_sub = if own {
-        let plain = dns.iter().filter(|d| d.tls.is_none() && d.path.is_none()).count();
-        let note = match plain {
-            n if n == dns.len() => " · not encrypted",
-            0 => "",
-            _ => " · not all encrypted",
-        };
-        format!("{}{note}", f.value)
+        own_servers_sub(s, i.vpn.ts_suffix.as_deref())
     } else {
         "https://… (DNS over HTTPS) or tls://… (DNS over TLS)".into()
     };
@@ -52,15 +47,18 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         } else {
             "Off · each route uses its provider's own DNS and blocking".into()
         };
-        groups.push(group(
-            "Where it applies",
-            vec![
-                row("VPN routes", routes_sub).act(Act::FilterRoutes, "").switch(f.routes),
-                row(format!("Direct traffic through {APP}"), "Apps that follow a Direct default route")
-                    .act(Act::FilterDirect, "")
-                    .switch(f.direct),
-            ],
-        ));
+        groups.push(Group {
+            caption: filter_summary(s).unwrap_or_default(),
+            ..group(
+                "Where it applies",
+                vec![
+                    row("VPN routes", routes_sub).act(Act::FilterRoutes, "").switch(f.routes),
+                    row(format!("Direct traffic through {APP}"), "Apps that follow a Direct default route")
+                        .act(Act::FilterDirect, "")
+                        .switch(f.direct),
+                ],
+            )
+        });
         let notes = [
             f.routes.then_some("On VPN routes the filter is asked inside each route's own tunnel."),
             f.direct_apps
@@ -101,12 +99,59 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         filter_prompt(
             OWN,
             "Your own servers",
-            "Up to three, separated by commas and asked in that order: when one doesn't answer, the next one does. Each is a DNS over HTTPS address (https://dns.example.com/dns-query), DNS over TLS (tls://dns.example.com), or a plain IPv4 address, which isn't encrypted.",
+            "Up to three, separated by commas and asked in that order: when one doesn't answer, the next one does. Each is a DNS over HTTPS address (https://dns.example.com/dns-query), DNS over TLS (tls://dns.example.com), or a plain IPv4 address, which isn't encrypted. A server on your tailnet or home tunnel is asked through it.",
             "Servers",
             "https://dns.example.com/dns-query, 192.0.2.53",
         ),
     ];
     (groups, dialogs)
+}
+
+/// Each of the user's own servers with how it is asked: through the tunnel to where it lives (or what that still needs),
+/// else that it isn't encrypted; "" for one that is.
+fn own_server_notes(s: &Setup, reported: Option<&str>) -> Vec<(String, &'static str)> {
+    let reached = {
+        let mut s = s.clone();
+        s.home.tailscale = true;
+        s
+    };
+    let note = |d: &Dns| match home_via(s, d, &ts_domains(&s.home, reported)) {
+        Some(TS_TAG) => "through Tailscale",
+        Some(_) => "through your home tunnel",
+        None if home_via(&reached, d, &ts_domains(&s.home, reported)).is_some() => {
+            "needs Reach your tailnet on, under Tailscale"
+        }
+        None if d.tls.is_none() && d.path.is_none() => "not encrypted",
+        None => "",
+    };
+    s.prefs.filter.servers().iter().map(|d| (d.name.clone(), note(d))).collect()
+}
+
+/// The own servers' line: as typed, with one note for all of them, or each with its own.
+fn own_servers_sub(s: &Setup, reported: Option<&str>) -> String {
+    let typed = &s.prefs.filter.value;
+    let notes = own_server_notes(s, reported);
+    let Some((_, first)) = notes.first() else { return format!("{typed} · not encrypted") };
+    if notes.iter().all(|(_, n)| n == first) {
+        return if first.is_empty() { typed.clone() } else { format!("{typed} · {first}") };
+    }
+    if notes.iter().all(|(_, n)| n.is_empty() || *n == "not encrypted") {
+        return format!("{typed} · not all encrypted");
+    }
+    let each = notes.iter().map(|(d, n)| if n.is_empty() { d.clone() } else { format!("{d} ({n})") });
+    each.collect::<Vec<_>>().join(", ")
+}
+
+/// Where the filter applies: its name, then each place that really uses it, or "not applied"; none without a filter.
+pub fn filter_summary(s: &Setup) -> Option<String> {
+    let f = &s.prefs.filter;
+    let servers = f.servers();
+    let name = if f.id.as_deref() == Some(OWN) { "Your own servers" } else { &servers.first()?.name };
+    let direct = f.direct && s.default_route == DIRECT || s.apps.iter().any(|(app, r)| r == DIRECT && f.through(app));
+    let places: Vec<&str> =
+        [(f.routes, "VPN routes"), (direct, "Direct")].iter().filter(|p| p.0).map(|p| p.1).collect();
+    (!servers.is_empty())
+        .then(|| format!("{name} · {}", if places.is_empty() { "not applied".into() } else { places.join(" · ") }))
 }
 
 /// Changes unbraid's filter with `f`: which one, where it applies.
@@ -116,17 +161,18 @@ fn with_filter(s: &Setup, f: impl FnOnce(&mut Filter)) -> Setup {
     s
 }
 
-/// The filter is `id` (none: each provider's own blocking).
+/// The filter is `id` (none: each provider's own blocking). The first one chosen is also switched on for VPN routes, so it
+/// works at once.
 pub fn set_filter(s: &Setup, id: Option<&str>) -> Setup {
-    with_filter(s, |f| f.id = id.map(str::to_string))
+    with_filter(s, |f| {
+        f.routes |= f.id.is_none() && id.is_some();
+        f.id = id.map(str::to_string);
+    })
 }
 
 /// NextDNS with its profile, or the user's own servers (`id` [`OWN`]), as typed.
 pub fn save_filter(s: &Setup, id: &str, value: &str) -> Setup {
-    with_filter(s, |f| {
-        f.id = Some(id.into());
-        f.value = value.trim().into();
-    })
+    with_filter(&set_filter(s, Some(id)), |f| f.value = value.trim().into())
 }
 
 pub fn set_filter_routes(s: &Setup, on: bool) -> Setup {
@@ -145,6 +191,7 @@ pub fn set_filter_direct_apps(s: &Setup, on: bool) -> Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::WgPeer;
     use crate::ui::settings::tests::World;
 
     /// unbraid's filter on VPN routes turns each provider's blocking switch off, greyed, keeping its choice.
@@ -170,17 +217,69 @@ mod tests {
         );
     }
 
-    /// The user's own servers as typed, with a word when their lookups can be read on the way.
+    /// The user's own servers as typed, with how each is reached at home, or what that still needs, or a word when their
+    /// lookups can be read on the way.
     #[test]
     fn own_servers_row() {
-        let sub = |value: &str| {
+        let line = |home: Home, value: &str| {
             let mut w = World::new().at(&["dns"]);
+            w.setup.home = home;
             w.setup = save_filter(&w.setup, OWN, value);
             let rows = w.view().groups.remove(0).rows;
             rows.into_iter().find(|r| r.title == "Your own servers" && r.checked).unwrap().sub
         };
+        let sub = |value: &str| line(Home::default(), value);
+        assert_eq!("nonsense · not encrypted", sub("nonsense"));
+        let ts = Home { tailscale: true, ..Home::default() };
+        assert_eq!("100.101.1.2 · through Tailscale", line(ts.clone(), "100.101.1.2"));
+        assert_eq!("tls://box.tail1234.ts.net · through Tailscale", line(ts.clone(), "tls://box.tail1234.ts.net"));
+        assert_eq!("100.101.1.2 · needs Reach your tailnet on, under Tailscale", sub("100.101.1.2"));
+        assert_eq!("1.1.1.1 · not encrypted", line(ts.clone(), "1.1.1.1"));
+        let nets = || vec!["192.168.1.0/24".to_string()];
+        let both = Home { wg: Some(WgPeer::new("Home", "k", nets(), "k", "203.0.113.7:51820", nets())), ..ts };
+        assert_eq!("192.168.1.53 · through your home tunnel", line(both.clone(), "192.168.1.53"));
+        // Several, each on its own.
+        assert_eq!(
+            "192.168.1.53 (through your home tunnel), 100.101.1.2 (through Tailscale), tls://dns.example.com",
+            line(both.clone(), "192.168.1.53, 100.101.1.2 tls://dns.example.com")
+        );
+        assert_eq!(
+            "192.168.1.53 (through your home tunnel), 1.1.1.1 (not encrypted)",
+            line(both, "192.168.1.53, 1.1.1.1")
+        );
         assert_eq!("9.9.9.9, 1.1.1.1 · not encrypted", sub("9.9.9.9, 1.1.1.1"));
         assert_eq!("tls://dns.example.com, 1.1.1.1 · not all encrypted", sub("tls://dns.example.com, 1.1.1.1"));
         assert_eq!("tls://dns.example.com", sub("tls://dns.example.com"));
+    }
+
+    /// The first filter works at once on VPN routes; a later choice keeps the switch, and so does none.
+    #[test]
+    fn the_first_filter_is_switched_on_for_vpn_routes() {
+        let s = Setup::default();
+        for first in [set_filter(&s, Some("quad9")), save_filter(&s, OWN, "9.9.9.9")] {
+            assert!(first.prefs.filter.routes);
+            let off = set_filter_routes(&first, false);
+            assert!(!set_filter(&off, Some("adguard")).prefs.filter.routes);
+        }
+        assert!(!set_filter(&s, None).prefs.filter.routes);
+    }
+
+    /// Where the filter really applies, not only what is switched on; nowhere says so.
+    #[test]
+    fn the_filter_says_where_it_applies() {
+        let said = |id: &str, default: &str, app: &str, change: fn(&mut Filter)| {
+            let mut s = Setup { default_route: default.into(), ..Setup::default() };
+            s.apps.insert("mail".into(), app.into());
+            s.prefs.filter = Filter { id: Some(id.into()), value: "9.9.9.9".into(), ..Filter::default() };
+            change(&mut s.prefs.filter);
+            filter_summary(&s).unwrap()
+        };
+        assert_eq!("Quad9 · not applied", said("quad9", "nl", "nl", |_| {}));
+        assert_eq!("Quad9 · not applied", said("quad9", "nl", "nl", |f| (f.direct, f.direct_apps) = (true, true)));
+        assert_eq!("Quad9 · Direct", said("quad9", DIRECT, "nl", |f| f.direct = true));
+        assert_eq!("Quad9 · Direct", said("quad9", "nl", DIRECT, |f| f.direct_apps = true));
+        assert_eq!("Quad9 · VPN routes · Direct", said("quad9", DIRECT, "nl", |f| (f.routes, f.direct) = (true, true)));
+        assert_eq!("Your own servers · VPN routes", said(OWN, "nl", "nl", |f| f.routes = true));
+        assert_eq!(None, filter_summary(&Setup::default()));
     }
 }

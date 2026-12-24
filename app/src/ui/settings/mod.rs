@@ -13,7 +13,7 @@ mod tailscale;
 
 pub use about::{PRIVACY, reflow};
 pub use behaviour::set_direct_ping;
-pub use dns::{save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
+pub use dns::{filter_summary, save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
 pub use local::{PICK_HOME_CONFIG, home_subnets, remove_home_wg, set_lan, set_subnets};
 pub use provider::provider_opts;
 pub use tailscale::{
