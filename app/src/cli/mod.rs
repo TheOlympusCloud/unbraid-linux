@@ -44,7 +44,7 @@ pub use website::WebsiteCmd;
 
 use crate::instance::{self, Args as Start};
 use crate::ui::importer;
-use crate::{APP, providers};
+use crate::{APP, providers, site_import};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -504,6 +504,10 @@ fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
             }
         }
         Cmd::Home(HomeCmd::Import { file, text }) => *text = file_text(file)?,
+        Cmd::Website(WebsiteCmd::Import { file, text }) => {
+            *text = importer::read_up_to(file, site_import::CAP)
+                .ok_or_else(|| format!("couldn't read {}, or it is over 512 KB", file.display()))?;
+        }
         Cmd::App(AppCmd::AddProgram { file }) => *file = absolute(file)?,
         _ => {}
     }
