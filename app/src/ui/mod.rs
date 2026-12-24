@@ -223,7 +223,7 @@ pub struct Ui {
     /// The installed-apps notice: the app list is read only once the user accepted it.
     pub disclosed: watch::Sender<bool>,
     /// The list of websites just imported, while the page offers to undo it.
-    pub site_undo: watch::Sender<Option<crate::site_import::Batch>>,
+    pub site_undo: watch::Sender<Option<Arc<crate::site_import::Batch>>>,
     /// Exit checks by route id ([`exit_check`]): kept in memory only, and dropped when the VPN stops.
     pub exits: watch::Sender<IndexMap<String, ExitReport>>,
     /// Engine start and attempts asked of it: four at most, also when Routes is opened again.

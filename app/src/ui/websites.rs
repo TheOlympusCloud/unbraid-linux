@@ -7,6 +7,7 @@ use crate::site_import::{self, Batch, Preview};
 use crate::sites::{self, Answered};
 use crate::ui::apps::{ExitChip, RouteChoice, Table, choices, exits, narrowed};
 use indexmap::IndexSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 const FULL: &str = "A profile holds up to 5,000 websites";
@@ -401,12 +402,12 @@ impl Ui {
     }
 
     fn offer_undo(&self, batch: Batch, wait: Duration) {
-        let undo = self.site_undo.clone();
+        let (undo, batch) = (self.site_undo.clone(), Arc::new(batch));
         undo.send_replace(Some(batch.clone()));
         self.rt.spawn(async move {
             tokio::time::sleep(wait).await;
-            // A list imported since has its own time.
-            undo.send_if_modified(|u| u.take_if(|u| *u == batch).is_some());
+            // A list imported since has its own time, the same list too.
+            undo.send_if_modified(|u| u.take_if(|u| Arc::ptr_eq(u, &batch)).is_some());
         });
     }
 
@@ -701,15 +702,15 @@ mod tests {
         assert!(!w.setup().view_as(Some("Trip")).sites.contains_key("d.example"));
     }
 
-    /// Undo is offered for a while; a list imported meanwhile keeps its own.
+    /// Undo is offered for a while; a list imported meanwhile keeps its own, also when it is the same list again.
     #[test]
     fn undo_goes_after_a_while() {
         let w = world(setup(&[]), &[]);
-        let batch = |name: &str| Batch { target: None, names: set(&[name]) };
-        w.ui.offer_undo(batch("a.example"), Duration::from_millis(30));
-        w.ui.offer_undo(batch("b.example"), Duration::from_millis(300));
+        let batch = || Batch { target: None, names: set(&["a.example"]) };
+        w.ui.offer_undo(batch(), Duration::from_millis(30));
+        w.ui.offer_undo(batch(), Duration::from_secs(1));
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(Some(batch("b.example")), *w.ui.site_undo.borrow());
+        assert!(w.ui.site_undo.borrow().is_some(), "the first one's time is over, not this one's");
         until("the offer goes", || w.ui.site_undo.borrow().is_none());
     }
 
