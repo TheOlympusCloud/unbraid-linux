@@ -324,6 +324,9 @@ route the app is on, and the page says so beside it. So `192.168.1.53, https://d
 at home first and the public one while home doesn't answer. A server in a network that you send through a route (Domains
 and networks) is not asked at home: each route asks it through its own tunnel, so apps on that route reach it.
 
+If your only server is on your tailnet, apps on a VPN route can't look up Tailscale's sign-in page when it asks you to
+sign in again. Turn the filter off until you have, or keep a public server second.
+
 ### Local names
 
 Names only your home network knows, such as `printer.lan`, are answered by a server you choose, through Tailscale or
@@ -343,8 +346,8 @@ does, stays there: a rule for the same name is refused, and says which one has i
 tunnel it has, and a new one takes the first that reaches the server.
 
 Your rule also comes before the names a work VPN beside unbraid gives, for the lookups that reach unbraid. With
-systemd-resolved some don't: a network that claims the ending itself, or a longer one (a Wi-Fi that announces `lan`, a
-work VPN's own domain), is asked directly. The page still says the rule is applied.
+systemd-resolved some don't: a network with a domain of its own that covers the name (a Wi-Fi that announces `lan`, a
+work VPN's domain) is asked directly. The page still says the rule is applied.
 
 Your tailnet's admin can set such rules too. Use your tailnet's rules applies them, after your own, your local network's
 names and those of a work VPN. One in your tailnet is asked through Tailscale, a public one through your default route,
