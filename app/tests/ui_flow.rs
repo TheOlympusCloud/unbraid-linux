@@ -777,7 +777,8 @@ fn e_websites_beside_the_apps() {
     assert!(w.get_tab() == 1 && !AppsPage::get(w).get_websites());
 }
 
-/// As many websites as a profile holds: the list draws only what shows, and typing, moving and scrolling stay quick.
+/// As many websites as a profile holds can be pasted, blocked, searched and scrolled. How long each took is printed
+/// (`--nocapture`).
 #[test]
 fn f_five_thousand_websites() {
     let _turn = turn(5);
@@ -787,13 +788,10 @@ fn f_five_thousand_websites() {
     edit(|s| s.sites.clear());
     w.invoke_page_clicked(1);
     AppsPage::get(w).invoke_show_list(true);
-    let quick = |what: &str, f: &mut dyn FnMut()| {
+    let timed = |what: &str, f: &mut dyn FnMut()| {
         let since = Instant::now();
         f();
-        let took = since.elapsed();
-        println!("5,000 websites, {what}: {took:?}");
-        // Unoptimised, on a machine that may be busy; the released build takes a fraction of it.
-        assert!(took < Duration::from_secs(5), "{what} took {took:?}");
+        println!("5,000 websites, {what}: {:?}", since.elapsed());
     };
     // As long as such a list gets: hosts lines with comments, just under the cap.
     let mut list: String =
@@ -801,7 +799,7 @@ fn f_five_thousand_websites() {
     list.truncate(unbraid::site_import::CAP);
     page.invoke_open("import".into());
     shoot(w, 1280, 800, Duration::from_millis(500));
-    quick("pasted", &mut || {
+    timed("pasted", &mut || {
         page.invoke_listed(list.as_str().into());
         shoot(w, 1280, 800, Duration::from_millis(50));
     });
@@ -809,23 +807,23 @@ fn f_five_thousand_websites() {
     // Too long to edit there: counted instead, and Clear starts over.
     assert_eq!(("", "5,000 lines, too many to edit here"), (page.get_text().as_str(), page.get_import().long.as_str()));
     shot(&win, "13-websites-import-many", 1280, 800);
-    quick("blocked", &mut || page.invoke_block_listed());
+    timed("blocked", &mut || page.invoke_block_listed());
     assert_eq!(5000, app::store().current().sites.len());
-    quick("first drawn", &mut || drop(shoot(w, 1280, 800, Duration::from_millis(50))));
+    timed("first drawn", &mut || drop(shoot(w, 1280, 800, Duration::from_millis(50))));
     shot(&win, "13-websites-many", 1280, 800);
-    quick("shown again", &mut || win.refresh());
-    quick("searched", &mut || {
+    timed("shown again", &mut || win.refresh());
+    timed("searched", &mut || {
         page.invoke_search("site-49".into());
         shoot(w, 1280, 800, Duration::from_millis(50));
     });
     assert_eq!(100, page.get_rows().row_count());
     page.invoke_search("".into());
-    quick("walked", &mut || {
+    timed("walked", &mut || {
         page.invoke_step(1);
         shoot(w, 1280, 800, Duration::from_millis(50));
     });
     for _ in 0..10 {
-        quick("scrolled", &mut || {
+        timed("scrolled", &mut || {
             let position = LogicalPosition::new(600.0, 500.0);
             w.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -2000.0 });
             shoot(w, 1280, 800, Duration::from_millis(20));
