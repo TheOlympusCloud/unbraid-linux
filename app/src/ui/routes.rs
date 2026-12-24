@@ -447,27 +447,27 @@ pub fn place(r: &Route, live: Option<&VpnState>) -> String {
 
 /// App and website names for a small group ("Signal", "Bank A, bank.example"), their counts for a larger one ("7 apps",
 /// "7 apps · 2 websites").
-pub fn apps_label(pkgs: &[&str], labels: &IndexMap<&str, &str>, on: &[&str]) -> String {
-    match pkgs.len() + on.len() {
+pub fn apps_label(pkgs: &[&str], labels: &IndexMap<&str, &str>, sites: &[&str]) -> String {
+    match pkgs.len() + sites.len() {
         0 => "No apps assigned".into(),
         1..=3 => pkgs
             .iter()
             .map(|p| {
                 labels.get(p).map_or_else(|| p.rsplit('.').next().unwrap_or_default().to_string(), |l| l.to_string())
             })
-            .chain(on.iter().map(|n| sites::shown(n)))
+            .chain(sites.iter().map(|n| sites::shown(n)))
             .collect::<Vec<_>>()
             .join(", "),
-        _ => used_by(pkgs.len(), on.len()),
+        _ => used_by(pkgs.len(), sites.len()),
     }
 }
 
 /// How many apps and websites use a route: "2 apps · 1 website", either alone, or "0 apps".
-pub fn used_by(apps: usize, on: usize) -> String {
-    match (apps, on) {
+pub fn used_by(apps: usize, sites: usize) -> String {
+    match (apps, sites) {
         (_, 0) => count(apps),
-        (0, _) => sites_count(on),
-        _ => format!("{} · {}", count(apps), sites_count(on)),
+        (0, _) => sites_count(sites),
+        _ => format!("{} · {}", count(apps), sites_count(sites)),
     }
 }
 
@@ -736,8 +736,8 @@ pub fn view(i: &Inputs) -> RoutesView {
     let card = |id: &str| -> RouteCard {
         let route = shown.route(Some(id));
         let pkgs = by_route.get(id).cloned().unwrap_or_default();
-        let on = sites_by.get(id).cloned().unwrap_or_default();
-        let unused = pkgs.is_empty() && on.is_empty();
+        let sites = sites_by.get(id).cloned().unwrap_or_default();
+        let unused = pkgs.is_empty() && sites.is_empty();
         let (apps, more) = marks(&pkgs, &labels);
         let (menu, sheet) = route_actions(s, &shown, draft, i.apps, id);
         let exit =
@@ -755,10 +755,10 @@ pub fn view(i: &Inputs) -> RoutesView {
             // A route only domains or networks use says which.
             apps_label: match route.map(|r| r.destinations.join(", ")).filter(|d| unused && !d.is_empty()) {
                 Some(d) => format!("For every app: {d}"),
-                None => apps_label(&pkgs, &labels, &on),
+                None => apps_label(&pkgs, &labels, &sites),
             },
             no_apps: unused && route.is_none_or(|r| r.destinations.is_empty()),
-            sites_only: pkgs.is_empty() && !on.is_empty(),
+            sites_only: pkgs.is_empty() && !sites.is_empty(),
             apps,
             more,
             wide: exit.ip && exit.text.contains(':'),

@@ -166,9 +166,9 @@ fn is_site(pkg: &str) -> bool {
 }
 
 /// How many of `pkgs` are apps, and how many websites.
-fn sorted<'a>(pkgs: impl IntoIterator<Item = &'a String>) -> (usize, usize) {
-    let (on, apps): (Vec<&String>, Vec<&String>) = pkgs.into_iter().partition(|p| is_site(p));
-    (apps.len(), on.len())
+fn apps_and_sites<'a>(pkgs: impl IntoIterator<Item = &'a String>) -> (usize, usize) {
+    let (sites, apps): (Vec<&String>, Vec<&String>) = pkgs.into_iter().partition(|p| is_site(p));
+    (apps.len(), sites.len())
 }
 
 /// What an app is called: its current name; after it is removed, the name saved when it was first seen; a program that
@@ -1146,12 +1146,13 @@ fn hub(i: &Inputs, d: &Data, v: &Loaded, div: f64) -> HubView {
             .iter()
             .take(8)
             .map(|(id, b)| {
-                let (n, on) = sorted(v.apps.iter().filter(|a| a.1 == *id).map(|a| &a.0).collect::<IndexSet<_>>());
+                let mine: IndexSet<&String> = v.apps.iter().filter(|a| a.1 == *id).map(|a| &a.0).collect();
+                let (n, sites) = apps_and_sites(mine);
                 ExitBar {
                     code: v.code(id),
                     hue: v.hue(id),
                     name: v.name(id),
-                    apps: used_by(n, on),
+                    apps: used_by(n, sites),
                     bytes: bytes_text(b.total()),
                 }
             })
@@ -1235,7 +1236,7 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
     // An exit with no data in this period filters nothing.
     let only = i.flows_exit.filter(|id| exits.iter().any(|e| e.0 == *id));
     let distinct: IndexSet<&String> = apps.iter().map(|a| &a.0).collect();
-    let (n, on) = sorted(distinct.iter().copied());
+    let (n, sites) = apps_and_sites(distinct.iter().copied());
     let shown: Vec<&&(String, String, i64)> = apps.iter().filter(|a| only.is_none_or(|o| a.1 == o)).collect();
     let first = shown.first().map_or(1, |a| a.2.max(1));
     let list = if i.flows_all { shown.len() } else { shown.len().min(LIST) };
@@ -1257,10 +1258,10 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
         sub: format!(
             "{}{} into {} · Direct traffic not shown",
             plural(n, "app", "apps"),
-            if on > 0 { format!(" and {}", websites::count(on)) } else { String::new() },
+            if sites > 0 { format!(" and {}", websites::count(sites)) } else { String::new() },
             plural(exits.len(), "route", "routes")
         ),
-        sites: on > 0,
+        sites: sites > 0,
         empty: apps.is_empty(),
         share: exits.iter().map(|(e, b)| Part { value: b.total().max(1) as f32, hue: v.hue(e) }).collect(),
         lanes: exits
@@ -1268,8 +1269,8 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
             .map(|(e, b)| {
                 let mine: Vec<&&(String, String, i64)> = apps.iter().filter(|a| a.1 == *e).collect();
                 let rest: i64 = mine.iter().skip(5).map(|a| a.2).sum();
-                let (n, on) = sorted(mine.iter().map(|a| &a.0));
-                let (more, more_on) = sorted(mine.iter().skip(5).map(|a| &a.0));
+                let (n, sites) = apps_and_sites(mine.iter().map(|a| &a.0));
+                let (more, more_sites) = apps_and_sites(mine.iter().skip(5).map(|a| &a.0));
                 let mut segments: Vec<Segment> = mine
                     .iter()
                     .take(5)
@@ -1284,14 +1285,14 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
                     code: v.code(e),
                     hue: v.hue(e),
                     name: v.ex(e).map_or_else(|| "?".into(), |x| x.name.clone()),
-                    apps: used_by(n, on),
+                    apps: used_by(n, sites),
                     bytes: bytes_text(b.total()),
                     pct: format!("{}%", share_pct(b.total(), total)),
                     frac: b.total() as f32 / biggest as f32,
                     segments,
                     names: mine.iter().take(5).map(|a| Named { name: name(&a.0), bytes: bytes_text(a.2) }).collect(),
                     rest: if mine.len() > 5 {
-                        format!("+{} {}", used_by(more, more_on), bytes_text(rest))
+                        format!("+{} {}", used_by(more, more_sites), bytes_text(rest))
                     } else {
                         String::new()
                     },

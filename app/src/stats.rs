@@ -1127,7 +1127,7 @@ fn host(c: &Connection) -> String {
 
 /// The website, and its route, that a connection to `host` on tunnel `tag` counts under: the most specific one the name
 /// belongs to. None when another route carried it: a route's own domains, or an app that kept its own as its secure DNS
-/// hid the lookup.
+/// hid the lookup. One listed as not applied counts too when its own route carried it anyway, by its domains.
 fn site_of<'a>(
     host: &str,
     tag: Option<&str>,
