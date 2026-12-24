@@ -2,6 +2,7 @@
 
 use crate::addr;
 use crate::compiler::{CLASH, clashes};
+use crate::dns_rules::Rules;
 use crate::error::{Error, Result};
 use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, WgPeer};
 use crate::providers::{AUTO_PROTOCOL, ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord};
@@ -373,7 +374,8 @@ fn ported_one(setup: &Setup, p: Option<&str>, l: &Link, lists: &IndexMap<Option<
 }
 
 /// True if an app that went Direct under `old` goes to one of `routes` under `new` (explicitly or by default), if a
-/// website that did, or may have with its app, no longer does, or if an app or website is newly blocked.
+/// website that did, or may have with its app, no longer does, or if an app or website is newly blocked. So does any
+/// change to the DNS rules, the user's or the tailnet's: their names may have gone Direct.
 pub fn leaves_direct(old: Option<&Setup>, new: &Setup, routes: &IndexSet<String>) -> bool {
     let Some(old) = old else { return false };
     let blocked = |k: &String| new.apps[k] == BLOCK && old.apps.get(k) != new.apps.get(k);
@@ -383,7 +385,8 @@ pub fn leaves_direct(old: Option<&Setup>, new: &Setup, routes: &IndexSet<String>
         (_, Some(BLOCK)) => true,
         (a, b) => a.is_none_or(|a| a == DIRECT) && b != Some(DIRECT),
     };
-    if new.apps.keys().any(blocked) || was.keys().chain(now.keys()).any(site) {
+    let rules = |s: &Setup| Rules::new(s, None, &IndexSet::new()).list;
+    if new.apps.keys().any(blocked) || was.keys().chain(now.keys()).any(site) || rules(old) != rules(new) {
         return true;
     }
     routes.iter().any(|id| {
@@ -499,7 +502,7 @@ fn again(
 mod tests {
     use super::*;
     use crate::compiler::tests::{opts, pairs, strs};
-    use crate::model::{Country, Prefs};
+    use crate::model::{Country, DnsRule, Prefs};
     use crate::providers::{Field, encode, key_provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1029,6 +1032,17 @@ mod tests {
         let on = Setup { sites: pairs(&[("x.fritz.box", "v")]), ..old };
         let off = Setup { prefs: Prefs { lan: false, ..on.prefs.clone() }, ..on.clone() };
         assert!(on.prefs.lan && leaves_direct(Some(&on), &off, &IndexSet::new()));
+        // Any change to a DNS rule: its names may have gone out another way.
+        let rule = |server: &str| DnsRule { names: "lan".into(), server: server.into(), via: "ts".into() };
+        let ruled =
+            |rules: Vec<DnsRule>| Setup { prefs: Prefs { dns_rules: rules, ..off.prefs.clone() }, ..off.clone() };
+        let (one, other) = (ruled(vec![rule("100.64.0.1")]), ruled(vec![rule("100.64.0.2")]));
+        assert!(
+            leaves_direct(Some(&off), &one, &IndexSet::new()) && leaves_direct(Some(&one), &other, &IndexSet::new())
+        );
+        assert!(
+            leaves_direct(Some(&one), &off, &IndexSet::new()) && !leaves_direct(Some(&one), &one, &IndexSet::new())
+        );
     }
 
     /// Two imports of one key on one server with other settings: the second is blocked, the first runs.

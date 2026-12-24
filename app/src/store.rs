@@ -1375,7 +1375,9 @@ mod tests {
         writable(dir.path(), false);
         let s = store(dir.path());
         assert_eq!(None, *s.unreadable.borrow());
-        let as_read: Setup = serde_json::from_str(old).unwrap();
+        // Only the tailnet's DNS rules are off, which that version didn't know.
+        let mut as_read: Setup = serde_json::from_str(old).unwrap();
+        as_read.prefs.tailnet_dns = false;
         assert_eq!(Setup { version: VERSION, ..as_read }, s.current());
         assert!(!s.update(|s| Setup { default_route: "us".into(), ..s.clone() }));
         assert!(*s.unsaved.borrow() && !copy.exists());

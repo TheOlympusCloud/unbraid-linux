@@ -14,9 +14,11 @@
 //! - Every connection is matched to its process, so statistics can name the app.
 //! - A name under a domain one of the computer's networks gives (a work VPN's, through systemd-resolved or
 //!   resolv.conf) gets its real address from that network, asked through it: the engine's `local` server knows them.
-//!   A domain or website the user gave a VPN route, or blocked, keeps it.
+//!   A domain or website the user gave a VPN route, or blocked, keeps it, and so does a name of the user's own DNS rules;
+//!   the tailnet's rules come after.
 
 use crate::apps::Matchers;
+use crate::compiler::network_names;
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 
@@ -44,8 +46,12 @@ const ACTION: [&str; 16] = [
 pub fn config(json: &str, apps: impl Fn(&str) -> Matchers, own: Option<&str>, user: u32) -> String {
     let mut c: Map<String, Value> = serde_json::from_str(json).expect("the compiler's own config");
     let mut dns_rules = rules(&c["dns"]["rules"], &apps, user);
-    // Ahead of the fake addresses for every name (the last rule that gives some), which would send such a name to an exit
-    // that doesn't know it.
+    // Ahead of the tailnet's DNS rules, whose place the compiler marks, and of the fake addresses for every name (the last
+    // rule that gives some), which would send such a name to an exit that doesn't know it.
+    let place = dns_rules.iter().position(|r| *r == network_names());
+    if let Some(at) = place {
+        dns_rules.remove(at);
+    }
     let fake = dns_rules.iter().rposition(|r| r["server"] == "fake").unwrap_or(dns_rules.len());
     // Except the domains the user sends through a route (the rules after the fake addresses that name some): a real
     // address from the network would carry no name, so the connection would miss its route. Websites on Direct stay with
@@ -73,14 +79,15 @@ pub fn config(json: &str, apps: impl Fn(&str) -> Matchers, own: Option<&str>, us
         })
         .collect();
     network.push(if routed.is_empty() {
-        json!({"preferred_by": ["local"], "server": "local"})
+        network_names()
     } else {
         json!({"type": "logical", "mode": "and", "server": "local", "rules": [
             {"preferred_by": ["local"]},
             {"domain_suffix": routed, "invert": true},
         ]})
     });
-    dns_rules.splice(fake..fake, network);
+    let at = place.unwrap_or(fake);
+    dns_rules.splice(at..at, network);
     c["dns"]["rules"] = Value::Array(dns_rules);
     for i in c["inbounds"].as_array_mut().into_iter().flatten() {
         if let Some(i) = i.as_object_mut() {
@@ -522,6 +529,27 @@ mod tests {
         let c: Value = serde_json::from_str(&config(&c, apps, None, 1000)).unwrap();
         assert_eq!(json!({"preferred_by": ["local"]}), c["dns"]["rules"][1]["rules"][0]);
         assert_eq!(json!({"domain_suffix": ["corp"], "invert": true}), c["dns"]["rules"][1]["rules"][1]);
+    }
+
+    /// A network's own names go after the user's DNS rules and before the tailnet's, where the compiler marks it; the
+    /// mark itself is gone.
+    #[test]
+    fn network_lookups_go_where_the_compiler_marks_them() {
+        let list = json!([
+            {"domain_suffix": ["mine"], "server": "fake"},
+            {"preferred_by": ["local"], "server": "local"},
+            {"domain_suffix": ["theirs"], "server": "fake"},
+            {"query_type": ["A", "AAAA"], "server": "fake"},
+            {"domain_suffix": ["corp"], "server": "x"},
+        ]);
+        let c = json!({"dns": {"rules": list}, "inbounds": [], "route": {"rules": []}}).to_string();
+        let c: Value = serde_json::from_str(&config(&c, apps, None, 1000)).unwrap();
+        let dns = c["dns"]["rules"].as_array().unwrap();
+        assert_eq!(
+            (5, json!(["mine"]), json!(["theirs"])),
+            (dns.len(), dns[0]["domain_suffix"].clone(), dns[2]["domain_suffix"].clone())
+        );
+        assert_eq!(json!([{"preferred_by": ["local"]}, {"domain_suffix": ["corp"], "invert": true}]), dns[1]["rules"]);
     }
 
     #[test]

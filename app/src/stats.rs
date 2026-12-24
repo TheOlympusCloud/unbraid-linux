@@ -8,6 +8,7 @@
 use crate::app::store;
 use crate::clock::elapsed_realtime;
 use crate::compiler::{PROBE, TAILNET, TS_TAG};
+use crate::dns_rules::{self, Rules};
 use crate::engine_api::daemon::ConnectionEvents;
 use crate::error::{Error, Result};
 use crate::model::{DIRECT, Route, Server, Setup};
@@ -923,7 +924,8 @@ impl Worker {
             let tested =
                 if e.own { speed_test::exit_on(tag, engine_no) } else { speed_test::node_exit_on(tag, engine_no) };
             // The running setup's assignment, not one still being edited.
-            let exit = exit_of(tag, &setup.route_of(&app), tags, home_rule(&e.rule, setup), tested);
+            let exit =
+                exit_of(tag, &setup.route_of(&app), tags, tag == Some(TS_TAG) && home_rule(&e.rule, setup), tested);
             let id = ids.entry(exit.clone()).or_insert_with(|| note(&exit, setup)).clone();
             Conn { app, exit: id, server: servers.get(&exit).map(|s| s.name.clone()), up: 0, down: 0 }
         };
@@ -1106,14 +1108,20 @@ fn app_of(e: &Ev, setup: &Setup) -> String {
 
 /// Whether `rule` (in the engine's words) is the home network's own over Tailscale, and not the networks and domains of
 /// a route on a Tailscale exit, which share its tunnel: the tailnet's range leads the home networks' rule, and a rule
-/// for domains holds only the home's or only one route's. A long list ends in "...".
+/// for domains holds only the home's, only one route's, or one DNS rule's names ([`crate::dns_rules`]), whose addresses
+/// follow after "&&". A long list ends in "...".
 fn home_rule(rule: &str, setup: &Setup) -> bool {
     let bare = |list: &str| list.trim_start_matches('[').trim_end_matches(']').trim_end_matches("...").to_string();
     if let Some(networks) = rule.strip_prefix("ip_cidr=") {
         return bare(networks).split(' ').next() == Some(TAILNET);
     }
-    rule.strip_prefix("domain_suffix=")
-        .is_some_and(|d| bare(d).split(' ').all(|d| setup.home.domains.iter().any(|h| h == d)))
+    let Some(names) = rule.split(" && ").next().and_then(|r| r.strip_prefix("domain_suffix=")) else { return false };
+    let names = bare(names);
+    names.split(' ').all(|d| setup.home.domains.iter().any(|h| h == d))
+        || Rules::new(setup, None, &IndexSet::new())
+            .list
+            .iter()
+            .any(|r| r.rule.names == names && r.rule.via != dns_rules::VIA_EXIT)
 }
 
 /// The tunnel tag says which tunnel; when routes share it, the app's `own` route among them says which route. The home
@@ -1152,7 +1160,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Location, OvpnProfile, SsProfile, WgPeer};
+    use crate::model::{DnsRule, Location, OvpnProfile, SsProfile, TailnetDns, TsDnsRoute, TsDnsServer, WgPeer};
 
     fn nl() -> Route {
         Route::new("r1", Location::country("nord", 153, "nl", "Netherlands"))
@@ -1537,12 +1545,27 @@ mod tests {
         };
         setup.home.tailscale = true;
         setup.home.domains = vec!["home.example".into(), "nas.example".into()];
+        setup.prefs.dns_rules = vec![DnsRule { names: "lan".into(), server: "100.64.0.9".into(), via: "ts".into() }];
+        let route = |names: &str, addr: &str, tailnet| TsDnsRoute {
+            names: names.into(),
+            servers: vec![TsDnsServer { addr: addr.into(), tailnet, with_exit_node: false }],
+            applies: true,
+        };
+        setup.home.ts_dns = Some(TailnetDns {
+            control_url: "https://controlplane.tailscale.com".into(),
+            tailnet: String::new(),
+            user: String::new(),
+            routes: vec![route("corp.test", "100.64.0.53", true), route("public.test", "9.9.9.9", false)],
+            confirmed: true,
+        });
         for home in [
             "ip_cidr=100.64.0.0/10",
             "ip_cidr=[100.64.0.0/10 192.168.1.0/24]",
             "ip_cidr=[100.64.0.0/10 192.168.1.0/24 192.168.2.0/24...]",
             "domain_suffix=home.example",
             "domain_suffix=[home.example nas.example]",
+            "domain_suffix=lan && ip_cidr=[10.0.0.0/8 172.16.0.0/12 192.168.0.0/16...]",
+            "domain_suffix=corp.test && !domain_suffix=net.corp.test",
         ] {
             assert!(home_rule(home, &setup), "{home}");
         }
@@ -1552,6 +1575,8 @@ mod tests {
             "ip_cidr=[10.0.0.0/8 100.64.0.0/10]",
             "domain_suffix=work.example",
             "domain_suffix=[home.example work.example]",
+            "domain_suffix=public.test", // a server on the internet, through the default route
+            "domain_suffix=other && ip_cidr=10.0.0.0/8",
             "process_path=/usr/bin/ssh",
             "domain_suffix=",
         ] {
