@@ -3,6 +3,7 @@
 use super::*;
 use crate::limits::{self, LIMIT_OPT};
 use crate::providers::{self, MTU, PROTECT};
+use crate::ui::routes::used_by;
 use crate::ui::status::published_on;
 
 /// A provider page's settings, in order: its own blocking, its options and, unless it's OpenVPN, the MTU. Blocks on
@@ -112,7 +113,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
             routes
                 .iter()
                 .map(|r| {
-                    let apps = s.apps.values().filter(|v| **v == r.id).count();
+                    let on = |m: &IndexMap<String, String>| m.values().filter(|v| **v == r.id).count();
                     // A route that turned the provider's blocking on or off for itself says so.
                     let own = r
                         .filter
@@ -121,7 +122,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
                     let uses = if r.id == s.default_route {
                         "Default route".to_string()
                     } else {
-                        format!("{apps} {}", if apps == 1 { "app" } else { "apps" })
+                        used_by(on(&s.apps), on(&s.sites))
                     };
                     let line = [Some(uses), i.vpn.servers.get(&r.id).map(|sv| sv.name.clone()), own]
                         .into_iter()
@@ -248,6 +249,14 @@ mod tests {
             ("Default route", "1 app", "US", 1),
             (used.rows[0].sub.as_str(), used.rows[1].sub.as_str(), used.rows[1].value.as_str(), used.rows[1].hue)
         );
+        // Websites count too; a route only they use doesn't read as unused.
+        w.setup.sites = [("a.example", "us"), ("b.example", "it"), ("c.example", "it")]
+            .map(|(n, r)| (n.to_string(), r.to_string()))
+            .into_iter()
+            .collect();
+        w.setup.apps.retain(|_, r| r != "it");
+        let used: Vec<String> = w.view().groups[2].rows.iter().map(|r| r.sub.clone()).collect();
+        assert_eq!(["Default route", "1 app · 1 website", "2 websites"], used[..]);
         let adv = v.groups.iter().find(|g| g.advanced).expect("Advanced settings");
         assert_eq!("Advanced settings", adv.rows[0].title);
         assert!(adv.rows[0].sub.contains("MTU: Default (1280)"), "{}", adv.rows[0].sub);

@@ -222,6 +222,8 @@ pub struct Ui {
     pub apps: watch::Sender<Vec<AppInfo>>,
     /// The installed-apps notice: the app list is read only once the user accepted it.
     pub disclosed: watch::Sender<bool>,
+    /// The list of websites just imported, while the page offers to undo it.
+    pub site_undo: watch::Sender<Option<crate::site_import::Batch>>,
     /// Exit checks by route id ([`exit_check`]): kept in memory only, and dropped when the VPN stops.
     pub exits: watch::Sender<IndexMap<String, ExitReport>>,
     /// Engine start and attempts asked of it: four at most, also when Routes is opened again.
@@ -400,6 +402,7 @@ impl Ui {
             refreshed: watch::Sender::new(0),
             apps: watch::Sender::new(vec![]),
             disclosed: watch::Sender::new(disclosed),
+            site_undo: watch::Sender::new(None),
             exits: watch::Sender::new(IndexMap::new()),
             tried: Mutex::new((0, 0)),
             notice: watch::Sender::new(None),

@@ -2,12 +2,14 @@
 
 use crate::compiler::MISSING_DEFAULT;
 use crate::exit_check::ExitReport;
-use crate::model::{CarriesDefault, DIRECT, Route, Server, Setup};
+use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Server, Setup};
 use crate::providers;
+use crate::sites;
 use crate::stats;
 use crate::ui::picker::NORD_GROUPS;
 use crate::ui::profiles::{UseBarView, use_bar};
 use crate::ui::stats::rate;
+use crate::ui::websites::count as sites_count;
 use crate::ui::{drop_removes, route_refused};
 use crate::vpn::{Ask, MISSING_APPS, Phase, TsNode, VpnState, vpn_on};
 use indexmap::{IndexMap, IndexSet};
@@ -50,6 +52,8 @@ pub struct Inputs<'a> {
     pub asking: bool,
     /// Providers whose new key may not reach all their servers yet ([`providers::setting_up`]).
     pub setting_up: &'a HashSet<String>,
+    /// The tailnet's domain as Tailscale reported it: a website it answers isn't on its route.
+    pub tailnet: Option<&'a str>,
     /// Live speeds; read while statistics are recorded.
     pub live: Option<&'a stats::Live>,
     /// Now, in epoch ms: the connection's clock and a pause's ring.
@@ -138,22 +142,27 @@ pub struct AppMark {
     pub letter: String,
 }
 
-/// A route as Routes shows it: the default route's card, or an exception's row. Direct is no route: no code, no colour.
+/// A route as Routes shows it: the default route's card, or an exception's row. Direct and Block are no routes: no code,
+/// no colour.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RouteCard {
-    /// The route's id, or [`DIRECT`].
+    /// The route's id, [`DIRECT`] or [`BLOCK`].
     pub id: String,
     pub direct: bool,
+    pub block: bool,
     pub code: String,
     pub hue: i32,
     pub name: String,
     pub place: String,
     /// The default route's server and its load while connected: "nl1256 · 9% load".
     pub server: String,
-    /// Who it carries: "All other apps · 8" or "8 apps · 2 chosen" on the default route, the apps on an exception.
+    /// Who it carries: "All other apps · 8" or "8 apps · 2 chosen" on the default route, the apps and websites on an
+    /// exception.
     pub apps_label: String,
-    /// No app uses it: its label is dim.
+    /// No app or website uses it: its label is dim.
     pub no_apps: bool,
+    /// Only websites use it: their mark stands where the apps' icons would.
+    pub sites_only: bool,
     /// The first five apps' icons.
     pub apps: Vec<AppMark>,
     /// Apps past those five: "+N".
@@ -231,9 +240,11 @@ pub struct RoutesView {
     pub default_missing: bool,
     /// Apps on a route that no longer exists, said once with Follow default; "" when none.
     pub missing_apps: String,
+    /// Websites on a route that no longer exists, said once with Remove; "" when none.
+    pub missing_sites: String,
     pub default_route: RouteCard,
     pub exceptions: Vec<RouteCard>,
-    /// No exception yet: the note that every app takes the default route.
+    /// No exception yet, for an app or a website: the note that every app takes the default route.
     pub all_default: bool,
     /// Many Nord locations at once: the note on Nord's limit.
     pub nord_note: bool,
@@ -341,6 +352,16 @@ pub fn missing_apps_text(n: usize) -> String {
     format!("{who} offline. Choose a route for {them}.")
 }
 
+/// `n` websites whose route no longer exists: blocked until they get another.
+pub fn missing_sites_text(n: usize) -> String {
+    let (who, them) = if n == 1 {
+        ("1 website is on a route that no longer exists, so it's".to_string(), "it")
+    } else {
+        (format!("{n} websites are on a route that no longer exists, so they're"), "them")
+    };
+    format!("{who} blocked. Remove {them}, or choose a route on Apps.")
+}
+
 /// The Tailscale exit device route `r` goes through, while Tailscale runs and says it is offline: the route's apps have
 /// no internet until it is back.
 pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNode> {
@@ -424,18 +445,29 @@ pub fn place(r: &Route, live: Option<&VpnState>) -> String {
         .join(" · ")
 }
 
-/// App names for a small group ("Signal", "Bank A, Bank B"), the app count for a larger one ("7 apps").
-pub fn apps_label(pkgs: &[&str], labels: &IndexMap<&str, &str>) -> String {
-    match pkgs.len() {
+/// App and website names for a small group ("Signal", "Bank A, bank.example"), their counts for a larger one ("7 apps",
+/// "7 apps · 2 websites").
+pub fn apps_label(pkgs: &[&str], labels: &IndexMap<&str, &str>, on: &[&str]) -> String {
+    match pkgs.len() + on.len() {
         0 => "No apps assigned".into(),
         1..=3 => pkgs
             .iter()
             .map(|p| {
                 labels.get(p).map_or_else(|| p.rsplit('.').next().unwrap_or_default().to_string(), |l| l.to_string())
             })
+            .chain(on.iter().map(|n| sites::shown(n)))
             .collect::<Vec<_>>()
             .join(", "),
-        n => count(n),
+        _ => used_by(pkgs.len(), on.len()),
+    }
+}
+
+/// How many apps and websites use a route: "2 apps · 1 website", either alone, or "0 apps".
+pub fn used_by(apps: usize, on: usize) -> String {
+    match (apps, on) {
+        (_, 0) => count(apps),
+        (0, _) => sites_count(on),
+        _ => format!("{} · {}", count(apps), sites_count(on)),
     }
 }
 
@@ -532,6 +564,16 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
         } else {
             menu.push(action(Act::AssignInApps, "Assign apps to Direct in Apps"));
         }
+        return (menu, sheet);
+    }
+    if id == BLOCK {
+        sheet.title = "Block".into();
+        sheet.lead =
+            "Apps here can't connect to anything through unbraid while unbraid is connected, though names they \
+                      ask the system for may still be looked up. No app can look up a website here through unbraid, or \
+                      reach it by name. Paused or disconnected, unbraid blocks nothing. Assign them in Apps."
+                .into();
+        menu.push(action(Act::AssignInApps, "Assign apps to Block in Apps"));
         return (menu, sheet);
     }
     let name = shown.route(Some(id)).map(Route::name).unwrap_or_default();
@@ -656,15 +698,19 @@ pub fn view(i: &Inputs) -> RoutesView {
     }
     // A profile lists its own routes, and routes nothing uses yet (one just added), never another profile's.
     let hidden = s.hidden_routes(draft);
-    // Direct is built in, not a route: listed once an app in this profile uses it (its default shows as the card above).
+    let mut sites_by: IndexMap<&str, Vec<&str>> = IndexMap::new();
+    for (name, route) in sites::applied(&shown, i.tailnet) {
+        sites_by.entry(route).or_default().push(name);
+    }
+    // Direct and Block are built in, not routes: listed once an app or a website in this profile is on them (Direct as
+    // the default shows as the card above).
+    let used = |id: &str| by_route.contains_key(id) || sites_by.contains_key(id);
     let ids: Vec<&str> = shown
         .routes
         .iter()
         .map(|r| r.id.as_str())
-        .chain([DIRECT])
-        .filter(|id| {
-            *id != shown.default_route && !hidden.contains(*id) && (*id != DIRECT || by_route.contains_key(DIRECT))
-        })
+        .chain([DIRECT, BLOCK].into_iter().filter(|id| used(id)))
+        .filter(|id| *id != shown.default_route && !hidden.contains(*id))
         .collect();
     let labels: IndexMap<&str, &str> = i.apps.iter().map(|a| (a.pkg.as_str(), a.label.as_str())).collect();
     // The default carries every app not sent elsewhere; its icons show the user's apps before the system's.
@@ -690,24 +736,29 @@ pub fn view(i: &Inputs) -> RoutesView {
     let card = |id: &str| -> RouteCard {
         let route = shown.route(Some(id));
         let pkgs = by_route.get(id).cloned().unwrap_or_default();
+        let on = sites_by.get(id).cloned().unwrap_or_default();
+        let unused = pkgs.is_empty() && on.is_empty();
         let (apps, more) = marks(&pkgs, &labels);
         let (menu, sheet) = route_actions(s, &shown, draft, i.apps, id);
         let exit =
             if route.is_some() && offline_exit(vpn, route).is_none() { exit_of(id) } else { ExitLine::default() };
         RouteCard {
             id: id.into(),
-            direct: route.is_none(),
+            direct: route.is_none() && id != BLOCK,
+            block: id == BLOCK,
             code: route.map(Route::code).unwrap_or_default(),
             hue: route.map_or(0, |r| r.hue),
-            name: route.map_or_else(|| "Direct".into(), Route::name),
-            place: route.map_or_else(|| "Skips the VPN".into(), |r| place(r, live)),
+            name: route.map_or_else(|| if id == BLOCK { "Block" } else { "Direct" }.into(), Route::name),
+            place: route
+                .map_or_else(|| if id == BLOCK { "No traffic" } else { "Skips the VPN" }.into(), |r| place(r, live)),
             server: String::new(),
             // A route only domains or networks use says which.
-            apps_label: match route.map(|r| r.destinations.join(", ")).filter(|d| pkgs.is_empty() && !d.is_empty()) {
+            apps_label: match route.map(|r| r.destinations.join(", ")).filter(|d| unused && !d.is_empty()) {
                 Some(d) => format!("For every app: {d}"),
-                None => apps_label(&pkgs, &labels),
+                None => apps_label(&pkgs, &labels, &on),
             },
-            no_apps: pkgs.is_empty() && route.is_none_or(|r| r.destinations.is_empty()),
+            no_apps: unused && route.is_none_or(|r| r.destinations.is_empty()),
+            sites_only: pkgs.is_empty() && !on.is_empty(),
             apps,
             more,
             wide: exit.ip && exit.text.contains(':'),
@@ -733,6 +784,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             apps: marks(&default_apps, &labels).0,
             more: 0,
             no_apps: false,
+            sites_only: false,
             ..card(&shown.default_route)
         }
     };
@@ -799,6 +851,7 @@ pub fn view(i: &Inputs) -> RoutesView {
     };
     // What the page says itself, with a way to fix it, isn't said again as the connection's error.
     let missing_apps = shown.apps_on_missing().len();
+    let missing_sites = shown.sites_on_missing().len();
     let error = vpn.error.as_ref().map(|e| {
         let e = if missing_apps > 0 { e.replace(MISSING_APPS, "") } else { e.clone() };
         if shown.default_missing() { e.replace(MISSING_DEFAULT, "") } else { e }.trim().to_string()
@@ -877,9 +930,12 @@ pub fn view(i: &Inputs) -> RoutesView {
         not_set: shown.default_route.is_empty(),
         default_missing: !shown.default_route.is_empty() && shown.default_missing(),
         missing_apps: if missing_apps > 0 { missing_apps_text(missing_apps) } else { String::new() },
+        missing_sites: if missing_sites > 0 { missing_sites_text(missing_sites) } else { String::new() },
         default_route,
         exceptions,
-        all_default: shown.apps.values().all(|r| *r == shown.default_route) && !shown.default_route.is_empty(),
+        all_default: shown.apps.values().all(|r| *r == shown.default_route)
+            && sites_by.is_empty()
+            && !shown.default_route.is_empty(),
         nord_note: s.active_routes().iter().filter(|r| !r.imported() && r.loc.provider == "nord").count() > 6,
         lit,
         exits: exits.collect(),
@@ -995,6 +1051,7 @@ mod tests {
                 exits: &self.exits,
                 asking: false,
                 setting_up: &self.setting_up,
+                tailnet: None,
                 live: None,
                 now: 0,
             })
@@ -1047,6 +1104,54 @@ mod tests {
             v.exits.iter().map(|e| e.name.as_str()).collect::<Vec<_>>()
         );
         assert!(v.home.is_none());
+    }
+
+    /// Websites count for the route they go through: one only websites use isn't unused, and Direct and Block are listed
+    /// for a website alone. One something else answers counts nowhere.
+    #[test]
+    fn websites_on_their_routes() {
+        let mut s = set_up();
+        s.apps.retain(|_, r| r == "us");
+        let on = |pairs: &[(&str, &str)]| pairs.iter().map(|(n, r)| (n.to_string(), r.to_string())).collect();
+        s.sites = on(&[("a.example", "us"), ("b.example", "it"), ("c.example", DIRECT), ("d.example", BLOCK)]);
+        let v = Fixture::new(s.clone()).view(None);
+        let rows: Vec<_> = v
+            .exceptions
+            .iter()
+            .map(|r| (r.name.as_str(), r.place.as_str(), r.apps_label.as_str(), r.no_apps, r.sites_only))
+            .collect();
+        assert_eq!(
+            vec![
+                ("United States", "Nord · Fastest", "Firefox, Thunderbird, a.example", false, false),
+                ("Italy", "Nord · Fastest", "b.example", false, true),
+                ("Direct", "Skips the VPN", "c.example", false, true),
+                ("Block", "No traffic", "d.example", false, true),
+            ],
+            rows
+        );
+        let block = &v.exceptions[3];
+        assert!(block.block && !block.direct && v.exceptions[2].direct);
+        assert_eq!("Assign apps to Block in Apps", block.menu[0].text);
+        assert!(block.sheet.lead.contains("names they ask the system for may still be looked up"));
+
+        s.apps.clear();
+        s.sites = on(&[("a.example", BLOCK)]);
+        assert!(!Fixture::new(s.clone()).view(None).all_default, "a website has a route of its own");
+        s.routes[1].destinations = vec!["a.example".into()];
+        s.added = vec!["us".into()];
+        let v = Fixture::new(s.clone()).view(None);
+        assert!(v.all_default && v.exceptions.iter().all(|r| !r.block), "the route's own domain wins");
+
+        s.sites = on(&[("a.example", "gone"), ("b.example", "us")]);
+        assert_eq!(
+            "1 website is on a route that no longer exists, so it's blocked. Remove it, or choose a route on Apps.",
+            Fixture::new(s.clone()).view(None).missing_sites
+        );
+        s.sites["b.example"] = "gone".into();
+        assert_eq!(
+            "2 websites are on a route that no longer exists, so they're blocked. Remove them, or choose a route on Apps.",
+            Fixture::new(s).view(None).missing_sites
+        );
     }
 
     /// Before the apps are listed, apps go by their keys and the default counts none.
@@ -1187,6 +1292,7 @@ mod tests {
             exits: &f.exits,
             asking: true,
             setting_up: &f.setting_up,
+            tailnet: None,
             live: None,
             now: 3_723_000 + 1_000,
         });
@@ -1445,6 +1551,7 @@ mod tests {
                 exits: &f.exits,
                 asking: false,
                 setting_up: &setting_up,
+                tailnet: None,
                 live: None,
                 now: 0,
             })
@@ -1527,9 +1634,16 @@ mod tests {
     #[test]
     fn app_names_and_icons() {
         let labels: IndexMap<&str, &str> = [("a.b.Signal", "Signal")].into_iter().collect();
-        assert_eq!("No apps assigned", apps_label(&[], &labels));
-        assert_eq!("Signal, Bank", apps_label(&["a.b.Signal", "org.Bank"], &labels));
-        assert_eq!("4 apps", apps_label(&["a", "b", "c", "d"], &labels));
+        assert_eq!("No apps assigned", apps_label(&[], &labels, &[]));
+        assert_eq!("Signal, Bank", apps_label(&["a.b.Signal", "org.Bank"], &labels, &[]));
+        assert_eq!("4 apps", apps_label(&["a", "b", "c", "d"], &labels, &[]));
+        // Websites count with them, by the names people read.
+        assert_eq!(
+            "Signal, bücher.example (xn--bcher-kva.example)",
+            apps_label(&["a.b.Signal"], &labels, &["xn--bcher-kva.example"])
+        );
+        assert_eq!("3 apps · 1 website", apps_label(&["a", "b", "c"], &labels, &["a.example"]));
+        assert_eq!("4 websites", apps_label(&[], &labels, &["a.com", "b.com", "c.com", "d.com"]));
         assert_eq!("1 app", count(1));
         let (icons, more) = marks(&["a", "b", "c", "d", "e", "f", "g"], &labels);
         assert_eq!((5, 2), (icons.len(), more));

@@ -64,6 +64,7 @@ export struct AppMark {
 export struct RouteCard {
     id: string,
     direct: bool,
+    block: bool,
     code: string,
     hue: int,
     name: string,
@@ -71,6 +72,7 @@ export struct RouteCard {
     server: string,
     apps-label: string,
     no-apps: bool,
+    sites-only: bool,
     apps: [AppMark],
     more: int,
     exit: ExitLine,
@@ -135,6 +137,8 @@ export global RoutesPage {
     in property <bool> default-missing;
     // Apps on a route that no longer exists, in words ("" for none).
     in property <string> missing-apps;
+    // Websites on a route that no longer exists, said once with Remove; "" when none.
+    in property <string> missing-sites;
     // The profile a switch waits for, asked about first: no profile holds the setup in use ("" for none). [previous]:
     // an older Previous profile would be replaced.
     in property <string> switch-to;
@@ -162,6 +166,8 @@ export global RoutesPage {
     callback choose-default-of(name: string);
     // The apps on a route that no longer exists follow the default from now on.
     callback follow-default();
+    // The websites on a route that no longer exists go from the list.
+    callback remove-missing-sites();
     // The answer to [switch-to]: the setup in use saved as [name] (blank: Previous), then the switch; what is wrong
     // with the name, or "". Then: the switch without saving, and neither.
     callback save-and-switch(name: string) -> string;
@@ -425,9 +431,11 @@ component RouteRow {
     private property <length> menu-y;
     private property <length> top-r: self.main ? 24px : self.i == 0 ? 22px : 6px;
     private property <length> bottom-r: self.main ? 24px : self.i == self.n - 1 ? 22px : 6px;
+    // Direct and Block: outside every tunnel.
+    private property <bool> apart: self.card.direct || self.card.block;
     private property <color> tint: !self.lit ? Ink.line : self.card.direct ? Ink.direct : Ink.route(self.card.hue);
     private property <color> fill: self.main && self.lit && !self.card.direct ? Ink.surface.mix(self.tint, 88%)
-        : self.main || !self.card.direct ? Ink.surface : transparent;
+        : self.main || !self.apart ? Ink.surface : transparent;
     min-height: max(72px + 2px, body.min-height);
     preferred-height: max(72px + 2px, body.preferred-height);
     squish := Squish {
@@ -445,7 +453,7 @@ component RouteRow {
         border-top-right-radius: root.top-r;
         border-bottom-left-radius: root.bottom-r;
         border-bottom-right-radius: root.bottom-r;
-        if root.card.direct && !root.main: Dashed {
+        if root.apart && !root.main: Dashed {
             width: parent.width;
             height: parent.height;
             top-radius: root.top-r;
@@ -480,10 +488,23 @@ component RouteRow {
             VerticalLayout {
                 width: Rows.apps-column;
                 spacing: 8px;
-                AppStack {
+                if !root.card.sites-only: AppStack {
                     apps: root.card.apps;
                     more: root.card.more;
-                    edge: root.card.direct && !root.main ? Ink.ground : root.fill;
+                    edge: root.apart && !root.main ? Ink.ground : root.fill;
+                }
+                if root.card.sites-only: HorizontalLayout {
+                    alignment: start;
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 8px;
+                        background: Ink.surface-top;
+                        Icon {
+                            icon: Icons.link;
+                            size: 16px;
+                        }
+                    }
                 }
                 Caption {
                     text: root.card.apps-label;
@@ -536,9 +557,10 @@ component RouteRow {
                 alignment: end;
                 Middle {
                     RouteMark {
-                        code: root.card.direct ? "··" : root.card.code;
-                        color: root.card.direct ? Ink.direct : root.lit ? Ink.route(root.card.hue) : Ink.faint;
+                        code: root.apart ? "··" : root.card.code;
+                        color: root.card.block ? Ink.bad : root.card.direct ? Ink.direct : root.lit ? Ink.route(root.card.hue) : Ink.faint;
                         direct: root.card.direct;
+                        block: root.card.block;
                         accessible-role: none;
                     }
                 }
@@ -565,7 +587,7 @@ component RouteRow {
 
 // A card on Routes that asks for one thing: its action does it, the close button puts it away. One that [stays] has no
 // close button: it goes once it is settled.
-component Notice inherits HorizontalLayout {
+export component Notice inherits HorizontalLayout {
     in property <bool> stays;
     in property <string> icon;
     in property <color> tint;
@@ -1260,6 +1282,16 @@ export component RoutesScreen inherits Rectangle {
                         stays: true;
                         acted => {
                             RoutesPage.follow-default();
+                        }
+                    }
+                    if RoutesPage.missing-sites != "": Notice {
+                        icon: Icons.error;
+                        tint: Ink.bad;
+                        text: RoutesPage.missing-sites;
+                        action: "Remove";
+                        stays: true;
+                        acted => {
+                            RoutesPage.remove-missing-sites();
                         }
                     }
                     SectionLabel {

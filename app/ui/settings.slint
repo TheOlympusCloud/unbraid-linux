@@ -3,7 +3,7 @@
 
 import { Ink, Type, Overline, Small, Title, Body, Sub, Caption } from "theme.slint";
 import { Icons, Icon } from "icons.slint";
-import { Metrics, Tappable, IconTap, SectionLabel, GroupRow, RowKind, RowText, Toggle, RouteMark, Keys, Secondary, Primary } from "components.slint";
+import { Metrics, Tappable, IconTap, SectionLabel, GroupRow, RowKind, RowText, Toggle, RouteMark, Keys, Secondary, Primary, ListView } from "components.slint";
 import { Chevron, CaptionRow, Prompt, DialogField } from "inputs.slint";
 import { PageHeader, Desk } from "shell.slint";
 import { BottomSheet } from "limit_sheet.slint";
@@ -557,15 +557,6 @@ component Group inherits VerticalLayout {
             text: root.group.caption;
         }
     }
-}
-
-// A list that lays out only the rows in view, for the licences' long texts (the compiler does that for a "ListView").
-component ListView inherits Flickable {
-    out property <length> visible-height: self.height;
-    out property <length> visible-width: self.width;
-    content-width: self.width;
-    mouse-drag-pan-enabled: false;
-    @children
 }
 
 // The screen: the subjects, then the page shown. Put SettingsDialogs at the window's end, so they cover everything.

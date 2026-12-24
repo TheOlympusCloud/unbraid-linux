@@ -1,5 +1,6 @@
 // The Apps page: the installed apps as a table (search, filter by exit, sort by any column), the selected app's route
-// choices in the panel on the right, and its routes at once in a menu at a right click.
+// choices in the panel on the right, and its routes at once in a menu at a right click. Its other list, the websites,
+// is websites.slint.
 
 import { Ink, Overline, Small, Title, Body, Sub, Caption } from "theme.slint";
 import { Icons, Icon } from "icons.slint";
@@ -7,12 +8,13 @@ import { Motion } from "motion.slint";
 import { StateLayer, FocusRing, Tappable, SearchField, RouteMark, GroupRow, RowKind, Toggle, AppIcon, Secondary } from "components.slint";
 import { PageHeader, PillButton, PillKind, ClickMenu, MenuItem, MenuLabel } from "shell.slint";
 
-// An exit filter: a route's chip (a dot in its colour, hue), "Not set" (hue -1, no dot) or Direct (its glyph).
+// An exit filter: a route's chip (a dot in its colour, hue), "Not set" (hue -1, no dot), Direct or Block (their glyphs).
 export struct ExitChip {
     id: string,
     label: string,
     hue: int,
     direct: bool,
+    block: bool,
     on: bool,
 }
 
@@ -24,7 +26,7 @@ export struct ColumnHead {
 }
 
 // A row of the table. [icon] is the app's picture, empty for its initial ([letter]); [unset] shows in place of the
-// route's mark while the app has no exit; hue -1 is Direct's colour.
+// route's mark while the app has no exit; hue -1 is Direct's colour, or Block's.
 export struct AppRow {
     key: string,
     label: string,
@@ -36,11 +38,12 @@ export struct AppRow {
     hue: int,
     filled: bool,
     direct: bool,
+    block: bool,
     note: string,
     today: string,
 }
 
-// Where the selected app can go: a tile in the panel, a row of its menu; [id] "" follows the default.
+// Where the selected app or website can go: a tile in the panel, a row of the app's menu; [id] "" follows the default.
 export struct RouteChoice {
     id: string,
     name: string,
@@ -49,6 +52,7 @@ export struct RouteChoice {
     code: string,
     hue: int,
     direct: bool,
+    block: bool,
     on: bool,
 }
 
@@ -75,6 +79,7 @@ export struct AppDetail {
     show-leader: string,
     default-only: bool,
     choices: [RouteChoice],
+    note: string,
     also: [AlsoRow],
     lookups: bool,
     lookups-sub: string,
@@ -84,6 +89,8 @@ export struct AppDetail {
 
 // What the page shows, and what its clicks ask for.
 export global AppsPage {
+    // The websites show in place of the apps ([WebsitesScreen]).
+    in property <bool> websites;
     in property <string> counts;
     in property <bool> disclosed;
     in property <string> editing;
@@ -105,6 +112,8 @@ export global AppsPage {
     in property <string> selected;
     in property <int> selected-index: -1;
     in property <AppDetail> detail;
+    // The apps, or the websites.
+    callback show-list(websites: bool);
     // Show my apps: the installed-apps disclosure first.
     callback show-apps();
     callback add-program();
@@ -112,7 +121,7 @@ export global AppsPage {
     callback back();
     callback use-profile();
     callback search(text: string);
-    // An exit's chip: a route's id, "" for apps without an exit, or "direct".
+    // An exit's chip: a route's id, "" for apps without an exit, "direct" or "block".
     callback filter(id: string);
     callback filter-all();
     callback toggle-system();
@@ -121,7 +130,7 @@ export global AppsPage {
     callback select(key: string);
     // The arrow keys: the row [by] rows on from the selected one, or the first.
     callback step(by: int);
-    // A route for the app: a route's id, "direct", or "" to follow the default.
+    // A route for the app: a route's id, "direct", "block", or "" to follow the default.
     callback assign(key: string, route: string);
     // A new route for this app: the location picker.
     callback new-route(key: string);
@@ -130,7 +139,7 @@ export global AppsPage {
 }
 
 // A control that also takes a right click, where it was: Tappable's hover, press, keys and focus ring.
-component RowTap inherits Rectangle {
+export component RowTap inherits Rectangle {
     out property <bool> hovered: touch.has-hover;
     out property <bool> pressed: touch.pressed;
     callback clicked();
@@ -174,6 +183,7 @@ component FilterChip {
     // The dot before the words; transparent for none.
     in property <color> dot: transparent;
     in property <bool> direct;
+    in property <bool> block;
     in property <bool> on;
     in property <bool> independent;
     callback clicked();
@@ -203,12 +213,12 @@ component FilterChip {
                 padding-right: 12px;
                 spacing: 7px;
                 cross-axis-alignment: center;
-                if root.direct: Icon {
-                    icon: Icons.direct;
+                if root.direct || root.block: Icon {
+                    icon: root.block ? Icons.block : Icons.direct;
                     size: 14px;
-                    tint: Ink.direct;
+                    tint: root.block ? Ink.bad : Ink.direct;
                 }
-                if !root.direct && root.dot != transparent: Rectangle {
+                if !root.direct && !root.block && root.dot != transparent: Rectangle {
                     width: 8px;
                     height: 8px;
                     border-radius: 4px;
@@ -245,6 +255,118 @@ component FilterChip {
                 }
                 clicked => {
                     root.clicked();
+                }
+            }
+        }
+    }
+}
+
+// The page's two lists, on the left of their search: the one shown is tinted in the accent.
+export component ListSwitch inherits Rectangle {
+    height: 44px;
+    horizontal-stretch: 0;
+    border-radius: 22px;
+    background: Ink.surface-high;
+    accessible-role: tab-list;
+    accessible-label: "Lists";
+    HorizontalLayout {
+        padding: 4px;
+        spacing: 2px;
+        for name[i] in ["Apps", "Websites"]: choice := Rectangle {
+            property <bool> on: AppsPage.websites == (i == 1);
+            border-radius: 18px;
+            background: self.on ? Ink.accent-container : transparent;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                Sub {
+                    text: name;
+                    font-weight: 500;
+                    color: choice.on ? Ink.accent : Ink.dim;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            Tappable {
+                border-radius: parent.border-radius;
+                accessible-role: tab;
+                accessible-label: name;
+                accessible-item-selectable: true;
+                accessible-item-selected: parent.on;
+                accessible-action-default => {
+                    AppsPage.show-list(i == 1);
+                }
+                clicked => {
+                    AppsPage.show-list(i == 1);
+                }
+            }
+        }
+    }
+}
+
+// The exits' filters: All, then each exit's. The children follow them. They scroll sideways when the window is narrow.
+export component ExitChips inherits Flickable {
+    in property <bool> all;
+    in property <[ExitChip]> chips;
+    callback filter(id: string);
+    callback filter-all();
+    height: 60px;
+    content-width: row.preferred-width;
+    row := HorizontalLayout {
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        alignment: start;
+        FilterChip {
+            text: "All";
+            dot: Ink.text;
+            on: root.all;
+            clicked => {
+                root.filter-all();
+            }
+        }
+        for chip in root.chips: FilterChip {
+            text: chip.label;
+            dot: chip.hue < 0 ? transparent : Ink.route(chip.hue);
+            direct: chip.direct;
+            block: chip.block;
+            on: chip.on;
+            clicked => {
+                root.filter(chip.id);
+            }
+        }
+        @children
+    }
+}
+
+// A profile not in use is shown: which, what it needs, and the ways back to the one in use or to use this one.
+export component EditingNotice inherits VerticalLayout {
+    vertical-stretch: 0;
+    if AppsPage.editing != "": VerticalLayout {
+        padding-bottom: 10px;
+        Caption {
+            text: AppsPage.editing;
+            wrap: word-wrap;
+        }
+        if AppsPage.editing-hint != "": VerticalLayout {
+            padding-top: 4px;
+            Caption {
+                text: AppsPage.editing-hint;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            Secondary {
+                text: AppsPage.back-label;
+                clicked => {
+                    AppsPage.back();
+                }
+            }
+            if AppsPage.use-label != "": Secondary {
+                text: AppsPage.use-label;
+                clicked => {
+                    AppsPage.use-profile();
                 }
             }
         }
@@ -340,9 +462,10 @@ component TableRow inherits Rectangle {
             }
             if root.app.unset == "": RouteMark {
                 code: root.app.code;
-                color: root.app.hue < 0 ? Ink.direct : Ink.route(root.app.hue);
+                color: root.app.block ? Ink.bad : root.app.hue < 0 ? Ink.direct : Ink.route(root.app.hue);
                 filled: root.app.filled;
                 direct: root.app.direct;
+                block: root.app.block;
                 accessible-role: none;
             }
             if root.app.note != "": Caption {
@@ -365,7 +488,7 @@ component TableRow inherits Rectangle {
         border-radius: root.border-radius;
         accessible-role: list-item;
         accessible-label: root.app.label;
-        accessible-description: (root.app.unset != "" ? root.app.unset : root.app.direct ? "Direct" : root.app.code)
+        accessible-description: (root.app.unset != "" ? root.app.unset : root.app.direct ? "Direct" : root.app.block ? "Block" : root.app.code)
             + (root.app.note != "" ? ", " + root.app.note : "") + (root.app.today != "" ? ", " + root.app.today : "");
         accessible-item-selectable: true;
         accessible-item-selected: root.selected;
@@ -381,7 +504,7 @@ component TableRow inherits Rectangle {
     }
 }
 
-// One route to choose for the selected app: its mark and name, filled and outlined in the accent once chosen. [dashed]:
+// One route to choose for the selected app or website: its mark and name, filled and outlined in the accent once chosen. [dashed]:
 // New route, which picks a place first.
 component RouteTile inherits Rectangle {
     in property <string> name;
@@ -389,6 +512,7 @@ component RouteTile inherits Rectangle {
     in property <string> code;
     in property <color> mark-color;
     in property <bool> direct;
+    in property <bool> block;
     in property <bool> selected;
     in property <bool> dashed;
     callback clicked();
@@ -410,6 +534,7 @@ component RouteTile inherits Rectangle {
                 code: root.code;
                 color: root.mark-color;
                 direct: root.direct;
+                block: root.block;
                 accessible-role: none;
             }
             Rectangle {
@@ -448,6 +573,48 @@ component RouteTile inherits Rectangle {
         }
         clicked => {
             root.clicked();
+        }
+    }
+}
+
+// Where an app or a website can go, [columns] tiles a row; with [can-add], New route is the last.
+export component RouteTiles inherits Rectangle {
+    in property <[RouteChoice]> choices;
+    in property <int> columns: 2;
+    in property <bool> can-add;
+    callback chosen(id: string);
+    callback add();
+    private property <int> n: self.choices.length;
+    private property <length> tile-width: (self.width - (self.columns - 1) * 8px) / self.columns;
+    // A tile is 93 px tall, New route 87 (its mark is smaller); rows are 14 px apart.
+    height: (Math.ceil((self.n + (self.can-add ? 1 : 0)) / self.columns) - 1) * 107px
+        + (self.can-add && Math.mod(self.n, self.columns) == 0 ? 87px : 93px);
+    for choice[index] in root.choices: RouteTile {
+        x: Math.mod(index, root.columns) * (root.tile-width + 8px);
+        y: Math.floor(index / root.columns) * 107px;
+        width: root.tile-width;
+        height: self.preferred-height;
+        name: choice.name;
+        sub: choice.sub;
+        code: choice.code;
+        mark-color: choice.block ? Ink.bad : choice.hue < 0 ? Ink.direct : Ink.route(choice.hue);
+        direct: choice.direct;
+        block: choice.block;
+        selected: choice.on;
+        clicked => {
+            root.chosen(choice.id);
+        }
+    }
+    if root.can-add: RouteTile {
+        x: Math.mod(root.n, root.columns) * (root.tile-width + 8px);
+        y: Math.floor(root.n / root.columns) * 107px;
+        width: root.tile-width;
+        height: self.preferred-height;
+        name: "New route";
+        sub: "Pick a place";
+        dashed: true;
+        clicked => {
+            root.add();
         }
     }
 }
@@ -571,36 +738,7 @@ export component AppsScreen inherits Rectangle {
                     }
                 }
             }
-            if AppsPage.editing != "": VerticalLayout {
-                vertical-stretch: 0;
-                padding-bottom: 10px;
-                Caption {
-                    text: AppsPage.editing;
-                    wrap: word-wrap;
-                }
-                if AppsPage.editing-hint != "": VerticalLayout {
-                    padding-top: 4px;
-                    Caption {
-                        text: AppsPage.editing-hint;
-                        wrap: word-wrap;
-                    }
-                }
-                HorizontalLayout {
-                    alignment: start;
-                    Secondary {
-                        text: AppsPage.back-label;
-                        clicked => {
-                            AppsPage.back();
-                        }
-                    }
-                    if AppsPage.use-label != "": Secondary {
-                        text: AppsPage.use-label;
-                        clicked => {
-                            AppsPage.use-profile();
-                        }
-                    }
-                }
-            }
+            EditingNotice { }
             // Before the list may be read: why it's needed, and the way to agree.
             if !AppsPage.disclosed: VerticalLayout {
                 property <{x: length, y: length, width: length, height: length}> spot: { x: self.absolute-position.x, y: self.absolute-position.y, width: self.width, height: self.height };
@@ -610,9 +748,12 @@ export component AppsScreen inherits Rectangle {
                 changed spot => {
                     root.list-spot = self.spot;
                 }
-                padding-top: 12px;
                 spacing: 12px;
                 alignment: start;
+                HorizontalLayout {
+                    alignment: start;
+                    ListSwitch { }
+                }
                 Sub {
                     text: "unbraid needs the list of installed apps to route each one. It stays on this computer.";
                     wrap: word-wrap;
@@ -632,65 +773,53 @@ export component AppsScreen inherits Rectangle {
                 visible: AppsPage.disclosed;
                 vertical-stretch: 1;
                 VerticalLayout {
-                // Down in the search goes on into the table.
-                FocusScope {
-                    height: 44px;
-                    focus-on-click: false;
-                    focus-on-tab-navigation: false;
-                    capture-key-pressed(event) => {
-                        if event.text == Key.DownArrow && AppsPage.rows.length > 0 {
-                            AppsPage.step(AppsPage.selected == "" ? 0 : 1);
-                            table.focus();
-                            root.reveal();
-                            return accept;
+                HorizontalLayout {
+                    spacing: 10px;
+                    ListSwitch { }
+                    // Down in the search goes on into the table.
+                    FocusScope {
+                        horizontal-stretch: 1;
+                        height: 44px;
+                        focus-on-click: false;
+                        focus-on-tab-navigation: false;
+                        capture-key-pressed(event) => {
+                            if event.text == Key.DownArrow && AppsPage.rows.length > 0 {
+                                AppsPage.step(AppsPage.selected == "" ? 0 : 1);
+                                table.focus();
+                                root.reveal();
+                                return accept;
+                            }
+                            return reject;
                         }
-                        return reject;
-                    }
-                    search := SearchField {
-                        width: 100%;
-                        height: 100%;
-                        compact: true;
-                        placeholder: "Search apps";
-                        keys: "Ctrl+F";
-                        value <=> AppsPage.query;
-                        changed(text) => {
-                            AppsPage.search(text);
+                        search := SearchField {
+                            width: 100%;
+                            height: 100%;
+                            compact: true;
+                            placeholder: "Search apps";
+                            keys: "Ctrl+F";
+                            value <=> AppsPage.query;
+                            changed(text) => {
+                                AppsPage.search(text);
+                            }
                         }
                     }
                 }
-                // The exits, then System; they scroll sideways when the window is narrow.
-                Flickable {
-                    height: 60px;
-                    content-width: chips.preferred-width;
-                    chips := HorizontalLayout {
-                        padding-top: 6px;
-                        padding-bottom: 6px;
-                        spacing: 8px;
-                        alignment: start;
-                        FilterChip {
-                            text: "All";
-                            dot: Ink.text;
-                            on: AppsPage.all;
-                            clicked => {
-                                AppsPage.filter-all();
-                            }
-                        }
-                        for chip in AppsPage.chips: FilterChip {
-                            text: chip.label;
-                            dot: chip.hue < 0 ? transparent : Ink.route(chip.hue);
-                            direct: chip.direct;
-                            on: chip.on;
-                            clicked => {
-                                AppsPage.filter(chip.id);
-                            }
-                        }
-                        FilterChip {
-                            text: "System";
-                            on: AppsPage.system;
-                            independent: true;
-                            clicked => {
-                                AppsPage.toggle-system();
-                            }
+                // The exits, then System.
+                ExitChips {
+                    all: AppsPage.all;
+                    chips: AppsPage.chips;
+                    filter(id) => {
+                        AppsPage.filter(id);
+                    }
+                    filter-all => {
+                        AppsPage.filter-all();
+                    }
+                    FilterChip {
+                        text: "System";
+                        on: AppsPage.system;
+                        independent: true;
+                        clicked => {
+                            AppsPage.toggle-system();
                         }
                     }
                 }
@@ -922,39 +1051,19 @@ export component AppsScreen inherits Rectangle {
                             text: "ROUTE";
                         }
                     }
-                    // Two tiles a row, the last one New route.
-                    if AppsPage.detail.choices.length > 0: Rectangle {
-                        private property <int> cells: AppsPage.detail.choices.length + 1;
-                        private property <length> tile-width: (self.width - 8px) / 2;
-                        // A tile is 93 px tall, New route 87 (its mark is smaller); rows are 14 px apart.
-                        height: (Math.ceil(self.cells / 2) - 1) * 107px + (Math.mod(self.cells, 2) == 1 ? 87px : 93px);
-                        for choice[index] in AppsPage.detail.choices: RouteTile {
-                            x: Math.mod(index, 2) * (parent.tile-width + 8px);
-                            y: Math.floor(index / 2) * 107px;
-                            width: parent.tile-width;
-                            height: self.preferred-height;
-                            name: choice.name;
-                            sub: choice.sub;
-                            code: choice.code;
-                            mark-color: choice.hue < 0 ? Ink.direct : Ink.route(choice.hue);
-                            direct: choice.direct;
-                            selected: choice.on;
-                            clicked => {
-                                AppsPage.assign(AppsPage.detail.key, choice.id);
-                            }
+                    if AppsPage.detail.choices.length > 0: RouteTiles {
+                        choices: AppsPage.detail.choices;
+                        can-add: true;
+                        chosen(id) => {
+                            AppsPage.assign(AppsPage.detail.key, id);
                         }
-                        RouteTile {
-                            x: Math.mod(AppsPage.detail.choices.length, 2) * (parent.tile-width + 8px);
-                            y: Math.floor(AppsPage.detail.choices.length / 2) * 107px;
-                            width: parent.tile-width;
-                            height: self.preferred-height;
-                            name: "New route";
-                            sub: "Pick a place";
-                            dashed: true;
-                            clicked => {
-                                AppsPage.new-route(AppsPage.detail.key);
-                            }
+                        add => {
+                            AppsPage.new-route(AppsPage.detail.key);
                         }
+                    }
+                    if AppsPage.detail.note != "": Caption {
+                        text: AppsPage.detail.note;
+                        wrap: word-wrap;
                     }
                     if AppsPage.detail.also.length > 0: VerticalLayout {
                         padding-top: 6px;
@@ -1032,8 +1141,9 @@ export component AppsScreen inherits Rectangle {
             }
             RouteMark {
                 code: choice.code;
-                color: choice.hue < 0 ? Ink.direct : Ink.route(choice.hue);
+                color: choice.block ? Ink.bad : choice.hue < 0 ? Ink.direct : Ink.route(choice.hue);
                 direct: choice.direct;
+                block: choice.block;
                 accessible-role: none;
             }
         }
