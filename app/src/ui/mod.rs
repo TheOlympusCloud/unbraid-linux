@@ -118,9 +118,10 @@ pub fn server_change_text(s: &Setup, node: Option<SignIn>, vpn: &VpnState) -> Op
         goes.map(|g| format!("If you change the server, {g}.")),
         (!gone.is_empty()).then(|| routes::affected(s, &gone)),
         (joined && !connected).then(|| {
+            let connect = if s.tailscale() { "Connect" } else { "Turn Tailscale on and connect" };
             format!(
-                "Connect before you change the server: {APP} can only sign this computer out of {old} while connected. \
-                 Otherwise it stays listed there."
+                "{connect} before you change the server: {APP} can only sign this computer out of {old} while \
+                 connected. Otherwise it stays listed there."
             )
         }),
     ];

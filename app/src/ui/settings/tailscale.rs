@@ -447,6 +447,10 @@ mod tests {
             w.vpn = vpn(Phase::On, Some("Running"));
             says(&w, "If you change the server, this computer is signed out of Tailscale first.");
         }
+        // With Tailscale off, being connected isn't enough.
+        w.setup.home.tailscale = false;
+        says(&w, &format!("Turn Tailscale on and connect {only}"));
+        w.setup.home.tailscale = true;
         // Not signed in, only the routes go.
         w.ts_node = Some(SignIn::Asks);
         w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });
