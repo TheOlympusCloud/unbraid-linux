@@ -352,6 +352,10 @@ impl Provider for AirVpn {
         user_info(blob)?.sessions.map(|s| s.len() as i32)
     }
 
+    fn counts_in_use(&self, blob: &str) -> bool {
+        key_provider::account(blob).is_ok_and(|a| a.api_key.is_some())
+    }
+
     fn reports_quality(&self) -> bool {
         true
     }

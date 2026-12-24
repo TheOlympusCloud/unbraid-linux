@@ -215,11 +215,11 @@ pub struct Ui {
     pub routes_wanted: watch::Sender<bool>,
 }
 
-/// Waits until the counts asked for at `asked` are to be asked for again: [`limits::AGAIN`] later while the window stays
-/// open, or when it opens. An error once the app is gone. This process stays in the tray for days, and asks nothing there.
-async fn count_due(shown: &mut watch::Receiver<bool>, asked: i64) -> Result<(), watch::error::RecvError> {
+/// Waits until the counts are to be asked for again: at `due` while the window stays open, or when it opens. An error
+/// once the app is gone. This process stays in the tray for days, and asks nothing there.
+async fn count_due(shown: &mut watch::Receiver<bool>, due: i64) -> Result<(), watch::error::RecvError> {
     while *shown.borrow() {
-        let left = asked + limits::AGAIN - elapsed_realtime();
+        let left = due - elapsed_realtime();
         if left <= 0 {
             return Ok(());
         }
@@ -395,17 +395,11 @@ impl Ui {
             loop {
                 let all = accounts.borrow_and_update().clone();
                 live.counts.forget_except(&all);
-                let ask = move || {
-                    for (id, account) in &all {
-                        if let Some(p) = providers::get(id) {
-                            live.counts.ask(p, account, || live.tunnels(id));
-                        }
-                    }
-                };
-                let _ = tokio::task::spawn_blocking(ask).await;
+                let ask = move || live.counts.ask_all(&all, |id| live.tunnels(id));
+                let wait = tokio::task::spawn_blocking(ask).await.unwrap_or(limits::AGAIN);
                 let next = tokio::select! {
                     r = accounts.changed() => r,
-                    r = count_due(&mut shown, elapsed_realtime()) => r,
+                    r = count_due(&mut shown, elapsed_realtime() + wait) => r,
                 };
                 if next.is_err() {
                     return;
@@ -2156,15 +2150,20 @@ pub(crate) mod tests {
         s.profiles.iter().find(|p| p.name == name).unwrap()
     }
 
-    /// The warning still knows the account's other apps long after the start: they are counted again when the window opens.
+    /// The warning still knows the account's other apps long after the start: they are counted again when the window opens,
+    /// and the last count stays while AirVPN doesn't answer, which is asked again soon.
     #[test]
     fn other_apps_are_counted_again_when_the_window_opens() {
         let _held = offline();
-        let asked = Arc::new(AtomicUsize::new(0));
-        let n = asked.clone();
+        let (asked, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(4)));
+        let (n, sessions) = (asked.clone(), open.clone());
         *airvpn::API_CALL.write().unwrap() = Arc::new(move |service, _, _| {
             n.fetch_add(usize::from(service == "userinfo"), Ordering::SeqCst);
-            Ok(r#"{"user":{"login":"x"},"sessions":[{},{},{},{}]}"#.into())
+            match sessions.load(Ordering::SeqCst) {
+                0 => Err(Error::Io("offline".into())),
+                n => Ok(serde_json::json!({ "user": { "login": "x" }, "sessions": vec![serde_json::json!({}); n] })
+                    .to_string()),
+            }
         });
         let account = serde_json::json!({ "privateKey": "k", "address": ["10.0.0.2/32"], "dns": ["10.0.0.1"], "port": 1637,
             "mtu": 1320, "apiKey": "a".repeat(32) });
@@ -2176,11 +2175,24 @@ pub(crate) mod tests {
         w.live.counts.age(31 * 60_000);
         assert_eq!((0, 1), (others(), asked.load(Ordering::SeqCst)));
         // Closed and opened, as the first answer may still be on its way back.
+        let reopened = || w.ui.shown.send_modify(|on| *on = !*on);
         until("counted again", || {
-            w.ui.shown.send_modify(|on| *on = !*on);
+            reopened();
             others() == 4
         });
         assert!(asked.load(Ordering::SeqCst) > 1);
+        // AirVPN can't be reached for a while, with the window open all the time.
+        open.store(0, Ordering::SeqCst);
+        w.live.counts.age(5 * 60_000);
+        let n = asked.load(Ordering::SeqCst);
+        until("asked without an answer", || {
+            reopened();
+            asked.load(Ordering::SeqCst) > n
+        });
+        w.ui.shown.send_replace(true);
+        let n = asked.load(Ordering::SeqCst);
+        until("asked again and again", || asked.load(Ordering::SeqCst) > n + 2);
+        assert_eq!(4, others());
         w.ui.assign("firefox", Some("de"));
         let ask = w.ui.limit_ask.borrow().clone().expect("asked");
         assert_eq!(
@@ -2188,14 +2200,16 @@ pub(crate) mod tests {
             ask.text
         );
         assert!(w.setup().apps.is_empty());
+        open.store(5, Ordering::SeqCst);
+        until("counted once it answers", || others() == 5);
     }
 
-    /// Counts are asked for again when the window opens and before they run out while it stays open, never while it is
+    /// Counts are asked for again when the window opens and when they are due while it stays open, never while it is
     /// hidden.
     #[tokio::test]
     async fn counts_are_due_only_with_the_window_open() {
         let (tx, mut rx) = watch::channel(false);
-        let (now, old) = (elapsed_realtime(), elapsed_realtime() - limits::AGAIN);
+        let (past, later) = (elapsed_realtime(), elapsed_realtime() + limits::AGAIN);
         let soon = Duration::from_millis(50);
         let set = |on: bool| {
             let tx = &tx;
@@ -2204,15 +2218,15 @@ pub(crate) mod tests {
                 tx.send_replace(on);
             }
         };
-        assert!(tokio::time::timeout(soon, count_due(&mut rx, old)).await.is_err(), "hidden");
-        assert!(tokio::join!(count_due(&mut rx, now), set(true)).0.is_ok(), "it opens");
-        assert!(tokio::time::timeout(soon, count_due(&mut rx, now)).await.is_err(), "open, and just asked");
-        assert!(count_due(&mut rx, old).await.is_ok(), "open for long");
-        let closes = tokio::time::timeout(soon * 4, count_due(&mut rx, now));
+        assert!(tokio::time::timeout(soon, count_due(&mut rx, past)).await.is_err(), "hidden");
+        assert!(tokio::join!(count_due(&mut rx, later), set(true)).0.is_ok(), "it opens");
+        assert!(tokio::time::timeout(soon, count_due(&mut rx, later)).await.is_err(), "open, and not due yet");
+        assert!(count_due(&mut rx, past).await.is_ok(), "open, and due");
+        let closes = tokio::time::timeout(soon * 4, count_due(&mut rx, later));
         assert!(tokio::join!(closes, set(false)).0.is_err(), "it only closes");
-        assert!(tokio::join!(count_due(&mut rx, now), set(true)).0.is_ok(), "it opens again");
+        assert!(tokio::join!(count_due(&mut rx, later), set(true)).0.is_ok(), "it opens again");
         drop(tx);
-        assert!(count_due(&mut rx, now).await.is_err(), "the app is gone");
+        assert!(count_due(&mut rx, later).await.is_err(), "the app is gone");
     }
 
     /// A change that would take a provider over its limit waits for the user's answer; within it, it saves at once.

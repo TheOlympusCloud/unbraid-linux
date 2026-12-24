@@ -4,7 +4,7 @@
 use crate::APP;
 use crate::clock::elapsed_realtime;
 use crate::model::Setup;
-use crate::providers::{Limit, Provider};
+use crate::providers::{self, Limit, Provider};
 use indexmap::{IndexMap, IndexSet};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -78,6 +78,8 @@ pub struct Over {
 const FRESH: i64 = 30 * 60_000;
 /// While the window is open, a provider is asked again this long (ms) after the last time: before the count runs out.
 pub const AGAIN: i64 = FRESH - 5 * 60_000;
+/// The same after a question that brought no count.
+const SOON: i64 = if cfg!(test) { 100 } else { 60_000 };
 
 /// Connections each provider last counted beyond unbraid's own (its account's other apps'), from
 /// [`Provider::in_use`].
@@ -115,18 +117,29 @@ impl Counts {
         all
     }
 
-    /// Notes what `provider` counts in use for `account` (none = not known). `own`: unbraid's tunnels before it was asked
-    /// and once the answer came; a different figure makes the count unreliable, and it is dropped.
-    fn counted(&self, provider: &str, account: &str, all: Option<i32>, own: (i32, i32), now: i64) {
-        match all.filter(|_| own.0 == own.1) {
-            Some(all) => {
-                let count = Count { account: account.into(), others: (all - own.0).max(0), at: now };
-                self.held().insert(provider.into(), count);
-            }
-            None => {
-                self.held().remove(provider);
+    /// Asks about all `accounts`, by provider, and says how long (ms) until they are to be asked about again; `own` as in
+    /// [`Counts::ask`]. Blocks.
+    pub fn ask_all(&self, accounts: &IndexMap<String, String>, own: impl Fn(&str) -> i32) -> i64 {
+        let start = elapsed_realtime();
+        let mut next = AGAIN;
+        for (id, account) in accounts {
+            let Some(p) = providers::get(id) else { continue };
+            self.ask(p, account, || own(id));
+            if p.counts_in_use(account) && !self.held().get(id).is_some_and(|c| c.account == *account && c.at >= start)
+            {
+                next = SOON;
             }
         }
+        next
+    }
+
+    /// Notes what `provider` counts in use for `account` (none = not known). `own`: unbraid's tunnels before it was asked
+    /// and once the answer came; a different figure makes the answer unreliable. Without a good answer the last count
+    /// stays, until it runs out.
+    fn counted(&self, provider: &str, account: &str, all: Option<i32>, own: (i32, i32), now: i64) {
+        let Some(all) = all.filter(|_| own.0 == own.1) else { return };
+        let count = Count { account: account.into(), others: (all - own.0).max(0), at: now };
+        self.held().insert(provider.into(), count);
     }
 
     /// Every count as it would be `ms` later.
@@ -179,7 +192,9 @@ pub fn over(
 mod tests {
     use super::*;
     use crate::model::{Location, Route, Server};
+    use crate::providers::airvpn;
     use indexmap::IndexMap;
+    use std::sync::Arc;
 
     fn limit(unit: &str, per_tunnel: bool, value: Option<i32>) -> Limit {
         Limit { unit: unit.into(), per_tunnel, value }
@@ -402,29 +417,50 @@ mod tests {
         );
     }
 
-    /// Trusted for half an hour, for the account it was counted for; dropped when unknown, when unbraid's own changed
-    /// meanwhile or once signed out.
+    /// Trusted for half an hour, for the account it was counted for; dropped once signed out. An answer that says nothing,
+    /// or came while unbraid's own changed, neither replaces a count nor makes it last longer.
     #[test]
     fn other_apps_are_counted_for_a_while() {
         let c = Counts::default();
         let (acct, another) = ("acct".to_string(), "another".to_string());
         let others = |account: &String, now| c.others_at("airvpn", Some(account), now);
-        let counted = |all, own| c.counted("airvpn", &acct, all, own, 1_000);
+        let counted_at = |all, own, now| c.counted("airvpn", &acct, all, own, now);
+        let counted = |all, own| counted_at(all, own, 1_000);
         counted(Some(4), (1, 1));
         assert_eq!((3, 0), (others(&acct, 1_000 + FRESH - 1), others(&acct, 1_000 + FRESH)));
         assert_eq!((0, 0), (others(&another, 1_000), c.others_at("airvpn", None, 1_000)));
         counted(Some(0), (2, 2));
         assert_eq!(0, others(&acct, 1_000), "a count that lags behind");
         counted(Some(4), (0, 0));
-        counted(Some(4), (0, 1));
-        assert_eq!(0, others(&acct, 1_000));
-        counted(Some(4), (0, 0));
+        counted_at(Some(5), (0, 1), 2_000);
+        counted_at(None, (0, 0), 2_000);
+        assert_eq!((4, 0), (others(&acct, 2_000), others(&acct, 1_000 + FRESH)));
         c.forget_except(&IndexMap::from([("airvpn".to_string(), another.clone())]));
         assert_eq!(4, others(&acct, 1_000));
         c.forget_except(&IndexMap::from([("nord".to_string(), acct.clone())]));
         assert_eq!(0, others(&acct, 1_000));
-        counted(Some(4), (0, 0));
-        counted(None, (0, 0));
-        assert_eq!(0, others(&acct, 1_000));
+    }
+
+    /// Asked again soon when an account that can be counted wasn't; one that can't be waits like the rest.
+    #[test]
+    fn a_missing_count_is_asked_for_again_soon() {
+        let _held = crate::providers::tests::offline();
+        let c = Counts::default();
+        let account = |key: Option<String>| {
+            serde_json::json!({ "privateKey": "k", "address": ["10.0.0.2/32"], "dns": ["10.0.0.1"], "port": 1637,
+                "mtu": 1320, "apiKey": key })
+            .to_string()
+        };
+        let signed = |a: String| IndexMap::from([("airvpn".to_string(), a), ("nord".to_string(), "token".to_string())]);
+        let (keyed, pasted) = (signed(account(Some("a".repeat(32)))), signed(account(None)));
+        assert_eq!((SOON, AGAIN), (c.ask_all(&keyed, |_| 0), c.ask_all(&pasted, |_| 0)), "no answer");
+        *airvpn::API_CALL.write().unwrap() =
+            Arc::new(|_, _, _| Ok(r#"{"user":{"login":"x"},"sessions":[{},{}]}"#.into()));
+        assert_eq!(AGAIN, c.ask_all(&keyed, |_| 0));
+        // unbraid connects before the answer is there.
+        let own = std::cell::Cell::new(0);
+        let connecting = |_: &str| own.replace(own.get() + 1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!((SOON, 2), (c.ask_all(&keyed, connecting), c.others("airvpn", keyed.get("airvpn"))));
     }
 }

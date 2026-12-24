@@ -229,6 +229,10 @@ pub trait Provider: Send + Sync {
     fn in_use(&self, _account: &str) -> Option<i32> {
         None
     }
+    /// Whether [`Provider::in_use`] can say for `account`: if it doesn't, asking again helps.
+    fn counts_in_use(&self, _account: &str) -> bool {
+        false
+    }
     /// Gives `account` a new key when its last is `days` old at `now` (ms; none: never), and finishes one cut short;
     /// with `finish_only` nothing else. `save` keeps each step, and is false when the account changed meanwhile. True
     /// when a new key was saved.
