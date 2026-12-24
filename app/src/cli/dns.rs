@@ -145,9 +145,10 @@ fn names(ui: &Arc<Ui>, c: &NamesCmd) -> Reply {
             let (rows, data): (Vec<Vec<String>>, Vec<Value>) = own
                 .map(|(r, state)| {
                     let through = logic::via_name(&r.via);
+                    let tunnel = if r.via == VIA_WG { Tunnel::Home } else { Tunnel::Tailscale };
                     (
                         vec![r.names.clone(), r.server.clone(), through.into(), state.clone()],
-                        json!({ "names": r.names, "server": r.server, "through": through, "state": state }),
+                        json!({ "names": r.names, "server": r.server, "through": tunnel, "state": state }),
                     )
                 })
                 .unzip();
@@ -279,6 +280,7 @@ mod tests {
 
         let r = names(&w, NamesCmd::List);
         assert_eq!(json!("lan"), r.data["names"][0]["names"]);
+        assert_eq!(json!("tailscale"), r.data["names"][0]["through"], "as --through takes it");
         assert_eq!(json!("Applied when unbraid is on"), r.data["names"][0]["state"]);
         assert_eq!(json!(true), r.data["tailnet_rules"]);
         assert_eq!(OK, ask(&w, Cmd::Dns(DnsCmd::TailnetRules { switch: Switch::Off })).code);
