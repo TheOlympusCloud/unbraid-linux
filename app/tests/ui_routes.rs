@@ -115,6 +115,7 @@ fn card(c: &logic::RouteCard) -> RouteCard {
     RouteCard {
         id: text(&c.id),
         direct: c.direct,
+        block: c.block,
         code: text(&c.code),
         hue: c.hue,
         name: text(&c.name),
@@ -122,6 +123,7 @@ fn card(c: &logic::RouteCard) -> RouteCard {
         server: text(&c.server),
         apps_label: text(&c.apps_label),
         no_apps: c.no_apps,
+        sites_only: c.sites_only,
         apps: list(c.apps.iter().map(|a| AppMark { pkg: text(&a.pkg), letter: text(&a.letter) }).collect()),
         more: c.more,
         exit: exit(&c.exit),
@@ -167,6 +169,7 @@ fn show_routes(shot: &Shot, v: &logic::RoutesView) {
     page.set_not_set(v.not_set);
     page.set_default_missing(v.default_missing);
     page.set_missing_apps(text(&v.missing_apps));
+    page.set_missing_sites(text(&v.missing_sites));
     page.set_default_route(card(&v.default_route));
     page.set_exceptions(list(v.exceptions.iter().map(card).collect()));
     page.set_all_default(v.all_default);
@@ -317,6 +320,7 @@ fn routes_view(s: &Setup, viewing: Option<&str>, apps: &[logic::App], vpn: &VpnS
         exits: &exits,
         asking: false,
         setting_up: &setting_up,
+        tailnet: None,
         live: None,
         now: 0,
     })
@@ -646,6 +650,7 @@ fn routes_connected() {
         exits: &exits,
         asking: true,
         setting_up: &setting_up,
+        tailnet: None,
         live: Some(&live),
         now: 3_724_000,
     });

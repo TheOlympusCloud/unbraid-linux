@@ -197,6 +197,7 @@ fn show(page: &AppsPage, v: &AppsView) {
         label: text(&c.label),
         hue: c.hue,
         direct: c.direct,
+        block: c.block,
         on: c.on,
     })));
     page.set_system(v.system);
@@ -213,6 +214,7 @@ fn show(page: &AppsPage, v: &AppsView) {
         hue: r.hue,
         filled: r.filled,
         direct: r.direct,
+        block: r.block,
         note: text(&r.note),
         today: text(&r.today),
     })));
@@ -242,8 +244,10 @@ fn show(page: &AppsPage, v: &AppsView) {
             code: text(&c.code),
             hue: c.hue,
             direct: c.direct,
+            block: c.block,
             on: c.on,
         })),
+        note: text(&d.note),
         also: model(d.also.iter().map(|a| AlsoRow {
             key: text(&a.key),
             label: text(&a.label),
@@ -318,7 +322,7 @@ fn window(apps: Vec<AppInfo>, table: Table) -> (AppsWindow, Rc<RefCell<State>>) 
         move |by| {
             let mut s = state.borrow_mut();
             let rows = s.view.rows.clone();
-            s.table.step(&rows, by);
+            s.table.step(&rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), by);
             refresh(&weak.unwrap(), &mut s);
         }
     });
@@ -429,25 +433,44 @@ fn a_right_click_offers_the_routes() {
     click(&w, 598.0, 747.0, PointerEventButton::Right);
     assert_eq!(Some("spotify"), state.borrow().table.selected.as_deref());
     let pixels = render(&w, 1280, 800, &shots_dir().join("apps-menu.png"));
-    assert_eq!([0x23, 0x2A, 0x2E], at(&pixels, 1280, 700, 340), "the menu opens above the row, as tall as its rows");
+    assert_eq!([0x23, 0x2A, 0x2E], at(&pixels, 1280, 700, 302), "the menu opens above the row, as tall as its rows");
     assert_eq!([0x23, 0x2A, 0x2E], at(&pixels, 1280, 700, 690));
-    assert_eq!([0x0F, 0x12, 0x14], at(&pixels, 1280, 700, 326), "and no taller");
+    assert_eq!([0x0F, 0x12, 0x14], at(&pixels, 1280, 700, 288), "and no taller");
     // United States: under the label, Follow default and the default's own route.
-    click(&w, 700.0, 459.0, PointerEventButton::Left);
+    click(&w, 700.0, 421.0, PointerEventButton::Left);
     assert_eq!(vec!["assign spotify us"], state.borrow().asked);
     let spotify = state.borrow().view.rows.iter().find(|r| r.key == "spotify").cloned().unwrap();
     assert_eq!(("US", true), (spotify.code.as_str(), spotify.filled));
     // Again, Italy; then Follow default, the first row.
     click(&w, 598.0, 747.0, PointerEventButton::Right);
-    click(&w, 700.0, 497.0, PointerEventButton::Left);
+    click(&w, 700.0, 459.0, PointerEventButton::Left);
     assert_eq!(Some("it"), state.borrow().setup.apps.get("spotify").map(String::as_str));
     click(&w, 598.0, 747.0, PointerEventButton::Right);
-    click(&w, 700.0, 383.0, PointerEventButton::Left);
+    click(&w, 700.0, 345.0, PointerEventButton::Left);
     assert_eq!("assign spotify ", state.borrow().asked.last().unwrap());
     assert!(state.borrow().setup.follows("spotify"));
     click(&w, 598.0, 747.0, PointerEventButton::Right);
     click(&w, 700.0, 667.0, PointerEventButton::Left);
     assert_eq!("copy /tmp/unbraid-ui-test/opt/spotify/spotify", state.borrow().asked.last().unwrap());
+}
+
+/// Block is among an app's routes, last; on it, the row and the panel say what it does and what it doesn't.
+#[test]
+fn an_app_can_be_blocked() {
+    headless();
+    let (w, state) = window(installed(15), Table { selected: Some("spotify".into()), ..Table::default() });
+    shoot(&w, 1280, 800, Duration::ZERO);
+    click(&w, 598.0, 747.0, PointerEventButton::Right);
+    // The menu's Block.
+    click(&w, 700.0, 574.0, PointerEventButton::Left);
+    assert_eq!(vec!["assign spotify block"], state.borrow().asked);
+    pointer(&w, 600.0, 252.0);
+    render(&w, 1280, 800, &shots_dir().join("apps-block.png"));
+    let page = AppsPage::get(&w);
+    assert!(page.get_rows().iter().any(|r| r.block && r.key == "spotify"));
+    assert!(page.get_detail().note.contains("names it asks the system for may still be looked up"));
+    Ink::get(&w).set_light(true);
+    render(&w, 1280, 800, &shots_dir().join("apps-block-light.png"));
 }
 
 /// The keys: Ctrl+F's search narrows the table and Down goes on into it; the arrows walk it; a head sorts it.
@@ -523,7 +546,7 @@ fn the_disclosures_ask_first() {
         state.borrow_mut().disclosed = false;
         refresh(&w, &mut state.borrow_mut());
         render(&w, 1280, 800, &dir.join("apps-not-disclosed.png"));
-        click(&w, 300.0, 175.0, PointerEventButton::Left);
+        click(&w, 300.0, 219.0, PointerEventButton::Left);
         assert_eq!(vec!["show apps"], state.borrow().asked, "Show my apps");
         w.set_sheet(2);
         let pixels = render(&w, 1280, 800, &dir.join("apps-disclosure.png"));

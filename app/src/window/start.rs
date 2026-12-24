@@ -1,7 +1,7 @@
 //! The welcome, before anything else; the tour over the pages.
 
 use super::{
-    AppWindow, ProfileChip, ROUTES, SETTINGS, Strand, TourPage, WelcomePage, WelcomeStep, Win, list, text, with,
+    APPS, AppWindow, ProfileChip, ROUTES, SETTINGS, Strand, TourPage, WelcomePage, WelcomeStep, Win, list, text, with,
 };
 use crate::desktop;
 use crate::ui::{settings, tour, welcome};
@@ -53,6 +53,9 @@ pub(super) fn tour_to(win: &Win, step: usize) {
     win.s.borrow_mut().tour = Some(step);
     if tab == SETTINGS && win.tab() != SETTINGS {
         super::settings::hub(win);
+    }
+    if tab == APPS {
+        super::websites::show_list(win, false);
     }
     win.set_tab(tab);
     win.refresh();

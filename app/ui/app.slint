@@ -11,6 +11,7 @@ import { RoutesScreen, RoutesPage, SwitchPrompt } from "routes.slint";
 import { ProfilesPage } from "profiles.slint";
 import { LimitSheet, LimitSheetPage } from "limit_sheet.slint";
 import { AppsScreen, AppsPage } from "apps.slint";
+import { WebsitesScreen, WebsitesPage, WebsitesDialogs } from "websites.slint";
 import { VpnDisclosure, AppsDisclosure } from "disclosures.slint";
 import { StatsScreen, StatsPage, StatsConsent } from "stats.slint";
 import { SettingsScreen, SettingsPage, SettingsDialogs } from "settings.slint";
@@ -21,12 +22,13 @@ import { TourOverlay, TourPage } from "tour.slint";
 import { PickerDialog, PickerPage } from "picker.slint";
 import { SignInScreen, SignInPage } from "sign_in.slint";
 
-export { Ink, Motion, Desk, RoutesPage, ProfilesPage, LimitSheetPage, AppsPage, StatsPage, SettingsPage, ImporterPage }
+export { Ink, Motion, Desk, RoutesPage, ProfilesPage, LimitSheetPage, AppsPage, WebsitesPage, StatsPage, SettingsPage, ImporterPage }
 export { RecoveryPage, WelcomePage, TourPage, PickerPage, SignInPage }
 export { ProfileChip, Phase, NavPage, Shortcut } from "shell.slint";
 export { Act, Question, RouteAction, Sheet, ExitLine, AppMark, RouteCard, ExitRow, HomeRow } from "routes.slint";
 export { ProfileRow, ProfileSheetView, UseBarView } from "profiles.slint";
 export { ExitChip, ColumnHead, AppRow, RouteChoice, AlsoRow, AppDetail } from "apps.slint";
+export { SiteRow, SiteDetail, AddView, ImportView } from "websites.slint";
 export { NumPart, Part, Legend, Share, SpeedBar, AppBar, ExitBar, HubView, UsageView, LiveRow, LiveView, Named, Segment, Lane, Pill, FlowRow, FlowsView, Fact, JournalView, TunnelRow, TunnelsView, ServerRow, TunnelView, Member, HistoryRow, HistoryView, OffView } from "stats.slint";
 export { ChartPart, ChartSeries, DaySpan, MonthMark } from "charts.slint";
 export { Choice as SpeedChoice, SpeedCard, Gauge, GoButton, ServerCard, LegBar, LegResult, LegPick, Decision, Together, SpeedView } from "stats.slint";
@@ -87,7 +89,7 @@ export component AppWindow inherits Window {
     private property <{x: length, y: length, width: length, height: length}> providers-spot;
     private property <{x: length, y: length, width: length, height: length}> local-spot;
     private property <{x: length, y: length, width: length, height: length}> about-spot;
-    // Ctrl+F: Apps puts the focus in its search once it shows. Apps or Stats again: back to the top.
+    // Ctrl+F: Apps, or its websites, puts the focus in its search once it shows. Apps or Stats again: back to the top.
     in-out property <bool> search-wanted;
     in property <int> apps-top;
     in property <int> routes-top;
@@ -224,7 +226,7 @@ export component AppWindow inherits Window {
                             root.default-spot = self.default-spot;
                         }
                     }
-                    if root.stage == 2 && root.tab == 1: AppsScreen {
+                    if root.stage == 2 && root.tab == 1 && !AppsPage.websites: AppsScreen {
                         property <bool> wanted: root.search-wanted;
                         property <int> top: root.apps-top;
                         init => {
@@ -245,6 +247,25 @@ export component AppWindow inherits Window {
                         }
                         changed list-spot => {
                             root.list-spot = self.list-spot;
+                        }
+                    }
+                    if root.stage == 2 && root.tab == 1 && AppsPage.websites: WebsitesScreen {
+                        property <bool> wanted: root.search-wanted;
+                        property <int> top: root.apps-top;
+                        init => {
+                            if root.search-wanted {
+                                root.search-wanted = false;
+                                self.focus-search();
+                            }
+                        }
+                        changed wanted => {
+                            if self.wanted {
+                                root.search-wanted = false;
+                                self.focus-search();
+                            }
+                        }
+                        changed top => {
+                            self.to-top();
                         }
                     }
                     if root.stage == 2 && root.tab == 2: StatsScreen {
@@ -335,6 +356,7 @@ export component AppWindow inherits Window {
                 root.sheet-dismissed();
             }
         }
+        if root.stage == 2: WebsitesDialogs { }
         if root.stage >= 2: SettingsDialogs { }
         if root.stage >= 2 && root.stats-consent: StatsConsent {
             close => {

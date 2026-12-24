@@ -384,19 +384,21 @@ export component CodeChip {
     }
 }
 
-// A route chip: one slash per VPN hop, then the exit's code ("/NL"), in one size for every place; Direct keeps its
-// small bypass glyph.
+// A route chip: one slash per VPN hop, then the exit's code ("/NL"), in one size for every place; Direct and Block keep
+// their small glyphs.
 export component RouteMark {
     in property <string> code;
     in property <color> color;
     in property <bool> filled: true;
     in property <bool> direct;
+    in property <bool> block;
     in property <int> hops: 1;
     private property <color> ink: self.filled ? Ink.ground : Ink.faint;
-    width: root.direct ? 30px : 36px;
+    private property <bool> glyph: self.direct || self.block;
+    width: root.glyph ? 30px : 36px;
     height: 26px;
     accessible-role: text;
-    accessible-label: root.direct ? "Direct" : root.code;
+    accessible-label: root.direct ? "Direct" : root.block ? "Block" : root.code;
     Rectangle {
         border-radius: 8px;
         background: root.filled ? root.color : transparent;
@@ -406,14 +408,14 @@ export component RouteMark {
     HorizontalLayout {
         alignment: center;
         cross-axis-alignment: center;
-        if root.direct: Icon {
-            icon: Icons.direct;
+        if root.glyph: Icon {
+            icon: root.block ? Icons.block : Icons.direct;
             size: 14px;
             tint: root.ink;
         }
         // The slashes in the logo's face at the code's size, as in the wordmark; both faces share their metrics, so
         // baselines meet.
-        if !root.direct: HorizontalLayout {
+        if !root.glyph: HorizontalLayout {
             for hop in root.hops: Text {
                 text: "/";
                 font-family: Type.display;
@@ -423,12 +425,12 @@ export component RouteMark {
                 accessible-role: none;
             }
         }
-        if !root.direct && root.code == "··": Icon {
+        if !root.glyph && root.code == "··": Icon {
             icon: Icons.bolt;
             size: 16px;
             tint: root.ink;
         }
-        if !root.direct && root.code != "··": Code {
+        if !root.glyph && root.code != "··": Code {
             text: root.code;
             color: root.ink;
             accessible-role: none;
@@ -827,6 +829,15 @@ export component Gap inherits Rectangle {
     height: root.size;
 }
 
+// A list that lays out only the rows in view, for long ones (the compiler does that for a "ListView").
+export component ListView inherits Flickable {
+    out property <length> visible-height: self.height;
+    out property <length> visible-width: self.width;
+    content-width: self.width;
+    mouse-drag-pan-enabled: false;
+    @children
+}
+
 // The layer a dialog sits on: the page dimmed behind it (black 60 %, as the desktop's dialogs dim it), the dialog
 // centred. A click beside the dialog or Esc closes it. Make it the window's last child, so it covers everything.
 export component Modal inherits Rectangle {
@@ -834,11 +845,14 @@ export component Modal inherits Rectangle {
     // The dialog's name, as screen readers announce it when the focus comes in.
     in property <string> label;
     callback close();
+    // It is up and has the keys: a dialog whose field takes them does it here (the order of two "init"s isn't fixed).
+    callback opened();
     background: root.dim;
     accessible-role: groupbox;
     accessible-label: root.label;
     init => {
         keys.focus();
+        root.opened();
     }
     TouchArea {
         clicked => {

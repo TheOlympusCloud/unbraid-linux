@@ -1,0 +1,580 @@
+// The Websites list, beside the apps on the Apps page: the websites with a route of their own, the selected one's route
+// choices in the panel on the right, and the dialogs that add one or import a list to block.
+
+import { Ink, Type, Overline, Title, Body, Sub, Caption } from "theme.slint";
+import { Icons, Icon } from "icons.slint";
+import { SearchField, RouteMark, ListView, Secondary } from "components.slint";
+import { PageHeader, PillButton, PillKind } from "shell.slint";
+import { Prompt, DialogField } from "inputs.slint";
+import { Notice } from "routes.slint";
+import { RouteChoice, ExitChip, ExitChips, RouteTiles, RowTap, ListSwitch, EditingNotice } from "apps.slint";
+
+// A row of the list: the website's name as it is saved, as people read it, and where it goes in words; its route's
+// mark, outlined while its rule isn't [applied]. [bad]: its route no longer exists.
+export struct SiteRow {
+    name: string,
+    shown: string,
+    state: string,
+    bad: bool,
+    code: string,
+    hue: int,
+    direct: bool,
+    block: bool,
+    applied: bool,
+}
+
+// The selected website ([name] "" for none).
+export struct SiteDetail {
+    name: string,
+    shown: string,
+    covers: string,
+    why: string,
+    choices: [RouteChoice],
+    note: string,
+}
+
+// The Add dialog: what is said under the address ([bad]: why it can't be added), and where the website would go.
+export struct AddView {
+    hint: string,
+    bad: bool,
+    choices: [RouteChoice],
+    note: string,
+    ready: bool,
+}
+
+// The Import dialog: whose list it is, what stands in the field for a list too long to edit there ([long]), what it
+// would add, the first lines it skips, and why it can't be added now.
+export struct ImportView {
+    profile: string,
+    long: string,
+    counts: string,
+    skipped: [string],
+    problem: string,
+    note: string,
+    confirm: string,
+    ready: bool,
+}
+
+export global WebsitesPage {
+    in property <string> counts;
+    // The search, as typed; set it to clear it.
+    in-out property <string> query;
+    in property <bool> all;
+    in property <[ExitChip]> chips;
+    in property <[SiteRow]> rows;
+    // With no rows: why; with [empty-all], a filter hides them.
+    in property <string> empty;
+    in property <bool> empty-all;
+    // The profile holds as many as it can: said, and Add greys.
+    in property <string> full;
+    in property <string> selected;
+    in property <int> selected-index: -1;
+    in property <SiteDetail> detail;
+    // A list just imported, in words, with its Undo ("" for none).
+    in property <string> undo;
+    // The dialog open: "add", "import", or "" for none.
+    in property <string> dialog;
+    in property <AddView> add;
+    in property <ImportView> import;
+    // The Import dialog's text: typed or pasted, or the file's; "" for a list too long to edit there.
+    in-out property <string> text;
+    callback search(text: string);
+    // A route's id, "direct" or "block".
+    callback filter(id: string);
+    callback filter-all();
+    callback select(name: string);
+    // The arrow keys: the row [by] rows on from the selected one, or the first.
+    callback step(by: int);
+    callback assign(name: string, route: string);
+    callback remove(name: string);
+    callback undo-import();
+    callback keep-import();
+    callback open(dialog: string);
+    // The Add dialog: the address as typed, the route picked, and its Add button.
+    callback typed(address: string);
+    callback pick(route: string);
+    callback add-typed();
+    // The Import dialog: the list as typed or pasted, its Open file, and its Block button.
+    callback listed(text: string);
+    callback open-file();
+    callback block-listed();
+}
+
+// A website's row: its name and where it goes, then its route's mark. Selected it's tinted in the accent.
+component Row inherits Rectangle {
+    in property <SiteRow> site;
+    in property <bool> selected;
+    callback clicked();
+    height: 52px;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 14px;
+        cross-axis-alignment: center;
+        Rectangle {
+            width: 32px;
+            height: 32px;
+            border-radius: 10px;
+            background: Ink.surface-top;
+            Icon {
+                icon: Icons.link;
+                size: 18px;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0;
+            preferred-width: 0;
+            alignment: center;
+            Body {
+                text: root.site.shown;
+                font-size: 14px;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Caption {
+                text: root.site.state;
+                color: root.site.bad ? Ink.bad : Ink.dim;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+        RouteMark {
+            code: root.site.code;
+            color: root.site.block ? Ink.bad : root.site.hue < 0 ? Ink.direct : Ink.route(root.site.hue);
+            filled: root.site.applied;
+            direct: root.site.direct;
+            block: root.site.block;
+            accessible-role: none;
+        }
+    }
+    tap := RowTap {
+        border-radius: 12px;
+        accessible-role: list-item;
+        accessible-label: root.site.shown;
+        accessible-description: root.site.state;
+        accessible-item-selectable: true;
+        accessible-item-selected: root.selected;
+        accessible-action-default => {
+            root.clicked();
+        }
+        clicked => {
+            root.clicked();
+        }
+    }
+    background: root.selected ? Ink.accent-container : tap.hovered ? Ink.surface-high : transparent;
+    border-radius: 12px;
+}
+
+// The list, in place of the apps'. Its search takes the focus at focus-search() (Ctrl+F); to-top() scrolls it back up.
+export component WebsitesScreen inherits Rectangle {
+    background: Ink.ground;
+
+    public function focus-search() {
+        search.focus-field();
+    }
+
+    public function to-top() {
+        list.content-y = 0;
+    }
+
+    // Brings the selected row into view, as a desktop list does when the keys move through it.
+    function reveal() {
+        if WebsitesPage.selected-index < 0 {
+            return;
+        }
+        let top = WebsitesPage.selected-index * 52px;
+        if top < -list.content-y {
+            list.content-y = -top;
+        } else if top + 52px > -list.content-y + list.height {
+            list.content-y = list.height - top - 52px;
+        }
+    }
+
+    HorizontalLayout {
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: 30px;
+            padding-top: 26px;
+            padding-right: 22px;
+            PageHeader {
+                vertical-stretch: 0;
+                overline: WebsitesPage.counts;
+                title: "Websites";
+                PillButton {
+                    text: "Import list";
+                    kind: PillKind.outline;
+                    clicked => {
+                        WebsitesPage.open("import");
+                    }
+                }
+                PillButton {
+                    text: "Add website";
+                    icon: Icons.add;
+                    enabled: WebsitesPage.full == "";
+                    clicked => {
+                        WebsitesPage.open("add");
+                    }
+                }
+            }
+            EditingNotice { }
+            if WebsitesPage.full != "": VerticalLayout {
+                vertical-stretch: 0;
+                padding-bottom: 10px;
+                Caption {
+                    text: WebsitesPage.full;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 10px;
+                ListSwitch { }
+                // Down in the search goes on into the list.
+                FocusScope {
+                    horizontal-stretch: 1;
+                    height: 44px;
+                    focus-on-click: false;
+                    focus-on-tab-navigation: false;
+                    capture-key-pressed(event) => {
+                        if event.text == Key.DownArrow && WebsitesPage.rows.length > 0 {
+                            WebsitesPage.step(WebsitesPage.selected == "" ? 0 : 1);
+                            keys.focus();
+                            root.reveal();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    search := SearchField {
+                        width: 100%;
+                        height: 100%;
+                        compact: true;
+                        placeholder: "Search websites";
+                        keys: "Ctrl+F";
+                        value <=> WebsitesPage.query;
+                        changed(text) => {
+                            WebsitesPage.search(text);
+                        }
+                    }
+                }
+            }
+            ExitChips {
+                all: WebsitesPage.all;
+                chips: WebsitesPage.chips;
+                filter(id) => {
+                    WebsitesPage.filter(id);
+                }
+                filter-all => {
+                    WebsitesPage.filter-all();
+                }
+            }
+            Rectangle {
+                height: 1px;
+                background: Ink.surface-high;
+            }
+            if WebsitesPage.rows.length == 0: HorizontalLayout {
+                vertical-stretch: 0;
+                padding: 16px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                Sub {
+                    horizontal-stretch: 1;
+                    text: WebsitesPage.empty;
+                    wrap: word-wrap;
+                }
+                if WebsitesPage.empty-all: Secondary {
+                    text: "Show all";
+                    clicked => {
+                        WebsitesPage.filter-all();
+                    }
+                }
+            }
+            // The arrow keys walk the list.
+            keys := FocusScope {
+                vertical-stretch: 1;
+                accessible-role: AccessibleRole.list;
+                accessible-label: "Websites";
+                key-pressed(event) => {
+                    if event.text == Key.DownArrow || event.text == Key.UpArrow {
+                        WebsitesPage.step(event.text == Key.DownArrow ? 1 : -1);
+                        root.reveal();
+                        return accept;
+                    }
+                    return reject;
+                }
+                list := ListView {
+                    y: 6px;
+                    height: parent.height - 6px;
+                    for site in WebsitesPage.rows: Row {
+                        site: site;
+                        selected: site.name == WebsitesPage.selected;
+                        clicked => {
+                            WebsitesPage.select(site.name);
+                            keys.focus();
+                        }
+                    }
+                }
+            }
+            if WebsitesPage.undo != "": Notice {
+                vertical-stretch: 0;
+                padding-left: 0;
+                padding-right: 0;
+                icon: Icons.block;
+                tint: Ink.bad;
+                text: WebsitesPage.undo;
+                action: "Undo";
+                acted => {
+                    WebsitesPage.undo-import();
+                }
+                dismissed => {
+                    WebsitesPage.keep-import();
+                }
+            }
+        }
+        Rectangle {
+            width: 1px;
+            background: Ink.surface-high;
+        }
+        // The selected website: what its rule covers, why it doesn't apply, and its route choices.
+        Rectangle {
+            width: 340px;
+            background: Ink.surface;
+            Flickable {
+                content-height: panel.preferred-height;
+                content-width: self.width;
+                panel := VerticalLayout {
+                    padding-left: 22px;
+                    padding-right: 22px;
+                    padding-top: 26px;
+                    padding-bottom: 26px;
+                    spacing: 14px;
+                    alignment: start;
+                    if WebsitesPage.detail.name == "": Sub {
+                        text: "Select a website to choose its route.";
+                        wrap: word-wrap;
+                    }
+                    if WebsitesPage.detail.name == "": Caption {
+                        text: "A website's route beats the route of the app that opens it, and covers every name under it: example.com and www.example.com. A service that uses other names too needs each one added. A browser that uses its own secure DNS keeps its app's route.";
+                        color: Ink.faint;
+                        wrap: word-wrap;
+                    }
+                    if WebsitesPage.detail.name != "": VerticalLayout {
+                        spacing: 4px;
+                        Title {
+                            text: WebsitesPage.detail.shown;
+                            wrap: char-wrap;
+                        }
+                        Caption {
+                            text: WebsitesPage.detail.covers;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if WebsitesPage.detail.why != "": Sub {
+                        text: WebsitesPage.detail.why;
+                        color: Ink.bad;
+                        wrap: word-wrap;
+                    }
+                    if WebsitesPage.detail.name != "": VerticalLayout {
+                        padding-top: 6px;
+                        Overline {
+                            text: "ROUTE";
+                        }
+                    }
+                    if WebsitesPage.detail.name != "": RouteTiles {
+                        choices: WebsitesPage.detail.choices;
+                        chosen(id) => {
+                            WebsitesPage.assign(WebsitesPage.detail.name, id);
+                        }
+                    }
+                    if WebsitesPage.detail.note != "": Caption {
+                        text: WebsitesPage.detail.note;
+                        wrap: word-wrap;
+                    }
+                    if WebsitesPage.detail.name != "": HorizontalLayout {
+                        alignment: start;
+                        PillButton {
+                            text: "Remove";
+                            icon: Icons.close;
+                            kind: PillKind.outline;
+                            clicked => {
+                                WebsitesPage.remove(WebsitesPage.detail.name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The dialogs, over the whole window: make it one of the window's last children.
+export component WebsitesDialogs inherits Rectangle {
+    if WebsitesPage.dialog == "add": Prompt {
+        title: "Add website";
+        confirm: "Add";
+        enabled: WebsitesPage.add.ready;
+        confirmed => {
+            WebsitesPage.add-typed();
+        }
+        dismissed => {
+            WebsitesPage.open("");
+        }
+        opened => {
+            address.focus();
+        }
+        Sub {
+            width: 512px;
+            text: "It goes through its own route, whichever app opens it.";
+            wrap: word-wrap;
+        }
+        address := DialogField {
+            label: "Address";
+            placeholder: "example.com";
+            changed(text) => {
+                WebsitesPage.typed(text);
+            }
+            accepted => {
+                if WebsitesPage.add.ready {
+                    WebsitesPage.add-typed();
+                }
+            }
+        }
+        Caption {
+            text: WebsitesPage.add.hint;
+            color: WebsitesPage.add.bad ? Ink.bad : Ink.dim;
+            wrap: word-wrap;
+        }
+        Overline {
+            text: "GOES THROUGH";
+        }
+        // Two rows and a bit show, less in a low window; the rest scroll.
+        Flickable {
+            min-height: min(tiles.height, 107px);
+            preferred-height: self.max-height;
+            max-height: min(tiles.height, 230px);
+            content-height: tiles.height;
+            content-width: self.width;
+            tiles := RouteTiles {
+                width: parent.width;
+                columns: 4;
+                choices: WebsitesPage.add.choices;
+                chosen(id) => {
+                    WebsitesPage.pick(id);
+                }
+            }
+        }
+        if WebsitesPage.add.note != "": Caption {
+            text: WebsitesPage.add.note;
+            wrap: word-wrap;
+        }
+    }
+    if WebsitesPage.dialog == "import": Prompt {
+        title: "Import list";
+        confirm: WebsitesPage.import.confirm;
+        enabled: WebsitesPage.import.ready;
+        confirmed => {
+            WebsitesPage.block-listed();
+        }
+        dismissed => {
+            WebsitesPage.open("");
+        }
+        opened => {
+            input.focus();
+        }
+        Sub {
+            width: 512px;
+            text: "One website a line, or a hosts file. Every one is set to Block." + (WebsitesPage.import.profile != "" ? " " + WebsitesPage.import.profile + "." : "");
+            wrap: word-wrap;
+        }
+        Rectangle {
+            height: 132px;
+            border-radius: 4px;
+            border-width: input.has-focus ? 2px : 1px;
+            border-color: input.has-focus ? Ink.accent : Ink.line;
+            area := Flickable {
+                x: 16px;
+                y: 10px;
+                width: parent.width - 32px;
+                height: parent.height - 20px;
+                mouse-drag-pan-enabled: false;
+                content-width: self.width;
+                content-height: max(self.height, input.preferred-height);
+                input := TextInput {
+                    width: 100%;
+                    height: 100%;
+                    text <=> WebsitesPage.text;
+                    enabled: WebsitesPage.import.long == "";
+                    color: Ink.text;
+                    font-family: Type.mono;
+                    font-size: 13px;
+                    single-line: false;
+                    wrap: no-wrap;
+                    selection-background-color: Ink.accent-container;
+                    selection-foreground-color: Ink.text;
+                    accessible-label: "Websites to block";
+                    edited => {
+                        WebsitesPage.listed(self.text);
+                    }
+                    cursor-position-changed(at) => {
+                        if at.y < -area.content-y {
+                            area.content-y = -at.y;
+                        } else if at.y + 20px > -area.content-y + area.height {
+                            area.content-y = area.height - at.y - 20px;
+                        }
+                    }
+                }
+            }
+            if WebsitesPage.import.long != "": Body {
+                text: WebsitesPage.import.long;
+            }
+            if WebsitesPage.text == "" && WebsitesPage.import.long == "": Text {
+                x: 16px;
+                y: 10px;
+                text: "example.com\n0.0.0.0 ads.example.com";
+                color: Ink.faint;
+                font-family: Type.mono;
+                font-size: 13px;
+                accessible-role: none;
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            cross-axis-alignment: center;
+            spacing: 8px;
+            PillButton {
+                text: "Open file";
+                icon: Icons.file;
+                clicked => {
+                    WebsitesPage.open-file();
+                }
+            }
+            if WebsitesPage.import.long != "": Secondary {
+                text: "Clear";
+                clicked => {
+                    WebsitesPage.listed("");
+                    input.focus();
+                }
+            }
+        }
+        if WebsitesPage.import.counts != "": Sub {
+            text: WebsitesPage.import.counts;
+            color: Ink.text;
+            wrap: word-wrap;
+        }
+        for line in WebsitesPage.import.skipped: Caption {
+            text: line;
+            overflow: elide;
+        }
+        if WebsitesPage.import.problem != "": Caption {
+            text: WebsitesPage.import.problem;
+            color: Ink.bad;
+            wrap: word-wrap;
+        }
+        Caption {
+            text: WebsitesPage.import.note;
+            wrap: word-wrap;
+        }
+    }
+}

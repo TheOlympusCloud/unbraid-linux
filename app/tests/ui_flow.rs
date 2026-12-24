@@ -17,10 +17,10 @@ use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, Model, SharedString};
 use unbraid::desktop_settings::{self as ds, Theme};
 use unbraid::limits::LIMIT_OPT;
-use unbraid::model::{City, Country, DIRECT, Location, Profile, Route, Setup, VERSION, WgPeer};
+use unbraid::model::{BLOCK, City, Country, DIRECT, Location, Profile, Route, Setup, VERSION, WgPeer};
 use unbraid::store::Trouble;
 use unbraid::window::{
-    self, AppWindow, AppsPage, Ink, PickerPage, RecoveryPage, SettingsPage, SignInPage, StatsPage, Win,
+    self, AppWindow, AppsPage, Ink, PickerPage, RecoveryPage, SettingsPage, SignInPage, StatsPage, WebsitesPage, Win,
 };
 use unbraid::{app, paths, stats, tray, ui};
 
@@ -138,7 +138,7 @@ fn executable(p: &Path) {
 
 /// The flows share one app, as the approved ones did, in their order: each waits for the ones before it that this run
 /// started (one left out by a filter never starts, and isn't waited for).
-static TURNS: Mutex<([bool; 5], [bool; 5])> = Mutex::new(([false; 5], [false; 5]));
+static TURNS: Mutex<([bool; 7], [bool; 7])> = Mutex::new(([false; 7], [false; 7]));
 static TURNED: Condvar = Condvar::new();
 
 struct Turn(usize);
@@ -657,10 +657,186 @@ fn d_tray_profile_switch() {
     assert!(app::store().current().prefs.stats);
 }
 
+/// The websites, beside the apps: one added by its address, a list read, blocked and undone, one on a route that is gone.
+#[test]
+fn e_websites_beside_the_apps() {
+    let _turn = turn(4);
+    let win = open();
+    let w = &win.w;
+    let page = WebsitesPage::get(w);
+    let on = |name: &str| app::store().current().sites.get(name).cloned();
+    edit(|s| {
+        s.sites = [
+            ("bank.example", DIRECT),
+            ("ads.example", BLOCK),
+            ("xn--bcher-kva.example", "us"),
+            ("nas.local", "it"),
+            ("video.example", "it"),
+        ]
+        .map(|(n, r)| (n.to_string(), r.to_string()))
+        .into_iter()
+        .collect();
+    });
+    w.invoke_page_clicked(1);
+    AppsPage::get(w).invoke_show_list(true);
+    page.invoke_select("nas.local".into());
+    assert_eq!(5, page.get_rows().row_count());
+    assert_eq!("5 websites · 1 not applied", page.get_counts().as_str());
+    assert!(page.get_detail().why.starts_with("Not applied now: your network answers this name"));
+    shot(&win, "12-websites", 1280, 800);
+    // Ctrl+F: the websites' own search, which finds a name as people read it; Down goes on into the list.
+    ctrl(w, "f");
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    for c in "büch".chars() {
+        press(w, c);
+    }
+    assert_eq!(1, page.get_rows().row_count());
+    press(w, Key::DownArrow);
+    assert_eq!("xn--bcher-kva.example", page.get_selected().as_str());
+    page.invoke_search("".into());
+
+    // Add: a pasted link is read as its website; what can't be one says why, and Enter does nothing then.
+    page.invoke_open("add".into());
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    for c in "co.uk".chars() {
+        press(w, c);
+    }
+    assert!(page.get_add().bad && !page.get_add().ready, "{}", page.get_add().hint);
+    press(w, Key::Return);
+    assert_eq!("add", page.get_dialog().as_str());
+    for _ in 0..5 {
+        press(w, Key::Backspace);
+    }
+    for c in "https://www.shop.example/sale".chars() {
+        press(w, c);
+    }
+    assert_eq!("Covers shop.example and every name under it", page.get_add().hint.as_str());
+    page.invoke_pick("direct".into());
+    shot(&win, "12-websites-add", 1280, 800);
+    shot(&win, "12-websites-add-smallest", 880, 600);
+    press(w, Key::Return);
+    assert_eq!("", page.get_dialog().as_str());
+    assert_eq!(Some(DIRECT.to_string()), on("shop.example"));
+    assert_eq!("shop.example", page.get_selected().as_str(), "it shows what was added");
+    page.invoke_open("add".into());
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    press(w, Key::Escape);
+    assert_eq!("", page.get_dialog().as_str(), "Esc closes it");
+    // The window's keys have the focus back.
+    ctrl(w, "1");
+    assert_eq!(0, w.get_tab());
+    ctrl(w, "2");
+    page.invoke_assign("shop.example".into(), "us".into());
+    assert_eq!(Some("us".to_string()), on("shop.example"));
+    page.invoke_remove("shop.example".into());
+    assert_eq!(None, on("shop.example"));
+
+    // Import: what the list adds, and what it skips and why; blocked at once, undone at once.
+    page.invoke_open("import".into());
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    let list = "# ads\n0.0.0.0 track.example www.track.example\npixel.example\nbank.example\n||x.example^\n1.2.3.4\nco.uk\nlocalhost";
+    page.invoke_listed(list.into());
+    assert!(!page.get_import().ready, "not before it is read");
+    wait_until(&win, "the list", |w| WebsitesPage::get(&w.w).get_import().ready);
+    assert_eq!("2 websites will be blocked · 1 already listed · 4 skipped", page.get_import().counts.as_str());
+    assert_eq!(("Block 2 websites", 3), (page.get_import().confirm.as_str(), page.get_import().skipped.row_count()));
+    shot(&win, "12-websites-import", 1280, 800);
+    shot(&win, "12-websites-import-smallest", 880, 600);
+    page.invoke_block_listed();
+    assert_eq!(("", "2 websites blocked"), (page.get_dialog().as_str(), page.get_undo().as_str()));
+    assert_eq!(Some(BLOCK.to_string()), on("track.example"));
+    shot(&win, "12-websites-undo", 1280, 800);
+    page.invoke_undo_import();
+    assert_eq!((None, None), (on("track.example"), on("pixel.example")));
+    assert_eq!(Some(DIRECT.to_string()), on("bank.example"));
+    wait_until(&win, "Undo to go", |w| WebsitesPage::get(&w.w).get_undo().is_empty());
+
+    // A website whose route is gone is blocked: its row, the panel and Routes say so, and Routes removes it.
+    edit(|s| {
+        s.sites.insert("video.example".into(), "gone".into());
+    });
+    page.invoke_select("video.example".into());
+    assert!(page.get_rows().iter().any(|r| r.name == "video.example" && r.bad));
+    shot(&win, "12-websites-missing", 1280, 800);
+    SettingsPage::get(w).invoke_set_theme("Light".into());
+    wait_until(&win, "light", |w| Ink::get(&w.w).get_light());
+    shot(&win, "12-websites-light", 1280, 800);
+    shot(&win, "12-websites-smallest-light", 880, 600);
+    w.invoke_page_clicked(0);
+    shot(&win, "12-routes-websites-light", 1280, 800);
+    SettingsPage::get(w).invoke_set_theme("Dark".into());
+    wait_until(&win, "dark", |w| !Ink::get(&w.w).get_light());
+    let routes = unbraid::window::RoutesPage::get(w);
+    shot(&win, "12-routes-websites", 1280, 800);
+    assert!(routes.get_missing_sites().starts_with("1 website is on a route that no longer exists"));
+    routes.invoke_remove_missing_sites();
+    assert_eq!(None, on("video.example"));
+    wait_until(&win, "the notice to go", |w| unbraid::window::RoutesPage::get(&w.w).get_missing_sites().is_empty());
+    // Routes' way to the apps shows the apps, not the websites left there.
+    routes.invoke_assign_in_apps();
+    assert!(w.get_tab() == 1 && !AppsPage::get(w).get_websites());
+}
+
+/// As many websites as a profile holds can be pasted, blocked, searched and scrolled. How long each took is printed
+/// (`--nocapture`).
+#[test]
+fn f_five_thousand_websites() {
+    let _turn = turn(5);
+    let win = open();
+    let w = &win.w;
+    let page = WebsitesPage::get(w);
+    edit(|s| s.sites.clear());
+    w.invoke_page_clicked(1);
+    AppsPage::get(w).invoke_show_list(true);
+    let timed = |what: &str, f: &mut dyn FnMut()| {
+        let since = Instant::now();
+        f();
+        println!("5,000 websites, {what}: {:?}", since.elapsed());
+    };
+    // As long as such a list gets: hosts lines with comments, just under the cap.
+    let mut list: String =
+        (0..5000).map(|n| format!("0.0.0.0 site-{n:04}.tracker.example # {}\n", "x".repeat(58))).collect();
+    list.truncate(unbraid::site_import::CAP);
+    page.invoke_open("import".into());
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    timed("pasted", &mut || {
+        page.invoke_listed(list.as_str().into());
+        shoot(w, 1280, 800, Duration::from_millis(50));
+    });
+    wait_until(&win, "the list", |w| WebsitesPage::get(&w.w).get_import().ready);
+    // Too long to edit there: counted instead, and Clear starts over.
+    assert_eq!(("", "5,000 lines, too many to edit here"), (page.get_text().as_str(), page.get_import().long.as_str()));
+    shot(&win, "13-websites-import-many", 1280, 800);
+    timed("blocked", &mut || page.invoke_block_listed());
+    assert_eq!(5000, app::store().current().sites.len());
+    timed("first drawn", &mut || drop(shoot(w, 1280, 800, Duration::from_millis(50))));
+    shot(&win, "13-websites-many", 1280, 800);
+    timed("shown again", &mut || win.refresh());
+    timed("searched", &mut || {
+        page.invoke_search("site-49".into());
+        shoot(w, 1280, 800, Duration::from_millis(50));
+    });
+    assert_eq!(100, page.get_rows().row_count());
+    page.invoke_search("".into());
+    timed("walked", &mut || {
+        page.invoke_step(1);
+        shoot(w, 1280, 800, Duration::from_millis(50));
+    });
+    for _ in 0..10 {
+        timed("scrolled", &mut || {
+            let position = LogicalPosition::new(600.0, 500.0);
+            w.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -2000.0 });
+            shoot(w, 1280, 800, Duration::from_millis(20));
+        });
+    }
+    shot(&win, "13-websites-many-scrolled", 1280, 800);
+    edit(|s| s.sites.clear());
+}
+
 /// Settings that can't be opened: their page stands in front of everything until they open, or are reset.
 #[test]
-fn e_settings_that_cant_be_opened() {
-    let _turn = turn(4);
+fn g_settings_that_cant_be_opened() {
+    let _turn = turn(6);
     let win = open();
     let page = RecoveryPage::get(&win.w);
     let store = app::store();

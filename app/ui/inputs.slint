@@ -102,6 +102,8 @@ export component DialogField inherits Rectangle {
     // The surface the field sits on: the floating label cuts the outline with it.
     in property <color> ground: Ink.surface;
     callback changed(text: string);
+    // Enter, in a field of one line.
+    callback accepted();
     private property <bool> shown;
     private property <bool> focused: input.has-focus;
     private property <bool> up: self.focused || self.value != "";
@@ -149,6 +151,9 @@ export component DialogField inherits Rectangle {
                 accessible-placeholder-text: root.placeholder;
                 edited => {
                     root.changed(self.text);
+                }
+                accepted => {
+                    root.accepted();
                 }
             }
         }

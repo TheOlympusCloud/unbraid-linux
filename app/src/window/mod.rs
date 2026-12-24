@@ -14,6 +14,7 @@ mod settings;
 mod sign_in;
 mod start;
 mod stats;
+mod websites;
 
 pub use keys::{Ask, keys};
 
@@ -70,7 +71,7 @@ pub struct State {
     /// The page last shown, to let it go when another shows.
     pub shown: Option<usize>,
     /// What showed at the last redraw, pages and dialogs: when it changes, the window's keys get the focus back.
-    pub layer: (i32, usize, bool, i32, bool, bool),
+    pub layer: (i32, usize, bool, i32, bool, bool, (bool, bool)),
 }
 
 /// The window, its model, and each page's own state.
@@ -80,6 +81,7 @@ pub struct Win {
     pub s: RefCell<State>,
     routes: RefCell<routes::Glue>,
     apps: RefCell<apps::Glue>,
+    websites: RefCell<websites::Glue>,
     stats: RefCell<stats::Glue>,
     settings: RefCell<settings::Glue>,
     picker: RefCell<picker::Glue>,
@@ -178,6 +180,7 @@ pub fn open() -> Rc<Win> {
         s: RefCell::default(),
         routes: RefCell::default(),
         apps: RefCell::default(),
+        websites: RefCell::default(),
         stats: RefCell::default(),
         settings: RefCell::default(),
         picker: RefCell::default(),
@@ -192,6 +195,7 @@ pub fn open() -> Rc<Win> {
     win.wire();
     routes::wire(&win.w);
     apps::wire(&win.w);
+    websites::wire(&win.w);
     stats::wire(&win.w);
     settings::wire(&win.w);
     picker::wire(&win.w);
@@ -486,6 +490,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(ui.signed_in.subscribe());
     follow(ui.apps.subscribe());
     follow(ui.disclosed.subscribe());
+    follow(ui.site_undo.subscribe());
     follow(ui.exits.subscribe());
     follow(ui.notice.subscribe());
     follow(ui.forms.subscribe());
@@ -543,6 +548,7 @@ impl Win {
         s.tab = tab;
         s.picker = None;
         s.adding = false;
+        websites::close(self);
     }
 
     /// The sidebar's page `tab`: the one shown again goes back to its start, or to its top.
@@ -554,6 +560,7 @@ impl Win {
         if again {
             match tab {
                 ROUTES => routes::reselected(self),
+                APPS if websites::layer(self).0 => websites::reselected(self),
                 APPS => apps::reselected(self),
                 STATS => stats::reselected(self),
                 _ => settings::reselected(self),
@@ -981,7 +988,8 @@ impl Win {
         w.set_unsaved(*app::store().unsaved.borrow());
         let (tab, picker_open, touring) = (s.tab, s.picker.is_some(), s.tour.is_some());
         let ts = s.ts.clone();
-        let layer = (stage, tab, picker_open, s.sheet, s.shortcuts || s.stats_consent, ts.is_some());
+        let layer =
+            (stage, tab, picker_open, s.sheet, s.shortcuts || s.stats_consent, ts.is_some(), websites::layer(self));
         drop(s);
         // What had the focus may be gone with what closed: the window's keys take it back, before what opens takes it.
         if std::mem::replace(&mut self.s.borrow_mut().layer, layer) != layer {
@@ -1003,7 +1011,10 @@ impl Win {
         if before != page {
             match before {
                 Some(ROUTES) => routes::left(self),
-                Some(APPS) => apps::left(self),
+                Some(APPS) => {
+                    apps::left(self);
+                    websites::left(self);
+                }
                 Some(STATS) => stats::left(self),
                 Some(_) => settings::left(self),
                 None => {}
@@ -1018,7 +1029,10 @@ impl Win {
             1 | 3 => sign_in::show(self, stage == 3),
             _ => match tab {
                 ROUTES => routes::show(self, &setup, &vpn),
-                APPS => apps::show(self, &setup),
+                APPS => {
+                    apps::show(self, &setup);
+                    websites::show(self);
+                }
                 STATS => stats::show(self, &setup, &vpn),
                 _ => settings::show(self, &setup, &vpn),
             },

@@ -86,6 +86,7 @@ fn card(c: &logic::RouteCard) -> RouteCard {
     RouteCard {
         id: text(&c.id),
         direct: c.direct,
+        block: c.block,
         code: text(&c.code),
         hue: c.hue,
         name: text(&c.name),
@@ -93,6 +94,7 @@ fn card(c: &logic::RouteCard) -> RouteCard {
         server: text(&c.server),
         apps_label: text(&c.apps_label),
         no_apps: c.no_apps,
+        sites_only: c.sites_only,
         apps: list(c.apps.iter().map(|a| AppMark { pkg: text(&a.pkg), letter: text(&a.letter) }).collect()),
         more: c.more,
         exit: exit(&c.exit),
@@ -148,6 +150,9 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_follow_default(|| {
         with(|win| win.ui.follow_missing());
     });
+    page.on_remove_missing_sites(|| {
+        with(|win| win.ui.drop_missing_sites());
+    });
     page.on_change_location(|id| {
         with(|win| {
             let own = win.ui.own_route(&id);
@@ -159,6 +164,7 @@ pub(super) fn wire(w: &AppWindow) {
     });
     page.on_assign_in_apps(|| {
         with(|win| {
+            super::websites::show_list(win, false);
             win.set_tab(APPS);
             win.refresh();
         });
@@ -308,6 +314,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let refused = vpn::profiles::refused().borrow().clone();
     let exits = ui.exits.borrow().clone();
     let asking = win.routes.borrow().asking;
+    let tailnet = crate::app::store().ts_suffix();
     let v = logic::view(&logic::Inputs {
         setup,
         viewing: viewing.as_deref(),
@@ -319,6 +326,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         exits: &exits,
         asking,
         setting_up: &setting_up,
+        tailnet: tailnet.as_deref(),
         live: setup.prefs.stats.then_some(&live),
         now,
     });
@@ -358,6 +366,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_not_set(v.not_set);
     page.set_default_missing(v.default_missing);
     page.set_missing_apps(text(&v.missing_apps));
+    page.set_missing_sites(text(&v.missing_sites));
     if old.is_none_or(|o| o.default_route != v.default_route) {
         page.set_default_route(card(&v.default_route));
     }
