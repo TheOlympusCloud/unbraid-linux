@@ -739,6 +739,7 @@ impl Store {
         self.update(|s| {
             let mut s = s.clone();
             s.home.ts_auth_key = None;
+            s.home.ts_dns = None;
             s
         });
         self.set_ts_suffix(None);

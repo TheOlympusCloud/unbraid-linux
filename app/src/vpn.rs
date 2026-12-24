@@ -13,12 +13,14 @@ use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
 use crate::limits::Counts;
 use crate::link_picker::{self, Picked};
-use crate::model::{Link, Location, Route, Server, Setup};
+use crate::model::{Link, Location, Route, Server, Setup, TailnetDns};
 use crate::net::NetMonitor;
 use crate::providers::{self, AUTO, PORT_OPT};
 use crate::store::Store;
 use crate::ts_login::{self, SignIn};
-use crate::{APP, app, apps, clock, desktop, linux_pass, log, redact, rotation, speed_test, stats, taildrop};
+use crate::{
+    APP, app, apps, clock, desktop, dns_rules, linux_pass, log, redact, rotation, speed_test, stats, taildrop, ts_dns,
+};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::{IndexMap, IndexSet};
@@ -349,7 +351,7 @@ enum Msg {
     /// The engine start numbered here runs low on stand-in addresses ([`fake_pool`]).
     Rotate(i32),
     /// Tailscale's status while the connection numbered here runs.
-    Tailscale(i32, Box<TailscaleEndpointStatus>),
+    Tailscale(i32, Box<TailscaleEndpointStatus>, Option<TailnetDns>),
     /// A step of the connection's work done elsewhere ([`locked`]).
     Locked(Box<dyn FnOnce(&mut Session) + Send>),
 }
@@ -524,6 +526,8 @@ struct Session {
     engine_up: Arc<AtomicBool>,
     /// Counts engine starts in this process: each restarts every tunnel ([`VpnState::engine`]).
     starts: i32,
+    /// The start Tailscale was last seen running on ([`ts_dns::lost`]).
+    ts_ran: Option<i32>,
     /// The start the health checks last asked for.
     health_start: i32,
     /// Counts connections ended ([`Session::stop_engine`]): a stop from outside applies only to the one it was sent for.
@@ -592,6 +596,7 @@ impl Session {
             retry: None,
             engine_up: Arc::new(AtomicBool::new(false)),
             starts: 0,
+            ts_ran: None,
             health_start: 0,
             session: 0,
             pauses: 0,
@@ -678,9 +683,9 @@ impl Session {
             Msg::Lost(mine, error) => self.lost(mine, error).await,
             Msg::Reconnect => self.reconnect().await,
             Msg::Rotate(start) => self.rotate(start).await,
-            Msg::Tailscale(mine, ep) => {
+            Msg::Tailscale(mine, ep, rules) => {
                 if mine == self.session {
-                    self.tailscale(&ep).await;
+                    self.tailscale(&ep, rules).await;
                 }
             }
             Msg::Locked(f) => f(self),
@@ -949,9 +954,11 @@ impl Session {
     async fn run_last(&mut self) -> Outcome {
         let failed = |s: &Session| if s.restarting { Outcome::Failed } else { Outcome::Kept };
         let (Some(last), Ok(next)) = (self.last_input.clone(), new_probe()) else { return failed(self) };
-        // What ran, but never with tailnet DNS authority or a sign-in way around the exit that was taken back since.
-        let mut setup = last.setup.clone();
-        setup.home.ts_suffix_allowed = self.store.current().home.ts_suffix_allowed;
+        // What ran, but never with tailnet DNS authority, a DNS rule or a sign-in way around the exit that was taken back
+        // since.
+        let saved = self.store.current();
+        let mut setup = dns_rules::held(last.setup.clone(), &saved);
+        setup.home.ts_suffix_allowed = saved.home.ts_suffix_allowed;
         let fake_block = compiler::next_block(self.last_block.unwrap_or(last.fake_block), false);
         let ts_login_pending = last.ts_login_pending && self.ts_login_pending;
         let input = Input {
@@ -1563,7 +1570,12 @@ impl Session {
                         match updates.message().await {
                             Ok(Some(u)) => {
                                 if let Some(ep) = u.endpoints.into_iter().next() {
-                                    let _ = me.send(Msg::Tailscale(mine, Box::new(ep)));
+                                    let rules = match ep.backend_state.as_str() {
+                                        "Running" => e.tailscale_dns_config(TS_TAG).await.ok(),
+                                        _ => None,
+                                    };
+                                    let rules = rules.and_then(|r| ts_dns::parse(&r));
+                                    let _ = me.send(Msg::Tailscale(mine, Box::new(ep), rules));
                                 }
                             }
                             Ok(None) => break,
@@ -1583,7 +1595,8 @@ impl Session {
         }));
     }
 
-    async fn tailscale(&mut self, ep: &TailscaleEndpointStatus) {
+    /// `rules`: the tailnet's own DNS rules, when a running Tailscale says them.
+    async fn tailscale(&mut self, ep: &TailscaleEndpointStatus, rules: Option<TailnetDns>) {
         let nodes = |pick: fn(&TailscalePeer) -> bool| {
             let mut nodes: Vec<TsNode> = ep
                 .user_groups
@@ -1645,6 +1658,26 @@ impl Session {
             let store = self.store.clone();
             blocking(move || store.set_ts_suffix(suffix.as_deref())).await;
             reload = true;
+        }
+        // The tailnet's DNS rules, as it reports them; the edit reaches the engine as any other.
+        let lost = ts_dns::lost(self.ts_ran, self.starts, &ep.backend_state);
+        if running {
+            self.ts_ran = Some(self.starts);
+        }
+        let next = {
+            let state = ep.backend_state.clone();
+            move |s: &Setup| ts_dns::publish(&s.home, rules.clone(), &state, lost)
+        };
+        if next(&self.store.current()).is_some() {
+            let store = self.store.clone();
+            blocking(move || {
+                store.update(|s| {
+                    let mut s = s.clone();
+                    s.home.ts_dns = next(&s).or(s.home.ts_dns);
+                    s
+                })
+            })
+            .await;
         }
         // Signed in: the key did its work. Only the one the engine ran with goes, never a newer one saved meanwhile; the
         // same reload takes it out of the engine's config.
@@ -2307,7 +2340,8 @@ pub mod profiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DIRECT, FortiProfile, Home, Location, Profile, SsProfile, WgPeer};
+    use crate::model::{DIRECT, DnsRule, FortiProfile, Home, Location, Prefs, Profile, SsProfile, WgPeer};
+    use serde_json::json;
     use std::path::{Path, PathBuf};
 
     fn base() -> Setup {
@@ -3228,7 +3262,7 @@ mod tests {
             user_groups: vec![TailscaleUserGroup { peers, ..TailscaleUserGroup::default() }],
             ..TailscaleEndpointStatus::default()
         };
-        s.tailscale(&ep).await;
+        s.tailscale(&ep, None).await;
         let v = s.live.state();
         assert_eq!(
             (Some("https://login.tailscale.com/a/1a2b3c"), Some("NeedsLogin")),
@@ -3256,12 +3290,54 @@ mod tests {
         ep.auth_url.clear();
         ep.magic_dns_suffix = "Tail1234.ts.net.".into();
         ep.can_share_files = true;
-        s.tailscale(&ep).await;
+        s.tailscale(&ep, None).await;
         let v = s.live.state();
         assert!(v.ts_files);
         assert_eq!((None, Some("tail1234.ts.net")), (v.ts_login_url.as_deref(), v.ts_suffix.as_deref()));
         assert!(!s.ts_login_pending);
         assert_eq!(Some("tail1234.ts.net".into()), s.store.ts_suffix());
+    }
+
+    /// The tailnet's DNS rules are kept as a running Tailscale reports them, the user's own ones untouched. One that asks
+    /// to sign in puts them in doubt until they are reported again; one that couldn't be read changes nothing.
+    #[tokio::test]
+    async fn the_tailnets_rules_follow_its_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let mine = DnsRule { names: "lan".into(), server: "100.64.0.9".into(), via: "ts".into() };
+        s.store.update(|_| Setup {
+            home: Home { tailscale: true, ..Home::default() },
+            prefs: Prefs { dns_rules: vec![mine.clone()], ..Prefs::default() },
+            ..Setup::default()
+        });
+        let status =
+            |state: &str| TailscaleEndpointStatus { backend_state: state.into(), ..TailscaleEndpointStatus::default() };
+        let rules = |server: &str| {
+            let routes = json!([{"domain": "corp.example", "resolvers": [{"addr": server, "tailnet": true}]}]);
+            ts_dns::parse(
+                &json!({"available": true, "controlURL": "https://controlplane.tailscale.com", "tailnet": "example.com",
+                    "selfUser": "userid:1", "routes": routes})
+                .to_string(),
+            )
+        };
+        let kept = |s: &Session| {
+            let s = s.store.current();
+            assert_eq!(std::slice::from_ref(&mine), s.prefs.dns_rules);
+            s.home.ts_dns.map(|c| (c.routes[0].servers[0].addr.clone(), c.confirmed))
+        };
+        s.tailscale(&status("Starting"), None).await;
+        assert_eq!(None, kept(&s));
+        for (state, reported, want) in [
+            ("Running", Some("100.64.0.53"), ("100.64.0.53", true)),
+            ("Running", Some("100.64.0.54"), ("100.64.0.54", true)),
+            ("Running", None, ("100.64.0.54", true)),
+            ("NeedsLogin", None, ("100.64.0.54", false)),
+            ("Running", None, ("100.64.0.54", false)),
+            ("Running", Some("100.64.0.54"), ("100.64.0.54", true)),
+        ] {
+            s.tailscale(&status(state), reported.and_then(rules)).await;
+            assert_eq!(Some((want.0.to_string(), want.1)), kept(&s), "{state} {reported:?}");
+        }
     }
 
     /// Once signed in, how is noted and the key the engine ran with is erased, never a newer one saved meanwhile. A link
@@ -3292,14 +3368,14 @@ mod tests {
             s.live.ts_try.send_replace(trying);
             let key = |s: &Session| s.store.current().home.ts_auth_key;
             // No node noted: nothing to say of one.
-            s.tailscale(&status("Starting")).await;
+            s.tailscale(&status("Starting"), None).await;
             assert_eq!(None, *s.store.ts_node.borrow());
             s.store.set_ts_node(Some(SignIn::Unknown));
-            s.tailscale(&status("NeedsLogin")).await;
+            s.tailscale(&status("NeedsLogin"), None).await;
             assert_eq!(Some(SignIn::Listed), *s.store.ts_node.borrow());
             assert_eq!((saved, trying), (key(&s).as_deref(), *s.live.ts_try.borrow()));
             assert!(s.live.state().ts_login_url.is_some());
-            s.tailscale(&status("Running")).await;
+            s.tailscale(&status("Running"), None).await;
             assert_eq!((Some(how), None), (*s.store.ts_node.borrow(), *s.live.ts_try.borrow()));
             assert_eq!((left, None), (key(&s).as_deref(), s.live.state().ts_login_url));
         }
