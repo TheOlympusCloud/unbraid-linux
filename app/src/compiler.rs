@@ -971,13 +971,22 @@ pub fn home_cidrs(p: &WgPeer) -> Vec<String> {
 
 /// The home tunnel that reaches DNS server `d`, none when it is elsewhere: the home WireGuard tunnel for an address inside
 /// it; Tailscale for one in the tailnet or a home subnet, or for a name the tailnet's DNS answers (`ts_domains`, and the
-/// home domains). An address on the local network only is left out: there it is whoever holds it.
+/// home domains). An address on the local network only is left out: there it is whoever holds it. So is a server in a
+/// network or domain the user sends through a route, as those come before the home tunnels: each route asks it itself.
 pub fn home_via(s: &Setup, d: &Dns, ts_domains: &[String]) -> Option<&'static str> {
+    let routed: Vec<&String> = s.active_routes().into_iter().flat_map(|r| &r.destinations).collect();
+    if routed.iter().any(|c| within(&d.ip, c)) {
+        return None;
+    }
     if s.home.wg.as_ref().is_some_and(|w| home_cidrs(w).iter().any(|c| within(&d.ip, c))) {
         return Some("home-wg");
     }
     let reached = within(&d.ip, TAILNET) || home_subnets(s).iter().any(|c| within(&d.ip, c));
-    let named = by_name(d) && ts_domains.iter().chain(&s.home.domains).any(|n| crate::sites::under(&d.ip, n));
+    let under = |n: &&String| crate::sites::under(&d.ip, n);
+    // The longer of a route's domain and a home one has the name; the tailnet's own come before both.
+    let routed = routed.into_iter().filter(under).map(|n| n.len()).max();
+    let home = s.home.domains.iter().filter(under).map(|n| n.len()).max();
+    let named = by_name(d) && (ts_domains.iter().any(|n| under(&n)) || home.is_some() && home >= routed);
     (s.home.tailscale && (reached || named)).then_some(TS_TAG)
 }
 
@@ -2936,6 +2945,27 @@ PersistentKeepalive = 25
         assert_eq!(3, boots(&c), "one per route's tunnel, for the public one");
         let c = asked("tls://box.tail1234.ts.net, 1.1.1.1", &ts, Some("tail1234.ts.net"));
         assert_eq!(0, boots(&c), "the one by name is the tailnet's");
+    }
+
+    /// A server in a network or domain sent through a route isn't at home, though a home tunnel covers it too: its
+    /// connections go to that route, and each route asks it through its own tunnel.
+    #[test]
+    fn an_own_server_a_route_carries_is_not_asked_at_home() {
+        let wide = strs(&["10.0.0.0/8"]);
+        let wg = Home { wg: Some(WgPeer { allowed_ips: wide.clone(), ..home_peer() }), ..Home::default() };
+        let ts = Home { tailscale: true, subnets: wide, domains: strs(&["example.com"]), ..Home::default() };
+        let detour = |home: &Home, value: &str, tag: &str| {
+            let filter = Filter { id: Some(OWN.into()), value: value.into(), routes: true, ..Filter::default() };
+            let mut s = Setup { home: home.clone(), prefs: Prefs { filter, ..Prefs::default() }, ..example() };
+            s.routes[1].destinations = strs(&["10.20.0.0/16", "corp.example.com"]);
+            dns_server(&json(&input(&s)), tag)["detour"].as_str().unwrap().to_string()
+        };
+        for (home, tunnel) in [(&wg, "home-wg"), (&ts, "home-ts")] {
+            assert_eq!(["r-us", "r-nl"], ["dns-r-us", "dns-r-nl"].map(|t| detour(home, "10.20.0.53", t)));
+            assert_eq!(tunnel, detour(home, "10.30.0.53", "dns-r-us"), "beside the route's network");
+        }
+        assert_eq!("r-us", detour(&ts, "tls://dns.corp.example.com", "dns-r-us"));
+        assert_eq!("home-ts", detour(&ts, "tls://dns.example.com", "dns-r-us"));
     }
 
     /// A route keeps its domains on its VPN's own DNS while the filter answers for VPN routes: the DNS that route would

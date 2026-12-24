@@ -321,7 +321,8 @@ through.
 
 A server on your tailnet, in a home subnet or behind your home WireGuard tunnel is asked through that tunnel, whichever
 route the app is on, and the page says so beside it. So `192.168.1.53, https://dns.example.com/dns-query` asks the one
-at home first and the public one while home doesn't answer.
+at home first and the public one while home doesn't answer. A server in a network that you send through a route (Domains
+and networks) is not asked at home: each route asks it through its own tunnel, so apps on that route reach it.
 
 ### Local names
 

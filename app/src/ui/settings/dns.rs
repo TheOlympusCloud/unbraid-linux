@@ -243,6 +243,13 @@ mod tests {
         let nets = || vec!["192.168.1.0/24".to_string()];
         let both = Home { wg: Some(WgPeer::new("Home", "k", nets(), "k", "203.0.113.7:51820", nets())), ..ts };
         assert_eq!("192.168.1.53 · through your home tunnel", line(both.clone(), "192.168.1.53"));
+        // In a network that a route carries, it isn't asked at home.
+        let mut w = World::new().at(&["dns"]);
+        w.setup.home = both.clone();
+        w.setup = save_filter(&w.setup, OWN, "192.168.1.53");
+        let id = w.setup.default_route.clone();
+        w.setup.routes.iter_mut().find(|r| r.id == id).unwrap().destinations = nets();
+        assert_eq!("192.168.1.53 · not encrypted", own_servers_sub(&w.setup, None));
         // Several, each on its own.
         assert_eq!(
             "192.168.1.53 (through your home tunnel), 100.101.1.2 (through Tailscale), tls://dns.example.com",
