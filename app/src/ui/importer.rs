@@ -15,11 +15,16 @@ pub const UNREADABLE: &str = "Couldn't read that file. Config files must be unde
 /// The file chooser's title.
 pub const PICK_TITLE: &str = "Import a WireGuard or OpenVPN config";
 
-/// The text in `path`, or none when it can't be read or is over 64 KB; never reads more than the cap and one byte.
+/// The config in `path`, or none when it can't be read or is over 64 KB.
 pub fn read_capped(path: &Path) -> Option<String> {
+    read_up_to(path, CAP)
+}
+
+/// The text in `path`, or none when it can't be read or is over `cap` bytes; never reads more than that and one byte.
+pub fn read_up_to(path: &Path, cap: usize) -> Option<String> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(CAP as u64 + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() <= CAP).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    std::fs::File::open(path).ok()?.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= cap).then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A server's name as typed, or taken from a file's name, is at most this many characters. A Shadowsocks link's own
