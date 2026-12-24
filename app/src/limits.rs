@@ -76,6 +76,8 @@ pub struct Over {
 
 /// How long a provider's count is trusted (ms), so a change is checked without asking the provider.
 const FRESH: i64 = 30 * 60_000;
+/// While the window is open, a provider is asked again this long (ms) after the last time: before the count runs out.
+pub const AGAIN: i64 = FRESH - 5 * 60_000;
 
 /// Connections each provider last counted beyond unbraid's own (its account's other apps'), from
 /// [`Provider::in_use`].
@@ -125,6 +127,12 @@ impl Counts {
                 self.held().remove(provider);
             }
         }
+    }
+
+    /// Every count as it would be `ms` later.
+    #[cfg(test)]
+    pub fn age(&self, ms: i64) {
+        self.held().values_mut().for_each(|c| c.at -= ms);
     }
 
     /// Forgets the counts of providers no longer signed in.
