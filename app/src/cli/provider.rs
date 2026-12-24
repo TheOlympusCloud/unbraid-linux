@@ -378,8 +378,14 @@ mod tests {
         assert_eq!((OK, ""), (r.code, r.text.as_str()));
         // With only Tailscale left: said each time it fails, and no longer once it works.
         let tailscale = left.lines().next().unwrap();
-        for (works, said) in [(false, tailscale), (false, tailscale), (true, "")] {
-            w.ui.store().set_ts_node(Some(SignIn::Browser));
+        for (how, works, said) in [
+            (SignIn::Browser, false, tailscale),
+            (SignIn::Listed, false, tailscale),
+            (SignIn::Listed, true, ""),
+            (SignIn::Browser, false, tailscale),
+            (SignIn::Browser, true, ""),
+        ] {
+            w.ui.store().set_ts_node(Some(how));
             ctl::LOGS_OUT.store(works, Ordering::SeqCst);
             let r = ask(&w, Cmd::SignOutAll { yes: true });
             ctl::LOGS_OUT.store(true, Ordering::SeqCst);

@@ -1410,7 +1410,7 @@ mod tests {
         let s = store(dir.path());
         let noted = || *store(dir.path()).ts_node.borrow();
         assert_eq!(None, noted());
-        for how in [SignIn::Asks, SignIn::Key, SignIn::Browser, SignIn::Unknown] {
+        for how in [SignIn::Asks, SignIn::Listed, SignIn::Key, SignIn::Browser, SignIn::Unknown] {
             s.set_ts_node(Some(how));
             assert_eq!((Some(how), Some(how)), (*s.ts_node.borrow(), noted()));
         }

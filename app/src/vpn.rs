@@ -3052,7 +3052,7 @@ mod tests {
             assert_eq!(None, *s.store.ts_node.borrow());
             s.store.set_ts_node(Some(SignIn::Unknown));
             s.tailscale(&status("NeedsLogin")).await;
-            assert_eq!(Some(SignIn::Asks), *s.store.ts_node.borrow());
+            assert_eq!(Some(SignIn::Listed), *s.store.ts_node.borrow());
             assert_eq!((saved, trying), (key(&s).as_deref(), *s.live.ts_try.borrow()));
             assert!(s.live.state().ts_login_url.is_some());
             s.tailscale(&status("Running")).await;

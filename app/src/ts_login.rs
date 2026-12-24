@@ -40,8 +40,10 @@ pub enum SignIn {
     Browser,
     /// A node from an older version, never seen running or asking since: signed in, how isn't known.
     Unknown,
-    /// New, or last seen asking to sign in: not signed in.
+    /// New, and never seen past asking to sign in: not signed in, on no tailnet's list.
     Asks,
+    /// Not signed in, but still on its tailnet's list: it waits for approval, or its sign-in expired.
+    Listed,
 }
 
 impl SignIn {
@@ -52,11 +54,13 @@ impl SignIn {
             SignIn::Browser => "browser",
             SignIn::Unknown => "1",
             SignIn::Asks => "none",
+            SignIn::Listed => "listed",
         }
     }
 
     pub fn of(id: &str) -> SignIn {
-        [SignIn::Key, SignIn::Browser, SignIn::Asks].into_iter().find(|s| s.id() == id).unwrap_or(SignIn::Unknown)
+        let known = [SignIn::Key, SignIn::Browser, SignIn::Asks, SignIn::Listed];
+        known.into_iter().find(|s| s.id() == id).unwrap_or(SignIn::Unknown)
     }
 }
 
@@ -67,20 +71,27 @@ pub fn pending(auth_url: &str, backend: Option<&str>, was: bool) -> bool {
 }
 
 /// How this computer is signed in, from a Tailscale status and what was known: decided once the node runs (the way just
-/// tried, else a saved key means the key), forgotten when it needs signing in, else kept.
+/// tried, else a saved key means the key), forgotten when it needs signing in, else kept. Waiting for approval, or for a
+/// new sign-in after one that worked, it is listed in its tailnet.
 pub fn sign_in(backend: &str, was: SignIn, trying: Option<SignIn>, key_saved: bool) -> SignIn {
     match (backend, was) {
-        ("Running", SignIn::Unknown | SignIn::Asks) => {
+        ("Running", SignIn::Unknown | SignIn::Asks | SignIn::Listed) => {
             trying.unwrap_or(if key_saved { SignIn::Key } else { SignIn::Browser })
         }
-        ("NeedsLogin", _) => SignIn::Asks,
+        ("NeedsMachineAuth", SignIn::Asks) => SignIn::Listed,
+        ("NeedsLogin", SignIn::Key | SignIn::Browser | SignIn::Unknown) => SignIn::Listed,
         _ => was,
     }
 }
 
-/// How the `node` kept on this computer is signed in; none without one, or when it last asked to sign in.
+/// How the `node` kept on this computer is signed in; none without one, or when it isn't now.
 pub fn signed_in(node: Option<SignIn>) -> Option<SignIn> {
-    node.filter(|n| *n != SignIn::Asks)
+    node.filter(|n| !matches!(n, SignIn::Asks | SignIn::Listed))
+}
+
+/// Whether a tailnet lists this computer by the `node` kept on it, signed in now or not.
+pub fn joined(node: Option<SignIn>) -> bool {
+    node.is_some_and(|n| n != SignIn::Asks)
 }
 
 /// The engine's `error` says that it couldn't open the node's saved keys. It leaves them as they are, and doesn't start.
@@ -245,7 +256,7 @@ mod tests {
     #[test]
     fn the_method_is_decided_once_the_node_runs() {
         let runs = |was, trying, key_saved| sign_in("Running", was, trying, key_saved);
-        for new in [Unknown, Asks] {
+        for new in [Unknown, Asks, Listed] {
             assert_eq!(Browser, runs(new, Some(Browser), true));
             assert_eq!(Key, runs(new, Some(Key), false));
             assert_eq!(Key, runs(new, None, true));
@@ -256,11 +267,15 @@ mod tests {
         assert_eq!(Browser, runs(Browser, None, true));
     }
 
-    /// Needing to sign in again forgets it; starting, stopping or waiting for approval keeps what was known.
+    /// Needing to sign in again forgets it, but not that the tailnet lists this computer; starting, stopping or waiting
+    /// for approval keeps what was known.
     #[test]
     fn the_method_is_forgotten_only_when_sign_in_is_needed() {
-        assert_eq!(Asks, sign_in("NeedsLogin", Key, None, true));
-        assert_eq!(Asks, sign_in("NeedsLogin", Unknown, Some(Key), false));
+        for s in [Key, Browser, Unknown, Listed] {
+            assert_eq!(Listed, sign_in("NeedsLogin", s, Some(Key), true), "{s:?}");
+        }
+        assert_eq!(Asks, sign_in("NeedsLogin", Asks, None, true));
+        assert_eq!([Listed; 2], [Asks, Listed].map(|s| sign_in("NeedsMachineAuth", s, Some(Key), false)));
         for s in ["", "NoState", "Starting", "Stopped", "NeedsMachineAuth"] {
             assert_eq!(Key, sign_in(s, Key, Some(Browser), false), "{s}");
             assert_eq!(Unknown, sign_in(s, Unknown, Some(Key), true), "{s}");
@@ -273,7 +288,14 @@ mod tests {
     fn an_older_sign_in_counts_as_signed_in() {
         assert_eq!(Some(Unknown), signed_in(Some(SignIn::of("1"))));
         assert_eq!(Some(Key), signed_in(Some(Key)));
-        assert_eq!((None, None), (signed_in(None), signed_in(Some(Asks))));
+        assert_eq!([None; 3], [None, Some(Asks), Some(Listed)].map(signed_in));
+    }
+
+    /// Only a computer that never got further than asking to sign in is on no tailnet's list.
+    #[test]
+    fn a_computer_stays_listed_when_its_sign_in_ends() {
+        assert!([Key, Browser, Unknown, Listed].iter().all(|s| joined(Some(*s))));
+        assert!(!joined(None) && !joined(Some(Asks)));
     }
 
     /// Only what the engine says of the node's own files, not every failure of a start with Tailscale.

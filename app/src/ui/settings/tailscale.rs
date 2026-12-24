@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(vec!["Reach your tailnet"], titles(&first(&w)));
         w.setup.home.tailscale = true;
         let both = ["Reach your tailnet", "Server", "Sign in with your browser", "Sign in with an auth key"];
-        for asks in [None, Some(SignIn::Asks)] {
+        for asks in [None, Some(SignIn::Asks), Some(SignIn::Listed)] {
             w.ts_node = asks;
             let g = first(&w);
             assert_eq!(both.to_vec(), titles(&g));
@@ -417,7 +417,7 @@ mod tests {
         let g = first(&w);
         assert_eq!((vec!["Reach your tailnet", "Signed in with your browser"], ""), (titles(&g), g.caption.as_str()));
         assert_eq!(vec!["Server", "Sign in with another auth key"], set(&w));
-        w.ts_node = Some(SignIn::Asks);
+        w.ts_node = Some(SignIn::Listed);
         w.vpn = vpn(Phase::On, Some("NeedsMachineAuth"));
         assert_eq!(vec!["Reach your tailnet"], titles(&first(&w)));
         assert_eq!(vec!["Server", "Sign in with another auth key"], set(&w));
@@ -437,15 +437,16 @@ mod tests {
         let says = |w: &World, takes: &str| {
             assert_eq!((Act::TsServer, format!("Where this computer signs in. {takes}")), ask(w));
         };
-        // Signed in, it can be signed out there only while connected.
-        w.ts_node = Some(SignIn::Key);
-        says(
-            &w,
-            "Connect before you change the server: unbraid can only sign this computer out of Tailscale while connected. \
-             Otherwise it stays listed there.",
-        );
-        w.vpn = vpn(Phase::On, Some("Running"));
-        says(&w, "If you change the server, this computer is signed out of Tailscale first.");
+        // On the tailnet's list, signed in now or not, it can be signed out there only while connected.
+        let only = "before you change the server: unbraid can only sign this computer out of Tailscale while connected. \
+                    Otherwise it stays listed there.";
+        for listed in [SignIn::Key, SignIn::Listed] {
+            w.ts_node = Some(listed);
+            w.vpn = vpn(Phase::Off, None);
+            says(&w, &format!("Connect {only}"));
+            w.vpn = vpn(Phase::On, Some("Running"));
+            says(&w, "If you change the server, this computer is signed out of Tailscale first.");
+        }
         // Not signed in, only the routes go.
         w.ts_node = Some(SignIn::Asks);
         w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });

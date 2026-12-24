@@ -12,9 +12,9 @@ pub(super) fn sign_out_all(ui: &Arc<Ui>, yes: bool) -> Reply {
     }
     let store = ui.store().clone();
     let providers: Vec<String> = store.current_accounts().into_keys().collect();
-    // What the last try left in the notice: said anew if this one fails too. With no sign-in left to end, what it says of
+    // What the last try left in the notice: said anew if this one fails too. With no tailnet left to leave, what it says of
     // the last one stands.
-    if ts_login::signed_in(*store.ts_node.borrow()).is_some() {
+    if ts_login::joined(*store.ts_node.borrow()) {
         ui.unwarn(TAILSCALE_LEFT);
     }
     ui.unwarn(&not_stopped("sign out"));

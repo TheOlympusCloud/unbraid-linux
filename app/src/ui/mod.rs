@@ -93,15 +93,15 @@ pub fn tailscale_text(s: &Setup) -> Option<String> {
     routes::gone_text(s, &ts_routes(s))
 }
 
-/// What another control server takes, said before the change, none when nothing: the sign-in to the old one (`node`), which
-/// only a running connection can end there, a saved key and the routes through its exit nodes.
+/// What another control server takes, said before the change, none when nothing: this computer's place in the old one's
+/// tailnet (`node`), which only a running connection can end, a saved key and the routes through its exit nodes.
 pub fn server_change_text(s: &Setup, node: Option<SignIn>, vpn: &VpnState) -> Option<String> {
     let old = settings::ts_server_name(s.home.ts_control_url.as_deref());
     let gone = ts_routes(s);
-    let signed_in = ts_login::signed_in(node).is_some();
+    let joined = ts_login::joined(node);
     let connected = vpn.phase == Phase::On && s.tailscale();
     let goes = [
-        (signed_in && connected).then(|| format!("this computer is signed out of {old} first")),
+        (joined && connected).then(|| format!("this computer is signed out of {old} first")),
         s.home.ts_auth_key.as_ref().map(|_| "the key you saved is forgotten".into()),
         match gone.len() {
             0 => None,
@@ -117,7 +117,7 @@ pub fn server_change_text(s: &Setup, node: Option<SignIn>, vpn: &VpnState) -> Op
     let text = [
         goes.map(|g| format!("If you change the server, {g}.")),
         (!gone.is_empty()).then(|| routes::affected(s, &gone)),
-        (signed_in && !connected).then(|| {
+        (joined && !connected).then(|| {
             format!(
                 "Connect before you change the server: {APP} can only sign this computer out of {old} while connected. \
                  Otherwise it stays listed there."
@@ -801,10 +801,10 @@ impl Ui {
         done
     }
 
-    /// Says what is left to do by hand once `node` is gone, if anything ("" nothing): a tailnet it was signed in to and not
+    /// Says what is left to do by hand once `node` is gone, if anything ("" nothing): a tailnet it had joined and wasn't
     /// logged out of still lists this computer.
     fn tailscale_left(&self, node: Option<SignIn>, logged_out: bool) -> &'static str {
-        if logged_out || ts_login::signed_in(node).is_none() {
+        if logged_out || !ts_login::joined(node) {
             return "";
         }
         self.warn(TAILSCALE_LEFT);
@@ -864,7 +864,7 @@ impl Ui {
             let used = s.tailscale() || node.is_some();
             let mut left = "";
             let saved = if used {
-                let logged_out = ui.stop_vpn(ts_login::signed_in(node).is_some()).await;
+                let logged_out = ui.stop_vpn(s.tailscale()).await;
                 let store = ui.store.clone();
                 // The new server is saved before the lock opens: a connect waiting for it starts with the new node, never the old one.
                 let switched = ui.while_stopped("switch servers", async move {
@@ -2039,6 +2039,8 @@ pub(crate) mod tests {
 
         /// How often a start was asked for by a test that signs out.
         pub static STARTS: AtomicUsize = AtomicUsize::new(0);
+        /// How often Tailscale was asked to log out.
+        pub static LOGOUTS: AtomicUsize = AtomicUsize::new(0);
 
         pub fn start() {
             STARTS.fetch_add(1, Ordering::SeqCst);
@@ -2051,6 +2053,7 @@ pub(crate) mod tests {
         }
 
         pub async fn tailscale_logout() -> bool {
+            LOGOUTS.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(50)).await; // the real one asks the control server
             LOGS_OUT.load(Ordering::SeqCst)
         }
@@ -2445,6 +2448,44 @@ pub(crate) mod tests {
         let ended = switch(&w, hs.as_deref(), None);
         ctl::KEEPS_NODE.store(false, Ordering::SeqCst);
         assert_eq!((Ok(""), Some(SignIn::Asks)), (ended.0, *w.ui.store.ts_node.borrow()));
+    }
+
+    /// Waiting for approval, or with its sign-in expired, this computer is on its tailnet's list too: it is logged out
+    /// there before a server change, and named if that fails, as it does while unbraid is off.
+    #[test]
+    fn a_computer_that_is_only_listed_is_logged_out_too() {
+        let _turn = signing_out();
+        for (state, was) in [("NeedsMachineAuth", SignIn::Asks), ("NeedsLogin", SignIn::Browser)] {
+            let listed = || {
+                let (w, hs) = on_tailscale();
+                w.ui.store.set_ts_node(Some(ts_login::sign_in(state, was, None, false)));
+                (w, hs)
+            };
+            for (works, left) in [(true, ""), (false, TAILSCALE_LEFT)] {
+                let (w, hs) = listed();
+                let asked = ctl::LOGOUTS.load(Ordering::SeqCst);
+                ctl::LOGS_OUT.store(works, Ordering::SeqCst);
+                let ended = switch(&w, hs.as_deref(), None);
+                ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+                let asked = ctl::LOGOUTS.load(Ordering::SeqCst) - asked;
+                assert_eq!(((Ok(left), 1), 1), (ended, asked), "{state}, log-out works: {works}");
+            }
+            for everything in [true, false] {
+                let (w, _) = listed();
+                ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+                w.live.state.send_modify(|v| v.phase = Phase::Off);
+                if everything {
+                    w.rt.block_on(w.ui.sign_out_all()).unwrap();
+                } else {
+                    assert_eq!(None, w.ui.sign_out_tailscale());
+                    until("the node gone", || w.ui.store.ts_node.borrow().is_none());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+                let said = w.ui.notice.borrow().clone();
+                assert_eq!(Some(TAILSCALE_LEFT), said.as_deref(), "{state}, everything: {everything}");
+            }
+        }
     }
 
     /// On a full disk the change is lost when the app quits, which it says; the VPN comes back all the same.
