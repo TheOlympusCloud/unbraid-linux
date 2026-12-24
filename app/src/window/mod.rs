@@ -132,6 +132,12 @@ pub fn poke() {
     }
 }
 
+/// [`poke`] once `wait` is over. The toolkit counts whole milliseconds, so its timer can come up to one too early: the
+/// window would find nothing over yet, and show it only at the next change.
+fn poke_after(wait: Duration) {
+    slint::Timer::single_shot(wait + Duration::from_millis(1), poke);
+}
+
 fn drain() {
     if DIRTY.swap(false, Ordering::SeqCst) {
         with(|win| {
@@ -866,7 +872,7 @@ impl Win {
             Some(url) if !had_key => self.ts_login(&url),
             old => {
                 self.s.borrow_mut().ts_link = Some(AwaitedLink { since: Instant::now(), old });
-                slint::Timer::single_shot(AwaitedLink::LIMIT, poke);
+                poke_after(AwaitedLink::LIMIT);
                 if matches!(vpn.phase, vpn::Phase::Off | vpn::Phase::Paused) {
                     self.connect();
                 } else {

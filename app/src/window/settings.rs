@@ -402,10 +402,12 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let sending = taildrop::sending().borrow().clone();
     let key_file = paths::data().ok().filter(|d| keyring::in_file(d)).map(paths::shown);
     let waits = logic::ts_key_waits(*vpn::live().ts_try.borrow(), vpn);
-    if waits && g.key_waits.is_none() {
-        slint::Timer::single_shot(logic::KEY_SLOW, super::poke);
+    if !waits {
+        g.key_waits = None;
+    } else if g.key_waits.is_none() {
+        g.key_waits = Some(Instant::now());
+        super::poke_after(logic::KEY_SLOW);
     }
-    g.key_waits = waits.then(|| g.key_waits.unwrap_or_else(Instant::now));
     let ts_key_slow = g.key_waits.is_some_and(|since| since.elapsed() >= logic::KEY_SLOW);
     let v = logic::view(&logic::Inputs {
         setup,
