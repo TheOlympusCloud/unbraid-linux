@@ -203,7 +203,7 @@ pub(super) fn until(limit: Duration, f: impl Fn() -> bool) -> bool {
 
 /// Waits for `done` after work the model runs off its thread; a notice it leaves meanwhile (something it couldn't do,
 /// or asks to be tried again) is the answer instead.
-pub(super) fn wait_for(ui: &Arc<Ui>, what: &str, done: impl Fn() -> bool) -> Reply {
+fn wait_for(ui: &Arc<Ui>, what: &str, done: impl Fn() -> bool) -> Reply {
     let before = notice(ui);
     let said = || new_lines(ui, &before);
     if !until(WAIT, || done() || !said().is_empty()) {

@@ -908,19 +908,17 @@ impl Ui {
     }
 
     /// Turns Tailscale off, drops its exit routes (their apps follow the default) and logs this device out of its tailnet.
-    /// Refused, changing nothing, while one of those routes is a default.
-    pub fn sign_out_tailscale(self: &Arc<Self>) -> Option<CarriesDefault> {
+    /// Refused, changing nothing, while one of those routes is a default. The work ends as that of
+    /// [`Ui::set_tailscale_server`] does.
+    pub fn sign_out_tailscale(self: &Arc<Self>) -> Result<JoinHandle<Result<&'static str, String>>, CarriesDefault> {
         // Checked before anything that can't be undone (the log-out, the stop), and held: until the routes are gone, no
         // edit can make one of them a default.
-        let hold = match self.store.reserve(ts_routes, "Tailscale") {
-            Ok(hold) => hold,
-            Err(refused) => return Some(refused),
-        };
+        let hold = self.store.reserve(ts_routes, "Tailscale")?;
         let tailscale = self.store.current().tailscale();
         let node = *self.store.ts_node.borrow();
         self.live.ts_try.send_replace(None);
         let ui = self.clone();
-        self.rt.spawn(async move {
+        Ok(self.rt.spawn(async move {
             let _hold = hold;
             let logged_out = ui.stop_vpn(tailscale).await;
             let store = ui.store.clone();
@@ -939,12 +937,12 @@ impl Ui {
                 blocking(move || store.set_ts_suffix(None)).await;
             });
             if off.await.is_none() {
-                return;
+                return Err(not_stopped("turn Tailscale off"));
             }
-            ui.tailscale_left(node, logged_out);
+            let left = ui.tailscale_left(node, logged_out);
             ui.reset_if_empty();
-        });
-        None
+            Ok(left)
+        }))
     }
 
     /// Signs out of everything: back to the first-run screen. The work's handle, for who waits for its end.
@@ -2063,6 +2061,7 @@ pub(crate) mod tests {
         }
 
         pub async fn forget_tailscale(store: &super::Store) -> Result<(), tonic::Status> {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await; // the real one asks the engine
             if NO_ENGINE.load(Ordering::SeqCst) {
                 Err(tonic::Status::unavailable("no socket"))
             } else if KEEPS_NODE.load(Ordering::SeqCst) {
@@ -2348,6 +2347,11 @@ pub(crate) mod tests {
         until("signed out", || !*w.ui.signed_in.borrow());
     }
 
+    /// Signs out of Tailscale; what it ends with.
+    fn leave(w: &World) -> Result<&'static str, String> {
+        w.rt.block_on(w.ui.sign_out_tailscale().unwrap()).unwrap()
+    }
+
     /// Going back to the first run keeps the word of a tailnet this computer couldn't leave, said just now or before.
     #[test]
     fn the_first_run_still_names_the_tailnet_left_behind() {
@@ -2357,7 +2361,7 @@ pub(crate) mod tests {
         let w = world(s, &[]);
         w.ui.store.set_ts_node(Some(SignIn::Browser));
         ctl::LOGS_OUT.store(false, Ordering::SeqCst);
-        assert_eq!(None, w.ui.sign_out_tailscale());
+        assert_eq!(Ok(TAILSCALE_LEFT), leave(&w));
         until("Tailscale off", || !*w.ui.signed_in.borrow());
         ctl::LOGS_OUT.store(true, Ordering::SeqCst);
         assert_eq!(Some(TAILSCALE_LEFT), w.ui.notice.borrow().as_deref());
@@ -2379,7 +2383,7 @@ pub(crate) mod tests {
         s.apps = apps(&[("firefox", "ts")]);
         s.profiles = vec![Profile::new("Trip", "ts")];
         let w = world(s, &[("nord", "{}")]);
-        let refused = w.ui.sign_out_tailscale().expect("Trip's default");
+        let refused = w.ui.sign_out_tailscale().expect_err("Trip's default");
         assert_eq!(
             "Tailscale carries the default route of Trip. Choose another default route there first.",
             refused.text()
@@ -2388,8 +2392,8 @@ pub(crate) mod tests {
         w.ui.view(Some("Trip"));
         w.ui.set_default("us");
         w.ui.view(None);
-        assert_eq!(None, w.ui.sign_out_tailscale());
-        until("signed out of Tailscale", || !w.setup().home.tailscale);
+        assert_eq!(Ok(""), leave(&w));
+        assert!(!w.setup().home.tailscale);
         assert_eq!((vec!["nl", "us"], IndexMap::new()), (ids(&w.setup()), w.setup().apps));
     }
 
@@ -2481,9 +2485,7 @@ pub(crate) mod tests {
                 if everything {
                     w.rt.block_on(w.ui.sign_out_all()).unwrap();
                 } else {
-                    assert_eq!(None, w.ui.sign_out_tailscale());
-                    until("the node gone", || w.ui.store.ts_node.borrow().is_none());
-                    std::thread::sleep(Duration::from_millis(50));
+                    assert_eq!(Ok(TAILSCALE_LEFT), leave(&w));
                 }
                 ctl::LOGS_OUT.store(true, Ordering::SeqCst);
                 let said = w.ui.notice.borrow().clone();
@@ -2601,9 +2603,7 @@ pub(crate) mod tests {
                 if everything {
                     w.rt.block_on(w.ui.sign_out_all()).unwrap();
                 } else {
-                    assert_eq!(None, w.ui.sign_out_tailscale());
-                    until("the node gone", || w.ui.store.ts_node.borrow().is_none());
-                    std::thread::sleep(Duration::from_millis(50));
+                    assert_eq!(Ok(""), leave(&w));
                 }
                 let left = (*w.ui.store.ts_node.borrow(), *w.live.ts_try.borrow(), w.ui.notice.borrow().clone());
                 assert_eq!((None, None, None), left, "Tailscale on: {tailscale}, everything: {everything}");

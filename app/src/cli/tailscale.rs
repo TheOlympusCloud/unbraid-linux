@@ -1,7 +1,7 @@
 //! `unbraid tailscale`: the tailnet, its exit nodes, home subnets and sending files.
 
 use super::place::same;
-use super::serve::{WAIT, on_off, table, until, wait_for};
+use super::serve::{WAIT, on_off, table, until};
 use super::*;
 use crate::taildrop;
 use crate::ts_login::{self, SignIn};
@@ -9,6 +9,7 @@ use crate::ui::{Ui, server_change_text, settings as logic, tailscale_refused, ta
 use crate::vpn::TsNode;
 use serde_json::json;
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 #[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -98,6 +99,17 @@ fn nodes_reply(nodes: &[TsNode], what: &str) -> Reply {
     Reply::ok(text).with(json!(data))
 }
 
+/// Waits for the `work` of `what`, which stops the VPN: what it leaves to do by hand, if anything, or why it changed
+/// nothing.
+fn ended(ui: &Ui, what: &str, work: JoinHandle<Result<&'static str, String>>) -> Reply {
+    match ui.rt().block_on(async { tokio::time::timeout(WAIT, work).await }) {
+        Ok(Ok(Ok(left))) => Reply::ok(left),
+        Ok(Ok(Err(e))) => Reply::fail(FAILED, e),
+        Ok(Err(_)) => Reply::fail(FAILED, format!("{what} failed")),
+        Err(_) => Reply::fail(FAILED, format!("{what} is taking long; the window shows how it ends")),
+    }
+}
+
 pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
     let s = ui.store().current();
     let v = ui.vpn().borrow().clone();
@@ -185,29 +197,20 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             }
             match ui.set_tailscale_server(url, auth_key.clone()) {
                 Err(refused) => Reply::fail(FAILED, refused.text()),
-                Ok(work) => match ui.rt().block_on(async { tokio::time::timeout(WAIT, work).await }) {
-                    Ok(Ok(Ok(left))) => Reply::ok(left),
-                    Ok(Ok(Err(e))) => Reply::fail(FAILED, e),
-                    Ok(Err(_)) => Reply::fail(FAILED, "Couldn't switch servers"),
-                    Err(_) => Reply::fail(FAILED, "Switching servers is taking long; the window shows how it ends"),
-                },
+                Ok(work) => ended(ui, "Switching servers", work),
             }
         }
-        TailscaleCmd::SignOut => {
-            if let Some(refused) = ui.sign_out_tailscale() {
-                return Reply::fail(FAILED, refused.text());
+        TailscaleCmd::SignOut => match ui.sign_out_tailscale() {
+            Err(refused) => Reply::fail(FAILED, refused.text()),
+            Ok(work) => {
+                let r = ended(ui, "Signing out of Tailscale", work);
+                if r.code != OK {
+                    return r;
+                }
+                // Who it affected, then what is left to do by hand, if anything.
+                Reply::ok(format!("{}\n{}", tailscale_text(&s).unwrap_or_default(), r.text).trim())
             }
-            let store = ui.store().clone();
-            let r = wait_for(ui, "Signing out of Tailscale", move || {
-                let h = store.current().home;
-                !h.tailscale && h.ts_auth_key.is_none()
-            });
-            if r.code != OK {
-                return r;
-            }
-            // Who it affected, then what is left to do by hand, if anything.
-            Reply::ok(format!("{}\n{}", tailscale_text(&s).unwrap_or_default(), r.text).trim())
-        }
+        },
         TailscaleCmd::Subnets { set, clear } => {
             let text = match (set, clear) {
                 (_, true) => String::new(),
@@ -270,7 +273,8 @@ mod tests {
     use crate::ui::tests::{base, ctl, signing_out};
     use std::sync::atomic::Ordering;
 
-    /// Signing out answers with what went and whose choices went with it.
+    /// Signing out answers with what went and whose choices went with it, then with the tailnet that still lists this
+    /// computer; or with why it couldn't.
     #[test]
     fn signing_out_says_who_it_affects() {
         let _turn = signing_out();
@@ -279,10 +283,19 @@ mod tests {
         s.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) });
         s.apps.insert("firefox".into(), "ts".into());
         let w = nord(s);
-        let r = ask(&w, Cmd::Tailscale(TailscaleCmd::SignOut));
-        assert_eq!(OK, r.code, "{}", r.text);
+        w.ui.store().set_ts_node(Some(SignIn::Listed));
+        let sign_out = |stuck: bool| {
+            ctl::REFUSES.store(stuck, Ordering::SeqCst);
+            ctl::LOGS_OUT.store(false, Ordering::SeqCst);
+            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::SignOut));
+            ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+            ctl::REFUSES.store(false, Ordering::SeqCst);
+            (r.code, r.text)
+        };
+        assert_eq!((FAILED, "Couldn't stop the VPN to turn Tailscale off. Try again.".into()), sign_out(true));
+        assert!(w.setup().home.tailscale && w.setup().route(Some("ts")).is_some());
         let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
-        assert!(r.text.starts_with(who), "{}", r.text);
+        assert_eq!((OK, format!("{who}\n{}", crate::ui::TAILSCALE_LEFT)), sign_out(false));
         assert!(w.setup().route(Some("ts")).is_none() && w.setup().apps.is_empty());
     }
 

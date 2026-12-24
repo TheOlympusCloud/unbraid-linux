@@ -264,7 +264,7 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_sign_out_tailscale(|| {
         // Refused while it carries a default: the dialog said so before, unless that changed meanwhile.
         with(|win| {
-            if let Some(r) = win.ui.sign_out_tailscale() {
+            if let Err(r) = win.ui.sign_out_tailscale() {
                 win.ui.notice.send_replace(Some(r.text()));
             }
         });
