@@ -220,6 +220,7 @@ unbraid route add --own Work
 unbraid route destinations Work --set "corp.example.com 10.20.0.0/16" --vpn-dns on
 unbraid app set firefox Sweden                            # a route by id or name, default, direct or block
 unbraid website set example.com Sweden                    # whichever app opens it; direct or block too
+unbraid website import ~/blocklist.txt                    # block a list: one website a line, or a hosts file
 unbraid route check-internet Work off                     # a server that only reaches a private network
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid profile use Travel                                # what no profile holds yet is saved first, as Previous
@@ -286,13 +287,15 @@ that domain) and their connections through Tailscale, while Reach your tailnet i
 
 ### Websites and Block
 
-A website can have a route of its own, Direct or Block, which beats the route of the app that opens it:
+A website can have a route of its own, Direct or Block, which beats the route of the app that opens it. They are on
+Apps, under Websites, or on the command line:
 
 ```bash
 unbraid website set https://www.example.com/news Sweden   # example.com and every name under it
 unbraid website set ads.example.com block
 unbraid website list                                      # where each goes, and which don't apply and why
 unbraid website remove example.com
+unbraid website import ~/blocklist.txt                    # block every website in the list
 ```
 
 Websites and the routes' own domains are one list: the more specific name wins, and a name in both stays with Domains
@@ -303,6 +306,11 @@ connection usually follows the route of the app that opens it instead, also when
 that many websites share, such as `co.uk`, can't be added. A service that uses other names too needs each one added, and
 a browser that uses its own secure DNS keeps its app's route, since unbraid knows a website by the name that is looked
 up.
+
+Import list blocks many websites at once: one a line, or a hosts file (`0.0.0.0 ads.example.com`), up to 512 KB and
+5,000 websites a profile. It says first what it adds and which lines it skips: ad blockers' filters, names a route
+carries already, and what can't be a website. A website that is on the list already keeps its route. The window offers
+to undo it right after.
 
 `unbraid app set <app> block` refuses all an app sends, through your home networks and tailnet too. Devices on your
 local network, and the networks of another VPN beside unbraid, stay reachable, as that traffic goes around the engine.

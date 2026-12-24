@@ -4,6 +4,7 @@ use super::route::exit_id;
 use super::serve::{as_shown, change, table};
 use super::*;
 use crate::model::Setup;
+use crate::site_import;
 use crate::sites::{self, Answered};
 use crate::ui::{Ui, websites};
 use serde_json::json;
@@ -23,7 +24,16 @@ pub enum WebsiteCmd {
     },
     /// Let a website go with the app that opens it again
     Remove { website: String },
+    /// Block every website in a list: one a line, or a hosts file. Those that have a route already keep it
+    Import {
+        file: PathBuf,
+        #[arg(skip)]
+        text: String,
+    },
 }
+
+/// How many of a list's skipped lines are said; --json has them all.
+const SKIPPED: usize = 20;
 
 fn site_json(name: &str, id: &str, why: Option<&String>) -> Value {
     json!({ "website": name, "shown": sites::shown(name), "route": id, "applied": why.is_none(), "why": why })
@@ -78,6 +88,34 @@ pub(super) fn website(ui: &Arc<Ui>, c: &WebsiteCmd, req: &Request) -> Reply {
             change(ui, req, || {
                 ui.set_site(name, None);
                 Reply::ok("")
+            })
+        }
+        WebsiteCmd::Import { text, .. } => {
+            let Some(list) = site_import::parse(text, &s) else {
+                return Reply::fail(FAILED, websites::TOO_LARGE);
+            };
+            let mut skipped: Vec<String> = list.skipped.iter().take(SKIPPED).map(websites::skipped).collect();
+            if list.skipped.len() > SKIPPED {
+                skipped.push(format!("{} more skipped (--json lists them all)", list.skipped.len() - SKIPPED));
+            }
+            let said = |what: &str| [&[what.to_string()][..], &skipped].concat().join("\n");
+            // Refused or not, --json lists every line skipped.
+            let data = |blocked: usize| {
+                let lines = list.skipped.iter().map(|l| json!({ "line": l.line, "text": l.text, "why": l.reason }));
+                json!({ "blocked": blocked, "listed": list.listed.len(), "skipped": lines.collect::<Vec<_>>() })
+            };
+            let room = sites::MAX.saturating_sub(s.sites.len());
+            if list.names.len() > room {
+                return Reply::fail(FAILED, websites::no_room(room)).with(data(0));
+            }
+            if list.names.is_empty() && list.listed.is_empty() {
+                return Reply::fail(FAILED, said("No website to block in this list")).with(data(0));
+            }
+            change(ui, req, || {
+                if !list.names.is_empty() && !ui.block_sites(list.names.clone(), ui.list_target()) {
+                    return Reply::fail(FAILED, "Couldn't add these websites. Try again").with(data(0));
+                }
+                Reply::ok(said(&websites::summary(&list, "blocked"))).with(data(list.names.len()))
             })
         }
     }
@@ -177,6 +215,51 @@ mod tests {
         assert_eq!((FAILED, "A profile holds up to 5,000 websites"), (r.code, r.text.as_str()));
         assert_eq!(OK, ask(&w, set("w7.example", "direct")).code);
         assert_eq!(sites::MAX, w.setup().sites.len());
+    }
+
+    /// A list is blocked at once, in the profile named; websites already listed keep their route, and what is skipped is
+    /// said with its line.
+    #[test]
+    fn a_list_is_blocked_at_once() {
+        let import = |text: &str| Cmd::Website(WebsiteCmd::Import { file: "list.txt".into(), text: text.into() });
+        let mut s = base();
+        s.sites.insert("bank.example".into(), DIRECT.into());
+        let w = nord(s.save_as("Home").add("Trip", false));
+        let r = ask(&w, import("# mine\n0.0.0.0 ads.example www.ads.example\nbank.example\n||x.example^\nco.uk"));
+        assert_eq!(
+            (
+                OK,
+                "1 website blocked · 1 already listed · 2 skipped\nLine 4: ||x.example^ · Unsupported filter\nLine 5: \
+                 co.uk · co.uk is a shared ending"
+            ),
+            (r.code, r.text.as_str())
+        );
+        assert_eq!(json!({"line": 4, "text": "||x.example^", "why": "Unsupported filter"}), r.data["skipped"][0]);
+        assert_eq!((json!(1), json!(1)), (r.data["blocked"].clone(), r.data["listed"].clone()));
+        let both = [("bank.example", DIRECT), ("ads.example", BLOCK)];
+        assert_eq!(IndexMap::from(both.map(|(n, r)| (n.to_string(), r.to_string()))), w.setup().sites);
+
+        assert_eq!(OK, ask_as(&w, "Trip", import("trip.example")).code);
+        assert_eq!(2, w.setup().sites.len(), "the profile in use is left alone");
+        assert_eq!(Some(BLOCK), w.setup().profiles[1].sites.get("trip.example").map(String::as_str));
+
+        assert_eq!(OK, ask(&w, import("ads.example")).code, "listed already: nothing to do");
+        let long = (0..25).map(|n| format!("bad{n}\n")).collect::<String>();
+        let r = ask(&w, import(&long));
+        assert_eq!(FAILED, r.code);
+        assert!(r.text.starts_with("No website to block in this list\nLine 1: bad0 · "), "{}", r.text);
+        assert!(r.text.ends_with("\n5 more skipped (--json lists them all)"), "{}", r.text);
+        assert_eq!((json!(0), Some(25)), (r.data["blocked"].clone(), r.data["skipped"].as_array().map(Vec::len)));
+        let many = (0..sites::MAX).map(|n| format!("w{n}.example\n")).collect::<String>();
+        let r = ask(&w, import(&(many + "co.uk")));
+        assert_eq!((json!(0), json!("co.uk")), (r.data["blocked"].clone(), r.data["skipped"][0]["text"].clone()));
+        assert_eq!(
+            (FAILED, "You can add 4,998 websites. Shorten the list or remove websites first."),
+            (r.code, r.text.as_str())
+        );
+        let r = ask(&w, import(&"x".repeat(site_import::CAP + 1)));
+        assert_eq!((FAILED, websites::TOO_LARGE), (r.code, r.text.as_str()));
+        assert_eq!(2, w.setup().sites.len());
     }
 
     /// The same name added later to a route's domains wins: the website stays, listed as not applied and whose it is.
