@@ -26,7 +26,7 @@ mod website;
 
 pub use app::AppCmd;
 pub use consent::{APPS_DISCLOSURE, ConsentCmd, VPN_DISCLOSURE};
-pub use dns::DnsCmd;
+pub use dns::{DnsCmd, NamesCmd, Tunnel};
 pub use favorite::FavoriteCmd;
 pub use home::HomeCmd;
 pub use locations::LocationsArgs;
@@ -220,7 +220,7 @@ pub enum Cmd {
     /// Your home network through your router's own WireGuard
     #[command(subcommand)]
     Home(HomeCmd),
-    /// Protection: unbraid's DNS filter and where it applies
+    /// Protection: unbraid's DNS filter, where it applies, and local names
     #[command(subcommand)]
     Dns(DnsCmd),
     /// The local network, starting at login, the tray, the window and the theme
