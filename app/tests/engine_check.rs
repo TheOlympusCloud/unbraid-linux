@@ -9,7 +9,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tonic::transport::Channel;
 use unbraid::apps::Matchers;
 use unbraid::compiler::{Input, compile};
@@ -313,6 +313,20 @@ async fn an_unknown_program_is_refused_and_a_forwarded_connection_is_not() {
         // SAFETY: signals to the child this test started and still holds.
         let signal = |s| assert_eq!(0, unsafe { libc::kill(app.child.id() as i32, s) });
         signal(libc::SIGSTOP);
+        // It stops a moment after the signal. Still running, it could find the socket but no program, and rightly refuse.
+        let threads = format!("/proc/{}/task", app.child.id());
+        let stopped = || {
+            std::fs::read_dir(&threads).unwrap().flatten().all(|t| {
+                let stat = std::fs::read_to_string(t.path().join("stat")).unwrap_or_default();
+                // The state follows the name, which is in brackets.
+                stat.rsplit_once(") ").is_none_or(|(_, rest)| rest.starts_with('T'))
+            })
+        };
+        let end = Instant::now() + Duration::from_secs(10);
+        while !stopped() {
+            assert!(Instant::now() < end, "the engine doesn't stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"hello", ("127.0.0.1", udp)).unwrap();
         signal(libc::SIGCONT);
         let mut b = [0; 16];
