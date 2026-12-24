@@ -226,8 +226,9 @@ unbraid profile use Travel                                # what no profile hold
 unbraid settings direct-ping on                           # ping over your normal connection
 unbraid tailscale server --url https://headscale.example.com --auth-key-file ~/.ts-key
 unbraid tailscale send my-phone ~/photo.jpg
-unbraid dns set adguard && unbraid dns routes on
+unbraid dns set adguard                                   # your first filter covers VPN routes at once
 unbraid dns set own --value "https://dns.example.com/dns-query, 9.9.9.9"  # up to three, asked in this order
+unbraid dns names set lan 192.168.1.1 --through tailscale  # printer.lan and the like, answered at home
 unbraid route list --json                                 # every command: --json, --help
 ```
 
@@ -317,6 +318,33 @@ is asked for it. When one can't be reached, or says nothing for a second and a h
 failed one goes last for 30 seconds, or until its answer comes. Any other answer is final: a name a server blocks isn't
 asked of the next one. While a server goes last, though, the others answer first, so a name only it blocks can get
 through.
+
+A server on your tailnet, in a home subnet or behind your home WireGuard tunnel is asked through that tunnel, whichever
+route the app is on, and the page says so beside it. So `192.168.1.53, https://dns.example.com/dns-query` asks the one
+at home first and the public one while home doesn't answer.
+
+### Local names
+
+Names only your home network knows, such as `printer.lan`, are answered by a server you choose, through Tailscale or
+your home WireGuard tunnel: Settings, Protection (or Tailscale), Local names, or
+
+```bash
+unbraid dns names set lan 192.168.1.1 --through tailscale # or home; without it, the first that reaches the server
+unbraid dns names list                                    # yours and your tailnet's, and whether each applies
+unbraid dns names remove lan
+unbraid dns tailnet-rules off                             # leave your tailnet's own DNS rules alone
+```
+
+A rule covers the ending and every name under it; the longest ending wins. Its names go into that tunnel only. While
+the tunnel is off, or doesn't reach the server, they don't resolve: they are never asked anywhere else. They skip
+unbraid's filter, but a blocked website stays blocked. Your rule also comes before the names a work VPN beside unbraid
+gives. A name that a route already carries (Domains and networks), or Tailscale does, stays there: a rule for the same
+name is refused, and says which one has it.
+
+Your tailnet's admin can set such rules too. Use your tailnet's rules applies them, after your own, your local network's
+names and those of a work VPN. One in your tailnet is asked through Tailscale, a public one through your default route,
+and the names are refused while that is Direct, Block or without a tunnel. The switch is on in a new setup and off in one
+that comes from an earlier version, so nothing changes until you turn it on.
 
 ### If your saved settings can't be opened
 
