@@ -1,5 +1,6 @@
 //! Local traffic statistics. Off until the user agrees; then the engine's per-connection byte counts are summed per
-//! hour, day, app and exit into an app-private SQLite file. Never uploaded; no destinations kept.
+//! hour, day, app and exit into an app-private SQLite file. Never uploaded; no destinations kept, but for the websites
+//! the user gave a route of their own: what goes there counts under the website, not under the app that opened it.
 //!
 //! One ordered worker thread owns all state and every write ([`Worker`]): engine callbacks, lifecycle (start, stop,
 //! delete) and sessions are queued to it, so nothing needs a lock, and a callback from a stopped or deleted recording (an
@@ -8,7 +9,7 @@
 use crate::app::store;
 use crate::clock::elapsed_realtime;
 use crate::compiler::{PROBE, TAILNET, TS_TAG};
-use crate::engine_api::daemon::ConnectionEvents;
+use crate::engine_api::daemon::{Connection, ConnectionEvents};
 use crate::error::{Error, Result};
 use crate::model::{DIRECT, Route, Server, Setup};
 use crate::providers::AUTO_PROTOCOL;
@@ -47,6 +48,9 @@ pub const SELF: &str = "app.unbraid";
 
 /// The app of traffic whose user is known but not its program: the kernel's own sockets, a program already gone.
 pub const OTHER: &str = "uid:";
+
+/// Traffic of a website with a route of its own is recorded under this and its name, in place of an app.
+pub const SITE: &str = "site:";
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// The async runtime the engine's streams are read on ([`init`]).
@@ -762,6 +766,8 @@ struct Ev {
     uid: i32,
     /// The rule that carried it, in the engine's words ("ip_cidr=[100.64.0.0/10 192.168.1.0/24]").
     rule: String,
+    /// The name it went to, or its address: only compared with the websites, never kept.
+    host: String,
 }
 
 const NEW: i32 = 0;
@@ -913,17 +919,24 @@ impl Worker {
         let (engine_no, mut app_labels) = (self.c.engine_no, std::mem::take(&mut self.app_labels));
         let mut ids = HashMap::<String, String>::new(); // the recorded id of each exit, worked out once per batch (a replay lists hundreds)
         let mut open = |e: &Ev, ids: &mut HashMap<String, String>| {
-            let app = if e.own { SELF.to_string() } else { app_of(e, setup) };
-            if !app_labels.contains_key(&app)
+            let tag = e.tag.as_deref();
+            let site = if e.own { None } else { site_of(&e.host, tag, setup, tags) };
+            let app = match site {
+                _ if e.own => SELF.to_string(),
+                Some((name, _)) => format!("{SITE}{name}"),
+                None => app_of(e, setup),
+            };
+            if site.is_none()
+                && !app_labels.contains_key(&app)
                 && let Some(name) = apps::label(&app)
             {
                 app_labels.insert(app.clone(), name);
             }
-            let tag = e.tag.as_deref();
             let tested =
                 if e.own { speed_test::exit_on(tag, engine_no) } else { speed_test::node_exit_on(tag, engine_no) };
             // The running setup's assignment, not one still being edited.
-            let exit = exit_of(tag, &setup.route_of(&app), tags, home_rule(&e.rule, setup), tested);
+            let own = site.map_or_else(|| setup.route_of(&app), |(_, id)| id.to_string());
+            let exit = exit_of(tag, &own, tags, home_rule(&e.rule, setup), tested);
             let id = ids.entry(exit.clone()).or_insert_with(|| note(&exit, setup)).clone();
             Conn { app, exit: id, server: servers.get(&exit).map(|s| s.name.clone()), up: 0, down: 0 }
         };
@@ -1057,6 +1070,7 @@ fn write_connection_events(generation: i32, events: ConnectionEvents) {
                 path: c.and_then(|x| x.process_info.as_ref()).map(|p| p.process_path.clone()),
                 uid: c.and_then(|x| x.process_info.as_ref()).map_or(-1, |p| p.user_id),
                 rule: c.map(|x| x.rule.clone()).unwrap_or_default(),
+                host: c.map(host).unwrap_or_default(),
             }
         })
         .collect();
@@ -1102,6 +1116,28 @@ fn app_of(e: &Ev, setup: &Setup) -> String {
         Some(p) => apps::key_of(p, &routed),
         None => if e.uid < 0 { "?" } else { OTHER }.into(),
     }
+}
+
+/// The name a connection went to, without its port; its address when the engine knows no name.
+fn host(c: &Connection) -> String {
+    let to = c.destination.rsplit_once(':').map_or(c.destination.as_str(), |(host, _)| host);
+    let name = if c.domain.is_empty() { to } else { &c.domain };
+    name.trim_end_matches('.').to_lowercase()
+}
+
+/// The website, and its route, that a connection to `host` on tunnel `tag` counts under: the most specific one the name
+/// belongs to. None when another route carried it: a route's own domains, or an app that kept its own as its secure DNS
+/// hid the lookup.
+fn site_of<'a>(
+    host: &str,
+    tag: Option<&str>,
+    setup: &'a Setup,
+    tags: &IndexMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    let mut covers = std::iter::successors(Some(host), |h| h.split_once('.').map(|(_, rest)| rest));
+    let (name, id) = covers.find_map(|h| setup.sites.get_key_value(h))?;
+    let own = if id == DIRECT { Some("direct") } else { tags.get(id).map(String::as_str) };
+    (own.is_some() && own == tag.or(Some("direct"))).then_some((name, id))
 }
 
 /// Whether `rule` (in the engine's words) is the home network's own over Tailscale, and not the networks and domains of
@@ -1288,6 +1324,7 @@ mod tests {
             path: None,
             uid: -1,
             rule: String::new(),
+            host: String::new(),
         };
         // Its own route id: labels are the whole process's.
         let r7 = Route { id: "r7".into(), ..nl() };
@@ -1577,6 +1614,66 @@ mod tests {
         assert_eq!("gone", exit_of(Some("r-gone"), "r1", &tags, false, None));
     }
 
+    /// What goes to a website with a route of its own counts under the website, the most specific that covers the name,
+    /// as long as its own route carried it; everything else counts under its app.
+    #[test]
+    fn a_websites_data_counts_under_it() {
+        let on = |pairs: &[(&str, &str)]| pairs.iter().map(|(n, r)| (n.to_string(), r.to_string())).collect();
+        let setup = Setup {
+            // Their own route ids: labels are the whole process's.
+            routes: vec![Route { id: "r8".into(), ..nl() }, Route { id: "r9".into(), ..nl() }],
+            default_route: "r8".into(),
+            sites: on(&[
+                ("example.com", "r9"),
+                ("shop.example.com", "r8"),
+                ("bank.example", DIRECT),
+                ("ads.example", crate::model::BLOCK),
+            ]),
+            ..Setup::default()
+        };
+        let tags = on(&[("r8", "r-r8"), ("r9", "r-r9")]);
+        let site = |host: &str, tag| site_of(host, tag, &setup, &tags).map(|(name, _)| name);
+        assert_eq!(Some("example.com"), site("example.com", Some("r-r9")));
+        assert_eq!(Some("example.com"), site("www.example.com", Some("r-r9")));
+        assert_eq!(Some("shop.example.com"), site("a.shop.example.com", Some("r-r8")));
+        assert_eq!(None, site("a.shop.example.com", Some("r-r9")), "carried by another route's own domains");
+        assert_eq!(None, site("example.com", Some("r-r8")), "the app's own route: a browser with its own DNS");
+        assert_eq!(None, site("notexample.com", Some("r-r9")));
+        assert_eq!(None, site("203.0.113.7", Some("r-r9")));
+        assert_eq!(Some("bank.example"), site("bank.example", Some("direct")));
+        assert_eq!(Some("bank.example"), site("bank.example", None));
+        assert_eq!(None, site("ads.example", None), "refused: it carried nothing");
+
+        let to = |domain: &str, destination: &str| {
+            host(&Connection { domain: domain.into(), destination: destination.into(), ..Default::default() })
+        };
+        assert_eq!("www.example.com", to("WWW.example.com.", "203.0.113.7:443"));
+        assert_eq!("example.com", to("", "example.com:443"));
+        assert_eq!("203.0.113.7", to("", "203.0.113.7:443"));
+
+        // Recorded as the website on its route; the app that opened it isn't noted for it.
+        let ev = |id: &str, host: &str, tag: &str| Ev {
+            kind: NEW,
+            id: id.into(),
+            total: Some((1, 10)),
+            delta: (0, 0),
+            tag: Some(tag.into()),
+            closed: false,
+            created: 2_000,
+            own: false,
+            path: Some("/opt/none/such".into()),
+            uid: 1000,
+            rule: String::new(),
+            host: host.into(),
+        };
+        let mut w = Worker::new(None);
+        w.c.engine = (setup.clone(), tags.clone(), IndexMap::new());
+        w.apply(vec![ev("a", "www.example.com", "r-r9"), ev("b", "other.example", "r-r8")], false);
+        let seen: HashSet<(&str, &str)> = w.daily.keys().map(|(_, app, exit)| (app.as_str(), exit.as_str())).collect();
+        let (r8, r9) = (id_of(&setup.routes[0]), id_of(&setup.routes[1]));
+        assert_eq!(HashSet::from([("site:example.com", r9.as_str()), ("/opt/none/such", r8.as_str())]), seen);
+    }
+
     /// Traffic of a known user but no known program is one row, apart from traffic nothing is known of.
     #[test]
     fn traffic_without_a_program_is_other_system_traffic() {
@@ -1592,6 +1689,7 @@ mod tests {
             path: path.map(String::from),
             uid,
             rule: String::new(),
+            host: String::new(),
         };
         let setup = Setup::default();
         assert_eq!(OTHER, app_of(&ev(0, Some("")), &setup));
