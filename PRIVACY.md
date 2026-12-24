@@ -56,12 +56,19 @@ connects to, and why.
     of a route you keep on its VPN's DNS. Of several servers of your own, the next one is asked for a name when the one
     before it can't resolve it, can't be reached or is slow. In the last two cases it is also asked first for up to 30
     seconds, so it sees the other names you look up in that time.
+  - A name under one of your *Local names* is looked up by the server you chose for it, through the tunnel you chose,
+    and unbraid asks no other. One your tailnet's admin set a rule for is looked up by the admin's server: through
+    Tailscale when that is on your tailnet, else through your default route. *Use your tailnet's rules* turns this
+    second kind off.
   - A name under a domain one of your networks gives (your router's own, a work VPN's) is looked up by that network's
     resolver, through that network, for every app and whatever the filter: no other resolver knows it. Those domains are
     systemd-resolved's for each network, or else the `search` line of `/etc/resolv.conf`, which without one is the
     domain of the computer's own name. A domain of one label never counts, so no network can take a whole top-level
-    domain such as `com`. A name you blocked is not looked up there. Neither is one you gave a VPN route, except under
-    `local`, `lan`, `home.arpa` and `fritz.box` while *Local network bypasses the VPN* is on.
+    domain such as `com`. A name you blocked is not looked up there, nor is one of your *Local names*. Neither is one
+    you gave a VPN route, except under `local`, `lan`, `home.arpa` and `fritz.box` while *Local network bypasses the
+    VPN* is on. All this is for the lookups that reach unbraid. With systemd-resolved, a network that claims a name's
+    domain, one label or more, is asked directly, before unbraid sees the lookup: also for a name you blocked, one of
+    your *Local names* or one you gave a VPN route.
 - **Speed tests**, only when you start one, after you agree to M-Lab's terms. The test uses M-Lab's Locate service
   (`locate.measurementlab.net`) and the M-Lab server it names, through the exit being tested. M-Lab publishes every
   result with the address it came from, which is that exit's: see
