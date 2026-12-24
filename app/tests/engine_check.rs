@@ -240,6 +240,15 @@ impl Exits {
     }
 }
 
+/// Every exit's DNS server in `config` one that answers here ([`resolver`]).
+fn answered_here(config: &mut Value) {
+    let answers = resolver();
+    for s in config["dns"]["servers"].as_array_mut().unwrap() {
+        let Some(exit) = s["detour"].as_str().or_else(|| s["endpoint"].as_str()).map(String::from) else { continue };
+        *s = json!({"type": "udp", "tag": s["tag"], "server": "127.0.0.1", "server_port": answers, "detour": exit});
+    }
+}
+
 fn copy_of_curl(to: &Path) -> PathBuf {
     std::fs::copy("/usr/bin/curl", to).unwrap();
     to.into()
@@ -476,11 +485,7 @@ async fn websites_and_blocks_hold_in_the_real_engine() {
     let mut tunnel = outbounds.iter().find(|o| o["tag"] == "r-b").unwrap().clone();
     tunnel["tag"] = json!("r-fg");
     outbounds.push(tunnel);
-    let answers = resolver();
-    for s in config["dns"]["servers"].as_array_mut().unwrap() {
-        let Some(exit) = s["detour"].as_str().or_else(|| s["endpoint"].as_str()).map(String::from) else { continue };
-        *s = json!({"type": "udp", "tag": s["tag"], "server": "127.0.0.1", "server_port": answers, "detour": exit});
-    }
+    answered_here(&mut config);
     let with = |inbound: Value| {
         let mut c = config.clone();
         c["inbounds"] = json!([inbound]);
@@ -528,4 +533,38 @@ async fn websites_and_blocks_hold_in_the_real_engine() {
     }
     assert_eq!([(refused, 0); 2], [a, https].map(|kind| ask("www.corp.example", kind)));
     assert_eq!((noerror, 1), ask("example.org", https), "any other name is asked as before");
+}
+
+/// As many websites as a profile holds, half of them blocked as an imported list is: unbraid works out their rules, and
+/// the engine starts on them and answers, without a wait anyone would see.
+#[tokio::test]
+async fn five_thousand_websites_cost_no_wait() {
+    let Some(bin) = engine().filter(|_| Path::new("/usr/bin/curl").exists()) else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (echo, proxy) = (echo(), port());
+    let exits = Exits::start(&bin, tmp.path(), "exits-many").await;
+    let curl = copy_of_curl(&tmp.path().join("curl"));
+    let mut setup = exits.setup(&[]);
+    let route = |n: usize| if n.is_multiple_of(2) { BLOCK } else { "b" };
+    setup.sites = (0..5_000).map(|n| (format!("site{n}.example"), route(n).to_string())).collect();
+    let since = Instant::now();
+    let mut config = exits.compiled(setup);
+    let compiled = since.elapsed();
+    answered_here(&mut config);
+    config["inbounds"] = json!([{"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}]);
+    let app = daemon(&bin, tmp.path(), "many");
+    let since = Instant::now();
+    start(&app, config.to_string()).await;
+    let started = since.elapsed();
+    let since = Instant::now();
+    let seen = ["site4999.example", "www.site1.example", "site4998.example", "other.example"]
+        .map(|host| seen_at(&curl, proxy, host, echo));
+    let answered = since.elapsed();
+    assert_eq!(["127.0.0.3", "127.0.0.3", "", "127.0.0.2"], seen.each_ref().map(String::as_str));
+    println!("5,000 websites: compiled in {compiled:?}, started in {started:?}, four requests in {answered:?}");
+    // About a second alone; far more on a machine full of other tests.
+    assert!(compiled + started + answered < Duration::from_secs(20), "{compiled:?} {started:?} {answered:?}");
 }
