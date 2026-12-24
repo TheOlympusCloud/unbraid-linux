@@ -2794,6 +2794,32 @@ mod tests {
         assert_eq!((Some(Held::Missing), false), (s.hold.as_ref().map(|h| h.state), s.restarting));
     }
 
+    /// What ran is started again with the DNS rules as saved now: one the user removed since doesn't come back with it.
+    #[tokio::test]
+    async fn what_ran_starts_again_without_a_removed_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Arc::new(std::sync::Mutex::new(String::new()));
+        let mut engine = Engine::new(&dir.path().join("engine.sock"), &dir.path().join("unbraid-engine"), dir.path());
+        let sent = started.clone();
+        engine.adapt = Some(Box::new(move |config| {
+            *sent.lock().unwrap() = config.into();
+            config.into()
+        }));
+        let mut s = session_on(dir.path(), engine).0;
+        let rule = |names: &str| DnsRule { names: names.into(), server: "192.168.1.1".into(), via: "ts".into() };
+        let mut ran = base();
+        ran.home = Home { tailscale: true, subnets: vec!["192.168.1.0/24".into()], ..Home::default() };
+        ran.prefs.dns_rules = vec![rule("kept.test"), rule("removed.test")];
+        let mut saved = ran.clone();
+        saved.prefs.dns_rules.pop();
+        connected(&mut s, &saved);
+        let blocked = ["nl", "us"].map(String::from).into_iter().collect();
+        s.last_input = Some(s.input(&ran, &IndexMap::new(), &blocked, None, false));
+        s.on(Msg::Rotate(s.starts)).await;
+        let config = started.lock().unwrap().clone();
+        assert_eq!([true, false], ["kept.test", "removed.test"].map(|n| config.contains(n)));
+    }
+
     /// An edit that moves an app off Direct is told at once, since the app is on its real address until it is applied;
     /// any other waits until edits stop.
     #[tokio::test(start_paused = true)]
