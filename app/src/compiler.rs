@@ -2,9 +2,9 @@
 //!
 //! Order of decisions for every connection: a blocked app → DNS → the routes' own networks → home networks → LAN → the
 //! names a DNS rule answers ([`crate::dns_rules`]) → the routes' own domains and the websites, the most specific name
-//! first → the app's route → default route. Written as for
-//! Android, where apps on Direct are left out of the VPN by the system; under lockdown (no app left out, as on Linux)
-//! they are routed through `direct` instead. [`crate::linux_pass`] then makes it the config the Linux engine runs.
+//! first → the app's route → default route. Written as for Android, where apps on Direct are left out of the VPN by the
+//! system; under lockdown (no app left out, as on Linux) they are routed through `direct` instead. [`crate::linux_pass`]
+//! then makes it the config the Linux engine runs.
 
 use crate::dns_rules::{self, Rules, Running};
 use crate::error::{Error, Result};
@@ -436,19 +436,19 @@ pub fn compile(i: &Input) -> Result<String> {
     });
     let banned: Vec<Value> = banned.collect();
     dns_rules.extend(banned.iter().cloned());
-    if home_ts && !ts_domains.is_empty() {
-        dns_rules.push(json!({"domain_suffix": ts_domains, "server": "dns-tailnet"}));
-    }
-    // A lookup without a known app may be one of an app on Block: never asked of a rule's server.
-    let named_lookups = |n: usize| {
-        let held = (!barred.is_empty()).then(|| {
-            when(
-                [vec![json!({"inbound": ["tun"]}), unnamed.clone()], names_of(&named[n], json!({}))].concat(),
-                json!({"action": "reject"}),
-            )
-        });
-        held.into_iter().chain(lookups(&named[n], &named_dns(n)))
+    // A lookup without a known app may be one of an app on Block: never asked of the tailnet or a rule's server.
+    let held = |names: Vec<Value>| {
+        (!barred.is_empty()).then(|| {
+            when([vec![json!({"inbound": ["tun"]}), unnamed.clone()], names].concat(), json!({"action": "reject"}))
+        })
     };
+    if home_ts && !ts_domains.is_empty() {
+        let names = json!({"domain_suffix": ts_domains});
+        dns_rules.extend(held(vec![names.clone()]));
+        dns_rules.push(when(vec![names], json!({"server": "dns-tailnet"})));
+    }
+    let named_lookups =
+        |n: usize| held(names_of(&named[n], json!({}))).into_iter().chain(lookups(&named[n], &named_dns(n)));
     let (own, tailnets): (Vec<usize>, Vec<usize>) = (0..named.len()).partition(|n| !named[*n].tailnets);
     dns_rules.extend(own.into_iter().flat_map(named_lookups));
     if s.prefs.lan {

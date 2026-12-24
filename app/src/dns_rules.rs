@@ -700,8 +700,9 @@ mod tests {
             assert_eq!(by, c.lookup("mail", name, "A"), "{name}");
             assert_eq!("reject", c.lookup("game", name, "A"), "a blocked app gets no answer");
         }
-        // A lookup without a known app may be the blocked one's: no rule's server hears of it.
-        assert_eq!(["reject", "reject"], ["nas.home.arpa", "wiki.corp.test"].map(|n| c.lookup("", n, "A")));
+        // A lookup without a known app may be the blocked one's: neither the tailnet nor a rule's server hears of it.
+        let held = ["nas.tail1.ts.net", "nas.home.arpa", "wiki.corp.test"];
+        assert_eq!(["reject"; 3], held.map(|n| c.lookup("", n, "A")));
         assert_eq!("fake", c.lookup("", "example.org", "A"));
         // Nor does an address handed out before let a blocked website, or a name the tailnet answers now, through.
         assert_eq!("reject", kept(&c, "ads.example.com", "192.168.1.9"));

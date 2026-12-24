@@ -31,6 +31,41 @@
         ]
       },
       {
+        "action": "reject",
+        "mode": "and",
+        "rules": [
+          {
+            "inbound": [
+              "tun"
+            ]
+          },
+          {
+            "mode": "and",
+            "rules": [
+              {
+                "user_id": [
+                  1000
+                ]
+              },
+              {
+                "invert": true,
+                "process_path_regex": [
+                  "."
+                ]
+              }
+            ],
+            "type": "logical"
+          },
+          {
+            "domain_suffix": [
+              "ts.net",
+              "tail1234.ts.net"
+            ]
+          }
+        ],
+        "type": "logical"
+      },
+      {
         "domain_suffix": [
           "ts.net",
           "tail1234.ts.net"
