@@ -2090,9 +2090,20 @@ mod tests {
                 crate::rotation::run(&s, &setup("airvpn", "7"), due, true);
                 assert_eq!((0, a.clone()), (renews(), kept(&s)));
 
+                // A sign-in that panicked is no sign-in under way.
+                let turn = crate::rotation::turn("airvpn");
+                let crashed = std::thread::spawn({
+                    let turn = turn.clone();
+                    move || {
+                        let _signing_in = turn.lock();
+                        panic!("on purpose");
+                    }
+                });
+                assert!(crashed.join().is_err() && turn.is_poisoned());
                 // AirVPN takes longer than the start waits: a health round finishes it.
                 air.lock().unwrap().stale = Some(a.private_key.clone());
                 crate::rotation::run(&s, &setup("airvpn", "7"), due, false);
+                turn.clear_poison();
                 assert_eq!((1, due), (renews(), kept(&s).renewing));
                 assert!(
                     same_account("airvpn", Some(&blob(&a)), s.current_accounts().get("airvpn")),

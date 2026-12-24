@@ -7,7 +7,7 @@ use crate::store::Store;
 use crate::{log, redact};
 use indexmap::IndexSet;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, TryLockError};
 
 /// By provider: a new key, a sign-in and a device's release never run side by side. One could renew or remove the very
 /// device another is taking.
@@ -24,7 +24,12 @@ pub fn run(store: &Store, setup: &Setup, now: i64, finish_only: bool) {
         setup.active_routes().into_iter().filter(|r| !r.imported()).map(|r| r.loc.provider.as_str()).collect();
     for p in used.into_iter().filter_map(providers::get) {
         let turn = turn(p.id());
-        let Ok(_turn) = turn.try_lock() else { continue };
+        let _turn = match turn.try_lock() {
+            Ok(t) => t,
+            Err(TryLockError::WouldBlock) => continue,
+            // A sign-in that panicked holds it no more.
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        };
         let Some(account) = store.current_accounts().get(p.id()).cloned() else { continue };
         let days = setup.opt(p.id(), ROTATE_OPT).and_then(|d| d.parse::<u16>().ok()).filter(|d| *d > 0);
         let mut saved = account.clone();
