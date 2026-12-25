@@ -105,7 +105,7 @@ pub fn carried(s: &Setup) -> HashMap<&str, String> {
     for d in s.home.domains.iter().filter(|_| s.home.tailscale) {
         carried.insert(d.as_str(), "Tailscale carries this name (Home subnets and domains)".to_string());
     }
-    for r in s.active_routes() {
+    for r in s.with_destinations() {
         for d in r.destinations.iter().filter(|d| ipv4(d).is_none()) {
             carried.entry(d).or_insert_with(|| format!("{} carries this name (Domains and networks)", r.name()));
         }

@@ -307,7 +307,7 @@ pub(crate) fn link<P: KeyProvider + ?Sized>(
         )
     };
     let entries = e.map(|e| p.addresses(&e)).unwrap_or_default();
-    Ok(Link::Wg { server: sv, peer, ports, entries, port_entry: p.port_entry() })
+    Ok(Link::Wg { server: sv, peer, ports, entries, port_entry: p.port_entry(), ways: Default::default() })
 }
 
 #[cfg(test)]
@@ -2187,13 +2187,14 @@ mod tests {
             assert!(!Surfshark.trusts(&good, &blob));
             *surfshark::SNAPSHOT.write().unwrap() = Snapshot::memory(Some(&live_body()));
             assert!(Surfshark.trusts(&good, &blob));
-            let Link::Wg { server, peer: p, ports, entries, port_entry } = good else { panic!("not WireGuard") };
+            let Link::Wg { server, peer: p, ports, entries, port_entry, ways } = good else { panic!("not WireGuard") };
             let swapped = Link::Wg {
                 server: Server { public_key: EVIL_KEY.into(), ..server },
                 peer: WgPeer { public_key: EVIL_KEY.into(), ..p },
                 ports,
                 entries,
                 port_entry,
+                ways,
             };
             assert!(!Surfshark.trusts(&swapped, &blob));
         }
@@ -2207,13 +2208,14 @@ mod tests {
                 link(&AirVpn, &by_country("airvpn", &place), &account(&blob).unwrap(), || Ok(entries.clone())).unwrap();
             assert!(AirVpn.trusts(&l, &blob));
             let kept = l.clone();
-            let Link::Wg { server, peer: p, ports, entries: at, port_entry } = l else { panic!("not WireGuard") };
+            let Link::Wg { server, peer: p, ports, entries: at, port_entry, ways } = l else { panic!("not WireGuard") };
             let old = Link::Wg {
                 server: Server { public_key: EVIL_KEY.into(), ..server.clone() },
                 peer: WgPeer { public_key: EVIL_KEY.into(), ..p },
                 ports,
                 entries: at,
                 port_entry,
+                ways,
             };
             assert!(!AirVpn.trusts(&old, &blob));
             // Nor one with an earlier key of the account's own.

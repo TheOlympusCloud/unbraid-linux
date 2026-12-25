@@ -298,6 +298,7 @@ pub(crate) fn kind(e: &Error) -> &'static str {
         Error::Auth { .. } => "Auth",
         Error::Challenge(_) => "Challenge",
         Error::NoLongerOffered(_) => "NoLongerOffered",
+        Error::EntryGone { .. } => "EntryGone",
         Error::BadAddress(_) => "BadAddress",
         Error::Unsupported(_) => "Unsupported",
         Error::Fail(_) => "Fail",
