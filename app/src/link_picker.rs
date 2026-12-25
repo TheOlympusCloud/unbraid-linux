@@ -327,12 +327,10 @@ pub fn pick<'p>(
     for r in setup.active_routes().into_iter().filter(|r| r.via.is_some()) {
         let Some(l) = out.get(&r.id) else { continue };
         let first = setup.route(r.via.as_deref());
-        // Not tried together yet: blocked rather than sent without the disguise or the Via.
-        let disguised =
-            [Some(r), first].into_iter().flatten().find(|r| !r.imported() && setup.disguise(&r.loc.provider).is_some());
         let why = if !matches!(l, Link::Wg { .. }) {
             "Via works for WireGuard routes only".to_string()
-        } else if let Some(d) = disguised {
+        } else if let Some(d) = setup.disguised_via(r) {
+            // Not tried together yet: blocked rather than sent without the disguise or the Via.
             let page = providers(&d.loc.provider).map_or(d.loc.provider.as_str(), |p| p.name());
             format!(
                 "{}: Disguise doesn't work with Via yet. Turn Disguise off on the {page} page, or remove the Via",

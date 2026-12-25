@@ -1407,6 +1407,13 @@ impl Setup {
         self.opt(provider, crate::providers::DISGUISE_OPT).filter(|v| v != "off")
     }
 
+    /// The route whose provider's Disguise keeps `r` from going through another: `r` or the one it goes through. The two
+    /// don't work together yet. None without a Via.
+    pub fn disguised_via<'a>(&'a self, r: &'a Route) -> Option<&'a Route> {
+        let first = self.route(Some(r.via.as_deref()?));
+        [Some(r), first].into_iter().flatten().find(|r| !r.imported() && self.disguise(&r.loc.provider).is_some())
+    }
+
     /// Whether route `r` uses its provider's own blocking: its own choice, else the provider page's.
     pub fn protects(&self, r: &Route) -> bool {
         !r.imported()

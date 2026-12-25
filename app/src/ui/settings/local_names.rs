@@ -43,10 +43,10 @@ pub fn home_tunnels(s: &Setup) -> Vec<&'static str> {
 }
 
 /// Routes that have no tunnel now, as far as the window can see: those of providers that gave none, those that can't use
-/// the route they go through first, and those that go through one of these.
+/// the route they go through first (a Disguise on either end too), and those that go through one of these.
 fn unusable(s: &Setup, v: &VpnState) -> IndexSet<String> {
     let stuck = |r: &Route| v.phase == Phase::On && !r.imported() && v.stuck.contains_key(&r.loc.provider);
-    let none = s.routes.iter().filter(|r| stuck(r) || s.via_problem(r).is_some());
+    let none = s.routes.iter().filter(|r| stuck(r) || s.via_problem(r).is_some() || s.disguised_via(r).is_some());
     let mut out: IndexSet<String> = none.map(|r| r.id.clone()).collect();
     let through = s.routes.iter().filter(|r| r.via.as_ref().is_some_and(|e| out.contains(e)));
     let through: Vec<String> = through.map(|r| r.id.clone()).collect();
@@ -790,6 +790,13 @@ mod tests {
         assert_eq!(none(), unusable(&chain, &on()));
         let stuck = VpnState { stuck: [("pia".to_string(), true)].into_iter().collect(), ..on() };
         assert_eq!(IndexSet::from(["first".to_string(), chain.routes[0].id.clone()]), unusable(&chain, &stuck));
+        // A Disguise on either end keeps the second route from starting; the first one runs.
+        for provider in ["pia", "nord"] {
+            let disguise = IndexMap::from([(crate::providers::DISGUISE_OPT.to_string(), "v2ray".to_string())]);
+            let on_page = Setup { opts: [(provider.to_string(), disguise)].into_iter().collect(), ..chain.clone() };
+            assert_eq!(IndexSet::from([chain.routes[0].id.clone()]), unusable(&on_page, &on()), "{provider}");
+            assert_eq!(None, on_page.via_problem(&on_page.routes[0]));
+        }
         let kind = no("unbraid can't use this kind of server");
         for servers in [
             vec![outside("https://dns.example.com/dns-query")],
