@@ -123,7 +123,7 @@ pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
     }
     if let Some(key) = &p.tailscale_exit {
         let nodes = ui.vpn().borrow().ts_exit_nodes.clone();
-        return match find_node(&nodes, key) {
+        return match find_node(&nodes, key)? {
             Some(n) => Ok(Target::Node { ip: n.ip.clone(), name: Some(n.name.clone()) }),
             None if picker::valid_node(key) && key.parse::<std::net::Ipv4Addr>().is_ok() => {
                 Ok(Target::Node { ip: key.clone(), name: None })

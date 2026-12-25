@@ -15,6 +15,8 @@ const OTHER: &str = "Other devices";
 pub struct TsDevice {
     pub id: String,
     pub name: String,
+    /// The host name it gives itself.
+    pub host: String,
     /// This computer.
     pub me: bool,
     /// Its full MagicDNS name, without the final dot; empty when it has none, as its addresses are.
@@ -119,6 +121,7 @@ fn device(p: &TailscalePeer) -> TsDevice {
     TsDevice {
         id: p.stable_id.clone(),
         name: shown_name(p),
+        host: p.host_name.clone(),
         me: false,
         dns: p.dns_name.trim().trim_end_matches('.').into(),
         ipv4: ip(false),

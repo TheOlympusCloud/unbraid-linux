@@ -81,27 +81,35 @@ pub enum TailscaleCmd {
     CancelSend,
 }
 
-/// What the first of `ways` that finds any finds; none when it finds several: files must not go to the wrong one.
-fn the_one<'a, T>(all: impl Iterator<Item = &'a T> + Clone, ways: &[&dyn Fn(&T) -> bool]) -> Option<&'a T> {
+/// What the first of `ways` that finds any finds for `key`. Several are refused: files must not go to the wrong one. An
+/// empty key finds nothing, rather than what has no address or host name.
+fn the_one<'a, T>(
+    key: &str,
+    all: impl Iterator<Item = &'a T> + Clone,
+    ways: &[&dyn Fn(&T) -> bool],
+) -> Result<Option<&'a T>, Reply> {
+    if key.is_empty() {
+        return Ok(None);
+    }
     let mut found = ways.iter().map(|is| all.clone().filter(|x| is(x)).collect::<Vec<_>>());
-    match found.find(|x| !x.is_empty())?[..] {
-        [x] => Some(x),
-        _ => None,
+    match found.find(|x| !x.is_empty()).unwrap_or_default()[..] {
+        [] => Ok(None),
+        [x] => Ok(Some(x)),
+        _ => Err(Reply::fail(FAILED, format!("More than one device is called {key}: give its address or ID"))),
     }
 }
 
 /// The node `key` names: by its address, ID or MagicDNS name, by its name, or by the host name it gives itself, which
 /// was its name here before.
-pub(super) fn find_node<'a>(nodes: &'a [TsNode], key: &str) -> Option<&'a TsNode> {
+pub(super) fn find_node<'a>(nodes: &'a [TsNode], key: &str) -> Result<Option<&'a TsNode>, Reply> {
     let exact = |n: &TsNode| n.ip == key || n.id == key || is_dns(&n.dns, key);
-    the_one(nodes.iter(), &[&exact, &|n| same(&n.name, key), &|n| same(&n.host, key)])
+    the_one(key, nodes.iter(), &[&exact, &|n| same(&n.name, key), &|n| same(&n.host, key)])
 }
 
-/// The device `key` names, this computer too: by an address, its ID or MagicDNS name, or by its name.
-fn find_device<'a>(d: &'a TsDirectory, key: &str) -> Option<&'a TsDevice> {
-    let exact =
-        |x: &TsDevice| !key.is_empty() && [&x.ipv4, &x.ipv6, &x.id].contains(&&key.into()) || is_dns(&x.dns, key);
-    the_one(d.me.iter().chain(d.others()), &[&exact, &|x| same(&x.name, key)])
+/// The device `key` names, this computer too, found as [`find_node`] does.
+fn find_device<'a>(d: &'a TsDirectory, key: &str) -> Result<Option<&'a TsDevice>, Reply> {
+    let exact = |x: &TsDevice| [&x.ipv4, &x.ipv6, &x.id].contains(&&key.into()) || is_dns(&x.dns, key);
+    the_one(key, d.me.iter().chain(d.others()), &[&exact, &|x| same(&x.name, key), &|x| same(&x.host, key)])
 }
 
 fn is_dns(dns: &str, key: &str) -> bool {
@@ -319,15 +327,14 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
         TailscaleCmd::ExitNodes => nodes_reply(&v.ts_exit_nodes, "exit nodes"),
         TailscaleCmd::Devices => devices_reply(v.ts_devices.as_deref().filter(|_| s.tailscale())),
         TailscaleCmd::Ping { device } => {
-            match v.ts_devices.as_deref().filter(|_| s.tailscale()).map(|d| (d, find_device(d, device))) {
-                None => Reply::fail(FAILED, "Tailscale isn't running: connect with it on"),
-                Some((_, None)) => {
-                    Reply::fail(NOT_FOUND, format!("No one device is {device} (unbraid tailscale devices)"))
-                }
-                Some((d, Some(x))) if d.me.as_ref() == Some(x) => {
-                    Reply::fail(USAGE, format!("{} is this computer", x.name))
-                }
-                Some((_, Some(x))) => ping(ui, x),
+            let Some(d) = v.ts_devices.as_deref().filter(|_| s.tailscale()) else {
+                return Reply::fail(FAILED, "Tailscale isn't running: connect with it on");
+            };
+            match find_device(d, device) {
+                Err(several) => several,
+                Ok(None) => Reply::fail(NOT_FOUND, format!("No device {device} (unbraid tailscale devices)")),
+                Ok(Some(x)) if x.me => Reply::fail(USAGE, format!("{} is this computer", x.name)),
+                Ok(Some(x)) => ping(ui, x),
             }
         }
         TailscaleCmd::Receive { switch } => {
@@ -335,11 +342,13 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             Reply::ok("")
         }
         TailscaleCmd::Send { device, files, wait } => {
-            let Some(n) = find_node(&v.ts_targets, device).cloned() else {
-                return Reply::fail(
-                    NOT_FOUND,
-                    format!("No one device that takes files is {device} (unbraid tailscale devices)"),
-                );
+            let n = match find_node(&v.ts_targets, device) {
+                Err(several) => return several,
+                Ok(None) => {
+                    let none = format!("No device {device} takes files (unbraid tailscale devices)");
+                    return Reply::fail(NOT_FOUND, none);
+                }
+                Ok(Some(n)) => n.clone(),
             };
             let mut rx = taildrop::sending().subscribe();
             rx.borrow_and_update();
@@ -413,8 +422,13 @@ mod tests {
             ..TsDevice::default()
         };
         let phone = TsDevice { online: true, takes_files: true, ..device("n2", "phone", 2) };
-        let nas =
-            TsDevice { exit_option: true, last_seen: 1, shared_from: Some("co@x".into()), ..device("n3", "nas", 3) };
+        let nas = TsDevice {
+            host: "diskstation".into(),
+            exit_option: true,
+            last_seen: 1,
+            shared_from: Some("co@x".into()),
+            ..device("n3", "nas", 3)
+        };
         TsDirectory {
             me: Some(TsDevice { me: true, online: true, takes_files: true, ..device("n1", "laptop", 1) }),
             owners: vec![
@@ -455,7 +469,7 @@ mod tests {
     }
 
     /// A node is found by address, ID, MagicDNS name, its name in the admin console, or the host name it had here before;
-    /// a name two of them share finds neither.
+    /// a name two of them share is refused as such.
     #[test]
     fn nodes_are_found_by_one_name() {
         let node = |id: &str, name: &str, host: &str| TsNode {
@@ -473,28 +487,73 @@ mod tests {
             node("4", "laptop", "a"),
             node("5", "laptop", "b"),
         ];
-        let found = |key: &str| find_node(&nodes, key).map(|n| n.id.as_str());
+        let several = |r: Reply| (r.code, r.text);
+        let found = |key: &str| find_node(&nodes, key).map(|n| n.map(|n| n.id.as_str())).map_err(several);
         for (key, want) in [
             ("100.64.0.2", Some("n2")),
             ("n3", Some("n3")),
             ("Office", Some("n3")),
             ("nas-box", Some("n3")),
             ("unbraid", Some("n1")), // its name, though the other one's host name too
-            ("laptop", None),
             ("laptop.other.ts.net.", Some("n5")),
             ("", None),
             ("gone", None),
         ] {
-            assert_eq!(want, found(key), "{key:?}");
+            assert_eq!(Ok(want), found(key), "{key:?}");
         }
+        let refused = (FAILED, "More than one device is called laptop: give its address or ID".to_string());
+        assert_eq!(Err(refused), found("laptop"));
         let d = tailnet();
-        for (key, want) in
-            [("fd7a::3", Some("n3")), ("NAS", Some("n3")), ("laptop", Some("n1")), ("n2", Some("n2")), ("", None)]
-        {
-            assert_eq!(want, find_device(&d, key).map(|x| x.id.as_str()), "{key:?}");
+        for (key, want) in [
+            ("fd7a::3", Some("n3")),
+            ("NAS", Some("n3")),
+            ("DiskStation", Some("n3")),
+            ("laptop", Some("n1")),
+            ("", None),
+        ] {
+            assert_eq!(want, find_device(&d, key).unwrap().map(|x| x.id.as_str()), "{key:?}");
         }
+        assert!(find_node(&[TsNode::default()], "").unwrap().is_none());
         let nameless = TsDirectory { me: Some(TsDevice::default()), owners: vec![] };
-        assert_eq!(None, find_device(&nameless, "100.64.0.1"));
+        assert!(
+            find_device(&nameless, "100.64.0.1").unwrap().is_none() && find_device(&nameless, "").unwrap().is_none()
+        );
+    }
+
+    /// Where a name several devices share is given, the answer says so, and nothing is sent or routed.
+    #[test]
+    fn a_shared_name_is_not_a_missing_one() {
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = nord(s);
+        let node =
+            |id: &str| TsNode { id: id.into(), name: "nas".into(), ip: format!("100.64.0.{id}"), ..TsNode::default() };
+        w.live.state.send_modify(|v| {
+            let mut d = tailnet();
+            d.owners[0].devices[0].name = "nas".into();
+            v.ts_devices = Some(Arc::new(d));
+            v.ts_targets = vec![node("2"), node("3")];
+            v.ts_exit_nodes = v.ts_targets.clone();
+        });
+        let (ping, send) = (
+            |device: String| TailscaleCmd::Ping { device },
+            |device: String| TailscaleCmd::Send { device, files: vec!["/none".into()], wait: false },
+        );
+        let route = |name: String| RouteCmd::Add {
+            place: Place { tailscale_exit: Some(name), ..Place::default() },
+            default: false,
+        };
+        let several = (FAILED, "More than one device is called nas: give its address or ID".to_string());
+        for (cmd, none) in [
+            (Cmd::Tailscale(ping("nas".into())), Cmd::Tailscale(ping("gone".into()))),
+            (Cmd::Tailscale(send("nas".into())), Cmd::Tailscale(send("gone".into()))),
+            (Cmd::Route(route("nas".into())), Cmd::Route(route("gone".into()))),
+        ] {
+            let r = ask(&w, cmd);
+            assert_eq!(several, (r.code, r.text));
+            let r = ask(&w, none);
+            assert_eq!((NOT_FOUND, true), (r.code, r.text.contains(" gone ")), "{}", r.text);
+        }
     }
 
     /// A ping says each reply and how it travelled; without any it fails, so a script can tell.
@@ -513,7 +572,7 @@ mod tests {
         assert_eq!(NOT_FOUND, ping("gone").0);
         assert_eq!((USAGE, "laptop is this computer".into()), ping("laptop"));
 
-        let nas = find_device(&tailnet(), "nas").unwrap().clone();
+        let nas = find_device(&tailnet(), "nas").unwrap().unwrap().clone();
         let replies = vec![Ok(Pong { ms: 23.4, path: Some("direct".into()) }), Err("i/o timeout".into())];
         let r = ping_reply(&nas, &Ping { replies, done: true, ..Ping::default() });
         assert_eq!((OK, "23 ms · direct\nNo reply: i/o timeout"), (r.code, r.text.as_str()));
