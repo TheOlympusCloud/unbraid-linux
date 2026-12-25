@@ -22,7 +22,9 @@ connects to, and why.
 
 - **Your VPN servers:** the provider servers your routes use, or your own WireGuard, OpenVPN, Shadowsocks or FortiGate
   servers. A FortiGate gets your login there, and gives the DNS servers that its route's apps then ask.
-  As with any VPN, they carry the traffic of the apps you route through them.
+  As with any VPN, they carry the traffic of the apps you route through them. When a route goes through another one
+  first (*Via*), the first server sees your address and the second server's, and the second sees the first server's
+  address instead of yours.
 - **Your VPN provider's service**, when you sign in and to fetch its servers. A login only ever goes to its own
   provider.
   - NordVPN: `api.nordvpn.com`, and `downloads.nordcdn.com` for its OpenVPN files.

@@ -24,7 +24,8 @@ config from their website. After that you choose from the servers your plan incl
 WireGuard or OpenVPN config, paste a Shadowsocks key, add a FortiGate SSL VPN gateway (the work VPN FortiClient and
 openfortivpn connect to), or join a Tailscale tailnet (a self-hosted Headscale works as well).
 
-Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan.
+Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan. A WireGuard route can
+also go through another route first (*Via*), even one from another provider.
 
 ## How it works on Linux
 
@@ -79,17 +80,18 @@ your networks gives, such as a work VPN's own domain, is the exception: no exit 
 network, through it, unless you gave that name a VPN route or blocked it (Domains and networks through a route, and
 Websites and Block, below). Linux can't leave single apps out of a tunnel, so Direct apps pass through the engine and
 leave directly. Traffic to a network the computer has a route of its own for, such as your local network or a work VPN's
-networks, goes there as the system routes it, around the engine. Only the default route and the routes your apps,
-websites, domains and networks use are connected.
+networks, goes there as the system routes it, around the engine. Only the default route, the routes your apps,
+websites, domains and networks use, and the routes those go *Via* are connected.
 
 While connected, unbraid checks about once a minute that each route still carries traffic. A provider's route that
 stopped is moved to another server of its location, and with the port on Automatic to another port; when that doesn't
 help, the next tries wait 2, 5, 15 and 30 minutes, and then the route says *Doesn't work on this network* until it
 answers again. Another location or another network gives it new tries. One of your own servers is never moved: it says
 *Not answering*. *Check internet access* in the route's sheet turns this off for a server that only reaches a private
-network. It is off from the start where the settings don't say which it is: a FortiGate gateway, or an OpenVPN file
-without a `redirect-gateway` line (many servers send that line only once connected). A Shadowsocks server with a plugin
-carries TCP only, so calls and other UDP traffic don't work through it.
+network; it is still checked while a provider's route goes through it (*Via*), as that one isn't moved while the first
+is down. The switch is off from the start where the settings don't say which it is: a FortiGate gateway, or an OpenVPN
+file without a `redirect-gateway` line (many servers send that line only once connected). A Shadowsocks server with a
+plugin carries TCP only, so calls and other UDP traffic don't work through it.
 
 If a changed setup doesn't start and neither does the one before it, apps on a route stay offline, those on Direct keep
 working, and unbraid keeps trying to connect again: after a while, or at once when you change something or the network
@@ -221,6 +223,7 @@ unbraid route destinations Work --set "corp.example.com 10.20.0.0/16" --vpn-dns 
 unbraid app set firefox Sweden                            # a route by id or name, default, direct or block
 unbraid website set example.com Sweden                    # whichever app opens it; direct or block too
 unbraid website import ~/blocklist.txt                    # block a list: one website a line, or a hosts file
+unbraid route via Japan Sweden                            # Japan's tunnel goes through Sweden's first; off undoes it
 unbraid route check-internet Work off                     # a server that only reaches a private network
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid profile use Travel                                # what no profile holds yet is saved first, as Previous
@@ -302,6 +305,26 @@ without it; everything else still goes to your servers.
 For Tailscale, Settings, Local & home access, Advanced, Home subnets and domains through Tailscale takes domains beside
 the subnets: their lookups go to your tailnet's DNS (MagicDNS, and the nameserver the Tailscale admin console sets for
 that domain) and their connections through Tailscale, while Reach your tailnet is on.
+
+### One route through another (Via)
+
+A WireGuard route can go through another route first: a NordVPN route inside a Mullvad one, say, or your own WireGuard
+server inside your work FortiGate. The second server then sees the first server's address instead of yours, and the
+first sees only that you connect to the second. Right-click the route on Routes, choose Change location, and pick the first
+route under *Via*; it is saved at once, apart from the location. The route's mark then has two slashes, and the first
+route's code stands beside its place.
+
+The first route goes straight to its server and may be of any kind but a Tailscale exit or a Shadowsocks server with a
+plugin. The second must be WireGuard: a provider's route that isn't on OpenVPN (Private Internet Access can't, as setting
+its tunnel up contacts its server directly), or a server of your own given by its IPv4 address. While the first route
+can't connect, the second one's apps have no internet: it never goes around it. If you remove the first route, the
+second says *Entry route removed* and stays blocked until you choose another or *Straight to the server*. Both count
+towards a provider's connection limit, and the second is slower, as its traffic takes both servers.
+
+### Networks that block VPNs
+
+*Junk packets*, in a WireGuard provider's Advanced settings, sends a few random packets before each connection starts,
+which gets past some VPN blocking. The servers ignore them. It is off unless you turn it on.
 
 ### Websites and Block
 
