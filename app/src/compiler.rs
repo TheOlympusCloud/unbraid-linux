@@ -11,7 +11,7 @@ use crate::dns_rules::{self, Rules, Running};
 use crate::error::{Error, Result};
 use crate::fortinet;
 use crate::manual::{self, invalid, require};
-use crate::model::{BLOCK, DIRECT, Dns, Home, Link, Location, Route, Setup, SsHop, Vmess, WgPeer, by_name};
+use crate::model::{BLOCK, DIRECT, Dns, DnsRule, Home, Link, Location, Route, Setup, SsHop, Vmess, WgPeer, by_name};
 use crate::providers::{MTU_MAX, MTU_MIN};
 use crate::ts_login;
 use crate::wg_conf::valid_wg_key;
@@ -194,7 +194,10 @@ pub fn compile(i: &Input) -> Result<String> {
     let filter = s.prefs.filter.servers();
     let filter_routes = !filter.is_empty() && s.prefs.filter.routes;
     // Each of its servers that is at home, by the home tunnel that reaches it ([`home_via`]).
-    let at_home: Vec<Option<&str>> = filter.iter().map(|d| home_via(s, d, &ts_domains)).collect();
+    let at_home: Vec<Option<&str>> = filter
+        .iter()
+        .map(|d| home_via(s, d, &ts_domains).map(|t| if t == HOME_WG { home_out(&s.home) } else { t }))
+        .collect();
     // Its other servers known by name are looked up through the tunnel that asks them.
     let filter_named = filter.iter().zip(&at_home).any(|(d, home)| home.is_none() && by_name(d));
     let mut direct: Vec<&String> = s.apps.iter().filter(|(_, v)| *v == DIRECT).map(|(k, _)| k).collect();
@@ -350,7 +353,7 @@ pub fn compile(i: &Input) -> Result<String> {
         });
     }
     if let Some(cidrs) = home_wg.map(home_cidrs).filter(|c| !c.is_empty()) {
-        network.push(json!({"ip_cidr": cidrs, "outbound": "home-wg"}));
+        network.push(json!({"ip_cidr": cidrs, "outbound": home_out(&s.home)}));
     }
     if home_ts {
         let cidrs = [vec![TAILNET.to_string()], home_subnets(s)].concat();
@@ -369,9 +372,16 @@ pub fn compile(i: &Input) -> Result<String> {
         _ => format!("dns-rule-{n}"),
     };
     let named_out = |r: &Running| match r.rule.via.as_str() {
-        dns_rules::VIA_WG => "home-wg".to_string(),
+        dns_rules::VIA_WG => HOME_WG.to_string(),
         dns_rules::VIA_EXIT => tag(&s.default_route),
         _ => TS_TAG.to_string(),
+    };
+    // A rule through the home tunnel whose server is in its ranges goes where they do while it is paused, for the answers
+    // that are in them too. Any other server, and any other answer, only the tunnel reaches.
+    let pauses = |r: &DnsRule| {
+        s.home.pause_on_wifi
+            && r.via == dns_rules::VIA_WG
+            && home_wg.is_some_and(|w| home_cidrs(w).iter().any(|c| within(&r.server, c)))
     };
     let unnamed = json!({"package_name_regex": ["."], "invert": true});
 
@@ -379,7 +389,8 @@ pub fn compile(i: &Input) -> Result<String> {
         vec![json!({"type": "fakeip", "tag": "fake", "inet4_range": block}), json!({"type": "local", "tag": "local"})];
     for (n, r) in named.iter().enumerate().filter(|(n, r)| r.placed && named_dns(*n) != "dns-tailnet") {
         let tcp = r.rule.via == dns_rules::VIA_EXIT && tcp_only(&s.default_route); // as that route's own lookups go
-        servers.push(json!({"type": if tcp { "tcp" } else { "udp" }, "tag": named_dns(n), "server": r.rule.server, "detour": named_out(r)}));
+        let out = if pauses(&r.rule) { home_out(&s.home).to_string() } else { named_out(r) };
+        servers.push(json!({"type": if tcp { "tcp" } else { "udp" }, "tag": named_dns(n), "server": r.rule.server, "detour": out}));
     }
     let mut boots = HashSet::new(); // one lookup server per tunnel: the engine allows one OpenVPN DNS server per endpoint
     for r in active.iter().filter(|r| !ovpn_dns(&r.id) && !forti_dns(&r.id)) {
@@ -561,7 +572,7 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     }
     if let Some(w) = home_wg {
-        endpoints.push(wg("home-wg", &WgPeer { mtu: w.mtu.min(MTU_MIN), ..w.clone() }, "the home network", None)?);
+        endpoints.push(wg(HOME_WG, &WgPeer { mtu: w.mtu.min(MTU_MIN), ..w.clone() }, "the home network", None)?);
     }
     if ts {
         let mut e = Map::new();
@@ -588,6 +599,13 @@ pub fn compile(i: &Input) -> Result<String> {
     }
 
     let mut outbounds = vec![json!({"type": "direct", "tag": "direct"})];
+    if home_wg.is_some() && s.home.pause_on_wifi {
+        // The engine starts a switch where its cache says it was left, if that is still one of its sides: by its name of
+        // this start only, the local network never is. What is open moves with the switch.
+        let lan = home_lan(i.probe.as_ref());
+        outbounds.push(json!({"type": "selector", "tag": HOME_SWITCH, "outbounds": [HOME_WG, lan], "default": HOME_WG, "interrupt_exist_connections": true}));
+        outbounds.push(json!({"type": "selector", "tag": lan, "outbounds": ["direct"]}));
+    }
     for r in &owners {
         match i.links.get(&r.id) {
             Some(Link::Ss { profile, .. }) => {
@@ -613,7 +631,7 @@ pub fn compile(i: &Input) -> Result<String> {
         .filter(|r| matches!(i.links.get(&r.id), Some(Link::Wg { .. } | Link::Ovpn { .. } | Link::Forti { .. })))
         .map(|r| tag(&r.id))
         .collect();
-    tunnels.extend(home_wg.map(|_| "home-wg".to_string()));
+    tunnels.extend(home_wg.map(|_| HOME_WG.to_string()));
     tunnels.extend(ts.then(|| TS_TAG.to_string()));
     if !tunnels.is_empty() {
         rules.push(json!({"inbound": tunnels, "action": "reject"}));
@@ -671,7 +689,9 @@ pub fn compile(i: &Input) -> Result<String> {
             (dns_rules::VIA_EXIT, _) => None,
             _ => ts_exit.is_none().then(|| PRIVATE.iter().map(|c| c.to_string()).collect()),
         };
-        rules.extend(connections(r, &named_dns(n), &named_out(r), carries.filter(|c| !c.contains("0.0.0.0/0"))));
+        let at_home = home_wg.filter(|_| pauses(&r.rule)).map(|w| (home_cidrs(w), home_out(&s.home)));
+        let carries = carries.filter(|c| !c.contains("0.0.0.0/0"));
+        rules.extend(connections(r, &named_dns(n), &named_out(r), carries, at_home));
     }
     // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
     // can't carry them before the sign-in. Other apps keep their own exits, and once signed in these sites follow the
@@ -905,7 +925,13 @@ fn lookups(r: &Running, dns: &str) -> Vec<Value> {
 
 /// Connections to the names of DNS rule `r`: resolved at its server `dns`, then only into its tunnel `out`, or refused when
 /// that doesn't carry the address (`carries`; none = it carries every one).
-fn connections(r: &Running, dns: &str, out: &str, carries: Option<IndexSet<String>>) -> Vec<Value> {
+fn connections(
+    r: &Running,
+    dns: &str,
+    out: &str,
+    carries: Option<IndexSet<String>>,
+    at_home: Option<(Vec<String>, &str)>,
+) -> Vec<Value> {
     let refuse = when(names_of(r, json!({})), json!({"action": "reject", "no_drop": true}));
     if !r.placed {
         return vec![refuse];
@@ -913,11 +939,12 @@ fn connections(r: &Running, dns: &str, out: &str, carries: Option<IndexSet<Strin
     let resolve =
         json!({"action": "resolve", "server": dns, "strategy": "ipv4_only", "disable_optimistic_cache": true});
     let mut rules = vec![when(names_of(r, json!({})), resolve)];
+    let inside = |nets: Value, out: &str| {
+        when([names_of(r, json!({})), vec![json!({"ip_cidr": nets})]].concat(), json!({"outbound": out}))
+    };
+    rules.extend(at_home.map(|(nets, out)| inside(json!(nets), out)));
     match carries {
-        Some(nets) => {
-            let inside = [names_of(r, json!({})), vec![json!({"ip_cidr": nets})]].concat();
-            rules.extend([when(inside, json!({"outbound": out})), refuse]);
-        }
+        Some(nets) => rules.extend([inside(json!(nets), out), refuse]),
         None => rules.push(when(names_of(r, json!({})), json!({"outbound": out}))),
     }
     rules
@@ -991,6 +1018,24 @@ pub fn within(cidr: &str, range: &str) -> bool {
     l >= m && (a ^ b) >> (32 - m) == 0
 }
 
+/// The home WireGuard tunnel, and what stands before it with Pause on trusted Wi-Fi: a switch between the tunnel and the
+/// local network that the app turns while the engine runs ([`crate::vpn::home_pause`]), so no other tunnel restarts. Not
+/// called "home-…": statistics count what leaves through it by where it went, the tunnel or Direct.
+pub const HOME_WG: &str = "home-wg";
+pub const HOME_SWITCH: &str = "wg-home";
+
+/// The switch's side straight onto the local network, in the engine started with this [`Input::probe`]: its port is
+/// another one at every start.
+pub fn home_lan(probe: Option<&(u16, String)>) -> String {
+    format!("lan-{}", probe.map_or(0, |(port, _)| *port))
+}
+
+/// Where the home network's own addresses go. The names of the trusted networks are not in the config, so adding one
+/// leaves it as it is.
+fn home_out(h: &Home) -> &'static str {
+    if h.pause_on_wifi { HOME_SWITCH } else { HOME_WG }
+}
+
 /// Networks to send through the home tunnel: its private AllowedIPs; else the interface's own subnet.
 pub fn home_cidrs(p: &WgPeer) -> Vec<String> {
     let private = |l: &[String]| -> Vec<String> {
@@ -1010,7 +1055,7 @@ pub fn home_via(s: &Setup, d: &Dns, ts_domains: &[String]) -> Option<&'static st
         return None;
     }
     if s.home.wg.as_ref().is_some_and(|w| home_cidrs(w).iter().any(|c| within(&d.ip, c))) {
-        return Some("home-wg");
+        return Some(HOME_WG);
     }
     let reached = within(&d.ip, TAILNET) || home_subnets(s).iter().any(|c| within(&d.ip, c));
     let under = |n: &&String| crate::sites::under(&d.ip, n);
@@ -1329,7 +1374,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::manual::parse_ovpn;
     use crate::model::{
-        DnsRule, Filter, FortiProfile, Location, OWN, OvpnProfile, Prefs, Server, SsProfile, TailnetDns, TsDnsRoute,
+        Filter, FortiProfile, Location, OWN, OvpnProfile, Prefs, Server, SsProfile, TailnetDns, TsDnsRoute,
         TsDnsServer, VERSION, Ways, own_dns, stable_id,
     };
     use crate::providers::nord;
@@ -1815,6 +1860,78 @@ PersistentKeepalive = 25
         assert_eq!(json!(["10.1.2.3/32"]), login("https://10.1.2.3:8443")["ip_cidr"]);
         assert_eq!(json!(["010.1.2.3"]), login("https://010.1.2.3")["domain"]);
         assert_eq!(json!(["fd7a:115c::1/128"]), login("https://[fd7a:115c::1]")["ip_cidr"]);
+    }
+
+    /// The example with a home tunnel, Tailscale beside it, a website on a route, and what asks for home addresses by name:
+    /// DNS rules and a filter of the user's own, whose server is `filter`.
+    fn at_home(filter: &str, pause: bool, trusted: &[&str]) -> Setup {
+        let rule = |names: &str, server: &str| DnsRule { names: names.into(), server: server.into(), via: "wg".into() };
+        let filter = Filter { id: Some(OWN.into()), value: filter.into(), routes: true, ..Filter::default() };
+        Setup {
+            home: Home { wg: Some(home_peer()), pause_on_wifi: pause, trusted_wifi: strs(trusted), ..example().home },
+            sites: pairs(&[("shop.example", "us")]),
+            prefs: Prefs {
+                dns_rules: vec![rule("lan", "192.168.178.1"), rule("corp.example", "9.9.9.9")],
+                filter,
+                ..Prefs::default()
+            },
+            ..example()
+        }
+    }
+
+    /// Pause on trusted Wi-Fi puts one switch before the home tunnel, for everything that went there, and changes nothing
+    /// else. The names of the networks are never in the config, so that naming one restarts nothing.
+    #[test]
+    fn the_pause_puts_a_switch_before_the_home_tunnel() {
+        for filter in ["192.168.178.53", "9.9.9.9"] {
+            let raw = |pause, trusted: &[&str]| raw(&input(&at_home(filter, pause, trusted)));
+            let (off, on) = (raw(false, &[]), raw(true, &[]));
+            assert_eq!(off, raw(false, &["My house", "Office"]));
+            assert_eq!(on, raw(true, &["My house"]));
+            assert!(!off.contains(HOME_SWITCH));
+            let (off, mut on): (Value, Value) =
+                (serde_json::from_str(&off).unwrap(), serde_json::from_str(&on).unwrap());
+            assert_eq!(
+                json!({
+                    "type": "selector", "tag": "wg-home", "outbounds": ["home-wg", "lan-0"], "default": "home-wg",
+                    "interrupt_exist_connections": true
+                }),
+                on["outbounds"].as_array_mut().unwrap().remove(1)
+            );
+            assert_eq!(
+                json!({"type": "selector", "tag": "lan-0", "outbounds": ["direct"]}),
+                on["outbounds"].as_array_mut().unwrap().remove(1)
+            );
+            // The one rule more: a name's home addresses go through the switch, its other ones into the tunnel.
+            let more = json!({
+                "type": "logical", "mode": "and",
+                "rules": [{"domain_suffix": ["lan"]}, {"ip_cidr": ["192.168.178.0/24"]}], "outbound": "wg-home"
+            });
+            let rules = on["route"]["rules"].as_array_mut().unwrap();
+            let at = rules.iter().position(|r| *r == more).unwrap_or_else(|| panic!("{rules:#?}"));
+            assert_eq!("resolve", rules[at - 1]["action"]);
+            assert_eq!("home-wg", rules[at + 1]["outbound"]);
+            rules.remove(at);
+            // Everywhere else the switch stands where the tunnel stood.
+            let straight = rules.iter().filter(|r| r["outbound"] == "home-wg").count();
+            assert_eq!(2, straight, "only what isn't at home: {rules:#?}"); // the two rules' other answers
+            assert!(rules.iter().filter(|r| r["outbound"] == "wg-home").count() >= 5, "{rules:#?}");
+            let asks = servers(&on).iter().filter(|d| d["detour"] == "wg-home").count();
+            assert_eq!(if filter == "9.9.9.9" { 1 } else { 4 }, asks, "{:#?}", servers(&on));
+            let own = single(servers(&on), |d| d["server"] == "9.9.9.9" && d["tag"].to_string().contains("rule"));
+            assert_eq!("home-wg", own["detour"], "a server only the tunnel reaches");
+            assert_eq!(off.to_string(), on.to_string().replace("\"wg-home\"", "\"home-wg\""));
+        }
+    }
+
+    /// No home peer, no switch: Tailscale isn't paused.
+    #[test]
+    fn nothing_pauses_without_a_home_tunnel() {
+        let of = |pause| {
+            let home = Home { pause_on_wifi: pause, trusted_wifi: strs(&["My house"]), ..example().home };
+            raw(&input(&Setup { home, ..example() }))
+        };
+        assert_eq!(of(false), of(true));
     }
 
     /// Connections a VPN server or tailnet peer opens are refused first; only the computer's apps get DNS answered.
@@ -3784,6 +3901,13 @@ PersistentKeepalive = 25
         };
         let s = Setup { home, ..g_setup(vec![g_nl(), g_ts()], "nl", &[("firefox", "ts")]) };
         golden("headscale", Golden { ts_suffix: Some("corp.example"), login: true, ..g(s) });
+    }
+
+    #[test]
+    fn golden_home_pause() {
+        let s = at_home("192.168.178.53", true, &["My house"]);
+        let s = Setup { home: s.home, prefs: s.prefs, ..g_setup(vec![g_nl(), g_se()], "nl", &[("firefox", "se")]) };
+        golden("home-pause", Golden { ts_suffix: Some("tail1234.ts.net"), ..g(s) });
     }
 
     #[test]

@@ -5,9 +5,9 @@
 use crate::engine_api::daemon::managed_service_client::ManagedServiceClient;
 use crate::engine_api::daemon::started_service_client::StartedServiceClient;
 use crate::engine_api::daemon::{
-    ConnectionEvents, DeleteTaildropFileRequest, DownloadTaildropFileChunk, DownloadTaildropFileRequest, ServiceStatus,
-    SetTailscaleExitNodeRequest, Status as EngineStatus, StunTestProgress, StunTestRequest,
-    SubscribeConnectionsRequest, SubscribeStatusRequest, SubscribeTaildropInboxRequest, TaildropInbox,
+    ConnectionEvents, DeleteTaildropFileRequest, DownloadTaildropFileChunk, DownloadTaildropFileRequest,
+    SelectOutboundRequest, ServiceStatus, SetTailscaleExitNodeRequest, Status as EngineStatus, StunTestProgress,
+    StunTestRequest, SubscribeConnectionsRequest, SubscribeStatusRequest, SubscribeTaildropInboxRequest, TaildropInbox,
     TaildropSendClientMessage, TaildropSendServerMessage, TailscaleLogoutRequest, TailscalePingRequest,
     TailscalePingResponse, TailscaleStatusUpdate, service_status,
 };
@@ -189,6 +189,13 @@ impl Engine {
     pub async fn set_tailscale_exit_node(&self, tag: &str, stable_id: &str) -> Result<(), Status> {
         let r = SetTailscaleExitNodeRequest { endpoint_tag: tag.into(), stable_id: stable_id.into() };
         deadline(15, self.started().set_tailscale_exit_node(timed(r, 15))).await.map(|_| ())
+    }
+
+    /// Turns switch `group` of the running config to its outbound `to`: what is open through the switch closes, and every
+    /// tunnel stays up.
+    pub async fn select_outbound(&self, group: &str, to: &str) -> Result<(), Status> {
+        let r = SelectOutboundRequest { group_tag: group.into(), outbound_tag: to.into() };
+        deadline(5, self.started().select_outbound(timed(r, 5))).await.map(|_| ())
     }
 
     pub async fn tailscale_logout(&self, tag: &str) -> Result<(), Status> {

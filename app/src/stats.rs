@@ -1640,6 +1640,13 @@ mod tests {
         assert_eq!("ts", exit(Some(TS_TAG), "ts", false, None));
         assert_eq!("ts", exit(Some(TS_TAG), "r1", false, None), "the route's own networks and domains");
         assert_eq!(HOME, exit(Some("home-wg"), "r1", false, None));
+        // Through its switch with Pause on trusted Wi-Fi: by where it went, in whichever order the engine names them.
+        for (chain, want) in
+            [("home-wg wg-home", HOME), ("wg-home home-wg", HOME), ("direct lan-40000 wg-home", DIRECT)]
+        {
+            let chain: Vec<String> = chain.split(' ').map(String::from).collect();
+            assert_eq!(want, exit_of(first(&chain).as_deref(), "r1", &tags, false, None));
+        }
         // The engine's tag says which tunnel: the rule only tells the home network from a Tailscale exit on one tag.
         assert_eq!("r1", exit(Some("r-r1"), "r1", true, None));
         assert_eq!(DIRECT, exit(None, "r1", true, None));
