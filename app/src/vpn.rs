@@ -570,6 +570,8 @@ struct Session {
     refusals: IndexMap<String, (Option<String>, Error)>,
     /// Tailscale gave a sign-in link and waits for the user ([`Input::ts_login_pending`]).
     ts_login_pending: bool,
+    /// Whether the running engine was last told to take files from the tailnet; none = not told, or it didn't answer.
+    receiving: Option<bool>,
     /// How many ports Automatic has moved past on this network ([`link_picker::ported`]).
     port_step: link_picker::Steps,
     /// The network `port_step` was learned on.
@@ -620,6 +622,7 @@ impl Session {
             gone: IndexMap::new(),
             refusals: IndexMap::new(),
             ts_login_pending: false,
+            receiving: None,
             port_step: IndexMap::new(),
             port_net: None,
         }
@@ -820,7 +823,20 @@ impl Session {
         self.engine_up.store(true, Ordering::SeqCst);
         *live.tcp_only.write().unwrap() = tcp_only;
         self.last_good = Some(json);
+        self.receiving = None; // its service may be a new one, whose switch is on
+        self.receive_files(!self.store.current().home.ts_receive_off).await;
         Ok(())
+    }
+
+    /// Has the engine take files from the tailnet, or refuse them, which also ends uploads under way.
+    async fn receive_files(&mut self, on: bool) {
+        if self.receiving != Some(on) {
+            let told = self.engine.set_taildrop_receive_allowed(on).await;
+            self.receiving = told.is_ok().then_some(on);
+            if let Err(e) = told {
+                log::w(TAG, &format!("taildrop: receiving not switched: {}", redact::log(&e)));
+            }
+        }
     }
 
     /// Validates first, so a bad config never replaces a working engine. `accounts` is the snapshot `picked` was made
@@ -830,6 +846,10 @@ impl Session {
         let links = &picked.links;
         let blocked: IndexSet<String> = picked.blocked.keys().cloned().collect();
         let mut input = self.input(setup, links, &blocked, self.live.probe(), false);
+        // Receiving files is off already in an engine that started with it on: no reason to restart every tunnel.
+        if self.receiving == Some(false) && self.last_input.as_ref().is_some_and(|i| !i.setup.home.ts_receive_off) {
+            input.setup.home.ts_receive_off = false;
+        }
         let mut json = compile(&input, &self.own).await?;
         // A favourite, a rename or a second sign-in changes the setup but not what the engine runs: keep every tunnel up.
         let fresh = self.last_good.as_ref() != Some(&json);
@@ -957,9 +977,10 @@ impl Session {
         let failed = |s: &Session| if s.restarting { Outcome::Failed } else { Outcome::Kept };
         let (Some(last), Ok(next)) = (self.last_input.clone(), new_probe()) else { return failed(self) };
         // What ran, but never with tailnet DNS authority, a DNS rule or a sign-in way around the exit that was taken back
-        // since.
+        // since, nor receiving files again.
         let saved = self.store.current();
         let mut setup = dns_rules::held(last.setup.clone(), &saved);
+        setup.home.ts_receive_off = saved.home.ts_receive_off;
         setup.home.ts_suffix_allowed = saved.home.ts_suffix_allowed;
         let fake_block = compiler::next_block(self.last_block.unwrap_or(last.fake_block), false);
         let ts_login_pending = last.ts_login_pending && self.ts_login_pending;
@@ -1140,6 +1161,7 @@ impl Session {
             return;
         }
         let setup = self.store.current();
+        self.receive_files(!setup.home.ts_receive_off).await; // at once, whatever a provider takes to answer
         let accounts = self.store.current_accounts();
         // `keep` was taken elsewhere: only valid if nothing was installed since (`keep_from`).
         let keep = r.keep.filter(|_| r.keep_from == self.generation).unwrap_or_else(|| self.links.clone());
@@ -3685,6 +3707,60 @@ mod tests {
         me.send(Msg::Reconnect).unwrap();
         let v = until(live, "still another user's", |v| v.phase == Phase::Off).await;
         assert_eq!((Some("Connection lost."), Some(false)), (v.error.as_deref(), engine.ours().await.ok()));
+    }
+
+    /// Receiving files goes off, and on again, in the engine that runs: no tunnel restarts for it. An engine started
+    /// while it is off has that in its config, so only then does switching it on take another start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receiving_files_switches_without_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("engine");
+        let Some((_service, bin)) = daemon(&dir) else { return };
+        let (proxy, started) = (free_port(), Arc::new(std::sync::Mutex::new(String::new())));
+        let (mut engine, sent) = (Engine::new(&dir.join("engine.sock"), &bin, &dir), started.clone());
+        engine.adapt = Some(Box::new(move |config| {
+            let mut c: serde_json::Value = serde_json::from_str(config).unwrap();
+            for i in c["inbounds"].as_array_mut().unwrap().iter_mut().filter(|i| i["type"] == "tun") {
+                *i = serde_json::json!({"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy});
+            }
+            *sent.lock().unwrap() = c.to_string();
+            c.to_string()
+        }));
+        let (mut s, _inbox) = session_on(tmp.path(), engine);
+        // Its control server never answers: signing in isn't what this is about.
+        let home = Home {
+            tailscale: true,
+            ts_control_url: Some(format!("https://127.0.0.1:{}", free_port())),
+            ..Home::default()
+        };
+        s.store.update(|_| Setup { default_route: DIRECT.into(), home: home.clone(), ..Setup::default() });
+        s.connect().await;
+        let now = |s: &Session| {
+            let off = started.lock().unwrap().contains(r#""taildrop_receive":false"#);
+            let ran = s.live.running().is_some_and(|r| r == s.store.current());
+            assert_eq!((Phase::On, None, true), (s.phase(), s.live.state().error, ran));
+            (s.starts, s.receiving, off)
+        };
+        assert_eq!((1, Some(true), false), now(&s));
+        // A ping goes to the same endpoint, and says so when it finds no such device.
+        let mut pings = s.engine.start_tailscale_ping(TS_TAG, "100.64.0.9").await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), pings.message()).await.expect("an answer at once");
+        assert!(!first.unwrap().unwrap().error.is_empty());
+        drop(pings);
+        let switch = async |s: &mut Session, off: bool| {
+            s.store.update(|v| Setup { home: Home { ts_receive_off: off, ..home.clone() }, ..v.clone() });
+            s.on(Msg::Reload(Reload::default())).await;
+        };
+        switch(&mut s, true).await;
+        assert_eq!((1, Some(false), false), now(&s));
+        switch(&mut s, false).await;
+        assert_eq!((1, Some(true), false), now(&s));
+        switch(&mut s, true).await;
+        s.on(Msg::Rotate(1)).await;
+        assert_eq!((2, Some(false), true), now(&s), "started again, still off");
+        switch(&mut s, false).await;
+        assert_eq!((3, Some(true), false), now(&s));
+        s.on(Msg::Quit(std::sync::mpsc::channel().0)).await;
     }
 
     /// [`until`], from code that isn't async.

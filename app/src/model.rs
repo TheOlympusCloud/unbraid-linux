@@ -431,6 +431,9 @@ pub struct Home {
     /// The tailnet's own DNS rules as last read from a running Tailscale ([`crate::ts_dns`]); none = none read yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts_dns: Option<TailnetDns>,
+    /// Files other devices send here (Taildrop) are refused; they arrive unless the user switched that off.
+    #[serde(skip_serializing_if = "is_default")]
+    pub ts_receive_off: bool,
 }
 
 /// A tailnet's split DNS settings and whose they are: the control server, tailnet and user the engine reported them for.

@@ -560,6 +560,10 @@ pub fn compile(i: &Input) -> Result<String> {
             e.insert("exit_node".into(), json!(x));
             e.insert("exit_node_allow_lan_access".into(), json!(s.prefs.lan));
         }
+        // The engine's own switch is on again whenever its service starts, until the app sets it; this holds from the start.
+        if s.home.ts_receive_off {
+            e.insert("taildrop_receive".into(), json!(false));
+        }
         endpoints.push(Value::Object(e));
     }
 
@@ -2205,6 +2209,24 @@ PersistentKeepalive = 25
         let official = |url: &str| official_ts(&headscale(url).home);
         assert!(official("https://CONTROLPLANE.Tailscale.COM."));
         assert!(!official("https://tailscale.com.example.net."));
+    }
+
+    /// Receiving files switched off is in the endpoint itself. A setup without the switch, as 2.8.2 wrote it, receives,
+    /// and its config is the one it always was.
+    #[test]
+    fn files_are_refused_by_the_config_once_switched_off() {
+        let old = r#"{"defaultRoute":"nl","home":{"tailscale":true}}"#;
+        let home = serde_json::from_str::<Setup>(old).unwrap().home;
+        assert_eq!(Home { tailscale: true, ..Home::default() }, home);
+        let ts = |home: Home| {
+            let c = compiled(&Setup { home, ..example() });
+            let all = c["endpoints"].as_array().unwrap();
+            all.iter().find(|e| e["type"] == "tailscale").unwrap()["taildrop_receive"].clone()
+        };
+        assert_eq!(Value::Null, ts(home.clone()));
+        let off = Home { ts_receive_off: true, ..home };
+        assert_eq!(off, serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap());
+        assert_eq!(json!(false), ts(off));
     }
 
     /// The engine signs in with the saved key; once unbraid erases it, the next config has none.
