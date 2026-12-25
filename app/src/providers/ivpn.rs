@@ -17,10 +17,14 @@
 //! only the user can remove in the IVPN client area; it cannot be reconciled here.
 
 use super::mullvad::wg_keys;
-use super::{AUTO, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, ROTATE_CHOICES, ROTATE_OPT, encode};
+use super::{
+    AUTO, DISGUISE_OPT, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, ROTATE_CHOICES, ROTATE_OPT, encode,
+};
 use crate::error::{Challenge, Error, Result, SlotsFull};
 use crate::manual::require;
-use crate::model::{City, Country, Link, Location, Note, Server, WgPeer, eq_ignore_case, stable_id};
+use crate::model::{
+    City, Country, Disguise, Link, Location, Note, Server, Vmess, Ways, WgPeer, eq_ignore_case, stable_id,
+};
 use crate::wg_conf::valid_wg_key;
 use crate::{APP, addr, http, limits};
 use base64::Engine;
@@ -31,6 +35,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 use std::sync::LazyLock;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -138,6 +143,12 @@ pub(crate) struct Host {
     pub(crate) host: String,
     pub(crate) public_key: String,
     pub(crate) local_ip: String,
+    /// Its V2Ray address, for the disguise; "" when it has none.
+    #[serde(default)]
+    pub(crate) v2ray: String,
+    /// The port it takes multi-hop tunnels on, from IVPN's other hosts.
+    #[serde(default)]
+    pub(crate) multihop_port: i32,
     #[serde(default)]
     pub(crate) load: f64,
     /// The company hosting it.
@@ -165,6 +176,15 @@ pub(crate) struct Port {
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub(crate) struct Ports {
+    pub(crate) wireguard: Vec<Port>,
+    pub(crate) v2ray: V2ray,
+}
+
+/// IVPN's V2Ray: the VMess user id every account shares, and the WireGuard port its servers pass a tunnel on to.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub(crate) struct V2ray {
+    pub(crate) id: String,
     pub(crate) wireguard: Vec<Port>,
 }
 
@@ -276,6 +296,8 @@ const OISD: &str = "10.0.254.2|10.0.254.3";
 const LIST: &str = "list";
 const HARDCORE: &str = "hardcore";
 const CLIENT_AREA: &str = "https://www.ivpn.net/account/";
+/// The numbers a port can have.
+const PORTS: RangeInclusive<i32> = 1..=65535;
 /// What IVPN's Android app sends as `kem_library_version`.
 const KEM_VERSION: &str = "0.10.0";
 /// The user's agreement to sign out every other device: the ID of the account it was given for.
@@ -286,6 +308,8 @@ const CAPTCHA_ID: &str = "captcha_id";
 
 static ACCOUNT_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^(?:i-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}|ivpn[A-Za-z0-9]{7,8})$").unwrap());
+static UUID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$").unwrap());
 static CAPTCHA_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Za-z0-9_-]{1,128}$").unwrap());
 /// Base64 as a MIME decoder reads it: padding optional, bits left over at the end ignored.
 const B64: GeneralPurpose = GeneralPurpose::new(
@@ -373,7 +397,7 @@ impl Provider for Ivpn {
     }
 
     fn defaults(&self) -> IndexMap<String, String> {
-        [(PROTECT, "off"), (LIST, OISD), (HARDCORE, "off"), (PORT_OPT, AUTO), (ROTATE_OPT, "7")]
+        [(PROTECT, "off"), (LIST, OISD), (HARDCORE, "off"), (PORT_OPT, AUTO), (ROTATE_OPT, "7"), (DISGUISE_OPT, "off")]
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
@@ -421,6 +445,11 @@ impl Provider for Ivpn {
 
     fn quantum_safe(&self, blob: &str) -> Option<bool> {
         Some(account(blob).is_ok_and(|a| a.psk.is_some()))
+    }
+
+    // On multi-hop AntiTracker answers at each list's usual address; the list's "multihop-ip" doesn't answer there.
+    fn native_hop(&self) -> bool {
+        true
     }
 
     /// A new WireGuard and quantum-safe key on the same session (`POST /v4/session/wg/set`, as IVPN's apps do with no
@@ -486,6 +515,11 @@ impl Provider for Ivpn {
         outcome
     }
 
+    /// Besides the ports it lists, IVPN's WireGuard servers answer on any UDP port in these ranges (IVPN's port guide).
+    fn typed_ports(&self) -> &'static [RangeInclusive<i32>] {
+        &[5500..=19999, 30000..=65000]
+    }
+
     /// A block list is saved as its two resolvers, "normal|hardcore", so a route needs no server list to use it.
     fn blocking_dns(&self, opts: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         let list = opts(LIST).unwrap_or_else(|| OISD.into());
@@ -502,7 +536,7 @@ impl Provider for Ivpn {
     }
 
     fn options(&self, _account: &str) -> Vec<Opt> {
-        fetch().map(|l| options(&l)).unwrap_or_default()
+        options(&fetch().unwrap_or_default())
     }
 
     fn fields(&self) -> Vec<Field> {
@@ -630,16 +664,22 @@ pub(crate) fn options(l: &ServerList) -> Vec<Opt> {
             )
         },
         Opt {
+            choices: [("off", "Off"), ("v2ray", "V2Ray")].map(|(k, v)| (k.into(), v.into())).into(),
+            advanced: true,
+            ..Opt::new(
+                DISGUISE_OPT,
+                "Disguise",
+                "V2Ray wraps the tunnel so it looks like ordinary web traffic, for networks that block VPNs. A little slower",
+            )
+        },
+        Opt {
             choices: ports,
             advanced: true,
             ..Opt::new(PORT_OPT, "Port", "Automatic tries 2049 first, then other ports when a network blocks it")
         },
     ];
-    // What the list has nothing for isn't offered.
-    all.retain(|o| match o.key.as_str() {
-        LIST => !o.choices.is_empty(),
-        _ => true,
-    });
+    // Disguise stays even when the list names no V2Ray or can't be read: its blocked routes say to turn it off here.
+    all.retain(|o| o.key != LIST || !o.choices.is_empty());
     all
 }
 
@@ -929,8 +969,8 @@ pub(crate) fn countries(l: &ServerList) -> Vec<Country> {
 }
 
 pub(crate) fn link(l: Option<&ServerList>, loc: &Location, a: &Account) -> Result<Link> {
-    let (sv, dns) = match (l, &loc.pinned) {
-        (None, Some(p)) => (p.clone(), DNS.to_string()),
+    let (sv, dns, ways) = match (l, &loc.pinned) {
+        (None, Some(p)) => (p.clone(), DNS.to_string(), Ways::default()),
         // A list is always read when nothing is pinned.
         (None, None) => return Err(Error::State(String::new())),
         (Some(l), pinned) => {
@@ -942,7 +982,12 @@ pub(crate) fn link(l: Option<&ServerList>, loc: &Location, a: &Account) -> Resul
                     .next()
                     .ok_or_else(|| Error::Io(format!("No IVPN server for {}", loc.label())))?,
             };
-            (server(g, h), h.local_ip.split('/').next().unwrap_or_default().to_string())
+            let ways = Ways {
+                disguise: disguise(l, h),
+                hop_port: Some(h.multihop_port).filter(|p| PORTS.contains(p)),
+                ..Ways::default()
+            };
+            (server(g, h), h.local_ip.split('/').next().unwrap_or_default().to_string(), ways)
         }
     };
     let ports = l
@@ -963,7 +1008,17 @@ pub(crate) fn link(l: Option<&ServerList>, loc: &Location, a: &Account) -> Resul
             vec!["0.0.0.0/0".into()],
         )
     };
-    Ok(Link::Wg { server: sv, peer, ports, entries: vec![], port_entry: Default::default(), ways: Default::default() })
+    Ok(Link::Wg { server: sv, peer, ports, entries: vec![], port_entry: Default::default(), ways })
+}
+
+/// How `h` takes a disguised tunnel: its V2Ray address on TCP 80 with the list's user id, to the list's WireGuard port.
+/// None unless the list gives all of it.
+pub(crate) fn disguise(l: &ServerList, h: &Host) -> Option<Disguise> {
+    let v = &l.config.ports.v2ray;
+    let (server, uuid) = (h.v2ray.trim(), v.id.trim());
+    let wg_port = v.wireguard.iter().filter_map(|p| p.port).find(|p| PORTS.contains(p))?;
+    let usable = addr::server(server) && UUID.is_match(uuid);
+    usable.then(|| Disguise { vmess: Vmess { server: server.into(), port: 80, uuid: uuid.into() }, wg_port })
 }
 
 fn server(g: &Gateway, h: &Host) -> Server {
@@ -974,6 +1029,7 @@ fn server(g: &Gateway, h: &Host) -> Server {
         public_key: h.public_key.clone(),
         load: h.load.round() as i32,
         city: g.city.clone(),
+        country: g.country_code.clone(),
         ..Server::default()
     }
 }
@@ -983,10 +1039,10 @@ mod tests {
     use super::*;
     use crate::compiler::tests::pairs;
     use crate::http::fake;
-    use crate::link_picker::{Picked, cache_key, pick};
+    use crate::link_picker::{Picked, cache_key, pick, ported};
     use crate::model::{Route, Setup};
-    use crate::providers::is_io;
     use crate::providers::tests::{by_code, fixture, input, peer, pinned_to};
+    use crate::providers::{is_io, takes_port};
     use kyber::PSK;
     use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
@@ -1185,7 +1241,10 @@ mod tests {
         let port = |kind: &str, port: i32| Port { r#type: kind.into(), port: Some(port) };
         let few = ServerList {
             config: Config {
-                ports: Ports { wireguard: vec![port("UDP", 53), port("TCP", 443), port("UDP", 2049)] },
+                ports: Ports {
+                    wireguard: vec![port("UDP", 53), port("TCP", 443), port("UDP", 2049)],
+                    ..Ports::default()
+                },
                 ..Config::default()
             },
             ..list
@@ -1755,6 +1814,120 @@ mod tests {
         }
         assert!(matches!(Ivpn.connect(&pin.loc, &store), Err(Error::Auth { .. })));
         assert!(!Ivpn.trusts(&prior, &store));
+    }
+
+    /// The Port setting also takes a number typed in, only inside IVPN's ranges, and uses it as it is.
+    #[test]
+    fn a_typed_port_stays_in_ivpns_ranges() {
+        for ok in ["5500", "12345", "19999", "30000", "65000"] {
+            assert!(takes_port(&Ivpn, ok), "{ok}");
+        }
+        for no in ["", "53", "5499", "20000", "29999", "65001", "abc", "-1", "+12345", "012345"] {
+            assert!(!takes_port(&Ivpn, no), "{no}");
+        }
+        let nl = Route::new("nl", by_code("ivpn", "NL"));
+        let made = IndexMap::from([("nl".to_string(), link(Some(&list()), &nl.loc, &acct()).unwrap())]);
+        let l = &ported(&setup(&[nl], &[(PORT_OPT, "12345")]), &made, &IndexMap::new())["nl"];
+        assert!(peer(l).endpoint.ends_with(":12345"));
+    }
+
+    const V2RAY_ID: &str = "27de860d-5601-412d-8b71-baa048a94b98";
+
+    /// [`list`] with V2Ray's user id and the port behind it, which the saved list leaves out.
+    fn with_v2ray(id: &str, port: i32) -> ServerList {
+        let mut l = list();
+        l.config.ports.v2ray =
+            V2ray { id: id.into(), wireguard: vec![Port { r#type: "UDP".into(), port: Some(port) }] };
+        l
+    }
+
+    /// With Disguise on, an IVPN tunnel goes inside V2Ray to the WireGuard port behind it; off, nothing changes. A server
+    /// without one is blocked, never connected plain.
+    #[test]
+    fn a_disguise_uses_v2ray() {
+        let v2 = with_v2ray(V2RAY_ID, 15351);
+        // It can always be turned off: also when the list names no V2Ray, or can't be read.
+        let offers = |o: Vec<Opt>| o.iter().any(|o| o.key == DISGUISE_OPT);
+        assert!(offers(options(&v2)) && offers(options(&list())));
+        assert!(offers(fake::answering(|_| (503, String::new()), || Ivpn.options(""))));
+        let route = Route::new("nl", by_code("ivpn", "NL"));
+        let l = link(Some(&v2), &route.loc, &acct()).unwrap();
+        let (_, host) = v2.host(&l.server().host).unwrap();
+        let hop = Vmess { server: host.v2ray.clone(), port: 80, uuid: V2RAY_ID.into() };
+        assert_eq!(Some(Disguise { vmess: hop.clone(), wg_port: 15351 }), disguise(&v2, host));
+        let plain = link(Some(&list()), &route.loc, &acct()).unwrap();
+        for (on, port, vmess) in [("v2ray", 15351, Some(hop)), ("off", 443, None)] {
+            let s = setup(std::slice::from_ref(&route), &[(DISGUISE_OPT, on), (PORT_OPT, "443")]);
+            let made = &ported(&s, &IndexMap::from([("nl".to_string(), l.clone())]), &IndexMap::new())["nl"];
+            assert_eq!((format!("{}:{port}", l.server().ip), &vmess), (peer(made).endpoint.clone(), &peer(made).vmess));
+        }
+        let on =
+            |l: &Link| picked(std::slice::from_ref(&route), &[(DISGUISE_OPT, "v2ray")], &[("nl", l)], &blob(&acct()));
+        assert!(on(&l).blocked.is_empty());
+        let without = on(&plain);
+        assert!(without.links.is_empty() && without.blocked.contains_key("nl"));
+        // A host without a V2Ray address, a port no server has or a malformed id gives none.
+        assert_eq!(None, disguise(&v2, &Host { v2ray: String::new(), ..host.clone() }));
+        assert_eq!(None, disguise(&v2, &Host { v2ray: "10.0.0.1".into(), ..host.clone() }));
+        for bad in [with_v2ray(V2RAY_ID, 65536), with_v2ray("not-an-id", 15351), with_v2ray("", 15351)] {
+            assert_eq!(None, disguise(&bad, host));
+        }
+    }
+
+    /// IVPN's own multi-hop: one tunnel to the exit's forwarding port at the entry's server, moved by no setting.
+    #[test]
+    fn a_native_multi_hop_is_one_tunnel() {
+        let nl = Route::new("nl", by_code("ivpn", "NL"));
+        let se = Route { via: Some("nl".into()), via_native: true, ..Route::new("se", by_code("ivpn", "SE")) };
+        let (list, a) = (list(), blob(&acct()));
+        let made = |r: &Route| link(Some(&list), &r.loc, &acct()).unwrap();
+        let (entry, exit) = (made(&nl), made(&se));
+        let keep = [("nl", &entry), ("se", &exit)];
+        let port = list.host(&exit.server().host).unwrap().1.multihop_port;
+        assert!(port > 0);
+        let both = [nl.clone(), se.clone()];
+        let p = picked(&both, &[], &keep, &a);
+        let hop = &p.links["se"];
+        assert_eq!(format!("{}:{port}", entry.server().ip), peer(hop).endpoint);
+        assert_eq!(peer(&exit).public_key, peer(hop).public_key);
+        assert_eq!(Some(entry.server().ip.as_str()), hop.hop_entry());
+        let moved = ported(&setup(&both, &[(PORT_OPT, "443")]), &p.links, &IndexMap::new());
+        assert_eq!((peer(hop).endpoint.as_str(), 1280), (peer(&moved["se"]).endpoint.as_str(), peer(&moved["se"]).mtu));
+        // Two routes in one country: blocked, as IVPN's multi-hop needs two.
+        let same = [nl.clone(), Route { loc: nl.loc.clone(), ..se.clone() }];
+        assert!(setup(&same, &[]).via_problem(&same[1]).is_some());
+        // Fastest anywhere names no country: its server does. Two servers in one country are still refused.
+        let anywhere = Location::of("ivpn");
+        let home = link(Some(&list), &anywhere, &acct()).unwrap().server().country.clone();
+        let abroad = by_code("ivpn", if home == "SE" { "NL" } else { "SE" });
+        let beside = Location { pinned: Some(listed(&list, &by_code("ivpn", &home), 2).remove(1)), ..anywhere.clone() };
+        for (first, second, runs) in [
+            (&anywhere, &abroad, true),
+            (&abroad, &anywhere, true),
+            (&beside, &anywhere, false),
+            (&anywhere, &beside, false),
+        ] {
+            let both = [Route { loc: first.clone(), ..nl.clone() }, Route { loc: second.clone(), ..se.clone() }];
+            assert_eq!(None, setup(&both, &[]).via_problem(&both[1]));
+            let p = picked(&both, &[], &[("nl", &made(&both[0])), ("se", &made(&both[1]))], &a);
+            assert_eq!(runs, p.links.get("se").is_some_and(|l| l.hop_entry().is_some()), "{first:?} {second:?}");
+            assert_eq!(!runs, p.blocked.get("se").is_some_and(|e| e.to_string().contains("two countries")));
+        }
+        // IVPN's servers send a tunnel on only while its port is known.
+        let deaf = Link::Wg {
+            server: exit.server().clone(),
+            peer: peer(&exit).clone(),
+            ports: vec![],
+            entries: vec![],
+            port_entry: Default::default(),
+            ways: Ways::default(),
+        };
+        assert!(picked(&both, &[], &[("nl", &entry), ("se", &deaf)], &a).blocked.contains_key("se"));
+        // AntiTracker answers at the chosen list's usual address there too.
+        let on = [(PROTECT, "on"), (LIST, "10.0.254.4|10.0.254.5"), (HARDCORE, "on")];
+        assert!(picked(&both, &on, &keep, &a).links.contains_key("se"));
+        let s = setup(&both, &on);
+        assert_eq!(Some("10.0.254.5".into()), Ivpn.blocking_dns(&|k| s.opt("ivpn", k)));
     }
 
     /// A readable list that leaves the pinned host out once is read again; only a second one without it says it is gone,

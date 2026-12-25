@@ -4,10 +4,11 @@ use super::place::{countries, signed_in};
 use super::serve::{signed_out, table, until};
 use super::*;
 use crate::limits::LIMIT_OPT;
-use crate::providers::Provider;
+use crate::providers::{Opt, PORT_OPT, Provider};
 use crate::ui::{Ui, settings as logic};
 use indexmap::IndexMap;
 use serde_json::json;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 #[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -105,6 +106,23 @@ fn fields_json(p: &dyn Provider) -> Vec<Value> {
     p.fields().iter().map(|f| json!({ "key": f.key, "label": f.label, "secret": f.secret, "file": f.file, "qr": f.qr, "hint": f.hint })).collect()
 }
 
+/// The port numbers setting `o` of provider `p` takes besides its choices.
+fn typed_ports(p: &dyn Provider, o: &Opt) -> &'static [RangeInclusive<i32>] {
+    if o.key == PORT_OPT { p.typed_ports() } else { &[] }
+}
+
+/// What setting `o` of provider `p` takes: "on" and "off", `or` between them, or its choices, and a port of its own.
+fn choices(p: &dyn Provider, o: &Opt, or: &str) -> String {
+    if o.choices.is_empty() {
+        return ["on", "off"].join(or);
+    }
+    let mut all: Vec<String> = o.choices.iter().map(|(k, _)| k.clone()).collect();
+    if !typed_ports(p, o).is_empty() {
+        all.push(format!("any of {}", providers::port_ranges(p)));
+    }
+    all.join(", ")
+}
+
 pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
     let accounts = ui.store().current_accounts();
     match c {
@@ -157,14 +175,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                     |k: &str| s.opt(p.id(), k).or_else(|| providers::default_opt(p.id(), k)).unwrap_or_default();
                 let rows: Vec<Vec<String>> = opts
                     .iter()
-                    .map(|o| {
-                        let choices = if o.choices.is_empty() {
-                            "on, off".into()
-                        } else {
-                            o.choices.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
-                        };
-                        vec![o.key.clone(), value(&o.key), choices, o.label.clone()]
-                    })
+                    .map(|o| vec![o.key.clone(), value(&o.key), choices(p, o, ", "), o.label.clone()])
                     .collect();
                 let limit = p.limit(account);
                 let quantum_safe = p.quantum_safe(account);
@@ -189,7 +200,9 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                     table(&["SETTING", "VALUE", "CHOICES", "WHAT"], &rows),
                 );
                 data["settings"] = json!(opts.iter().map(|o| json!({ "key": o.key, "label": o.label, "value": value(&o.key),
-                    "choices": o.choices.iter().map(|(k, l)| json!({ "value": k, "label": l })).collect::<Vec<_>>(), "advanced": o.advanced })).collect::<Vec<_>>());
+                    "choices": o.choices.iter().map(|(k, l)| json!({ "value": k, "label": l })).collect::<Vec<_>>(),
+                    "ranges": typed_ports(p, o).iter().map(|r| json!([r.start(), r.end()])).collect::<Vec<_>>(), "advanced": o.advanced })).collect::<Vec<_>>());
+                data["quantum_safe"] = json!(quantum_safe);
                 data["limit"] = json!({ "unit": limit.unit, "per_tunnel": limit.per_tunnel, "provider_says": limit.value, "set": s.opt(p.id(), LIMIT_OPT) });
                 data["device"] = json!(device.map(|d| json!({ "line": d.line, "url": d.url, "used": d.used })));
                 data["plan"] = json!(plan);
@@ -232,14 +245,10 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 value == "on" || value == "off"
             } else {
                 o.choices.iter().any(|(k, _)| k == value)
+                    || !typed_ports(p, o).is_empty() && providers::takes_port(p, value)
             };
             if !ok {
-                let choices = if o.choices.is_empty() {
-                    "on or off".into()
-                } else {
-                    o.choices.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
-                };
-                return Reply::fail(USAGE, format!("{key} takes {choices}"));
+                return Reply::fail(USAGE, format!("{key} takes {}", choices(p, o, " or ")));
             }
             ui.set_opt(p.id(), key, value);
             Reply::ok("")
@@ -566,6 +575,38 @@ mod tests {
             assert_eq!((OK, "Signed in to IVPN", vec![false, true]), (r.code, r.text.as_str(), asked()));
         });
         assert!(w.ui.store().current_accounts().contains_key("ivpn") && w.ui.forms.borrow().full.is_empty());
+    }
+
+    /// IVPN's port takes a number of the user's own, in its ranges; its page's facts are said here too.
+    #[test]
+    fn ivpns_settings() {
+        let account = r#"{"accountId":"i","sessionToken":"t","privateKey":"k","ipAddress":"172.16.0.2","psk":"p"}"#;
+        let w = world(base(), &[("ivpn", account)]);
+        let run = |c: ProviderCmd| {
+            let list = crate::providers::tests::fixture("providers/ivpn_servers.json");
+            crate::http::fake::answering(move |_| (200, list.clone()), || ask(&w, Cmd::Provider(c)))
+        };
+        let set = |v: &str| run(ProviderCmd::Set { provider: "ivpn".into(), key: "port".into(), value: v.into() });
+        assert_eq!(OK, set("12345").code);
+        assert_eq!(Some("12345"), w.setup().opt("ivpn", PORT_OPT).as_deref());
+        let r = set("20000");
+        assert_eq!(USAGE, r.code);
+        assert!(
+            r.text.starts_with("port takes auto, 53, ") && r.text.ends_with(", any of 5500–19999 or 30000–65000"),
+            "{}",
+            r.text
+        );
+        assert_eq!(Some("12345"), w.setup().opt("ivpn", PORT_OPT).as_deref());
+        let r = run(ProviderCmd::Set { provider: "ivpn".into(), key: "junk".into(), value: "12345".into() });
+        assert_eq!((USAGE, "junk takes on or off"), (r.code, r.text.as_str()));
+        let r = run(ProviderCmd::Show { provider: "ivpn".into() });
+        assert!(r.text.contains("\nQuantum-safe connection: on\n"), "{}", r.text);
+        assert_eq!(json!(true), r.data["quantum_safe"]);
+        let port = r.data["settings"].as_array().unwrap().iter().find(|o| o["key"] == "port").unwrap();
+        assert_eq!(
+            (json!("12345"), json!([[5500, 19999], [30000, 65000]])),
+            (port["value"].clone(), port["ranges"].clone())
+        );
     }
 
     /// A question's secret field isn't taken from the command line either.

@@ -3407,6 +3407,24 @@ PersistentKeepalive = 25
         }
     }
 
+    const PSK: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    /// An IVPN tunnel with its quantum-safe key, its V2Ray disguise and the port its server is reached at through another.
+    fn g_ivpn(name: &str, ip: &str, public_key: &str, hop_port: i32) -> Link {
+        let mut l = g_wg(name, ip, vec![2049, 53], &[], &["172.16.0.1"]);
+        if let Link::Wg { server, peer, ways, .. } = &mut l {
+            server.public_key = public_key.into();
+            peer.public_key = public_key.into();
+            peer.preshared_key = Some(PSK.into());
+            ways.hop_port = Some(hop_port);
+            ways.disguise = Some(crate::model::Disguise {
+                vmess: crate::model::Vmess { server: ip.replacen("185", "186", 1), port: 80, uuid: v2ray().uuid },
+                wg_port: 15351,
+            });
+        }
+        l
+    }
+
     fn g_loc(provider: &str, code: &str, country: &str) -> Location {
         Location {
             provider: provider.into(),
@@ -3498,6 +3516,11 @@ PersistentKeepalive = 25
             ("se".to_string(), g_wg("SE-GOT-1", "185.2.2.2", vec![51820, 53, 443], &[], &["10.64.0.1"])),
             ("ch".to_string(), g_wg("Alchiba", "185.3.3.3", vec![1637, 47107], &["185.3.3.3", "185.3.3.4"], &[])),
         ]);
+        kept.insert("iv".into(), g_ivpn("Amsterdam-1", "185.5.5.5", PUB, 20017));
+        kept.insert(
+            "is".into(),
+            g_ivpn("Gothenburg-1", "185.6.6.6", "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=", 20020),
+        );
         kept.insert(
             "nlo".into(),
             Link::Ovpn {
@@ -3505,7 +3528,11 @@ PersistentKeepalive = 25
                 profile: parse_ovpn(&fixture("nord-double.udp.ovpn"), "NL-OVPN", "svc", "svcpw").unwrap(),
             },
         );
-        let accounts = pairs(&[("nord", "acc"), ("mullvad", "acc"), ("airvpn", "acc")]);
+        // IVPN's provider refuses a tunnel with other keys than its account's.
+        let ivpn =
+            json!({"accountId": "i", "sessionToken": "t", "privateKey": KEY, "ipAddress": "10.5.0.2", "psk": PSK});
+        let accounts =
+            pairs(&[("nord", "acc"), ("mullvad", "acc"), ("airvpn", "acc"), ("ivpn", ivpn.to_string().as_str())]);
         let refused = g
             .refused
             .iter()
@@ -3523,7 +3550,7 @@ PersistentKeepalive = 25
             &refused,
             false,
             &step,
-            &|_| None,
+            &|id| crate::providers::get(id).filter(|_| id == "ivpn"),
         );
         let links = crate::link_picker::ported(&g.setup, &picked.links, &step);
         let i = Input {
@@ -3613,6 +3640,27 @@ PersistentKeepalive = 25
         );
         s.opts.entry("airvpn".into()).or_default().insert(crate::providers::JUNK_OPT.into(), "on".into());
         golden("via", g(s));
+    }
+
+    fn g_ivpn_routes() -> Vec<Route> {
+        vec![route("iv", g_loc("ivpn", "NL", "Netherlands"), 0), route("is", g_loc("ivpn", "SE", "Sweden"), 1)]
+    }
+
+    /// IVPN's own multi-hop, one tunnel to the first server at the second one's port, with the quantum-safe key.
+    #[test]
+    fn golden_ivpn_multi_hop() {
+        let mut routes = g_ivpn_routes();
+        routes[1] = Route { via: Some("iv".into()), via_native: true, ..routes[1].clone() };
+        golden("ivpn-multi-hop", g(g_setup(routes, "iv", &[("firefox", "is")])));
+    }
+
+    /// IVPN's Disguise: each tunnel inside V2Ray, to the port behind it; the Port and Junk packets settings don't apply.
+    #[test]
+    fn golden_ivpn_disguise() {
+        use crate::providers::{DISGUISE_OPT, JUNK_OPT, PORT_OPT};
+        let mut s = g_setup(g_ivpn_routes(), "iv", &[("firefox", "is")]);
+        s.opts.insert("ivpn".into(), pairs(&[(DISGUISE_OPT, "v2ray"), (PORT_OPT, "53"), (JUNK_OPT, "on")]));
+        golden("ivpn-disguise", g(s));
     }
 
     /// A FortiGate route runs the engine's FortiGate client and asks the DNS its gateway pushes, unless unbraid's filter

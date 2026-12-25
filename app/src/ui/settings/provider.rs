@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::limits::{self, LIMIT_OPT};
-use crate::providers::{self, JUNK, MTU, PROTECT};
+use crate::providers::{self, JUNK, JUNK_OPT, MTU, PORT_OPT, PROTECT, port_ranges, takes_port};
 use crate::ui::routes::used_by;
 use crate::ui::status::published_on;
 
@@ -14,6 +14,15 @@ pub fn provider_opts(p: &dyn Provider, account: &str) -> Vec<Opt> {
         .chain(p.options(account))
         .chain([&MTU, &JUNK].into_iter().filter(|_| p.protocol() != "OpenVPN").map(|o| (*o).clone()))
         .collect()
+}
+
+/// How the tunnel of a route in disguise `mode` goes, said after its server's name.
+fn disguise_label(mode: &str) -> Option<&'static str> {
+    match mode {
+        "shadowsocks" => Some("through Shadowsocks"),
+        "v2ray" => Some("through V2Ray"),
+        _ => None,
+    }
 }
 
 pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
@@ -68,13 +77,27 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
     let mut groups =
         vec![group("", [Some(account), quantum_safe, Some(counted), list, device].into_iter().flatten().collect())];
 
+    // The Port setting's own number, when it is none of the listed ones.
+    let port = s.opt(id, PORT_OPT).filter(|v| takes_port(pr, v));
+    let typed = |o: &Opt| {
+        port.as_ref().filter(|v| o.key == PORT_OPT && o.choices.iter().all(|c| c.0 != **v)).map(|v| format!("UDP {v}"))
+    };
+    let disguise = s.disguise(id);
     let opt_row = |o: &Opt| {
         let v = s.opt(id, &o.key);
+        // A disguise carries the tunnel on its own port: the choice is kept, and the row says why it doesn't apply.
+        let idle = (disguise.is_some() && [PORT_OPT, JUNK_OPT].contains(&o.key.as_str()))
+            .then_some("Not used while Disguise is on");
         if o.choices.is_empty() {
-            row(&o.label, &o.sub).act(Act::Opt, &o.key).switch(v.as_deref() == Some("on"))
+            let r = row(&o.label, idle.unwrap_or(&o.sub)).act(Act::Opt, &o.key).switch(v.as_deref() == Some("on"));
+            if idle.is_some() { r.fixed() } else { r }
+        } else if let Some(why) = idle {
+            row(&o.label, why)
         } else {
-            let picked = o.choices.iter().find(|c| Some(&c.0) == v.as_ref()).map_or(o.sub.as_str(), |c| c.1.as_str());
-            row(&o.label, picked).act(Act::Dialog, format!("opt:{id}:{}", o.key)).end(End::Chevron)
+            let picked = o.choices.iter().find(|c| Some(&c.0) == v.as_ref()).map(|c| c.1.clone());
+            row(&o.label, picked.or_else(|| typed(o)).unwrap_or_else(|| o.sub.clone()))
+                .act(Act::Dialog, format!("opt:{id}:{}", o.key))
+                .end(End::Chevron)
         }
     };
     // Every provider's own blocking under one name and in one place; unbraid's filter on VPN routes replaces it (shown
@@ -131,11 +154,9 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
                     } else {
                         used_by(on(&s.apps), on(&s.sites))
                     };
-                    let line = [Some(uses), i.vpn.servers.get(&r.id).map(|sv| sv.name.clone()), own]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join(" · ");
+                    let server = i.vpn.servers.get(&r.id).map(|sv| sv.name.clone());
+                    let through = disguise.as_deref().and_then(disguise_label).map(String::from);
+                    let line = [Some(uses), server, through, own].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                     Row { via: r.via.is_some(), hue: r.hue, ..row(r.name(), line).end(End::Mark).value(r.code()) }
                 })
                 .collect(),
@@ -148,7 +169,8 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
         .iter()
         .map(|o| {
             let v = s.opt(id, &o.key).unwrap_or_default();
-            format!("{}: {}", o.label, o.choices.iter().find(|c| c.0 == v).map_or(v.as_str(), |c| c.1.as_str()))
+            let picked = o.choices.iter().find(|c| c.0 == v).map(|c| c.1.clone());
+            format!("{}: {}", o.label, picked.or_else(|| typed(o)).unwrap_or(v))
         })
         .chain(facts.as_ref().map(|f| format!("Set in your config: {}", if f.is_empty() { "not known" } else { f })))
         .collect::<Vec<_>>()
@@ -182,19 +204,32 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
         .filter(|o| !o.choices.is_empty())
         .map(|o| {
             let v = s.opt(id, &o.key);
-            sheet(
-                format!("opt:{id}:{}", o.key),
-                &o.label,
-                &o.sub,
-                o.choices
-                    .iter()
-                    .map(|(value, label)| {
-                        row(label, "").act(Act::Opt, &o.key).value(value).choice(Some(value) == v.as_ref())
-                    })
-                    .collect(),
-            )
+            let other = (o.key == PORT_OPT && !pr.typed_ports().is_empty()).then(|| {
+                let own = typed(o);
+                row("Another port", own.clone().unwrap_or_else(|| port_ranges(pr)))
+                    .act(Act::Dialog, format!("port:{id}"))
+                    .choice(own.is_some())
+            });
+            let listed = o.choices.iter().map(|(value, label)| {
+                row(label, "").act(Act::Opt, &o.key).value(value).choice(Some(value) == v.as_ref())
+            });
+            sheet(format!("opt:{id}:{}", o.key), &o.label, &o.sub, listed.chain(other).collect())
         })
         .collect();
+    if !pr.typed_ports().is_empty() {
+        dialogs.push(Dialog {
+            inputs: vec![input("Port", "e.g. 12345", port.unwrap_or_default())],
+            ..prompt(
+                format!("port:{id}"),
+                "Another port",
+                format!(
+                    "{name} also answers on any UDP port from {}. Try one when a network blocks the listed ports.",
+                    port_ranges(pr)
+                ),
+                row("Save", "").act(Act::Port, id),
+            )
+        });
+    }
     let unit = &lim.unit;
     let plural = format!(
         "{}{}s",
@@ -226,6 +261,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Server;
     use crate::ui::settings::tests::{World, titles};
 
     /// A provider's page: its account, limit and blocking; the routes on it with their marks; Advanced settings; and
@@ -282,6 +318,88 @@ mod tests {
         // Signed out meanwhile: the page under it shows.
         w.accounts.clear();
         assert_eq!("providers", w.view().page);
+    }
+
+    /// IVPN's page: whether its key is quantum-safe, a port of the user's own, and what a Disguise puts out of use.
+    #[test]
+    fn ivpns_page() {
+        use crate::providers::{AUTO, DISGUISE_OPT};
+        let choice = |k: &str, label: &str| (k.to_string(), label.to_string());
+        let mut w = World::new().at(&["providers", "provider:ivpn"]);
+        let account = |more: &str| {
+            format!(r#"{{"accountId":"i","sessionToken":"t","privateKey":"k","ipAddress":"172.16.0.2"{more}}}"#)
+        };
+        w.accounts.insert("ivpn".into(), account(""));
+        w.setup.routes[1].loc.provider = "ivpn".into();
+        w.vpn.servers.insert("us".into(), Server { name: "New York-1".into(), ..Server::default() });
+        w.opts = vec![
+            Opt {
+                choices: vec![choice("off", "Off"), choice("v2ray", "V2Ray")],
+                ..Opt::new(DISGUISE_OPT, "Disguise", "")
+            },
+            Opt {
+                choices: vec![choice(AUTO, "Automatic"), choice("2049", "UDP 2049")],
+                ..Opt::new(PORT_OPT, "Port", "")
+            },
+            JUNK.clone(),
+        ];
+        let set = |w: &mut World, k: &str, v: &str| {
+            w.setup.opts.entry("ivpn".into()).or_default().insert(k.into(), v.into());
+        };
+        let find = |v: &SettingsView, title: &str| -> Row {
+            v.groups.iter().flat_map(|g| &g.rows).find(|r| r.title == title).cloned().expect(title)
+        };
+        let v = w.view();
+        assert_eq!(["Account", "Quantum-safe connection", "Devices"], titles(&v.groups[0])[..3]);
+        assert_eq!("Not yet · it comes with the next new key, when unbraid connects", v.groups[0].rows[1].sub);
+        w.accounts.insert("ivpn".into(), account(r#","psk":"p""#));
+        let v = w.view();
+        assert_eq!("On · recorded traffic stays safe from future quantum computers", v.groups[0].rows[1].sub);
+        let nord = World::new().at(&["providers", "provider:nord"]).view();
+        assert!(nord.groups.iter().all(|g| !titles(g).contains(&"Quantum-safe connection")));
+
+        // A port of the user's own is the sheet's last choice, and opens a prompt.
+        let other = |v: &SettingsView| -> Row {
+            v.dialogs.iter().find(|d| d.key == "opt:ivpn:port").unwrap().rows.last().unwrap().clone()
+        };
+        assert_eq!(("Automatic", Act::Dialog), (find(&v, "Port").sub.as_str(), find(&v, "Port").act));
+        let r = other(&v);
+        assert_eq!(("Another port", "5500–19999 or 30000–65000"), (r.title.as_str(), r.sub.as_str()));
+        assert_eq!((Act::Dialog, "port:ivpn", false), (r.act, r.arg.as_str(), r.checked));
+        set(&mut w, PORT_OPT, "12345");
+        let v = w.view();
+        assert_eq!("UDP 12345", find(&v, "Port").sub);
+        assert_eq!(("UDP 12345", true), (other(&v).sub.as_str(), other(&v).checked));
+        let ask = v.dialogs.iter().find(|d| d.key == "port:ivpn").unwrap();
+        assert!(ask.text.contains("any UDP port from 5500–19999 or 30000–65000."), "{}", ask.text);
+        assert_eq!(
+            ("12345", Act::Port, "ivpn"),
+            (ask.inputs[0].value.as_str(), ask.confirm.act, ask.confirm.arg.as_str())
+        );
+        assert!(nord.dialogs.iter().all(|d| !d.key.starts_with("port:")));
+        // One of the listed ones, or a number no server takes, is no port of the user's own.
+        for (port, says) in [("2049", "UDP 2049"), ("20000", "")] {
+            set(&mut w, PORT_OPT, port);
+            assert_eq!((says, false), (find(&w.view(), "Port").sub.as_str(), other(&w.view()).checked));
+        }
+
+        // A Disguise carries the tunnel on its own port: both rows keep their choice, and say why it doesn't apply.
+        set(&mut w, JUNK_OPT, "on");
+        let used = |v: &SettingsView| find(v, "United States").sub;
+        assert_eq!("1 app · New York-1", used(&w.view()));
+        assert_eq!((Act::Opt, true), (find(&w.view(), "Junk packets").act, find(&w.view(), "Junk packets").checked));
+        for (mode, through) in [("v2ray", "through V2Ray"), ("shadowsocks", "through Shadowsocks")] {
+            set(&mut w, DISGUISE_OPT, mode);
+            let v = w.view();
+            for title in ["Port", "Junk packets"] {
+                let r = find(&v, title);
+                assert_eq!(("Not used while Disguise is on", Act::None), (r.sub.as_str(), r.act), "{title}");
+            }
+            assert!(find(&v, "Junk packets").checked && find(&v, "Disguise").act == Act::Dialog);
+            assert_eq!(format!("1 app · New York-1 · {through}"), used(&v));
+        }
+        set(&mut w, DISGUISE_OPT, "off");
+        assert_eq!("1 app · New York-1", used(&w.view()));
     }
 
     /// The device slot a provider reports is this computer's, and opens the provider's device list when it has one.

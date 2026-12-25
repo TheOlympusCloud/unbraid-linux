@@ -74,7 +74,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -432,6 +432,51 @@ fn provider_page() {
     click(&shot, 900.0, 140.0);
     key(&shot, slint::platform::Key::Escape);
     assert_eq!(1, *backs.borrow(), "Esc on a page with Back goes back");
+}
+
+/// IVPN's page while a Disguise is on: its quantum-safe key, Port and Junk packets out of use, and the Port sheet with a
+/// port of the user's own, typed in a prompt that takes digits only and saves one of its ranges.
+#[test]
+fn ivpns_page() {
+    headless();
+    let mut world = World::new();
+    let account = r#"{"accountId":"i","sessionToken":"t","privateKey":"k","ipAddress":"172.16.0.2","psk":"p"}"#;
+    world.accounts.insert("ivpn".into(), account.into());
+    world.stack = vec!["providers".into(), "provider:ivpn".into()];
+    world.setup.routes[1].loc.provider = "ivpn".into();
+    let choices = |all: &[&str]| all.iter().map(|c| (c.to_lowercase(), c.to_string())).collect();
+    let opt = |key: &str, label: &str, all: &[&str]| providers::Opt {
+        choices: choices(all),
+        advanced: true,
+        ..providers::Opt::new(key, label, "")
+    };
+    world.opts = vec![
+        opt("disguise", "Disguise", &["Off", "V2Ray"]),
+        opt("port", "Port", &["Auto", "UDP 2049"]),
+        providers::JUNK.clone(),
+    ];
+    let set = |w: &mut World, k: &str, v: &str| {
+        w.setup.opts.entry("ivpn".into()).or_default().insert(k.into(), v.into());
+    };
+    set(&mut world, "disguise", "v2ray");
+    set(&mut world, "port", "12345");
+    let shot = world.shot(false, true);
+    let page = SettingsPage::get(&shot);
+    let head = world.view().groups.iter().find(|g| g.advanced).unwrap().rows[0].clone();
+    assert!(head.sub.contains("Port: UDP 12345"), "{}", head.sub);
+    render(&shot, 1280, 800, &shots_dir().join("settings-ivpn.png"));
+    let saved = Rc::new(RefCell::new(Vec::<String>::new()));
+    let s = saved.clone();
+    page.on_set_opt(move |p, k, v| s.borrow_mut().push(format!("{p} {k} {v}")));
+    page.set_dialog("opt:ivpn:port".into());
+    render(&shot, 1280, 800, &shots_dir().join("settings-ivpn-port.png"));
+    let sheet = world.view().dialogs.into_iter().find(|d| d.key == "opt:ivpn:port").unwrap();
+    page.invoke_run(row(sheet.rows.last().unwrap()), "".into());
+    assert_eq!("port:ivpn", page.get_dialog().as_str());
+    render(&shot, 1280, 800, &shots_dir().join("settings-ivpn-own-port.png"));
+    let ask = world.view().dialogs.into_iter().find(|d| d.key == "port:ivpn").unwrap();
+    page.invoke_run(row(&ask.confirm), "30000".into());
+    assert_eq!(["ivpn port 30000"], saved.borrow()[..]);
 }
 
 /// Local & home access: Advanced settings opens in place, and closes again.
