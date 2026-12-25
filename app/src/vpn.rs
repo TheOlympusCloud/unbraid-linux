@@ -5,13 +5,14 @@
 //! it knows ([`Session`]); the engine keeps the tunnels while the app's window is closed. What watches the connection
 //! (edits, health checks, the engine's and Tailscale's status, timers) tells that task what it saw.
 
+use crate::auto_switch::Auto;
 use crate::compiler::{self, Input, MISSING_DEFAULT, TS_TAG};
 use crate::engine::{self, Engine};
 use crate::engine_api::daemon::TailscaleEndpointStatus;
 use crate::error::{Error, Result};
 use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
-use crate::limits::Counts;
+use crate::limits::{self, Counts};
 use crate::link_picker::{self, Picked};
 use crate::model::{Link, Location, Route, Server, Setup, TailnetDns};
 use crate::net::NetMonitor;
@@ -149,6 +150,8 @@ pub struct Live {
     pub ts_try: watch::Sender<Option<SignIn>>,
     /// The network the computer is on ([`crate::networks`]).
     pub network: watch::Sender<networks::Status>,
+    /// The switch of profiles by network.
+    pub auto: Auto,
 }
 
 static LIVE: LazyLock<Live> = LazyLock::new(Live::default);
@@ -179,6 +182,12 @@ impl Live {
         };
         let tags = self.tags.read().unwrap();
         tags.iter().filter(|(id, _)| mine(id)).map(|(_, tag)| tag).collect::<IndexSet<_>>().len() as i32
+    }
+    /// The provider that a change from `old` to `new` takes over its connection limit ([`limits::over`]), counting what
+    /// `accounts` hold elsewhere.
+    pub fn over(&self, old: &Setup, new: &Setup, accounts: &IndexMap<String, String>) -> Option<limits::Over> {
+        let others = |p: &str| self.counts.others(p, accounts.get(p));
+        limits::over(old, new, others, |p| accounts.get(p).and_then(|a| providers::get(p).map(|pr| pr.limit(a))))
     }
     pub fn probe(&self) -> Option<(u16, String)> {
         self.probe.read().unwrap().clone()
@@ -2294,7 +2303,7 @@ fn paused_text(until: i64) -> String {
     format!("Paused until {at}")
 }
 
-fn alert(title: &str, text: &str) {
+pub(crate) fn alert(title: &str, text: &str) {
     // Unit tests end connections on purpose: they never reach the desktop.
     if !cfg!(test) {
         desktop::notify(title, text);
