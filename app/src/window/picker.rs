@@ -124,6 +124,14 @@ pub(super) fn wire(w: &AppWindow) {
             g.picks.protocol(&provider, &key);
         });
     });
+    // Saved at once, apart from the location: the picker stays open.
+    p.on_choose_via(|key| {
+        with(|win| {
+            let target = win.picker.borrow().target.clone();
+            let (via, one) = logic::via_picked(&key);
+            win.ui.set_via(&target, via, one);
+        });
+    });
     p.on_search(|t| page(|g| g.picks.query = t.into()));
     p.on_choose(|key| {
         with(|win| {
@@ -276,6 +284,10 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_protocol(text(&v.protocol));
     if old.is_none_or(|o| o.protocols != v.protocols) {
         page.set_protocols(choices(&v.protocols));
+    }
+    page.set_via(text(&v.via));
+    if old.is_none_or(|o| o.vias != v.vias) {
+        page.set_vias(choices(&v.vias));
     }
     if page.get_query() != v.query.as_str() {
         page.set_query(text(&v.query));

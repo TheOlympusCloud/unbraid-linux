@@ -120,6 +120,9 @@ fn card(c: &logic::RouteCard) -> RouteCard {
         hue: c.hue,
         name: text(&c.name),
         place: text(&c.place),
+        entry: text(&c.entry),
+        entry_bad: c.entry_bad,
+        entry_said: text(&c.entry_said),
         server: text(&c.server),
         apps_label: text(&c.apps_label),
         no_apps: c.no_apps,
@@ -180,6 +183,7 @@ fn show_routes(shot: &Shot, v: &logic::RoutesView) {
             .iter()
             .map(|e| ExitRow {
                 code: text(&e.code),
+                via: e.via,
                 hue: e.hue,
                 name: text(&e.name),
                 place: text(&e.place),
@@ -231,6 +235,7 @@ fn show_profiles(shot: &Shot, s: &Setup, viewing: Option<&str>) {
                 in_use: r.in_use,
                 summary: text(&r.summary),
                 code: text(&r.code),
+                via: r.via,
                 hue: r.hue,
                 direct: r.direct,
             })
@@ -443,6 +448,23 @@ fn route_menu_and_sheet() {
     shot.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Escape.into() });
     let px = shoot(&shot, 1280, 800, Duration::from_secs(1));
     assert_eq!(GROUND, at(&px, 1280, 600, 700), "Esc closed the sheet");
+}
+
+/// A route that goes through another one first has two slashes in its mark, and that route's code in a small tag after
+/// its place; in the bad ink once that route is gone.
+#[test]
+fn a_via_routes_entry() {
+    headless();
+    let mut s = set_up();
+    s.routes.iter_mut().find(|r| r.id == "us").unwrap().via = Some("nl".into());
+    s.routes.iter_mut().find(|r| r.id == "it").unwrap().via = Some("gone".into());
+    let shot = routes_shot(&s, None, &listed(), false, true);
+    let px = render(&shot, 1280, 800, &shots_dir().join("routes-via.png"));
+    let red = |y: std::ops::Range<u32>| {
+        y.flat_map(|y| (600..800).map(move |x| (x, y))).filter(|(x, y)| at(&px, 1280, *x, *y) == BAD).count()
+    };
+    assert_eq!(0, red(480..550), "United States, through the Netherlands");
+    assert!(red(550..630) > 20, "Italy, whose first route is gone");
 }
 
 /// An own server's sheet has its internet check, whose switch calls the page. A lost connection shows in red while it is

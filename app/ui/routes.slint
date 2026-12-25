@@ -59,7 +59,8 @@ export struct AppMark {
     letter: string,
 }
 
-// A route's row: the default route's, or an exception's. Direct is no route: no code, no colour. [warning] is why it
+// A route's row: the default route's, or an exception's. Direct is no route: no code, no colour. [entry] is the code of
+// the route it goes through first, "" with none ([entry-bad]: it can't), [entry-said] that in words. [warning] is why it
 // carries nothing now, in the bad ink.
 export struct RouteCard {
     id: string,
@@ -69,6 +70,9 @@ export struct RouteCard {
     hue: int,
     name: string,
     place: string,
+    entry: string,
+    entry-bad: bool,
+    entry-said: string,
     server: string,
     apps-label: string,
     no-apps: bool,
@@ -85,6 +89,7 @@ export struct RouteCard {
 // One exit in the Exits card.
 export struct ExitRow {
     code: string,
+    via: bool,
     hue: int,
     name: string,
     place: string,
@@ -289,6 +294,34 @@ export component Dashed {
     }
 }
 
+// The code of the route another one goes through first, outlined; in the bad ink when it can't.
+component EntryTag inherits Rectangle {
+    in property <string> code;
+    in property <bool> bad;
+    private property <color> ink: self.bad ? Ink.bad : Ink.dim;
+    height: 16px;
+    horizontal-stretch: 0;
+    border-width: 1px;
+    border-color: self.bad ? Ink.bad : Ink.line;
+    border-radius: 5px;
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        cross-axis-alignment: center;
+        if root.code == "··": Icon {
+            icon: Icons.bolt;
+            size: 10px;
+            tint: root.ink;
+        }
+        if root.code != "··": Code {
+            text: root.code;
+            font-size: 10px;
+            color: root.ink;
+            accessible-role: none;
+        }
+    }
+}
+
 // Its children top to bottom, centred: a half pixel goes down the page, so the lines sit where the approved look has
 // them.
 component Middle inherits Rectangle {
@@ -464,7 +497,7 @@ component RouteRow {
             border-top-right-radius: root.top-r;
             border-bottom-left-radius: root.bottom-r;
             border-bottom-right-radius: root.bottom-r;
-            label: root.card.name + ", " + root.card.place + ", " + root.card.apps-label
+            label: root.card.name + ", " + root.card.place + root.card.entry-said + ", " + root.card.apps-label
                 + (root.card.warning != "" ? ". " + root.card.warning : "");
             clicked => {
                 root.clicked();
@@ -526,11 +559,21 @@ component RouteRow {
                     overflow: elide;
                     accessible-role: none;
                 }
-                Caption {
-                    text: root.card.place;
-                    horizontal-alignment: right;
-                    overflow: elide;
-                    accessible-role: none;
+                // The place, then the route it goes through first as a small tag: a long place elides, the tag never.
+                HorizontalLayout {
+                    spacing: 6px;
+                    cross-axis-alignment: center;
+                    Caption {
+                        horizontal-stretch: 1;
+                        text: root.card.place;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    if root.card.entry != "": EntryTag {
+                        code: root.card.entry;
+                        bad: root.card.entry-bad;
+                    }
                 }
                 if root.card.server != "": Code {
                     text: root.card.server;
@@ -558,6 +601,7 @@ component RouteRow {
                 Middle {
                     RouteMark {
                         code: root.apart ? "··" : root.card.code;
+                        hops: root.card.entry != "" ? 2 : 1;
                         color: root.card.block ? Ink.bad : root.card.direct ? Ink.direct : root.lit ? Ink.route(root.card.hue) : Ink.faint;
                         direct: root.card.direct;
                         block: root.card.block;
@@ -677,6 +721,7 @@ component ExitsCard inherits Rectangle {
             Middle {
                 RouteMark {
                     code: exit.code;
+                    hops: exit.via ? 2 : 1;
                     color: RoutesPage.lit ? Ink.route(exit.hue) : Ink.faint;
                 }
             }

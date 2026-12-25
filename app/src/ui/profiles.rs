@@ -4,6 +4,7 @@
 use crate::model::{
     MAX_PROFILES, PREVIOUS, PROFILE_NAME, Profile, Route, Setup, eq_ignore_case, graphemes, take_graphemes,
 };
+use crate::ui::routes;
 use indexmap::IndexMap;
 
 /// Said when the setup in use couldn't be kept because every profile place is taken.
@@ -26,19 +27,15 @@ pub fn keep_name(s: &Setup, raw: &str, target: &str) -> Result<String, String> {
         .ok_or_else(|| "You already have a profile with this name, or it can't be used as one.".into())
 }
 
-/// The names of the routes that go with profile `name` when it is deleted: no other profile, nor the setup in use, lists
-/// them.
-pub fn goes_with(s: &Setup, name: &str) -> Vec<String> {
+/// The routes that go with profile `name` when it is deleted, as no other profile, nor the setup in use, lists them, and
+/// what that cuts off; none when they all stay. `go`: "are" before, "were" after; `s` is the setup before either way.
+pub fn goes_with(s: &Setup, name: &str, go: &str) -> Option<String> {
     let left = s.forget(name);
-    s.routes.iter().filter(|r| left.route(Some(&r.id)).is_none()).map(Route::name).collect()
-}
-
-/// Asked before deleting profile `name`: what happens to its routes.
-fn delete_text(s: &Setup, name: &str) -> String {
-    match goes_with(s, name).as_slice() {
-        [] => "Your routes stay as they are now.".into(),
-        gone => format!("Routes no other profile lists are removed with it: {}.", gone.join(", ")),
-    }
+    let gone: Vec<&Route> = s.routes.iter().filter(|r| left.route(Some(&r.id)).is_none()).collect();
+    let names: Vec<String> = gone.iter().map(|r| r.name()).collect();
+    let cut_off = routes::cut_off(s, &gone.iter().map(|r| r.id.clone()).collect());
+    let names = names.join(", ");
+    (!gone.is_empty()).then(|| format!("Routes no other profile lists {go} removed with it: {names}.{cut_off}"))
 }
 
 /// What a profile keeps, in words: "Netherlands · 3 apps elsewhere · 1 website" (apps on a route other than its
@@ -92,6 +89,8 @@ pub struct ProfileRow {
     pub in_use: bool,
     pub summary: String,
     pub code: String,
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
     pub hue: i32,
     /// Its default route is Direct, or not set yet.
     pub direct: bool,
@@ -124,6 +123,7 @@ pub fn view(s: &Setup) -> ProfilesView {
                     in_use: s.profile.as_ref() == Some(&p.name),
                     summary: summary(s, p),
                     code: route.map(Route::code).unwrap_or_default(),
+                    via: route.is_some_and(|r| r.via.is_some()),
                     hue: route.map_or(0, |r| r.hue),
                     direct: route.is_none(),
                 }
@@ -209,7 +209,9 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
         keeps_default: if !shown.ready() { "Not set".into() } else { s.route_name(&shown.default_route) },
         keeps_exceptions,
         save: if editing.is_none() { "Save profile" } else { "Save" }.into(),
-        delete_text: editing.map(|e| delete_text(s, e)).unwrap_or_default(),
+        delete_text: editing
+            .map(|e| goes_with(s, e, "are").unwrap_or_else(|| "Your routes stay as they are now.".into()))
+            .unwrap_or_default(),
     }
 }
 
@@ -262,6 +264,11 @@ mod tests {
         let s = Setup { routes: s.routes.iter().cloned().chain([de]).collect(), ..s }
             .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["de".into()], ..p });
         assert_eq!("Routes no other profile lists are removed with it: Germany.", text(&s));
+        // The profile in use may go through one of them, as the Via menu offers what any profile lists.
+        let mut through = s.clone();
+        through.routes[0].via = Some("de".into());
+        let cut = "Netherlands goes through it first: its apps have no internet until you choose another way in Via.";
+        assert_eq!(format!("Routes no other profile lists are removed with it: Germany. {cut}"), text(&through));
         assert_eq!("", sheet(&s, None, true, "New").delete_text);
     }
 
@@ -311,6 +318,7 @@ mod tests {
                 in_use: true,
                 summary: "Netherlands · 4 apps elsewhere".into(),
                 code: "NL".into(),
+                via: false,
                 hue: 0,
                 direct: false
             },

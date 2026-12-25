@@ -130,13 +130,9 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
         },
         ProfileCmd::Remove { name } if !exists(name) => no_profile(name),
         ProfileCmd::Remove { name } => {
-            let gone = goes_with(&s, name);
+            let gone = goes_with(&s, name, "were");
             ui.forget_profile(name);
-            Reply::ok(if gone.is_empty() {
-                String::new()
-            } else {
-                format!("Routes no other profile lists were removed with it: {}.", gone.join(", "))
-            })
+            Reply::ok(gone.unwrap_or_default())
         }
         ProfileCmd::Move { name, .. } if !exists(name) => no_profile(name),
         ProfileCmd::Move { name, by } => {
@@ -231,11 +227,15 @@ mod tests {
         assert_eq!(FAILED, p(ProfileCmd::Rename { name: "Trip".into(), new_name: "Home".into() }).code, "taken");
         w.ui.store().edit(|s| s.editing(Some("Trip"), |p| Profile { default_route: "us".into(), ..p }));
         w.ui.store().edit(|s| s.editing(None, |p| Profile { added: vec![], ..p }));
+        w.ui.store().edit(|s| {
+            let mut s = s.clone();
+            s.routes[0].via = Some("us".into());
+            s
+        });
         let r = p(ProfileCmd::Remove { name: "Trip".into() });
-        assert_eq!(
-            (OK, "Routes no other profile lists were removed with it: United States."),
-            (r.code, r.text.as_str())
-        );
+        let said = "Routes no other profile lists were removed with it: United States. Netherlands goes through it first: \
+                    its apps have no internet until you choose another way in Via.";
+        assert_eq!((OK, said), (r.code, r.text.as_str()));
         assert_eq!(NOT_FOUND, p(ProfileCmd::Remove { name: "Trip".into() }).code);
         let list = p(ProfileCmd::List);
         assert_eq!(1, list.data.as_array().unwrap().len());

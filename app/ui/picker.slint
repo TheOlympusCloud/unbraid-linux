@@ -72,6 +72,9 @@ export global PickerPage {
     in property <string> protocol;
     // The provider's protocols; none makes the field read-only.
     in property <[Choice]> protocols;
+    // The route this one goes through first ("" hides the field), and those it can.
+    in property <string> via;
+    in property <[Choice]> vias;
     in-out property <string> query;
     in property <string> placeholder;
     in property <[PickRow]> rows;
@@ -92,6 +95,8 @@ export global PickerPage {
     callback add-provider();
     // "" is NordLynx.
     callback choose-protocol(key: string);
+    // Saved at once, apart from the location.
+    callback choose-via(key: string);
     callback search(text: string);
     // A place row's key: pick it, or star it.
     callback choose(key: string);
@@ -285,6 +290,10 @@ component Dropdown inherits Rectangle {
     in property <bool> enabled: true;
     // The menu ends with Add a provider.
     in property <bool> add;
+    // Heads the choices after the first.
+    in property <string> heading;
+    // The most height the menu takes; a longer one scrolls.
+    in property <length> room;
     in property <color> tint;
     callback chose(key: string);
     callback added();
@@ -334,29 +343,50 @@ component Dropdown inherits Rectangle {
     menu := PopupWindow {
         x: 0;
         y: root.height;
+        // Not on a click inside: a finger lifted after scrolling is one too.
+        close-policy: close-on-click-outside;
         Rectangle {
             min-width: 112px;
             max-width: 280px;
+            max-height: root.room;
             border-radius: 18px;
             background: Ink.surface-top;
             VerticalLayout {
                 padding-top: 8px;
                 padding-bottom: 8px;
-                for c in root.choices: MenuRow {
-                    text: c.label;
-                    sub: c.sub;
-                    on: c.on;
-                    enabled: c.enabled;
-                    tint: root.tint;
-                    clicked => {
-                        root.chose(c.key);
-                    }
-                }
-                if root.add: MenuRow {
-                    text: "Add a provider";
-                    color: Ink.accent;
-                    clicked => {
-                        root.added();
+                Flickable {
+                    mouse-drag-pan-enabled: false;
+                    VerticalLayout {
+                        for c[i] in root.choices: VerticalLayout {
+                            if i == 1 && root.heading != "": HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                Caption {
+                                    text: root.heading;
+                                }
+                            }
+                            MenuRow {
+                                text: c.label;
+                                sub: c.sub;
+                                on: c.on;
+                                enabled: c.enabled;
+                                tint: root.tint;
+                                clicked => {
+                                    root.chose(c.key);
+                                    menu.close();
+                                }
+                            }
+                        }
+                        if root.add: MenuRow {
+                            text: "Add a provider";
+                            color: Ink.accent;
+                            clicked => {
+                                root.added();
+                                menu.close();
+                            }
+                        }
                     }
                 }
             }
@@ -984,6 +1014,7 @@ export component PickerScreen inherits Rectangle {
                         value: PickerPage.provider;
                         choices: PickerPage.providers;
                         add: true;
+                        room: root.height;
                         tint: root.tint;
                         chose(key) => {
                             PickerPage.choose-provider(key);
@@ -999,6 +1030,7 @@ export component PickerScreen inherits Rectangle {
                         value: PickerPage.protocol;
                         choices: PickerPage.protocols;
                         enabled: PickerPage.protocols.length > 0;
+                        room: root.height;
                         tint: root.tint;
                         chose(key) => {
                             PickerPage.choose-protocol(key);
@@ -1007,6 +1039,23 @@ export component PickerScreen inherits Rectangle {
                 }
                 if !PickerPage.mine && PickerPage.provider-id == "": Rectangle {
                     height: 8px;
+                }
+                if PickerPage.via != "": HorizontalLayout {
+                    padding-left: Metrics.gutter;
+                    padding-right: Metrics.gutter;
+                    padding-top: PickerPage.mine ? 8px : 0px;
+                    padding-bottom: 8px;
+                    Dropdown {
+                        label: "Via";
+                        value: PickerPage.via;
+                        choices: PickerPage.vias;
+                        heading: "Connect through another route first";
+                        room: root.height;
+                        tint: root.tint;
+                        chose(key) => {
+                            PickerPage.choose-via(key);
+                        }
+                    }
                 }
                 SearchField {
                     value <=> PickerPage.query;

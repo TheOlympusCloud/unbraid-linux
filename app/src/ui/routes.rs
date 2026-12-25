@@ -154,6 +154,12 @@ pub struct RouteCard {
     pub hue: i32,
     pub name: String,
     pub place: String,
+    /// The code of the route it goes through first, "?" once that is gone; "" with none. Its mark has two slashes then.
+    pub entry: String,
+    /// It can't go through that route: the code is in the bad ink.
+    pub entry_bad: bool,
+    /// What a screen reader says of it: ", via Netherlands, one tunnel".
+    pub entry_said: String,
     /// The default route's server and its load while connected: "nl1256 · 9% load".
     pub server: String,
     /// Who it carries: "All other apps · 8" or "8 apps · 2 chosen" on the default route, the apps and websites on an
@@ -182,6 +188,8 @@ pub struct RouteCard {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExitRow {
     pub code: String,
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
     pub hue: i32,
     pub name: String,
     pub place: String,
@@ -279,8 +287,22 @@ fn sites_text(n: usize) -> String {
     }
 }
 
-/// Who loses a choice when routes `gone` are removed: how many apps and websites are on one in the setup in use, and
-/// the saved profiles that list one.
+/// The routes left with no way out when routes `gone`, which they go through first, are removed.
+pub(super) fn cut_off(s: &Setup, gone: &IndexSet<String>) -> String {
+    let through = |r: &&Route| !gone.contains(&r.id) && r.via.as_ref().is_some_and(|v| gone.contains(v));
+    let left: Vec<String> = s.routes.iter().filter(through).map(Route::name).collect();
+    let it = if gone.len() == 1 { "it" } else { "one of them" };
+    let (go, whose) = match left.len() {
+        0 => return String::new(),
+        1 => ("goes", "its"),
+        _ => ("go", "their"),
+    };
+    let left = left.join(", ");
+    format!(" {left} {go} through {it} first: {whose} apps have no internet until you choose another way in Via.")
+}
+
+/// Who loses a choice when routes `gone` are removed: how many apps and websites are on one in the setup in use, the
+/// saved profiles that list one, and the routes that go through one first.
 pub(super) fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
     let (it, goes) = if gone.len() == 1 { ("it", "It also goes") } else { ("one of them", "They also go") };
     let mut t = match s.apps.values().filter(|r| gone.contains(*r)).count() {
@@ -293,7 +315,7 @@ pub(super) fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
     if !others.is_empty() {
         t += &format!(" {goes} from {}.", others.join(", "));
     }
-    t
+    t + &cut_off(s, gone)
 }
 
 /// What is said of routes `gone` when the server or the Tailscale they go through is removed; none when there are none.
@@ -315,19 +337,20 @@ pub fn remove_text(s: &Setup, id: &str) -> String {
 }
 
 /// Asked before taking a route out of profile `draft`, not in use, where `chose` apps and `sites` websites are on it;
-/// `removes`: no other profile and not the setup in use lists it, so it goes altogether.
-pub fn drop_text(draft: &str, chose: usize, sites: usize, removes: bool) -> String {
+/// `removes`: [`unlisted_text`], when no other profile and not the setup in use lists it.
+fn drop_text(draft: &str, chose: usize, sites: usize, removes: Option<String>) -> String {
     let apps = match chose {
         0 => format!("No app in {draft} chose it."),
         1 => format!("In {draft}, 1 app that chose it follows {draft}'s default route from now on."),
         n => format!("In {draft}, {n} apps that chose it follow {draft}'s default route from now on."),
     };
-    let route = if removes {
-        "No other profile lists this route, so it is removed."
-    } else {
-        "The route stays for other profiles."
-    };
+    let route = removes.unwrap_or_else(|| "The route stays for other profiles.".into());
     format!("{apps}{} {route}", sites_text(sites))
+}
+
+/// Said of route `id` when it leaves the last profile that lists it, with `s` as it is before.
+pub fn unlisted_text(s: &Setup, id: &str) -> String {
+    format!("No other profile lists this route, so it is removed.{}", cut_off(s, &IndexSet::from([id.to_string()])))
 }
 
 /// The action that takes a route out of profile `draft`: the route itself goes when no other profile lists it.
@@ -443,6 +466,61 @@ pub fn place(r: &Route, live: Option<&VpnState>) -> String {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// [`place`], unless the route it goes through first is gone.
+fn place_in(s: &Setup, r: &Route, live: Option<&VpnState>) -> String {
+    if r.via.is_some() && s.route(r.via.as_deref()).is_none() {
+        return "Entry route removed".into();
+    }
+    place(r, live)
+}
+
+/// The code of the route `r` goes through first, "?" once that is gone; none when it goes straight to its server.
+fn via_code(s: &Setup, r: &Route) -> Option<String> {
+    let via = r.via.as_deref()?;
+    Some(s.route(Some(via)).map_or_else(|| "?".into(), Route::code))
+}
+
+/// What a screen reader says after `r`'s place, as the code alone says little: ", via Netherlands, one tunnel".
+fn via_said(s: &Setup, r: &Route) -> String {
+    let one = if r.via_native { ", one tunnel" } else { "" };
+    r.via.as_deref().and_then(|v| s.route(Some(v))).map(|e| format!(", via {}{one}", e.name())).unwrap_or_default()
+}
+
+/// The routes `r` can go through first: straight to their server themselves, and listed by some profile, as apps are
+/// offered them. The one it goes through now stays, so the menu can show it.
+pub fn via_entries<'a>(s: &'a Setup, r: &Route) -> Vec<&'a Route> {
+    let unlisted = s.unlisted(&s.routes.iter().map(|e| e.id.clone()).collect());
+    s.routes
+        .iter()
+        .filter(|e| e.id != r.id && e.via.is_none() && e.ts_exit.is_none())
+        .filter(|e| !unlisted.contains(&e.id) || r.via.as_ref() == Some(&e.id))
+        .collect()
+}
+
+/// The names of `entries` in the Via menu, by route id: the route and who carries it. Two that read the same also say
+/// where they exit ("Netherlands · Nord · Amsterdam") and, when that is the same too, which profiles list them
+/// ("Netherlands · Nord · Mobile").
+pub fn via_labels(s: &Setup, entries: &[&Route]) -> IndexMap<String, String> {
+    let short = |r: &Route| if r.imported() { r.name() } else { format!("{} · {}", r.name(), r.source()) };
+    let profiles = s.saved();
+    let listed = |r: &Route| {
+        let on: Vec<&str> = profiles.iter().filter(|p| p.own().contains(&r.id)).map(|p| p.name.as_str()).collect();
+        if on.is_empty() { short(r) } else { format!("{} · {}", short(r), on.join(", ")) }
+    };
+    let mut names: IndexMap<String, String> = entries.iter().map(|r| (r.id.clone(), short(r))).collect();
+    let tiers: [&dyn Fn(&Route) -> String; 2] = [&|r| format!("{} · {}", r.name(), place(r, None)), &listed];
+    for tier in tiers {
+        let twice: Vec<String> =
+            names.values().filter(|n| names.values().filter(|o| o == n).count() > 1).cloned().collect();
+        for r in entries {
+            if twice.contains(&names[&r.id]) {
+                names.insert(r.id.clone(), tier(r));
+            }
+        }
+    }
+    names
 }
 
 /// App and website names for a small group ("Signal", "Bank A, bank.example"), their counts for a larger one ("7 apps",
@@ -608,8 +686,9 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
         if id != shown.default_route {
             let removes = drop_removes(s, d, id);
             let title = if removes { format!("Remove {name}?") } else { format!("Remove {name} from {d}?") };
+            let unlisted = removes.then(|| unlisted_text(s, id));
             let drop = RouteAction {
-                ask: Some(removal(title, drop_text(d, chose, sites, removes), Act::Drop)),
+                ask: Some(removal(title, drop_text(d, chose, sites, unlisted), Act::Drop)),
                 ..action(Act::Drop, drop_label(d, removes))
             };
             menu.extend([make_default.clone(), drop.clone()]);
@@ -750,8 +829,13 @@ pub fn view(i: &Inputs) -> RoutesView {
             code: route.map(Route::code).unwrap_or_default(),
             hue: route.map_or(0, |r| r.hue),
             name: route.map_or_else(|| if id == BLOCK { "Block" } else { "Direct" }.into(), Route::name),
-            place: route
-                .map_or_else(|| if id == BLOCK { "No traffic" } else { "Skips the VPN" }.into(), |r| place(r, live)),
+            place: route.map_or_else(
+                || if id == BLOCK { "No traffic" } else { "Skips the VPN" }.into(),
+                |r| place_in(s, r, live),
+            ),
+            entry: route.and_then(|r| via_code(s, r)).unwrap_or_default(),
+            entry_bad: route.is_some_and(|r| s.via_problem(r).is_some()),
+            entry_said: route.map(|r| via_said(s, r)).unwrap_or_default(),
             server: String::new(),
             // A route only domains or networks use says which.
             apps_label: match route.map(|r| r.destinations.join(", ")).filter(|d| unused && !d.is_empty()) {
@@ -764,7 +848,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             more,
             wide: exit.ip && exit.text.contains(':'),
             exit,
-            warning: route.filter(|_| lit).map(|r| warning(vpn, r)).unwrap_or_default(),
+            warning: route.and_then(|r| s.via_problem(r).or_else(|| lit.then(|| warning(vpn, r)))).unwrap_or_default(),
             menu,
             sheet,
         }
@@ -779,7 +863,7 @@ pub fn view(i: &Inputs) -> RoutesView {
                 (!i.apps.is_empty()).then_some(default_apps.len()),
                 default_apps.iter().filter(|a| shown.apps.contains_key(**a)).count(),
             ),
-            place: route.map_or_else(|| "No VPN for these apps".into(), |r| place(r, live)),
+            place: route.map_or_else(|| "No VPN for these apps".into(), |r| place_in(s, r, live)),
             server,
             // Its line counts its apps already: no "+N" beside the icons to read against it.
             apps: marks(&default_apps, &labels).0,
@@ -799,9 +883,10 @@ pub fn view(i: &Inputs) -> RoutesView {
         .filter_map(|id| shown.route(Some(id)))
         .map(|r| ExitRow {
             code: r.code(),
+            via: r.via.is_some(),
             hue: r.hue,
             name: r.name(),
-            place: place(r, live),
+            place: place_in(s, r, live),
             speed: i
                 .live
                 .filter(|_| speeds)
@@ -1358,8 +1443,19 @@ mod tests {
         }
         assert_eq!(
             "No app in Trip chose it. 1 website on it goes with its app again. The route stays for other profiles.",
-            drop_text("Trip", 0, 1, false)
+            drop_text("Trip", 0, 1, None)
         );
+        // The default route goes through one that no app chose: every app on it loses the internet.
+        let mut s = Setup { apps: IndexMap::new(), profiles: vec![], ..set_up() };
+        s.routes.iter_mut().find(|r| r.id == "nl").unwrap().via = Some("us".into());
+        let cut = " Netherlands goes through it first: its apps have no internet until you choose another way in Via.";
+        assert_eq!(format!("No app chose it.{cut}"), remove_text(&s, "us"));
+        s.routes.iter_mut().find(|r| r.id == "it").unwrap().via = Some("us".into());
+        let cut = cut_off(&s, &IndexSet::from(["us".to_string()]));
+        assert!(cut.starts_with(" Netherlands, Italy go through it first: their apps have no internet"), "{cut}");
+        assert!(drop_text("Trip", 0, 0, Some(unlisted_text(&s, "us"))).ends_with(&format!("so it is removed.{cut}")));
+        let all = s.routes.iter().map(|r| r.id.clone()).collect();
+        assert_eq!("", cut_off(&s, &all), "they go too");
         let new = ask(&v.exceptions[0], Act::MakeDefault).unwrap();
         assert_eq!("Make United States the default?", new.title);
         assert_eq!(
@@ -1645,6 +1741,89 @@ mod tests {
         assert_eq!("AirVPN · Fastest", place(&r, None), "not connected");
         r.ts_exit = Some("100.64.0.1".into());
         assert_eq!("Tailscale exit", place(&r, Some(&live)));
+    }
+
+    /// A route that goes through another one first has that one's code beside its place, and says when it is gone or why it
+    /// can't be used, connected or not.
+    #[test]
+    fn a_via_route_shows_its_entry() {
+        let mut w = Fixture::new(set_up());
+        let shown = |w: &Fixture| {
+            let v = w.view(None);
+            let c = v.exceptions.iter().find(|c| c.id == "us").unwrap().clone();
+            assert_eq!(c.entry_bad, !c.warning.is_empty(), "{}", c.warning);
+            (c.place, c.entry, c.warning, c.entry_said)
+        };
+        let place = "Nord · Fastest".to_string();
+        assert_eq!((place.clone(), String::new(), String::new(), String::new()), shown(&w));
+        let set =
+            |w: &mut Fixture, f: &dyn Fn(&mut Route)| f(w.setup.routes.iter_mut().find(|r| r.id == "us").unwrap());
+        set(&mut w, &|r| r.via = Some("nl".into()));
+        assert_eq!((place.clone(), "NL".into(), String::new(), ", via Netherlands".into()), shown(&w));
+        let exits = w.view(None).exits;
+        assert_eq!(["US"], exits.iter().filter(|e| e.via).map(|e| e.code.as_str()).collect::<Vec<_>>()[..]);
+        // Nord has no multi-hop of its own.
+        set(&mut w, &|r| r.via_native = true);
+        let why = "One-tunnel multi-hop needs two routes of the same provider that offers it".to_string();
+        assert_eq!((place, "NL".into(), why, ", via Netherlands, one tunnel".into()), shown(&w));
+        set(&mut w, &|r| r.via = Some("gone".into()));
+        let why = "United States goes through a route that no longer exists. Choose another in its Via".to_string();
+        assert_eq!(("Entry route removed".into(), "?".into(), why, String::new()), shown(&w));
+        assert_eq!("Entry route removed", w.view(None).exits.iter().find(|e| e.via).unwrap().place);
+    }
+
+    /// Two routes of one name in the Via menu also say where they exit, or else which profiles list them.
+    #[test]
+    fn entries_of_one_name_are_told_apart() {
+        let to = |id: &str, name: &str, city: Option<&str>| {
+            Route::new(id, Location { city: city.map(str::to_string), ..Location::country("nord", 1, "XX", name) })
+        };
+        let labels = |s: &Setup| {
+            let entries: Vec<&Route> = s.routes.iter().collect();
+            via_labels(s, &entries).into_values().collect::<Vec<_>>()
+        };
+        let nl = "Netherlands";
+        let ita = to("i", "Italy", Some("Milan"));
+        let mut s = Setup { routes: vec![to("a", nl, Some("Amsterdam")), ita.clone()], ..Setup::default() };
+        assert_eq!(["Netherlands · Nord", "Italy · Nord"], labels(&s)[..]);
+        s.routes.push(to("f", nl, None));
+        assert_eq!(["Netherlands · Nord · Amsterdam", "Italy · Nord", "Netherlands · Nord · Fastest"], labels(&s)[..]);
+        s.routes = vec![to("f", nl, None), to("g", nl, None), ita];
+        let mobile = Profile { added: vec!["g".into()], ..Profile::new("Mobile", "x") };
+        s.profiles = vec![Profile::new("Home", "f"), mobile];
+        assert_eq!(["Netherlands · Nord · Home", "Netherlands · Nord · Mobile", "Italy · Nord"], labels(&s)[..]);
+        let lab = WgPeer::new("Lab", KEY, vec![], KEY, "203.0.113.7:51820", vec![]);
+        s.routes[1].wg = Some(lab);
+        assert_eq!(["Netherlands · Nord", "Lab", "Italy · Nord"], labels(&s)[..], "an own server has no provider");
+    }
+
+    /// The Via menu offers routes some profile lists, as the pages do, and the one it goes through now.
+    #[test]
+    fn a_via_offers_only_routes_a_profile_lists() {
+        let nl = |id: &str| Route::new(id, Location::country("nord", 153, "NL", "Netherlands"));
+        let af =
+            Route { via: Some("n1".into()), ..Route::new("af", Location::country("nord", 3, "AF", "Afghanistan")) };
+        let home = Profile { added: vec!["af".into()], ..Profile::with_apps("Home", DIRECT, &[("sym", "n1")]) };
+        let s = Setup {
+            routes: vec![nl("n1"), nl("n2"), af.clone()],
+            default_route: DIRECT.into(),
+            apps: home.apps.clone(),
+            added: home.added.clone(),
+            profile: Some("Home".into()),
+            profiles: vec![home, Profile::new("Mobile", "n1")],
+            ..Setup::default()
+        };
+        let offered = |s: &Setup, r: &Route| via_entries(s, r).iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(["n1"], offered(&s, &af)[..]);
+        assert_eq!(["n1", "n2"], offered(&s, &Route { via: Some("n2".into()), ..af.clone() })[..]);
+        // Its profile deleted, what the setup in use lists stays on offer.
+        let loose = Setup { profile: None, profiles: vec![Profile::new("Mobile", "x")], ..s.clone() };
+        let straight = Route { via: None, ..af };
+        assert_eq!(["n1"], offered(&loose, &straight)[..]);
+        let mut all = Setup { profiles: vec![], profile: None, ..s };
+        assert_eq!(["n1", "n2"], offered(&all, &straight)[..], "without profiles every route");
+        all.routes[1].ts_exit = Some("100.64.0.9".into());
+        assert_eq!(["n1"], offered(&all, &straight)[..], "never a Tailscale exit");
     }
 
     /// Up to three apps by name, more as a count; the first five as icons, then +N.

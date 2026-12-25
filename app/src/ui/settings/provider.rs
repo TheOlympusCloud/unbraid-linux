@@ -129,7 +129,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
                         .flatten()
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    Row { hue: r.hue, ..row(r.name(), line).end(End::Mark).value(r.code()) }
+                    Row { via: r.via.is_some(), hue: r.hue, ..row(r.name(), line).end(End::Mark).value(r.code()) }
                 })
                 .collect(),
         ));

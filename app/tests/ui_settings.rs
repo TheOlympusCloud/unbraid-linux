@@ -91,6 +91,7 @@ fn row(r: &logic::Row) -> SettingsRow {
         danger: r.danger,
         tone: tone(r.tone),
         value: text(&r.value),
+        via: r.via,
         hue: r.hue,
         wordmark: r.wordmark,
     }

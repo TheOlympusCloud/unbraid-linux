@@ -26,7 +26,7 @@ export struct ColumnHead {
 }
 
 // A row of the table. [icon] is the app's picture, empty for its initial ([letter]); [unset] shows in place of the
-// route's mark while the app has no exit; hue -1 is Direct's colour, or Block's.
+// route's mark while the app has no exit; [via] gives it two slashes; hue -1 is Direct's colour, or Block's.
 export struct AppRow {
     key: string,
     label: string,
@@ -35,6 +35,7 @@ export struct AppRow {
     kind: string,
     unset: string,
     code: string,
+    via: bool,
     hue: int,
     filled: bool,
     direct: bool,
@@ -50,6 +51,7 @@ export struct RouteChoice {
     sub: string,
     menu: string,
     code: string,
+    via: bool,
     hue: int,
     direct: bool,
     block: bool,
@@ -462,6 +464,7 @@ component TableRow inherits Rectangle {
             }
             if root.app.unset == "": RouteMark {
                 code: root.app.code;
+                hops: root.app.via ? 2 : 1;
                 color: root.app.block ? Ink.bad : root.app.hue < 0 ? Ink.direct : Ink.route(root.app.hue);
                 filled: root.app.filled;
                 direct: root.app.direct;
@@ -510,6 +513,7 @@ component RouteTile inherits Rectangle {
     in property <string> name;
     in property <string> sub;
     in property <string> code;
+    in property <bool> via;
     in property <color> mark-color;
     in property <bool> direct;
     in property <bool> block;
@@ -532,6 +536,7 @@ component RouteTile inherits Rectangle {
             }
             if !root.dashed: RouteMark {
                 code: root.code;
+                hops: root.via ? 2 : 1;
                 color: root.mark-color;
                 direct: root.direct;
                 block: root.block;
@@ -597,6 +602,7 @@ export component RouteTiles inherits Rectangle {
         name: choice.name;
         sub: choice.sub;
         code: choice.code;
+        via: choice.via;
         mark-color: choice.block ? Ink.bad : choice.hue < 0 ? Ink.direct : Ink.route(choice.hue);
         direct: choice.direct;
         block: choice.block;
@@ -1141,6 +1147,7 @@ export component AppsScreen inherits Rectangle {
             }
             RouteMark {
                 code: choice.code;
+                hops: choice.via ? 2 : 1;
                 color: choice.block ? Ink.bad : choice.hue < 0 ? Ink.direct : Ink.route(choice.hue);
                 direct: choice.direct;
                 block: choice.block;
