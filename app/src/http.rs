@@ -66,6 +66,7 @@ pub fn explain(e: &(dyn std::error::Error + 'static), provider: &str) -> String 
         Some(
             Error::Invalid(_)
             | Error::Auth { .. }
+            | Error::SlotsFull(_)
             | Error::Fail(_)
             | Error::DeviceLeft(_)
             | Error::NoLongerOffered(_)
@@ -386,9 +387,13 @@ fn io(e: reqwest::Error) -> Error {
 #[cfg(test)]
 pub(crate) mod fake {
     use std::cell::RefCell;
+    use std::sync::{Mutex, PoisonError};
 
     type Answer = Box<dyn FnMut(&str, &str, &str) -> (u16, String)>;
     thread_local!(static ANSWER: RefCell<Option<Answer>> = const { RefCell::new(None) });
+
+    type Shared = Box<dyn FnMut(&str, &str) -> (u16, String) + Send>;
+    static ELSEWHERE: Mutex<Option<(&str, Shared)>> = Mutex::new(None);
 
     /// Runs `f` with every request made on this thread answered by `answer`, given its URL.
     pub(crate) fn answering<T>(mut answer: impl FnMut(&str) -> (u16, String) + 'static, f: impl FnOnce() -> T) -> T {
@@ -406,8 +411,27 @@ pub(crate) mod fake {
         result
     }
 
+    /// As [`served`], for what other threads ask of `host` ("https://api.example"), given the URL and the body. For one
+    /// test at a time.
+    pub(crate) fn elsewhere<T>(
+        host: &'static str,
+        answer: impl FnMut(&str, &str) -> (u16, String) + Send + 'static,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        static TURN: Mutex<()> = Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        *ELSEWHERE.lock().unwrap() = Some((host, Box::new(answer)));
+        let result = f();
+        *ELSEWHERE.lock().unwrap() = None;
+        result
+    }
+
     pub(super) fn reply(method: &str, url: &str, body: &str) -> Option<(u16, String)> {
-        ANSWER.with(|a| a.borrow_mut().as_mut().map(|f| f(method, url, body)))
+        ANSWER.with(|a| a.borrow_mut().as_mut().map(|f| f(method, url, body))).or_else(|| {
+            let mut all = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner);
+            let (host, answer) = all.as_mut()?;
+            url.starts_with(*host).then(|| answer(url, body))
+        })
     }
 }
 

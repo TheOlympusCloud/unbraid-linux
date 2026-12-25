@@ -558,7 +558,9 @@ impl Win {
         let mut s = self.s.borrow_mut();
         s.tab = tab;
         s.picker = None;
-        s.adding = false;
+        if std::mem::take(&mut s.adding) {
+            self.ui.discard_forced();
+        }
         websites::close(self);
     }
 

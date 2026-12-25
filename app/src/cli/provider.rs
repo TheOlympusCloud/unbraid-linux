@@ -32,6 +32,10 @@ pub enum ProviderCmd {
         /// A field read from a QR code in this picture
         #[arg(long = "field-qr", value_name = "KEY=PICTURE")]
         qr: Vec<String>,
+        /// When every device slot is taken: sign out all the account's other devices, on every computer and phone (IVPN)
+        #[arg(long)]
+        #[serde(default)]
+        sign_out_others: bool,
         #[arg(skip)]
         input: Vec<(String, String)>,
     },
@@ -187,7 +191,9 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
             }
             Reply::ok(text).with(data)
         }
-        ProviderCmd::SignIn { provider: id, fields, input, .. } => sign_in(ui, id, fields, input),
+        ProviderCmd::SignIn { provider: id, fields, input, sign_out_others, .. } => {
+            sign_in(ui, id, fields, input, *sign_out_others)
+        }
         ProviderCmd::SignOut { provider: id } => {
             let Some(p) = find_provider(id) else { return no_provider(id) };
             if !accounts.contains_key(p.id()) {
@@ -258,8 +264,9 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
 }
 
 /// Signs in as the window's form does, then answers with how it went: signed in, the provider's question (exit code
-/// 4: answer it with the field it names), or why not.
-fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String)]) -> Reply {
+/// 4: answer it with the field it names), or why not. `sign_out_others`: the user agrees to that, should the account be
+/// full; it is asked for only then, and only for this command.
+fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String)], sign_out_others: bool) -> Reply {
     let Some(p) = find_provider(id) else { return no_provider(id) };
     let id = p.id();
     if ui.store().current_accounts().contains_key(id) {
@@ -288,20 +295,32 @@ fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String
             format!("{} is secret: give it with --stdin {} or --field-file {}=FILE", f.key, f.key, f.key),
         );
     }
-    ui.sign_in(id, typed);
-    until(Duration::from_secs(1), || {
-        ui.signing.borrow().contains(id) || ui.store().current_accounts().contains_key(id)
-    });
-    if !until(Duration::from_secs(120), || !ui.signing.borrow().contains(id)) {
-        return Reply::fail(FAILED, "The sign-in is taking long; the window shows how it ends");
+    ui.withdraw_forced(id);
+    let offered = || sign_out_others && ui.forms.borrow().full.contains_key(id);
+    // Known to be full while it asks a question: the answer goes with the agreement at once, as a code works only once.
+    let mut agreed = offered() && ui.forms.borrow().challenges.contains_key(id);
+    loop {
+        ui.sign_in(id, typed.clone(), agreed);
+        ui.withdraw_forced(id);
+        until(Duration::from_secs(1), || {
+            ui.signing.borrow().contains(id) || ui.store().current_accounts().contains_key(id)
+        });
+        if !until(Duration::from_secs(120), || !ui.signing.borrow().contains(id)) {
+            return Reply::fail(FAILED, "The sign-in is taking long; the window shows how it ends");
+        }
+        if agreed || !offered() {
+            break;
+        }
+        agreed = true;
     }
     if ui.store().current_accounts().contains_key(id) {
         return Reply::ok(format!("Signed in to {}", p.name()));
     }
     let f = ui.forms.borrow().clone();
     if let Some(c) = f.challenges.get(id) {
+        let option = if sign_out_others { "--sign-out-others " } else { "" };
         let mut text = format!(
-            "{}\nAnswer with: unbraid provider sign-in {id} {} again",
+            "{}\nAnswer with: unbraid provider sign-in {id} {option}{} again",
             c.message,
             if c.field.secret { format!("--stdin {}", c.field.key) } else { format!("--field {}=…", c.field.key) }
         );
@@ -315,12 +334,20 @@ fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String
                 picture = Some(file);
             }
         }
-        return Reply::fail(ASK, text).with(
-            json!({ "question": c.message, "field": c.field.key, "secret": c.field.secret, "picture": picture }),
-        );
+        let mut data =
+            json!({ "question": c.message, "field": c.field.key, "secret": c.field.secret, "picture": picture });
+        if sign_out_others {
+            data["option"] = "--sign-out-others".into();
+        }
+        return Reply::fail(ASK, text).with(data);
     }
     let error = f.errors.get(id).cloned().unwrap_or_else(|| "The sign-in didn't finish".into());
     let link = f.links.get(id).map(|l| format!("\n{l}")).unwrap_or_default();
+    if let Some(o) = f.full.get(id) {
+        let text = format!("{error}{link}\n{}\nTo agree to that, repeat the command with --sign-out-others", o.confirm);
+        return Reply::fail(ASK, text)
+            .with(json!({ "question": o.confirm, "option": "--sign-out-others", "link": f.links.get(id) }));
+    }
     Reply::fail(FAILED, format!("{error}{link}"))
 }
 
@@ -449,6 +476,92 @@ mod tests {
         }
     }
 
+    /// A full IVPN account: what signing the others out does is said, and done only with the option that agrees to it.
+    #[test]
+    fn a_full_account_signs_the_others_out_only_when_told_to() {
+        let answered = |others: bool, code: &str| {
+            let mut input = vec![("account".to_string(), "i-ABCD-EFGH-IJKL".to_string())];
+            input.extend((!code.is_empty()).then(|| ("confirmation".to_string(), code.to_string())));
+            Cmd::Provider(ProviderCmd::SignIn {
+                provider: "ivpn".into(),
+                fields: vec![],
+                files: vec![],
+                stdin: None,
+                qr: vec![],
+                sign_out_others: others,
+                input,
+            })
+        };
+        let sign_in = |others: bool| answered(others, "");
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let forced = asked.clone();
+        // Whether IVPN wants a code once it isn't full.
+        let two_factor = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let codes = two_factor.clone();
+        let answer = move |url: &str, body: &str| {
+            if !url.ends_with("/v4/session/new") {
+                return (503, String::new());
+            }
+            let force = body.contains(r#""force":true"#);
+            forced.lock().unwrap().push(force);
+            if force && codes.load(Ordering::Relaxed) && !body.contains(r#""confirmation":"123456""#) {
+                (400, r#"{"status":70011}"#.into())
+            } else if force {
+                let device = r#"{"ip_address":"172.16.1.2","kem_cipher1":"good"}"#;
+                (200, format!(r#"{{"status":200,"token":"t","wireguard":{device}}}"#))
+            } else {
+                (400, r#"{"status":602,"data":{"limit":5}}"#.into())
+            }
+        };
+        let w = world(base(), &[]);
+        let asked = || std::mem::take(&mut *asked.lock().unwrap());
+        crate::http::fake::elsewhere("https://api.ivpn.net", answer, || {
+            for _ in 0..2 {
+                let r = ask(&w, sign_in(false));
+                assert_eq!((ASK, vec![false]), (r.code, asked()), "{}", r.text);
+                assert!(r.text.starts_with("All 5 IVPN devices are in use.\nhttps://www.ivpn.net/"), "{}", r.text);
+                assert!(r.text.contains("signs out every other device") && r.text.ends_with(" --sign-out-others"));
+                assert_eq!("--sign-out-others", r.data["option"]);
+            }
+            // Agreed to, but IVPN wants a code first: only an answer given with the option signs the others out.
+            two_factor.store(true, Ordering::Relaxed);
+            for code in ["123456", ""] {
+                let r = ask(&w, sign_in(true));
+                assert_eq!((ASK, vec![false, true]), (r.code, asked()), "{}", r.text);
+                let with = "Answer with: unbraid provider sign-in ivpn --sign-out-others --field confirmation=… again";
+                assert!(r.text.ends_with(with), "{}", r.text);
+                assert_eq!(
+                    (&json!("confirmation"), &json!("--sign-out-others")),
+                    (&r.data["field"], &r.data["option"])
+                );
+                let r = ask(&w, answered(false, code));
+                assert_eq!((ASK, vec![false]), (r.code, asked()), "{}", r.text);
+                assert!(r.text.ends_with(" --sign-out-others"), "{}", r.text);
+            }
+            // What a command agreed to doesn't count in the window's form, nor the other way round.
+            let in_window = |code: &str, agreed: bool| {
+                let typed = [("account".into(), "i-ABCD-EFGH-IJKL".into()), ("confirmation".into(), code.into())];
+                w.ui.sign_in("ivpn", IndexMap::from(typed), agreed);
+                assert!(until(Duration::from_secs(10), || !w.ui.signing.borrow().contains("ivpn")));
+                asked()
+            };
+            assert_eq!((ASK, vec![false, true]), (ask(&w, sign_in(true)).code, asked()));
+            assert_eq!(vec![false], in_window("123456", false));
+            assert_eq!(vec![true], in_window("", true));
+            assert!(w.ui.forms.borrow().challenges.contains_key("ivpn"));
+            assert_eq!((ASK, vec![false]), (ask(&w, answered(false, "123456")).code, asked()));
+            assert_eq!((ASK, vec![false, true]), (ask(&w, sign_in(true)).code, asked()));
+            let r = ask(&w, answered(true, "123456"));
+            assert_eq!((OK, "Signed in to IVPN", vec![true]), (r.code, r.text.as_str(), asked()));
+            w.ui.sign_out("ivpn");
+            assert!(until(Duration::from_secs(10), || !w.ui.store().current_accounts().contains_key("ivpn")));
+            two_factor.store(false, Ordering::Relaxed);
+            let r = ask(&w, sign_in(true));
+            assert_eq!((OK, "Signed in to IVPN", vec![false, true]), (r.code, r.text.as_str(), asked()));
+        });
+        assert!(w.ui.store().current_accounts().contains_key("ivpn") && w.ui.forms.borrow().full.is_empty());
+    }
+
     /// A question's secret field isn't taken from the command line either.
     #[test]
     fn a_secret_answer_stays_off_the_command_line() {
@@ -466,6 +579,7 @@ mod tests {
                 files: vec![],
                 stdin: None,
                 qr: vec![],
+                sign_out_others: false,
             })
         };
         let r = ask(&w, sign_in(vec!["code=123456".into()]));

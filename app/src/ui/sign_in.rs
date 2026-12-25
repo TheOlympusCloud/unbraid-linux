@@ -3,7 +3,7 @@
 //! On the first run, or as Add provider (from Settings or the picker): step one picks a provider or an import, step two
 //! is that provider's form.
 
-use crate::error::Challenge;
+use crate::error::{Challenge, SlotsFull};
 use crate::providers::{self, Field};
 use indexmap::{IndexMap, IndexSet};
 
@@ -33,6 +33,8 @@ pub struct Inputs<'a> {
     pub links: &'a IndexMap<String, String>,
     /// A question a provider asked before it signs in: a two-factor code, a captcha.
     pub challenges: &'a IndexMap<String, Challenge>,
+    /// Providers that can sign the account's other devices out, for a full account.
+    pub full: &'a IndexMap<String, SlotsFull>,
 }
 
 /// A provider not signed in yet, and what its form asks for ("Username · Password").
@@ -96,6 +98,10 @@ pub struct FormView {
     /// Where the user can fix the error, and the button that opens it.
     pub link: String,
     pub link_label: String,
+    /// Every device slot is taken: what signing out the other devices does, under the button that offers it ("" for no
+    /// offer), and what the question before it says.
+    pub offer: String,
+    pub confirm: String,
     pub help: String,
     /// Every field is filled: Continue can send it.
     pub ready: bool,
@@ -156,6 +162,8 @@ pub fn view(i: &Inputs) -> SignInView {
         let id = p.id();
         let asked = i.challenges.get(id);
         let list = fields(i, id);
+        let ready = list.iter().all(|f| !text(i, id, &f.key).trim().is_empty());
+        let full = i.full.get(id).filter(|_| ready && !i.signing.contains(id));
         let n = list.len();
         FormView {
             id: id.into(),
@@ -190,8 +198,15 @@ pub fn view(i: &Inputs) -> SignInView {
             question: asked.is_some(),
             link: i.links.get(id).cloned().unwrap_or_default(),
             link_label: format!("Open the {} client area", p.name()),
+            offer: full.map_or(String::new(), |_| {
+                format!(
+                    "{} signs out every other device on this account, then this computer signs in. You are asked first.",
+                    p.name()
+                )
+            }),
+            confirm: full.map(|o| o.confirm.clone()).unwrap_or_default(),
             help: format!("{} Stored encrypted on this computer.", p.help()),
-            ready: list.iter().all(|f| !text(i, id, &f.key).trim().is_empty()),
+            ready,
             busy: i.signing.contains(id),
             done: i.accounts.contains_key(id),
         }
@@ -232,6 +247,7 @@ mod tests {
         errors: IndexMap<String, String>,
         links: IndexMap<String, String>,
         challenges: IndexMap<String, Challenge>,
+        full: IndexMap<String, SlotsFull>,
     }
 
     impl World {
@@ -247,6 +263,7 @@ mod tests {
                 errors: &self.errors,
                 links: &self.links,
                 challenges: &self.challenges,
+                full: &self.full,
             }
         }
     }
@@ -320,6 +337,33 @@ mod tests {
         assert!(view(&w.inputs()).form.busy && submit(&w.inputs()).is_none());
         w.accounts.insert("pia".into(), "x".into());
         assert!(view(&w.inputs()).form.done);
+    }
+
+    /// A full account offers to sign out the others, asking first; not while a sign-in is under way or an answer missing.
+    #[test]
+    fn a_full_account_offers_to_sign_out_the_others() {
+        let mut w = World { step: Some("ivpn".into()), ..World::default() };
+        assert_eq!(("", ""), (view(&w.inputs()).form.offer.as_str(), view(&w.inputs()).form.confirm.as_str()));
+        let offer = SlotsFull {
+            message: "All 5 IVPN devices are in use.".into(),
+            url: "https://www.ivpn.net/account".into(),
+            confirm: "They lose their connection.".into(),
+            retry: IndexMap::from([("force".to_string(), "i-ABCD-EFGH-IJKL".to_string())]),
+        };
+        w.full.insert("ivpn".into(), offer);
+        assert!(view(&w.inputs()).form.offer.is_empty());
+        w.form.insert(form_key("ivpn", "account"), "i-ABCD-EFGH-IJKL".into());
+        let f = view(&w.inputs()).form;
+        assert_eq!(
+            "IVPN signs out every other device on this account, then this computer signs in. You are asked first.",
+            f.offer
+        );
+        assert_eq!("They lose their connection.", f.confirm);
+        w.signing.insert("ivpn".into());
+        assert!(view(&w.inputs()).form.offer.is_empty() && view(&w.inputs()).form.confirm.is_empty());
+        w.signing.clear();
+        w.step = Some("pia".into());
+        assert!(view(&w.inputs()).form.offer.is_empty(), "another provider's");
     }
 
     /// A question the provider asked is one more field, with its picture; its message reads as an instruction.

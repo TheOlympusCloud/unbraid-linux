@@ -534,8 +534,9 @@ component Item inherits GroupRow {
 }
 
 // The tonal button for a page's main action (Add connection).
-component Tonal inherits Rectangle {
+export component Tonal inherits Rectangle {
     in property <string> text;
+    in property <string> icon: Icons.add;
     in property <bool> force-hover;
     callback clicked();
     height: 56px;
@@ -546,7 +547,7 @@ component Tonal inherits Rectangle {
         alignment: center;
         cross-axis-alignment: center;
         Icon {
-            icon: Icons.add;
+            icon: root.icon;
             size: 22px;
             tint: Ink.accent;
         }

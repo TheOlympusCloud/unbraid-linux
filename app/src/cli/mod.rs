@@ -462,7 +462,7 @@ impl Secret {
 /// refused.
 fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
     match &mut cmd {
-        Cmd::Provider(ProviderCmd::SignIn { provider, fields, files, stdin, qr, input }) => {
+        Cmd::Provider(ProviderCmd::SignIn { provider, fields, files, stdin, qr, input, .. }) => {
             *input = provider::sign_in_input(provider, fields, files, stdin.as_deref(), qr)?;
         }
         Cmd::Server(ServerCmd::Import { file, secret, text, file_name, .. }) => {

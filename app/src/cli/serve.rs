@@ -384,6 +384,7 @@ pub(super) mod tests {
                 files: vec![],
                 stdin: None,
                 qr: vec![],
+                sign_out_others: false,
                 input: vec![("pin".into(), "1".into())],
             }),
         );
