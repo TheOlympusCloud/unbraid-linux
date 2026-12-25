@@ -1,0 +1,401 @@
+{
+    "dns": {
+        "cache_capacity": 4096,
+        "final": "dns-r-iv",
+        "optimistic": {
+            "enabled": true,
+            "timeout": "1h"
+        },
+        "rules": [
+            {
+                "domain_suffix": [
+                    "local",
+                    "lan",
+                    "home.arpa",
+                    "fritz.box"
+                ],
+                "server": "local"
+            },
+            {
+                "preferred_by": [
+                    "local"
+                ],
+                "server": "local"
+            },
+            {
+                "query_type": [
+                    "A",
+                    "AAAA"
+                ],
+                "rewrite_ttl": 1,
+                "server": "fake"
+            },
+            {
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ],
+                "server": "dns-r-is",
+                "type": "logical"
+            }
+        ],
+        "servers": [
+            {
+                "inet4_range": "198.18.0.0/18",
+                "tag": "fake",
+                "type": "fakeip"
+            },
+            {
+                "tag": "local",
+                "type": "local"
+            },
+            {
+                "detour": "r-iv",
+                "server": "172.16.0.1",
+                "tag": "dns-r-iv",
+                "type": "udp"
+            },
+            {
+                "detour": "r-is",
+                "server": "172.16.0.1",
+                "tag": "dns-r-is",
+                "type": "udp"
+            }
+        ],
+        "strategy": "ipv4_only",
+        "timeout": "5s"
+    },
+    "endpoints": [
+        {
+            "address": [
+                "10.5.0.2/32"
+            ],
+            "detour": "v2-r-iv",
+            "mtu": 1280,
+            "peers": [
+                {
+                    "address": "185.5.5.5",
+                    "allowed_ips": [
+                        "0.0.0.0/0"
+                    ],
+                    "persistent_keepalive_interval": 25,
+                    "port": 15351,
+                    "pre_shared_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+                    "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30="
+                }
+            ],
+            "private_key": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI=",
+            "tag": "r-iv",
+            "type": "wireguard"
+        },
+        {
+            "address": [
+                "10.5.0.2/32"
+            ],
+            "detour": "v2-r-is",
+            "mtu": 1280,
+            "peers": [
+                {
+                    "address": "185.6.6.6",
+                    "allowed_ips": [
+                        "0.0.0.0/0"
+                    ],
+                    "persistent_keepalive_interval": 25,
+                    "port": 15351,
+                    "pre_shared_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+                    "public_key": "CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg="
+                }
+            ],
+            "private_key": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI=",
+            "tag": "r-is",
+            "type": "wireguard"
+        }
+    ],
+    "inbounds": [
+        {
+            "address": [
+                "172.19.0.1/30"
+            ],
+            "auto_route": true,
+            "mtu": 9000,
+            "stack": "gvisor",
+            "strict_route": true,
+            "tag": "tun",
+            "type": "tun",
+            "udp_timeout": "30m"
+        },
+        {
+            "listen": "127.0.0.1",
+            "listen_port": 40000,
+            "tag": "probe",
+            "type": "mixed",
+            "users": [
+                {
+                    "password": "golden-pw",
+                    "username": "r-iv"
+                },
+                {
+                    "password": "golden-pw",
+                    "username": "r-is"
+                }
+            ]
+        }
+    ],
+    "log": {
+        "level": "warn",
+        "timestamp": false
+    },
+    "outbounds": [
+        {
+            "tag": "direct",
+            "type": "direct"
+        },
+        {
+            "alter_id": 0,
+            "security": "none",
+            "server": "186.5.5.5",
+            "server_port": 80,
+            "tag": "v2-r-iv",
+            "transport": {
+                "headers": {
+                    "Accept-Encoding": "gzip, deflate",
+                    "Connection": "keep-alive",
+                    "Pragma": "no-cache",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/53.0.2785.143 Safari/537.36"
+                },
+                "host": [
+                    "www.inet-telecom.com"
+                ],
+                "method": "GET",
+                "path": "/",
+                "type": "http"
+            },
+            "type": "vmess",
+            "uuid": "27de860d-5601-412d-8b71-baa048a94b98"
+        },
+        {
+            "alter_id": 0,
+            "security": "none",
+            "server": "186.6.6.6",
+            "server_port": 80,
+            "tag": "v2-r-is",
+            "transport": {
+                "headers": {
+                    "Accept-Encoding": "gzip, deflate",
+                    "Connection": "keep-alive",
+                    "Pragma": "no-cache",
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/53.0.2785.143 Safari/537.36"
+                },
+                "host": [
+                    "www.inet-telecom.com"
+                ],
+                "method": "GET",
+                "path": "/",
+                "type": "http"
+            },
+            "type": "vmess",
+            "uuid": "27de860d-5601-412d-8b71-baa048a94b98"
+        }
+    ],
+    "route": {
+        "auto_detect_interface": true,
+        "default_domain_resolver": "local",
+        "final": "r-iv",
+        "find_process": true,
+        "rules": [
+            {
+                "action": "reject",
+                "inbound": [
+                    "r-iv",
+                    "r-is"
+                ]
+            },
+            {
+                "action": "hijack-dns",
+                "inbound": [
+                    "tun"
+                ],
+                "protocol": "dns"
+            },
+            {
+                "action": "hijack-dns",
+                "inbound": [
+                    "tun"
+                ],
+                "network": "udp",
+                "port": 53
+            },
+            {
+                "action": "reject",
+                "ip_cidr": [
+                    "198.18.64.0/18",
+                    "198.18.128.0/18",
+                    "198.18.192.0/18",
+                    "198.19.0.0/18",
+                    "198.19.64.0/18",
+                    "198.19.128.0/18",
+                    "198.19.192.0/18"
+                ],
+                "no_drop": true
+            },
+            {
+                "action": "resolve",
+                "inbound": [
+                    "tun"
+                ],
+                "process_path": [
+                    "/usr/lib/unbraid/bin/unbraid"
+                ],
+                "server": "local"
+            },
+            {
+                "inbound": [
+                    "tun"
+                ],
+                "outbound": "direct",
+                "process_path": [
+                    "/usr/lib/unbraid/bin/unbraid"
+                ]
+            },
+            {
+                "action": "resolve",
+                "auth_user": [
+                    "r-iv"
+                ],
+                "inbound": "probe",
+                "server": "dns-r-iv"
+            },
+            {
+                "auth_user": [
+                    "r-iv"
+                ],
+                "inbound": "probe",
+                "outbound": "r-iv"
+            },
+            {
+                "action": "resolve",
+                "auth_user": [
+                    "r-is"
+                ],
+                "inbound": "probe",
+                "server": "dns-r-is"
+            },
+            {
+                "auth_user": [
+                    "r-is"
+                ],
+                "inbound": "probe",
+                "outbound": "r-is"
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "action": "resolve",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ],
+                "server": "dns-r-is",
+                "type": "logical"
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ],
+                "outbound": "direct"
+            },
+            {
+                "mode": "or",
+                "outbound": "r-is",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/firefox/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "firefox"
+                        ]
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "reject",
+                "mode": "and",
+                "rules": [
+                    {
+                        "mode": "and",
+                        "rules": [
+                            {
+                                "user_id": [
+                                    1000
+                                ]
+                            },
+                            {
+                                "invert": true,
+                                "process_path_regex": [
+                                    "."
+                                ]
+                            }
+                        ],
+                        "type": "logical"
+                    },
+                    {
+                        "invert": true,
+                        "network": "icmp"
+                    }
+                ],
+                "type": "logical"
+            },
+            {
+                "action": "resolve",
+                "server": "dns-r-iv"
+            },
+            {
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ],
+                "outbound": "direct"
+            }
+        ]
+    }
+}

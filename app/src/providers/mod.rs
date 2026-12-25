@@ -17,6 +17,7 @@ use crate::model::{Country, Link, Location, Server};
 use indexmap::IndexMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 
 /// Key of a provider's own blocking switch on its page ("on"/"off"); a route can override it ([`crate::model::Route::filter`]).
@@ -87,6 +88,17 @@ pub static JUNK: LazyLock<Opt> = LazyLock::new(|| Opt {
 /// The MTU a provider's tunnels use, from its page's [`MTU_OPT`].
 pub fn mtu(value: Option<&str>) -> i32 {
     value.and_then(|v| v.parse::<i32>().ok()).filter(|m| (MTU_MIN..=MTU_MAX).contains(m)).unwrap_or(MTU_MIN)
+}
+
+/// Whether `typed` is one of `p`'s [`Provider::typed_ports`].
+pub fn takes_port(p: &dyn Provider, typed: &str) -> bool {
+    typed.parse().is_ok_and(|n: i32| p.typed_ports().iter().any(|r| r.contains(&n)))
+}
+
+/// `p`'s [`Provider::typed_ports`] in words: "5500–19999 or 30000–65000"; "" for none.
+pub fn port_ranges(p: &dyn Provider) -> String {
+    let ranges = p.typed_ports().iter().map(|r| format!("{}–{}", r.start(), r.end()));
+    ranges.collect::<Vec<_>>().join(" or ")
 }
 
 /// Whether the earlier app counted `e` as an I/O failure, one a provider may fall back from: every kind but bad input
@@ -245,6 +257,10 @@ pub trait Provider: Send + Sync {
     }
     fn defaults(&self) -> IndexMap<String, String> {
         IndexMap::new()
+    }
+    /// Port numbers its servers take besides the ones it lists: typed in, its [`PORT_OPT`] setting takes them too.
+    fn typed_ports(&self) -> &'static [RangeInclusive<i32>] {
+        &[]
     }
     fn blocking_dns(&self, _opts: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         None

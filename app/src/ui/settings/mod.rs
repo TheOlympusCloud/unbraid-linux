@@ -42,7 +42,7 @@ use tailscale::tailscale_page;
 use crate::desktop_settings::Theme;
 use crate::manual::clean_name;
 use crate::model::{CarriesDefault, Filter, Home, OWN, Route, Setup, own_dns, take_graphemes};
-use crate::providers::{Device, Opt, Provider};
+use crate::providers::{Device, Opt, Provider, takes_port};
 use crate::taildrop::Sending;
 use crate::ts_devices::TsDevice;
 use crate::ts_login::{self, SignIn};
@@ -127,6 +127,8 @@ pub enum Act {
     DeleteStats,
     /// Provider `arg`'s own limit, as typed.
     Limit,
+    /// The port provider `arg`'s tunnels use, as typed.
+    Port,
     /// Signs out of provider `arg`.
     SignOut,
     RenameServer,
@@ -554,17 +556,20 @@ pub fn valid(key: &str, a: &str) -> bool {
         "tskey" => !a.trim().is_empty(),
         "subnets" => home_subnets(a).is_some(),
         k if k.starts_with("limit:") => a.is_empty() || a.parse::<i32>().is_ok_and(|n| (1..=999).contains(&n)),
+        k if k.starts_with("port:") => crate::providers::get(&k["port:".len()..]).is_some_and(|p| takes_port(p, a)),
         k if k.starts_with("server:") => !clean_name(a, NAME).is_empty(),
         _ => true,
     }
 }
 
-/// What a dialog's field keeps of what's typed: a limit's digits (three at most), a server's name (40 characters), a
-/// filter's profile or addresses (600). A local name (255: 253, a final dot and one more) and its server's address (40)
-/// keep more than either can have, so what's pasted is refused rather than cut to something that happens to be valid.
+/// What a dialog's field keeps of what's typed: a limit's digits (three at most) or a port's (five), a server's name
+/// (40 characters), a filter's profile or addresses (600). A local name (255: 253, a final dot and one more) and its
+/// server's address (40) keep more than either can have, so what's pasted is refused rather than cut to something that
+/// happens to be valid.
 pub fn clean(key: &str, text: &str) -> String {
     match key {
         k if k.starts_with("limit:") => text.chars().filter(char::is_ascii_digit).take(3).collect(),
+        k if k.starts_with("port:") => text.chars().filter(char::is_ascii_digit).take(5).collect(),
         k if k.starts_with("server:") => take_graphemes(text, NAME), // cleaned once saved: a space may be typed
         k if k.starts_with("filter:") => text.chars().take(600).collect(),
         "names" => text.chars().take(255).collect(),
@@ -695,6 +700,9 @@ pub(super) mod tests {
     fn dialog_fields() {
         assert!(valid("limit:nord", "") && valid("limit:nord", "12") && !valid("limit:nord", "0"));
         assert_eq!("123", clean("limit:nord", "1a2b34"));
+        assert!(valid("port:ivpn", "12345") && !valid("port:ivpn", "20000") && !valid("port:ivpn", ""));
+        assert!(!valid("port:nord", "12345"), "its servers take the listed ports only");
+        assert_eq!("12345", clean("port:ivpn", " 12 3456"));
         assert!(
             valid("tsserver", "")
                 && valid("tsserver", " https://hs.example.com:8080/x ")

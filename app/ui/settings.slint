@@ -14,7 +14,7 @@ export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets,
-    delete-stats, limit, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules
+    delete-stats, limit, port, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules
 }
 
 // What ends a row.
@@ -328,6 +328,8 @@ export global SettingsPage {
             self.delete-stats();
         } else if r.act == SettingsAct.limit {
             self.set-limit(r.arg, a);
+        } else if r.act == SettingsAct.port {
+            self.set-opt(r.arg, "port", a);
         } else if r.act == SettingsAct.sign-out {
             self.sign-out(r.arg);
         } else if r.act == SettingsAct.rename-server {
