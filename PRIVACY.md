@@ -16,6 +16,9 @@ connects to, and why.
   that can't be saved for 24 hours is deleted the next time unbraid is connected with Tailscale on. While it waits, its
   name and when it arrived are noted in unbraid's own folder, which only you can open.
 - The list of installed apps is read on your computer, so you can assign routes, and never leaves it.
+- The names of the Wi-Fi networks you give a profile of their own, or trust, are kept with your setup. The name of the
+  Wi-Fi you're on is read from NetworkManager on this computer: it is not kept unless you add it, not written to a log,
+  and never sent anywhere.
 - Statistics, when you turn them on, and speed test results are kept only on your computer. They hold how much data
   each app moved, and each website you gave a route of its own; nothing else of where you browse.
 
