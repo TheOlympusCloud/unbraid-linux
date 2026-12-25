@@ -60,12 +60,12 @@ pub fn parse(text: &str, s: &Setup) -> Option<Preview> {
     Some(list)
 }
 
-/// `line` up to its comment. An ad blocker's cosmetic filter ("example.com##.ad") has no comment there: cut, it would
-/// read as the whole website.
+/// `line` up to its comment. An ad blocker's cosmetic filter ("example.com##.ad", "example.com#@$#x") has no comment
+/// there: cut, it would read as the whole website.
 fn without_comment(line: &str) -> &str {
     let Some(at) = line.find('#') else { return line };
     let rest = &line[at + 1..];
-    let cosmetic = rest.strip_prefix(['@', '?', '$']).unwrap_or(rest).starts_with('#');
+    let cosmetic = rest.trim_start_matches(['@', '?', '$', '%']).starts_with('#');
     let apart = line[..at].chars().next_back().is_none_or(char::is_whitespace);
     if cosmetic && !apart { line } else { &line[..at] }
 }
@@ -190,7 +190,8 @@ mod tests {
 
     #[test]
     fn cosmetic_filters_are_skipped_and_comments_are_not() {
-        let filters = ["example.com##.ad", "example.com#@#.ad", "example.com#?#x", "example.com#$#x"];
+        let kinds = ["##", "#@#", "#?#", "#@?#", "#$#", "#@$#", "#$?#", "#@$?#", "#%#", "#@%#"];
+        let filters = kinds.map(|kind| format!("example.com{kind}x"));
         let list = read(&format!("{}\nother.example # note\n0.0.0.0 a.com #x", filters.join("\n")));
         assert_eq!(vec!["other.example", "a.com"], names(&list));
         assert_eq!(filters.to_vec(), list.skipped.iter().map(|s| s.text.as_str()).collect::<Vec<_>>());
