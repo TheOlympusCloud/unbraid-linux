@@ -42,10 +42,16 @@ pub fn home_tunnels(s: &Setup) -> Vec<&'static str> {
         .collect()
 }
 
-/// Routes that have no tunnel now, as far as the window can see: those of providers that gave none.
+/// Routes that have no tunnel now, as far as the window can see: those of providers that gave none, those that can't use
+/// the route they go through first, and those that go through one of these.
 fn unusable(s: &Setup, v: &VpnState) -> IndexSet<String> {
-    let stuck = |r: &&Route| v.phase == Phase::On && !r.imported() && v.stuck.contains_key(&r.loc.provider);
-    s.routes.iter().filter(stuck).map(|r| r.id.clone()).collect()
+    let stuck = |r: &Route| v.phase == Phase::On && !r.imported() && v.stuck.contains_key(&r.loc.provider);
+    let none = s.routes.iter().filter(|r| stuck(r) || s.via_problem(r).is_some());
+    let mut out: IndexSet<String> = none.map(|r| r.id.clone()).collect();
+    let through = s.routes.iter().filter(|r| r.via.as_ref().is_some_and(|e| out.contains(e)));
+    let through: Vec<String> = through.map(|r| r.id.clone()).collect();
+    out.extend(through);
+    out
 }
 
 /// `via`'s tunnel comes up: Tailscale hasn't reported Running yet, as for the seconds after every engine start. The home
@@ -776,6 +782,14 @@ mod tests {
         let stuck = VpnState { stuck: [("nord".to_string(), true)].into_iter().collect(), ..on() };
         assert_eq!(no("Netherlands has no tunnel right now"), line(&public, &s, &stuck));
         assert_eq!(none(), unusable(&s, &VpnState { phase: Phase::Off, ..stuck }));
+        // So does going first through a route that is gone, or through one without a tunnel of its own.
+        let via = |to: &str| change(&s, |s| s.routes[0].via = Some(to.into()));
+        assert_eq!(no("Netherlands has no tunnel right now"), line(&public, &via("gone"), &on()));
+        let mut chain = via("first");
+        chain.routes.push(Route::new("first", Location::country("pia", 1, "SE", "Sweden")));
+        assert_eq!(none(), unusable(&chain, &on()));
+        let stuck = VpnState { stuck: [("pia".to_string(), true)].into_iter().collect(), ..on() };
+        assert_eq!(IndexSet::from(["first".to_string(), chain.routes[0].id.clone()]), unusable(&chain, &stuck));
         let kind = no("unbraid can't use this kind of server");
         for servers in [
             vec![outside("https://dns.example.com/dns-query")],

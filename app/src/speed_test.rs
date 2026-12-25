@@ -692,7 +692,9 @@ impl Combined {
             let others = |p: &str| live().counts.others(p, accounts.get(p));
             let over = limits::over(&testing(&up), &testing(&more), others, limit);
             let ts = testing(&up).ts_exit();
-            if r.ts_exit.is_some() && ts.is_some() && ts != r.ts_exit {
+            if self.setup.via_problem(r).is_some() {
+                leg(mine, e, |l| l.error = Some("The route can't be used for the test.".into()));
+            } else if r.ts_exit.is_some() && ts.is_some() && ts != r.ts_exit {
                 leg(mine, e, |l| {
                     l.error = Some("Tailscale has one exit node at a time, and another route uses it.".into())
                 });
