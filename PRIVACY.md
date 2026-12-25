@@ -31,7 +31,8 @@ connects to, and why.
   - NordVPN: `api.nordvpn.com`, and `downloads.nordcdn.com` for its OpenVPN files.
   - Mullvad: `api.mullvad.net`.
   - Private Internet Access: `www.privateinternetaccess.com` and `serverlist.piaservers.net`.
-  - IVPN: `api.ivpn.net`.
+  - IVPN: `api.ivpn.net`. It gets a new key for this computer when unbraid connects, once a week or as often as you
+    choose.
   - Surfshark: `api.surfshark.com`.
   - Windscribe: `assets.windscribe.com`.
   - AirVPN: `airvpn.org`. With an API key, it is also asked how many connections your account has open, to warn you

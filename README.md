@@ -321,10 +321,35 @@ can't connect, the second one's apps have no internet: it never goes around it. 
 second says *Entry route removed* and stays blocked until you choose another or *Straight to the server*. Both count
 towards a provider's connection limit, and the second is slower, as its traffic takes both servers.
 
+Between two IVPN routes in different countries, the choice marked *one tunnel* uses IVPN's own multi-hop: the first
+server passes the second route's tunnel on.
+
 ### Networks that block VPNs
 
 *Junk packets*, in a WireGuard provider's Advanced settings, sends a few random packets before each connection starts,
 which gets past some VPN blocking. The servers ignore them. It is off unless you turn it on.
+
+IVPN has two more, on its page in Settings. *Port* takes one of the listed ports or, under *Another port*, any UDP port
+from 5500–19999 or 30000–65000. *Disguise* carries the tunnel inside V2Ray, which looks like an ordinary web request, to
+TCP port 80 of IVPN's server. A route never connects without it while it is on: if IVPN's server can't do it, the
+route's apps have no internet. *Port* and *Junk packets* don't apply then, and it doesn't work together with *Via* yet.
+
+```bash
+unbraid provider set ivpn port 12345
+unbraid provider set ivpn disguise v2ray                  # off again: off
+```
+
+### IVPN's keys and devices
+
+IVPN's tunnels also use a quantum-safe key, agreed when you sign in, so traffic recorded today stays safe from future
+quantum computers. unbraid doesn't finish a sign-in that IVPN gives no such key. If you signed in with an older version,
+the key comes with the next new key, when unbraid connects; IVPN's page in Settings says whether you have it. The computer
+gets a new key once a week when unbraid connects, or as often as you choose under *New key*. A change that couldn't be
+finished is tried again, and the route says so meanwhile.
+
+If all the devices of your plan are in use, you can sign out the others from the sign-in form, which asks first. That
+signs out every other device on the account, phones and IVPN's own apps too. On the command line, `unbraid provider
+sign-in ivpn` stops with exit code 4 then, until you repeat it with `--sign-out-others`.
 
 ### Websites and Block
 
