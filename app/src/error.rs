@@ -14,6 +14,9 @@ pub enum Error {
     /// The provider's list was read and no longer has a pinned server: final, so no older copy of it is used instead.
     #[error("{0} is no longer offered. Pick another server")]
     NoLongerOffered(String),
+    /// The same of the server a route goes through first, by its provider's own multi-hop: `server` is its name.
+    #[error("{message}")]
+    EntryGone { message: String, server: String },
     /// A saved server's address is one no server can have ([`crate::addr`]): final too, and the user is told.
     #[error("{0} has a saved address that can't be used. Pick the server again")]
     BadAddress(String),
@@ -23,6 +26,10 @@ pub enum Error {
     /// A failure with a message meant for the user ([`crate::redact`] keeps secrets out of it).
     #[error("{0}")]
     Fail(String),
+    /// A route can't use its [`crate::model::Route::via`], or waits for the route it goes through first: no fault of its
+    /// provider's.
+    #[error("{0}")]
+    Via(String),
     /// A sign-in that failed, and left a device at the provider that the user has to remove by hand: told even when its
     /// form is closed.
     #[error("{0}")]

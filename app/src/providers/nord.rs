@@ -140,6 +140,7 @@ impl Provider for Nord {
                 ports: vec![],
                 entries: vec![],
                 port_entry: Default::default(),
+                ways: Default::default(),
             });
         }
         // OpenVPN: Nord publishes one profile per server; the login is the account's service credentials.

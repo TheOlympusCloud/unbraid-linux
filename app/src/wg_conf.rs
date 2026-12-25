@@ -142,6 +142,9 @@ pub fn parse(raw: &str, name: &str) -> Result<WgPeer> {
         dns,
         mtu,
         keepalive,
+        vmess: None,
+        ss: None,
+        junk: 0,
     })
 }
 

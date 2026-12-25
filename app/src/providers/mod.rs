@@ -28,6 +28,14 @@ pub const AUTO: &str = "auto";
 pub const MTU_OPT: &str = "mtu";
 pub const MTU_MIN: i32 = 1280;
 pub const MTU_MAX: i32 = 1420;
+/// Key of a WireGuard provider's disguise setting, for networks that block VPNs: "off", "v2ray" ([`crate::model::Vmess`])
+/// or "shadowsocks" ([`crate::model::SsHop`]).
+pub const DISGUISE_OPT: &str = "disguise";
+/// Key of every WireGuard provider's junk packets switch ([`JUNK`]).
+pub const JUNK_OPT: &str = "junk";
+/// Random packets before each handshake ([`crate::model::WgPeer::junk`]) while [`JUNK_OPT`] is on: AmneziaWG's compatible
+/// mode, five of 30 to 100 bytes.
+pub const JUNK_COUNT: i32 = 5;
 /// Key of a provider's entry address setting: the number of one of a server's entries, from 1.
 pub const ENTRY_OPT: &str = "entry";
 /// A route's protocol ([`Provider::protocols`]) that is WireGuard until that fails on every port of this network, then
@@ -46,7 +54,11 @@ pub const ROTATE_CHOICES: [(&str, &str); 6] = [
 
 /// Settings every provider page has, with their defaults.
 pub fn common_default(key: &str) -> Option<String> {
-    (key == MTU_OPT).then(|| AUTO.to_string())
+    match key {
+        MTU_OPT => Some(AUTO.into()),
+        JUNK_OPT => Some("off".into()),
+        _ => None,
+    }
 }
 
 /// The MTU setting every WireGuard provider's page has.
@@ -59,6 +71,16 @@ pub static MTU: LazyLock<Opt> = LazyLock::new(|| Opt {
         MTU_OPT,
         "MTU",
         "Default works on every network. Larger can be faster on Wi-Fi but can stall uploads on mobile data",
+    )
+});
+
+/// The junk packets switch every WireGuard provider's page has.
+pub static JUNK: LazyLock<Opt> = LazyLock::new(|| Opt {
+    advanced: true,
+    ..Opt::new(
+        JUNK_OPT,
+        "Junk packets",
+        "Sends a few random packets before each connection starts, which gets past some VPN blocking. The servers ignore them",
     )
 });
 
@@ -260,6 +282,15 @@ pub trait Provider: Send + Sync {
     }
     fn key_setup_ms(&self) -> u64 {
         0
+    }
+    /// Whether one of its servers can forward a tunnel to another ([`crate::model::Route::via_native`]).
+    fn native_hop(&self) -> bool {
+        false
+    }
+    /// Whether [`Provider::connect`] contacts the server itself, so that one behind another route would still see this
+    /// computer's address.
+    fn via_unsafe(&self) -> bool {
+        false
     }
 }
 

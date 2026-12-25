@@ -199,6 +199,7 @@ pub fn pick<'p>(
                 ports: vec![],
                 entries: vec![],
                 port_entry: Default::default(),
+                ways: Default::default(),
             })
         } else if let Some(o) = &r.ovpn {
             Ok(Link::Ovpn {
@@ -338,13 +339,14 @@ struct Ports {
 }
 
 fn ported_one(setup: &Setup, p: Option<&str>, l: &Link, lists: &IndexMap<Option<String>, Ports>, step: usize) -> Link {
-    let Link::Wg { server, peer, ports, entries, port_entry } = l else { return l.clone() };
+    let Link::Wg { server, peer, ports, entries, port_entry, ways } = l else { return l.clone() };
     let with = |peer: WgPeer| Link::Wg {
         server: server.clone(),
         peer,
         ports: ports.clone(),
         entries: entries.clone(),
         port_entry: port_entry.clone(),
+        ways: ways.clone(),
     };
     let Some(p) = p else { return with(WgPeer { mtu: peer.mtu.min(MTU_MIN), ..peer.clone() }) };
     let (own_host, own_port) =
@@ -516,7 +518,14 @@ mod tests {
             &format!("{}:51820", sv.ip),
             strs(&["0.0.0.0/0"]),
         );
-        Link::Wg { server: sv.clone(), peer, ports: vec![], entries: vec![], port_entry: Default::default() }
+        Link::Wg {
+            server: sv.clone(),
+            peer,
+            ports: vec![],
+            entries: vec![],
+            port_entry: Default::default(),
+            ways: Default::default(),
+        }
     }
 
     fn server(n: &str, ip: Option<&str>) -> Server {
@@ -1239,11 +1248,19 @@ mod tests {
                     ports: vec![1637, 47107],
                     entries: strs(&["198.51.100.1", "198.51.100.3"]),
                     port_entry: Default::default(),
+                    ways: Default::default(),
                 },
             ),
             (
                 "2".to_string(),
-                Link::Wg { server: a(), peer, ports: vec![], entries: vec![], port_entry: Default::default() },
+                Link::Wg {
+                    server: a(),
+                    peer,
+                    ports: vec![],
+                    entries: vec![],
+                    port_entry: Default::default(),
+                    ways: Default::default(),
+                },
             ),
         ]);
         let at = |s: &Setup, step: &[(&str, usize)]| -> IndexMap<String, String> {
@@ -1261,7 +1278,17 @@ mod tests {
         let wg = |(id, endpoint, ports, entries): &(&str, &str, &[i32], &[&str])| {
             let peer = WgPeer::new("x", "k", strs(&["10.0.0.2/32"]), "p", endpoint, strs(&["0.0.0.0/0"]));
             let port_entry = ports.iter().filter(|p| **p == 51820).map(|p| (*p, 2)).collect();
-            (id.to_string(), Link::Wg { server: a(), peer, ports: ports.to_vec(), entries: strs(entries), port_entry })
+            (
+                id.to_string(),
+                Link::Wg {
+                    server: a(),
+                    peer,
+                    ports: ports.to_vec(),
+                    entries: strs(entries),
+                    port_entry,
+                    ways: Default::default(),
+                },
+            )
         };
         tunnels.iter().map(wg).collect()
     }
@@ -1335,6 +1362,7 @@ mod tests {
             ports: vec![2049, 443, 53],
             entries: vec![],
             port_entry: Default::default(),
+            ways: Default::default(),
         };
         let s = setup(vec![
             Route::new("1", loc("NL")),
@@ -1350,6 +1378,7 @@ mod tests {
                     ports: vec![1, 2],
                     entries: vec![],
                     port_entry: Default::default(),
+                    ways: Default::default(),
                 },
             ),
         ]);
@@ -1366,7 +1395,14 @@ mod tests {
             ("1".to_string(), l),
             (
                 "3".to_string(),
-                Link::Wg { server: a(), peer, ports: vec![], entries: vec![], port_entry: Default::default() },
+                Link::Wg {
+                    server: a(),
+                    peer,
+                    ports: vec![],
+                    entries: vec![],
+                    port_entry: Default::default(),
+                    ways: Default::default(),
+                },
             ),
         ]);
         let s3 = setup(vec![Route::new("1", loc("NL")), Route::new("3", loc("DE"))]);
@@ -1386,7 +1422,14 @@ mod tests {
             &format!("{ip}:{}", ports.first().unwrap_or(&51820)),
             strs(&["0.0.0.0/0"]),
         );
-        Link::Wg { server: server("s", Some(ip)), peer, ports, entries: vec![], port_entry: Default::default() }
+        Link::Wg {
+            server: server("s", Some(ip)),
+            peer,
+            ports,
+            entries: vec![],
+            port_entry: Default::default(),
+            ways: Default::default(),
+        }
     }
 
     /// Automatic steps per tunnel: routes on one server move on together, the provider's other servers keep their port.
@@ -1426,8 +1469,14 @@ mod tests {
             endpoint: format!("{}:443", a().ip),
             ..peer.clone()
         };
-        let answer =
-            Link::Wg { server: sv, peer, ports: vec![51820, 443], entries: vec![], port_entry: Default::default() };
+        let answer = Link::Wg {
+            server: sv,
+            peer,
+            ports: vec![51820, 443],
+            entries: vec![],
+            port_entry: Default::default(),
+            ways: Default::default(),
+        };
         let p = Fake { connect: Some(Box::new(move |_| Ok(answer.clone()))), ..Fake::new(vec![a()]) };
         let s = setup(vec![
             Route::new("1", loc("NL")),
@@ -1462,7 +1511,14 @@ mod tests {
         let connect = |l: &Location| {
             let server = l.pinned.clone().unwrap();
             let ports = if server == a() { vec![51820] } else { vec![443] };
-            Ok(Link::Wg { peer: peer(&server), server, ports, entries: vec![], port_entry: Default::default() })
+            Ok(Link::Wg {
+                peer: peer(&server),
+                server,
+                ports,
+                entries: vec![],
+                port_entry: Default::default(),
+                ways: Default::default(),
+            })
         };
         let p = Fake { connect: Some(Box::new(connect)), ..Fake::new(vec![a(), b()]) };
         // Of the ports [51820, 443], "a" is on the second; without b's it is back on 51820, where "own a" already is.
@@ -1505,6 +1561,7 @@ mod tests {
             ports: vec![],
             entries: vec![],
             port_entry: Default::default(),
+            ways: Default::default(),
         };
         let links =
             IndexMap::from([("1".to_string(), wg(&peer)), ("2".to_string(), wg(&peer)), ("3".to_string(), wg(&small))]);

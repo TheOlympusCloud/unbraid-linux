@@ -547,7 +547,14 @@ pub(crate) fn link(
             vec!["0.0.0.0/0".into()],
         )
     };
-    Ok(Link::Wg { server: sv, peer, ports: PORTS.to_vec(), entries: vec![], port_entry: Default::default() })
+    Ok(Link::Wg {
+        server: sv,
+        peer,
+        ports: PORTS.to_vec(),
+        entries: vec![],
+        port_entry: Default::default(),
+        ways: Default::default(),
+    })
 }
 
 /// `p` as the fresh list has it, found by host name, else by IP.

@@ -38,8 +38,10 @@ pub fn message(e: &(dyn std::error::Error + 'static), fallback: &str) -> String 
         Some(
             Error::Auth { .. }
             | Error::Fail(_)
+            | Error::Via(_)
             | Error::DeviceLeft(_)
             | Error::NoLongerOffered(_)
+            | Error::EntryGone { .. }
             | Error::BadAddress(_)
             | Error::Unsupported(_),
         ) => own(),
@@ -59,9 +61,11 @@ pub fn log(e: &(dyn std::error::Error + 'static)) -> String {
         Some(Error::Auth { .. }) => "Auth",
         Some(Error::Challenge(_)) => "Challenge",
         Some(Error::NoLongerOffered(_)) => "NoLongerOffered",
+        Some(Error::EntryGone { .. }) => "EntryGone",
         Some(Error::BadAddress(_)) => "BadAddress",
         Some(Error::Unsupported(_)) => "Unsupported",
         Some(Error::Fail(_)) => "Fail",
+        Some(Error::Via(_)) => "Via",
         Some(Error::DeviceLeft(_)) => "DeviceLeft",
         Some(Error::Status { .. }) => "Status",
         Some(Error::Io(_)) => "Io",

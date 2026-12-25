@@ -829,7 +829,14 @@ mod tests {
         let all = vec!["0.0.0.0/0".to_string()];
         let peer = WgPeer::new("s", key, vec!["10.64.0.1/32".into()], "p", "198.51.100.7:51820", all);
         let peer = WgPeer { preshared_key: preshared.map(String::from), ..peer };
-        Link::Wg { server, peer, ports: vec![], entries: vec![], port_entry: Default::default() }
+        Link::Wg {
+            server,
+            peer,
+            ports: vec![],
+            entries: vec![],
+            port_entry: Default::default(),
+            ways: Default::default(),
+        }
     }
 
     fn ovpn(username: &str, password: &str) -> Link {

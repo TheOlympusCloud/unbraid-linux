@@ -125,6 +125,10 @@ impl Provider for Pia {
         "Private Internet Access"
     }
 
+    fn via_unsafe(&self) -> bool {
+        true
+    }
+
     fn protection(&self) -> Option<Opt> {
         Some(Opt::new(PROTECT, "MACE", "Ads, trackers and malware"))
     }
@@ -206,6 +210,7 @@ impl Provider for Pia {
                         ports: vec![],
                         entries: vec![],
                         port_entry: Default::default(),
+                        ways: Default::default(),
                     });
                 }
                 Err(e @ Error::Auth { .. }) => return Err(e),

@@ -2,11 +2,12 @@
 //! earlier (JVM) app wrote, field for field, so an existing setup opens unchanged: defaults and empty values are left
 //! out, unknown keys are ignored.
 
+use crate::providers::Provider;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -190,6 +191,52 @@ pub struct WgPeer {
     /// Seconds between keepalives as an imported config asks (0 = none); none = unbraid's 25.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive: Option<i32>,
+    /// Carried inside V2Ray (VMess over TCP, dressed as web traffic) to this server, for networks that block VPNs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmess: Option<Vmess>,
+    /// Carried inside a UDP Shadowsocks hop to this server, which takes it to WireGuard at the endpoint's port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss: Option<SsHop>,
+    /// Random packets the engine sends before each handshake ([`crate::providers::JUNK`]); 0 = none.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub junk: i32,
+}
+
+/// A provider's V2Ray server for a disguised WireGuard tunnel: address, TCP port and the account-wide user id.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Vmess {
+    pub server: String,
+    pub port: i32,
+    pub uuid: String,
+}
+
+/// A provider's Shadowsocks hop for a disguised WireGuard tunnel: address, UDP port, method and password.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SsHop {
+    pub server: String,
+    pub port: i32,
+    pub method: String,
+    pub password: String,
+}
+
+impl SsHop {
+    /// Whether this hop can be used: a server on the internet, a port, a password, and a method that authenticates what
+    /// it carries (the engine refuses the older ones).
+    pub fn valid(&self) -> bool {
+        crate::addr::server(&self.server)
+            && (1..=65535).contains(&self.port)
+            && ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"].contains(&self.method.as_str())
+            && !self.password.is_empty()
+    }
+}
+
+/// How a server takes a disguised tunnel ([`crate::providers::DISGUISE_OPT`]): its V2Ray server, and the WireGuard port
+/// behind it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct Disguise {
+    pub vmess: Vmess,
+    pub wg_port: i32,
 }
 
 fn default_mtu() -> i32 {
@@ -219,6 +266,9 @@ impl WgPeer {
             dns: vec![],
             mtu: 1420,
             keepalive: None,
+            vmess: None,
+            ss: None,
+            junk: 0,
         }
     }
 }
@@ -306,6 +356,14 @@ pub struct Route {
     /// The user's choice of whether this own server is checked for internet access ([`Route::checks_internet`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_internet: Option<bool>,
+    /// The route this one's WireGuard tunnel goes through first ("Via"): that one's server sees the computer's address,
+    /// this one's only the other server's. Two hops at most; none = straight to its server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// With `via`: one tunnel, which the provider forwards from the first server to this one (its own multi-hop), instead
+    /// of two. The first route then needs no tunnel of its own.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub via_native: bool,
 }
 
 impl Route {
@@ -325,6 +383,8 @@ impl Route {
             destinations: vec![],
             vpn_dns: false,
             check_internet: None,
+            via: None,
+            via_native: false,
         }
     }
 
@@ -1194,19 +1254,81 @@ impl Setup {
         self.apps.get(pkg).cloned().unwrap_or_else(|| self.default_route.clone())
     }
 
-    /// Routes that carry traffic right now: the default plus any with apps or websites, any the profile in use lists
-    /// that carries domains or networks (and those up for a speed test). A website keeps its route connected also while
+    /// Whether route `r` carries something of its own: it is the default, has apps or websites, is listed by the profile in
+    /// use and carries domains or networks, or is up for a speed test. A website keeps its route connected also while
     /// something else answers its name ([`crate::sites::Answered`]), so that no setting drops a tunnel.
+    pub fn carries(&self, r: &Route) -> bool {
+        r.id == self.default_route
+            || self.testing.contains(&r.id)
+            || self.apps.values().chain(self.sites.values()).any(|v| *v == r.id)
+            || (!r.destinations.is_empty() && self.added.contains(&r.id))
+    }
+
+    /// Routes with a tunnel right now: those that carry something of their own, and the ones they go through first.
     pub fn active_routes(&self) -> Vec<&Route> {
-        self.routes
-            .iter()
-            .filter(|r| {
-                r.id == self.default_route
-                    || self.testing.contains(&r.id)
-                    || self.apps.values().chain(self.sites.values()).any(|v| *v == r.id)
-                    || (!r.destinations.is_empty() && self.added.contains(&r.id))
-            })
-            .collect()
+        let two = self.routes.iter().filter(|r| self.carries(r) && !r.via_native);
+        let firsts: HashSet<&String> = two.filter_map(|r| r.via.as_ref()).collect();
+        self.routes.iter().filter(|r| self.carries(r) || firsts.contains(&r.id)).collect()
+    }
+
+    /// The active routes with domains or networks to carry. One that is up only for another to go through carries none.
+    pub fn with_destinations(&self) -> Vec<&Route> {
+        self.routes.iter().filter(|r| !r.destinations.is_empty() && self.carries(r)).collect()
+    }
+
+    /// Why `r` can't go through its [`Route::via`]; none when it can, or has none.
+    pub fn via_problem(&self, r: &Route) -> Option<String> {
+        self.via_problem_with(r, &crate::providers::get)
+    }
+
+    /// [`Setup::via_problem`], with the providers as `providers` gives them.
+    pub fn via_problem_with<'p>(
+        &self,
+        r: &Route,
+        providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
+    ) -> Option<String> {
+        let first = r.via.as_deref()?;
+        let name = r.name();
+        let Some(e) = self.route(Some(first)) else {
+            return Some(format!("{name} goes through a route that no longer exists. Choose another in its Via"));
+        };
+        let provider = providers(&r.loc.provider).filter(|_| !r.imported());
+        let provider_name = provider.map_or("its provider", |p| p.name());
+        let same_provider = !e.imported() && e.loc.provider == r.loc.provider;
+        let host = r.wg.as_ref().map(|w| w.endpoint.rsplit_once(':').map_or(w.endpoint.as_str(), |(h, _)| h));
+        match () {
+            _ if e.id == r.id || e.via.is_some() => {
+                Some(format!("{name} can go through a route that goes straight to its server only"))
+            }
+            _ if e.ts_exit.is_some() => Some(format!("{name} can't go through a Tailscale exit node")),
+            _ if r.via_native && !(same_provider && provider.is_some_and(|p| p.native_hop())) => {
+                Some("One-tunnel multi-hop needs two routes of the same provider that offers it".into())
+            }
+            _ if r.via_native && e.loc.country_code.is_some() && e.loc.country_code == r.loc.country_code => {
+                Some(format!("{name} and its entry must be in different countries for {provider_name}'s multi-hop"))
+            }
+            _ if e.ss.as_ref().is_some_and(|ss| ss.plugin.is_some()) => {
+                Some(format!("{name} can't go through a Shadowsocks server with a plugin"))
+            }
+            _ if r.imported() && r.wg.is_none()
+                || r.loc.protocol.as_ref().is_some_and(|p| p.starts_with("openvpn")) =>
+            {
+                Some("Via works for WireGuard routes only".into())
+            }
+            // The exit itself would see the computer's address.
+            _ if provider.is_some_and(|p| p.via_unsafe()) => {
+                Some(format!("{provider_name} routes can't use Via: setting one up contacts its server directly"))
+            }
+            // The tunnel through the first server carries IPv4 only.
+            _ if host.is_some_and(|h| h.contains(':')) => {
+                Some(format!("{name} needs an IPv4 server address to go through another route"))
+            }
+            // A name would be looked up outside the first tunnel, telling the local network where this one goes.
+            _ if host.is_some_and(|h| crate::compiler::ipv4(h).is_none()) => {
+                Some(format!("{name} needs a server address, not a name, to go through another route"))
+            }
+            _ => None,
+        }
     }
 
     /// The Tailscale exit node in use, if any active route goes out through one (Tailscale allows one at a time).
@@ -1236,6 +1358,11 @@ impl Setup {
             .and_then(|m| m.get(key))
             .cloned()
             .or_else(|| crate::providers::default_opt(provider, key))
+    }
+
+    /// The disguise `provider`'s page asks for ([`crate::providers::DISGUISE_OPT`]): "v2ray" or "shadowsocks"; none for off.
+    pub fn disguise(&self, provider: &str) -> Option<String> {
+        self.opt(provider, crate::providers::DISGUISE_OPT).filter(|v| v != "off")
     }
 
     /// Whether route `r` uses its provider's own blocking: its own choice, else the provider page's.
@@ -1313,6 +1440,8 @@ pub struct Country {
 /// A ready tunnel for one exit, produced at connect time. Tagged as the earlier app's polymorphic JSON was.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(tag = "type")]
+// There is one per route, so its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Link {
     /// `ports`: the server's other ports, best first, for a network that blocks the one in the peer's endpoint.
     /// `entries`: the server's entry addresses in the order its provider page numbers them; empty = only the endpoint's.
@@ -1327,6 +1456,8 @@ pub enum Link {
         entries: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "number_keys")]
         port_entry: BTreeMap<i32, i32>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        ways: Ways,
     },
     #[serde(rename = "app.unbraid.data.OvpnLink")]
     Ovpn { server: Server, profile: OvpnProfile },
@@ -1338,6 +1469,22 @@ pub enum Link {
     /// Goes out through the built-in Tailscale client's exit node.
     #[serde(rename = "app.unbraid.data.TsLink")]
     Ts { server: Server },
+}
+
+/// The other ways to a WireGuard server that its provider gives: its disguises, and its own multi-hop.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ways {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disguise: Option<Disguise>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ss: Option<SsHop>,
+    /// The port this server takes tunnels on that the provider's other servers forward to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hop_port: Option<i32>,
+    /// The address of the first server, once this tunnel goes to `hop_port` there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hop_entry: Option<String>,
 }
 
 /// A map with numbers as keys: JSON writes them as text, and serde hands a tagged enum's keys on as they are written.
@@ -1355,6 +1502,24 @@ impl Link {
             | Link::Forti { server, .. }
             | Link::Ts { server } => server,
         }
+    }
+
+    /// Whether this tunnel can go through disguise `mode` ("v2ray" or "shadowsocks"); a hop that can't be used can't.
+    pub fn offers(&self, mode: &str) -> bool {
+        let Link::Wg { peer, ways, .. } = self else { return false };
+        match mode {
+            "v2ray" => ways.disguise.is_some(),
+            "shadowsocks" => {
+                let port = peer.endpoint.rsplit_once(':').and_then(|(_, p)| p.parse::<i32>().ok());
+                ways.ss.as_ref().is_some_and(SsHop::valid) && port.is_some_and(|p| (1..=65535).contains(&p))
+            }
+            _ => false,
+        }
+    }
+
+    /// The first server's address, on a tunnel its provider forwards from there ([`Ways::hop_entry`]).
+    pub fn hop_entry(&self) -> Option<&str> {
+        if let Link::Wg { ways, .. } = self { ways.hop_entry.as_deref() } else { None }
     }
 }
 
@@ -2267,5 +2432,183 @@ mod tests {
         let saved = serde_json::to_string(&trip).unwrap();
         assert_eq!(trip, serde_json::from_str(&saved).unwrap());
         assert!(!serde_json::to_string(&Setup::fresh()).unwrap().contains("sites"));
+    }
+
+    fn ids(routes: Vec<&Route>) -> Vec<&str> {
+        routes.into_iter().map(|r| r.id.as_str()).collect()
+    }
+
+    /// The route another goes through first is connected with it, and carries nothing of its own: its domains and
+    /// networks apply only while the profile lists it. With the provider's own multi-hop it has no tunnel.
+    #[test]
+    fn a_route_is_connected_with_the_one_it_goes_through() {
+        let via = |id: &str, via: &str| Route { via: Some(via.into()), ..Route::new(id, Location::of("nord")) };
+        let first = Route { destinations: strs(&["corp.example.com"]), ..Route::new("nl", Location::of("nord")) };
+        let s = Setup {
+            routes: vec![first, via("se", "nl"), via("us", "se")],
+            default_route: "se".into(),
+            ..Setup::default()
+        };
+        assert_eq!(vec!["nl", "se"], ids(s.active_routes()));
+        assert!(s.with_destinations().is_empty());
+        let listed = Setup { added: strs(&["nl"]), ..s.clone() };
+        assert_eq!(vec!["nl"], ids(listed.with_destinations()));
+        assert!(Setup { default_route: DIRECT.into(), ..s.clone() }.active_routes().is_empty());
+        let mut one = s.clone();
+        one.routes[1].via_native = true;
+        assert_eq!(vec!["se"], ids(one.active_routes()));
+        let gone = Setup { routes: s.routes[1..].to_vec(), ..s };
+        assert_eq!(vec!["se"], ids(gone.active_routes()));
+    }
+
+    /// A provider with its own multi-hop.
+    struct Hops;
+
+    impl Provider for Hops {
+        fn id(&self) -> &'static str {
+            "hops"
+        }
+        fn name(&self) -> &'static str {
+            "Hops"
+        }
+        fn fields(&self) -> Vec<crate::providers::Field> {
+            vec![]
+        }
+        fn help(&self) -> String {
+            String::new()
+        }
+        fn sign_in(&self, _: &IndexMap<String, String>) -> crate::error::Result<String> {
+            Ok(String::new())
+        }
+        fn countries(&self, _: &str) -> crate::error::Result<Vec<Country>> {
+            Ok(vec![])
+        }
+        fn connect(&self, _: &Location, _: &str) -> crate::error::Result<Link> {
+            Err(crate::error::Error::State("not asked here".into()))
+        }
+        fn native_hop(&self) -> bool {
+            true
+        }
+    }
+
+    /// Which routes can go through which, and what is said of the others. A FortiGate can be the first route, never the
+    /// second.
+    #[test]
+    fn what_can_go_through_another_route() {
+        let nord = |id: &str| Route::new(id, Location { country: Some(id.into()), ..Location::of("nord") });
+        let at = |endpoint: &str| Route { wg: Some(WgPeer { endpoint: endpoint.into(), ..peer() }), ..nord("x") };
+        let ss = |plugin: Option<&str>| SsProfile {
+            name: "Outline".into(),
+            server: "203.0.113.5".into(),
+            port: 8388,
+            method: "aes-128-gcm".into(),
+            password: "p".into(),
+            plugin: plugin.map(String::from),
+            plugin_opts: None,
+        };
+        let forti = || Some(FortiProfile { gateway: "vpn.example.com".into(), ..FortiProfile::default() });
+        let ovpn = || {
+            Some(OvpnProfile {
+                name: "o".into(),
+                config: String::new(),
+                username: String::new(),
+                password: String::new(),
+            })
+        };
+        let exit = || Some("100.64.0.9".to_string());
+        // What is said of `r` on its way through `e`.
+        let said = |r: Route, e: Route| {
+            let r = Route { via: Some("e".into()), ..r };
+            Setup { routes: vec![Route { id: "e".into(), ..e }, r.clone()], ..Setup::default() }.via_problem(&r)
+        };
+        let ok = || nord("e");
+        assert_eq!(None, Setup::default().via_problem(&nord("x")), "straight to its server");
+        assert_eq!(None, said(nord("x"), ok()));
+        assert_eq!(None, said(at("192.0.2.1:51820"), ok()));
+        assert_eq!(None, said(nord("x"), Route { forti: forti(), ..ok() }), "a FortiGate first");
+        assert_eq!(None, said(nord("x"), Route { ss: Some(ss(None)), ..ok() }));
+        let gone = Route { via: Some("no".into()), ..nord("x") };
+        assert_eq!(
+            Some("x goes through a route that no longer exists. Choose another in its Via".into()),
+            Setup::default().via_problem(&gone)
+        );
+        let straight = Some("x can go through a route that goes straight to its server only".to_string());
+        assert_eq!(straight, said(nord("x"), Route { via: Some("x".into()), ..ok() }));
+        assert_eq!(straight, said(Route { id: "e".into(), ..nord("x") }, nord("x")), "through itself");
+        assert_eq!(
+            Some("x can't go through a Tailscale exit node".into()),
+            said(nord("x"), Route { ts_exit: exit(), ..ok() })
+        );
+        assert_eq!(
+            Some("x can't go through a Shadowsocks server with a plugin".into()),
+            said(nord("x"), Route { ss: Some(ss(Some("v2ray-plugin"))), ..ok() })
+        );
+        let mut openvpn = nord("x");
+        openvpn.loc.protocol = Some("openvpn-tcp".into());
+        for second in [
+            Route { forti: forti(), ..nord("x") },
+            Route { ss: Some(ss(None)), ..nord("x") },
+            Route { ts_exit: exit(), ..nord("x") },
+            Route { ovpn: ovpn(), ..nord("x") },
+            openvpn,
+        ] {
+            assert_eq!(Some("Via works for WireGuard routes only".into()), said(second, ok()));
+        }
+        assert_eq!(
+            Some("Private Internet Access routes can't use Via: setting one up contacts its server directly".into()),
+            said(Route { loc: Location::of("pia"), ..nord("x") }, ok())
+        );
+        assert_eq!(None, said(nord("x"), Route { loc: Location::of("pia"), ..ok() }));
+        let name = |r: Route| said(r, ok()).unwrap();
+        assert!(
+            name(at("vpn.example.com:51820"))
+                .ends_with("needs a server address, not a name, to go through another route")
+        );
+        assert!(name(at("[2001:db8::1]:51820")).ends_with("needs an IPv4 server address to go through another route"));
+
+        let one = Some("One-tunnel multi-hop needs two routes of the same provider that offers it".to_string());
+        assert_eq!(one, said(Route { via_native: true, ..nord("x") }, ok()));
+        let hop = |code: &str, provider: &str| Route {
+            loc: Location { country_code: Some(code.into()), ..Location::of(provider) },
+            via_native: true,
+            ..nord("x")
+        };
+        let said = |r: Route, e: Route| {
+            let r = Route { via: Some("e".into()), ..r };
+            let s =
+                Setup { routes: vec![Route { id: "e".into(), via_native: false, ..e }, r.clone()], ..Setup::default() };
+            s.via_problem_with(&r, &|_| Some(&Hops))
+        };
+        assert_eq!(None, said(hop("SE", "hops"), hop("NL", "hops")));
+        assert_eq!(one, said(hop("SE", "hops"), hop("NL", "nord")));
+        assert_eq!(one, said(hop("SE", "hops"), Route { wg: Some(peer()), ..hop("NL", "hops") }));
+        assert!(
+            said(hop("NL", "hops"), hop("NL", "hops"))
+                .unwrap()
+                .ends_with("must be in different countries for Hops's multi-hop")
+        );
+    }
+
+    /// A route, a peer and a tunnel without a Via, junk packets or a disguise are saved as before there were any.
+    #[test]
+    fn the_new_fields_are_saved_only_when_used() {
+        let r = Route { wg: Some(peer()), ..Route::new("x", Location::default()) };
+        let link = Link::Wg {
+            server: Server::default(),
+            peer: peer(),
+            ports: vec![],
+            entries: vec![],
+            port_entry: Default::default(),
+            ways: Default::default(),
+        };
+        let saved = serde_json::to_string(&(&r, &link)).unwrap();
+        for new in ["via", "junk", "vmess", "\"ss\"", "ways"] {
+            assert!(!saved.contains(new), "{new}: {saved}");
+        }
+        assert_eq!((r.clone(), link), serde_json::from_str(&saved).unwrap());
+        let hop = Route { via: Some("nl".into()), via_native: true, ..r };
+        let saved = serde_json::to_string(&hop).unwrap();
+        assert!(saved.contains(r#""via":"nl","viaNative":true"#), "{saved}");
+        assert_eq!(hop, serde_json::from_str(&saved).unwrap());
     }
 }

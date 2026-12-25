@@ -2922,6 +2922,7 @@ mod tests {
             ports,
             entries: vec![],
             port_entry: Default::default(),
+            ways: Default::default(),
         };
         s.links = IndexMap::from([
             ("se".into(), wg("185.65.134.1", vec![51820, 53, 443])),
@@ -3000,7 +3001,17 @@ mod tests {
                 vec!["0.0.0.0/0".into()],
             );
             let ports = vec![1637, 47107, 51820];
-            (loc, Link::Wg { server, peer, ports, entries: vec![], port_entry: Default::default() })
+            (
+                loc,
+                Link::Wg {
+                    server,
+                    peer,
+                    ports,
+                    entries: vec![],
+                    port_entry: Default::default(),
+                    ways: Default::default(),
+                },
+            )
         };
         let all = [
             ("auto", place("194.0.0.1", Some("auto"), false)),
