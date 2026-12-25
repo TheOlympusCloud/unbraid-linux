@@ -6,11 +6,12 @@
 //! system; under lockdown (no app left out, as on Linux) they are routed through `direct` instead. [`crate::linux_pass`]
 //! then makes it the config the Linux engine runs.
 
+use crate::addr;
 use crate::dns_rules::{self, Rules, Running};
 use crate::error::{Error, Result};
 use crate::fortinet;
-use crate::manual::{self, require};
-use crate::model::{BLOCK, DIRECT, Dns, Home, Link, Location, Route, Setup, WgPeer, by_name};
+use crate::manual::{self, invalid, require};
+use crate::model::{BLOCK, DIRECT, Dns, Home, Link, Location, Route, Setup, SsHop, Vmess, WgPeer, by_name};
 use crate::providers::{MTU_MAX, MTU_MIN};
 use crate::ts_login;
 use crate::wg_conf::valid_wg_key;
@@ -54,6 +55,12 @@ static IPV4: LazyLock<Regex> =
 static DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$").unwrap()
 });
+
+static VMESS_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$").unwrap()
+});
+/// The most random packets the engine sends before a handshake.
+const MAX_JUNK: i32 = 16;
 
 /// What a config is compiled from.
 #[derive(Clone, Debug)]
@@ -144,7 +151,8 @@ pub fn shared(
     let mut out = IndexMap::new();
     for r in s.active_routes().into_iter().filter(|r| r.ts_exit.is_none() && !blocked.contains(&r.id)) {
         let link = links.get(&r.id).ok_or_else(|| Error::State(format!("No server for {}", r.name())))?;
-        let tag = owners.entry(link_key(link)).or_insert_with(|| format!("r-{}", r.id)).clone();
+        // A tunnel through another route is one of its own, never shared with one that goes straight to that server.
+        let tag = owners.entry(by_path(link_key(link), r)).or_insert_with(|| format!("r-{}", r.id)).clone();
         out.insert(r.id.clone(), tag);
     }
     Ok(out)
@@ -299,7 +307,7 @@ pub fn compile(i: &Input) -> Result<String> {
             site: None,
         });
     }
-    for r in s.active_routes().into_iter().filter(|r| !r.destinations.is_empty()) {
+    for r in s.with_destinations() {
         let (cidrs, domains) = r.destinations.iter().cloned().partition(|d| ipv4(d).is_some());
         let out = (!i.blocked.contains(&r.id)).then(|| tag(&r.id));
         let dns = if keeps_dns(r) { vpn_dns(r)["tag"].clone() } else { dns_for(&r.id).into() };
@@ -527,7 +535,19 @@ pub fn compile(i: &Input) -> Result<String> {
     for r in &owners {
         let t = tag(&r.id);
         match &i.links[r.id.as_str()] {
-            Link::Wg { peer, .. } => endpoints.push(wg(&t, peer, &r.name())?),
+            Link::Wg { peer, .. } => {
+                // The provider's own multi-hop is one ordinary tunnel to the first server: no detour.
+                let first = match r.via.as_ref().filter(|_| !r.via_native) {
+                    Some(v) => {
+                        let up = shared
+                            .get(v)
+                            .ok_or_else(|| Error::State(format!("{}: its Via isn't connected", r.name())))?;
+                        Some(up.as_str())
+                    }
+                    None => None,
+                };
+                endpoints.push(wg(&t, peer, &r.name(), first)?);
+            }
             Link::Ovpn { profile, .. } => {
                 let e = manual::ovpn_endpoint(&t, profile)?;
                 // Keeps the pushed DNS if any route on this tunnel uses it, not only the route that owns it.
@@ -541,7 +561,7 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     }
     if let Some(w) = home_wg {
-        endpoints.push(wg("home-wg", &WgPeer { mtu: w.mtu.min(MTU_MIN), ..w.clone() }, "the home network")?);
+        endpoints.push(wg("home-wg", &WgPeer { mtu: w.mtu.min(MTU_MIN), ..w.clone() }, "the home network", None)?);
     }
     if ts {
         let mut e = Map::new();
@@ -565,12 +585,19 @@ pub fn compile(i: &Input) -> Result<String> {
 
     let mut outbounds = vec![json!({"type": "direct", "tag": "direct"})];
     for r in &owners {
-        if let Some(Link::Ss { profile, .. }) = i.links.get(&r.id) {
-            let mut o = manual::ss_outbound(&tag(&r.id), profile);
-            if tcp_only(&r.id) {
-                o.insert("network".into(), json!("tcp"));
+        match i.links.get(&r.id) {
+            Some(Link::Ss { profile, .. }) => {
+                let mut o = manual::ss_outbound(&tag(&r.id), profile);
+                if tcp_only(&r.id) {
+                    o.insert("network".into(), json!("tcp"));
+                }
+                outbounds.push(Value::Object(o));
             }
-            outbounds.push(Value::Object(o));
+            Some(Link::Wg { peer, .. }) => {
+                outbounds.extend(peer.vmess.as_ref().map(|v| vmess(&tag(&r.id), v)).transpose()?);
+                outbounds.extend(peer.ss.as_ref().map(|hop| ss_hop(&tag(&r.id), hop)).transpose()?);
+            }
+            _ => {}
         }
     }
 
@@ -974,7 +1001,7 @@ pub fn home_cidrs(p: &WgPeer) -> Vec<String> {
 /// home domains). An address on the local network only is left out: there it is whoever holds it. So is a server in a
 /// network or domain the user sends through a route, as those come before the home tunnels: each route asks it itself.
 pub fn home_via(s: &Setup, d: &Dns, ts_domains: &[String]) -> Option<&'static str> {
-    let routed: Vec<&String> = s.active_routes().into_iter().flat_map(|r| &r.destinations).collect();
+    let routed: Vec<&String> = s.with_destinations().into_iter().flat_map(|r| &r.destinations).collect();
     if routed.iter().any(|c| within(&d.ip, c)) {
         return None;
     }
@@ -1050,19 +1077,33 @@ fn dns_server(s: &Setup, r: &Route, link: Option<&Link>) -> String {
         .unwrap_or_else(|| (if provider.is_some_and(|p| p == "nord") { NORD_DNS } else { "9.9.9.9" }).into())
 }
 
-/// The engine's error for a bad key quotes it, so every key is checked here and never named.
-fn wg(tag: &str, p: &WgPeer, name: &str) -> Result<Value> {
+/// The engine's error for a bad key quotes it, so every key is checked here and never named. `first`: the tunnel this one
+/// goes through ([`Route::via`]).
+fn wg(tag: &str, p: &WgPeer, name: &str, first: Option<&str>) -> Result<Value> {
     require!(
         valid_wg_key(&p.private_key)
             && valid_wg_key(&p.public_key)
             && p.preshared_key.as_deref().is_none_or(valid_wg_key),
         "Invalid WireGuard key for {name}"
     );
+    let detour = match (&p.ss, &p.vmess, first) {
+        (Some(_), Some(_), _) => return Err(invalid(format!("{name}: A tunnel can't use two disguises"))),
+        (None, None, first) => first.map(String::from),
+        (.., Some(_)) => return Err(invalid(format!("{name}: Disguise doesn't work with Via yet"))),
+        (Some(_), ..) => Some(format!("ss-{tag}")),
+        (_, Some(_), _) => Some(format!("v2-{tag}")),
+    };
     let (host, port) = p.endpoint.rsplit_once(':').unwrap_or((p.endpoint.as_str(), p.endpoint.as_str()));
     let host = host.strip_prefix('[').unwrap_or(host);
+    let port = port.parse::<i32>().ok();
+    // A Shadowsocks hop hands the packets to WireGuard on the server it runs on, at this port: never at a guessed one.
+    require!(
+        p.ss.is_none() || port.is_some_and(|p| (1..=65535).contains(&p)),
+        "{name}: Invalid WireGuard port for its Shadowsocks hop"
+    );
     let mut peer = json!({
-        "address": host.strip_suffix(']').unwrap_or(host),
-        "port": port.parse::<i32>().unwrap_or(51820),
+        "address": if p.ss.is_some() { "127.0.0.1" } else { host.strip_suffix(']').unwrap_or(host) },
+        "port": port.unwrap_or(51820),
         "public_key": p.public_key,
         "allowed_ips": ["0.0.0.0/0"],
         // Keeps the path's NAT open when idle; 25 s is WireGuard's own advice. An imported config's value wins.
@@ -1073,9 +1114,58 @@ fn wg(tag: &str, p: &WgPeer, name: &str) -> Result<Value> {
     }
     // 1280 fits every path (cellular, 464XLAT); 1420 makes 1480-byte packets that stall big uploads there.
     // [`crate::link_picker::ported`] sets it: a provider page's MTU, imports at most 1280.
-    Ok(
-        json!({"type": "wireguard", "tag": tag, "mtu": p.mtu.min(MTU_MAX), "address": p.address, "private_key": p.private_key, "peers": [peer]}),
-    )
+    let mut e = json!({"type": "wireguard", "tag": tag, "mtu": p.mtu.min(MTU_MAX), "address": p.address, "private_key": p.private_key, "peers": [peer]});
+    if p.junk > 0 {
+        e["junk"] = json!(p.junk.min(MAX_JUNK));
+    }
+    if let Some(d) = detour {
+        e["detour"] = json!(d);
+    }
+    Ok(e)
+}
+
+/// The V2Ray hop a disguised tunnel ([`WgPeer::vmess`]) goes through: VMess over plain TCP with an HTTP request header, as
+/// IVPN's own apps send it.
+fn vmess(tag: &str, v: &Vmess) -> Result<Value> {
+    require!(
+        addr::server(&v.server) && (1..=65535).contains(&v.port) && VMESS_ID.is_match(&v.uuid),
+        "Invalid V2Ray server"
+    );
+    Ok(json!({
+        "type": "vmess",
+        "tag": format!("v2-{tag}"),
+        "server": v.server,
+        "server_port": v.port,
+        "uuid": v.uuid,
+        "security": "none",
+        "alter_id": 0,
+        "transport": {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "host": ["www.inet-telecom.com"],
+            "headers": {
+                "Accept-Encoding": "gzip, deflate",
+                "Connection": "keep-alive",
+                "Pragma": "no-cache",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/53.0.2785.143 Safari/537.36",
+            },
+        },
+    }))
+}
+
+/// The UDP Shadowsocks hop a disguised tunnel ([`WgPeer::ss`]) goes through.
+fn ss_hop(tag: &str, s: &SsHop) -> Result<Value> {
+    require!(s.valid(), "Invalid Shadowsocks hop");
+    Ok(json!({
+        "type": "shadowsocks",
+        "tag": format!("ss-{tag}"),
+        "server": s.server,
+        "server_port": s.port,
+        "method": s.method,
+        "password": s.password,
+        "network": "udp",
+    }))
 }
 
 /// The OpenVPN endpoint is built with `route_no_pull`, which also drops the pushed DNS. Here the server's routes stay
@@ -1177,15 +1267,24 @@ fn wg_identity(p: &WgPeer) -> String {
     [p.endpoint.to_lowercase(), p.public_key.clone(), sha(&p.private_key)].join("|")
 }
 
-// Address order too: the engine sends from the last IPv4 address.
+/// `key` ([`link_key`]) with the route `r`'s tunnel goes through first: the same tunnel another way is another tunnel.
+fn by_path(key: String, r: &Route) -> String {
+    format!("{key}|via={}", r.via.as_deref().unwrap_or(""))
+}
+
+// Address order too: the engine sends from the last IPv4 address. Its disguise too: a disguised tunnel and a plain one to
+// the same server are never one tunnel.
 fn wg_key(p: &WgPeer) -> String {
     [
         "wg".into(),
         wg_identity(p),
         sha(p.preshared_key.as_deref().unwrap_or("")),
         p.address.join(","),
-        p.mtu.min(MTU_MIN).to_string(),
+        p.mtu.min(MTU_MAX).to_string(),
         keepalive(p).to_string(),
+        p.junk.to_string(),
+        p.vmess.as_ref().map(|v| sha(&format!("{v:?}"))).unwrap_or_default(),
+        p.ss.as_ref().map(|s| sha(&format!("{s:?}"))).unwrap_or_default(),
     ]
     .join("|")
 }
@@ -1195,14 +1294,26 @@ fn keepalive(p: &WgPeer) -> i32 {
 }
 
 /// Routes whose WireGuard identity (client key on one server) is already taken, with other settings, by an earlier
-/// route or the home tunnel: one identity can be one tunnel only, two would knock each other off.
+/// route or the home tunnel: one identity can be one tunnel only, two would knock each other off. So is one that gets to
+/// its server another way: through another route, or by its provider's own multi-hop.
 pub fn clashes(s: &Setup, links: &IndexMap<String, Link>) -> IndexSet<String> {
     let mut seen: IndexMap<String, String> = s.home.wg.iter().map(|w| (wg_identity(w), "home".to_string())).collect();
     let mut out = IndexSet::new();
-    for r in s.active_routes().into_iter().filter(|r| r.ts_exit.is_none()) {
-        let Some(Link::Wg { peer, .. }) = links.get(&r.id) else { continue };
-        let first = seen.entry(wg_identity(peer)).or_insert_with(|| wg_key(peer)).clone();
-        if first == "home" || first != wg_key(peer) {
+    let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| r.ts_exit.is_none()).collect();
+    for (n, r) in active.iter().enumerate() {
+        let Some(link @ Link::Wg { peer, .. }) = links.get(&r.id) else { continue };
+        let key = by_path(wg_key(peer), r);
+        // A multi-hop tunnel goes to another address, but its server still sees one key twice.
+        let twin = link.hop_entry().is_some()
+            && active.iter().enumerate().any(|(m, o)| match links.get(&o.id) {
+                Some(other @ Link::Wg { peer: p, .. }) => {
+                    let same = (&p.public_key, &p.private_key) == (&peer.public_key, &peer.private_key);
+                    m != n && same && p.endpoint != peer.endpoint && (other.hop_entry().is_none() || m < n)
+                }
+                _ => false,
+            });
+        let first = seen.entry(wg_identity(peer)).or_insert_with(|| key.clone()).clone();
+        if twin || first != key {
             out.insert(r.id.clone());
         }
     }
@@ -1215,11 +1326,11 @@ pub(crate) mod tests {
     use crate::manual::parse_ovpn;
     use crate::model::{
         DnsRule, Filter, FortiProfile, Location, OWN, OvpnProfile, Prefs, Server, SsProfile, TailnetDns, TsDnsRoute,
-        TsDnsServer, VERSION, own_dns, stable_id,
+        TsDnsServer, VERSION, Ways, own_dns, stable_id,
     };
-    use crate::providers::PROTECT;
     use crate::providers::nord;
     use crate::providers::nord_api::parse_servers;
+    use crate::providers::{JUNK_OPT, PROTECT};
     use crate::wg_conf;
 
     pub(crate) const KEY: &str = "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI=";
@@ -3351,6 +3462,20 @@ PersistentKeepalive = 25
         golden("fortinet", g(g_setup(vec![g_nl(), g_fg()], "nl", &[("org.mozilla.Thunderbird", "fg")])));
     }
 
+    /// Routes through another one first: a provider's inside another provider's, and one inside a FortiGate, with junk
+    /// packets from its provider's page.
+    #[test]
+    fn golden_via() {
+        let through = |r: Route, entry: &str| Route { via: Some(entry.into()), ..r };
+        let mut s = g_setup(
+            vec![g_nl(), through(g_se(), "nl"), g_fg(), through(g_ch(), "fg")],
+            "nl",
+            &[("firefox", "se"), ("org.mozilla.Thunderbird", "ch")],
+        );
+        s.opts.entry("airvpn".into()).or_default().insert(crate::providers::JUNK_OPT.into(), "on".into());
+        golden("via", g(s));
+    }
+
     /// A FortiGate route runs the engine's FortiGate client and asks the DNS its gateway pushes, unless unbraid's filter
     /// takes over the routes' DNS; it takes no connection a peer opens, and two routes on one login share a tunnel.
     #[test]
@@ -3794,5 +3919,243 @@ PersistentKeepalive = 25
         for r in [g_nl(), g_se(), g_ch(), g_nlo(), pin] {
             assert_eq!(want[&r.id], crate::link_picker::cache_key(&r), "{}", r.id);
         }
+    }
+
+    fn endpoint<'c>(c: &'c Value, tag: &str) -> &'c Value {
+        single(c["endpoints"].as_array().unwrap(), |e| e["tag"] == tag)
+    }
+
+    fn outbound<'c>(c: &'c Value, tag: &str) -> &'c Value {
+        single(c["outbounds"].as_array().unwrap(), |o| o["tag"] == tag)
+    }
+
+    /// `l` with its peer changed by `f`.
+    fn peer_with(l: &Link, f: impl FnOnce(&mut WgPeer)) -> Link {
+        let mut l = l.clone();
+        if let Link::Wg { peer, .. } = &mut l {
+            f(peer);
+        }
+        l
+    }
+
+    fn v2ray() -> Vmess {
+        Vmess { server: "149.22.83.102".into(), port: 80, uuid: "27de860d-5601-412d-8b71-baa048a94b98".into() }
+    }
+
+    fn hop() -> SsHop {
+        SsHop {
+            server: "198.51.100.7".into(),
+            port: 8388,
+            method: "aes-256-gcm".into(),
+            password: "a-strong-password".into(),
+        }
+    }
+
+    /// Two routes: "b", the default, through "a".
+    fn through() -> Setup {
+        let a = Route::new("a", Location::country("nord", 1, "NL", "Netherlands"));
+        let b = route("b", Location::country("nord", 2, "DE", "Germany"), 1);
+        Setup { routes: vec![a, Route { via: Some("a".into()), ..b }], default_route: "b".into(), ..Setup::default() }
+    }
+
+    /// The links of [`through`], each with a key of its own.
+    fn through_links() -> IndexMap<String, Link> {
+        [("a", KEY), ("b", PUB)].map(|(id, key)| (id.to_string(), wg_link(sv(id), nord::peer(&sv(id), key)))).into()
+    }
+
+    fn ported(s: &Setup, links: &IndexMap<String, Link>) -> IndexMap<String, Link> {
+        crate::link_picker::ported(s, links, &Default::default())
+    }
+
+    fn with_links(s: &Setup, links: IndexMap<String, Link>) -> Input {
+        Input { links, ..input(s) }
+    }
+
+    /// The second tunnel goes through the first, which runs with no app of its own and carries only that; its packets
+    /// are smaller, to fit. A FortiGate can be the first.
+    #[test]
+    fn a_via_goes_through_the_first_tunnel() {
+        let s = through();
+        let links = ported(&s, &through_links());
+        let c = json(&with_links(&s, links));
+        assert_eq!((&json!("r-a"), &json!(1200)), (&endpoint(&c, "r-b")["detour"], &endpoint(&c, "r-b")["mtu"]));
+        assert_eq!((&Value::Null, &json!(1280)), (&endpoint(&c, "r-a")["detour"], &endpoint(&c, "r-a")["mtu"]));
+        assert!(rules(&c).iter().all(|r| r["outbound"] != "r-a"), "nothing goes out at the first one");
+        assert_eq!("r-b", c["route"]["final"]);
+        assert_eq!("r-b", dns_server(&c, "dns-r-b")["detour"]);
+
+        let first = Route { forti: Some(forti()), ..Route::new("a", Location::default()) };
+        let s = Setup { routes: vec![first, s.routes[1].clone()], ..s };
+        let mut links = through_links();
+        links.insert("a".into(), Link::Forti { server: sv("a"), profile: forti() });
+        let c = json(&with_links(&s, ported(&s, &links)));
+        assert_eq!("r-a", endpoint(&c, "r-b")["detour"]);
+        assert_eq!("openconnect", endpoint(&c, "r-a")["type"]);
+    }
+
+    /// Never sent straight to its server: with the first tunnel blocked, the second can't be compiled at all.
+    #[test]
+    fn a_via_without_its_first_tunnel_is_refused() {
+        let s = through();
+        let links = ported(&s, &through_links());
+        let i = Input { blocked: IndexSet::from(["a".to_string()]), ..with_links(&s, links) };
+        assert!(compile(&i).unwrap_err().to_string().contains("its Via isn't connected"));
+    }
+
+    /// The first route's own domains and networks are not carried by a tunnel that is up only for another to go through.
+    #[test]
+    fn a_first_tunnel_brings_no_networks_of_its_own() {
+        let nets = |r: Route| Route { destinations: strs(&["10.77.0.0/16", "corp.example.com"]), ..r };
+        let s = with_route(&through(), "a", nets);
+        assert!(!raw(&with_links(&s, ported(&s, &through_links()))).contains("10.77.0.0/16"));
+        let listed = Setup { added: strs(&["a"]), ..s };
+        let c = json(&with_links(&listed, ported(&listed, &through_links())));
+        assert!(rules(&c).iter().any(|r| r["ip_cidr"] == json!(["10.77.0.0/16"]) && r["outbound"] == "r-a"));
+        assert!(rules(&c).iter().any(|r| r["domain_suffix"] == json!(["corp.example.com"]) && r["outbound"] == "r-a"));
+    }
+
+    /// One key on one server by two paths (straight and through another route, plain and in a disguise, straight and by the
+    /// provider's multi-hop) is never one shared tunnel: the later one gives way.
+    #[test]
+    fn one_server_by_two_paths_is_a_clash() {
+        let set = |v: &[&str]| -> IndexSet<String> { v.iter().map(|s| s.to_string()).collect() };
+        let s = through();
+        let links = through_links();
+        let c = route("c", Location::country("nord", 2, "DE", "Germany"), 2);
+        let both = plus(s.clone(), vec![c], &[("x", "c")]);
+        let with = |id: &str, l: Link| {
+            let mut out = links.clone();
+            out.insert(id.into(), l);
+            out
+        };
+        assert_eq!(set(&["c"]), clashes(&both, &with("c", links["b"].clone())));
+        assert!(shared(&both, &with("c", links["b"].clone()), &IndexSet::new()).is_err());
+
+        let straight = with_route(&both, "b", |r| Route { via: None, ..r });
+        let same = shared(&straight, &with("c", links["b"].clone()), &IndexSet::new()).unwrap();
+        assert_eq!((&"r-b".to_string(), &"r-b".to_string()), (&same["b"], &same["c"]), "one tunnel without the Via");
+        for other in [
+            peer_with(&links["b"], |p| p.vmess = Some(v2ray())),
+            peer_with(&links["b"], |p| p.ss = Some(hop())),
+            peer_with(&links["b"], |p| p.junk = 5),
+            // The engine would get two tunnels of two sizes.
+            peer_with(&links["b"], |p| p.mtu = MTU_MIN),
+        ] {
+            assert_eq!(set(&["c"]), clashes(&straight, &with("c", other)));
+        }
+        // Forwarded from another server: another address, the same server and key.
+        let mut by_hop = peer_with(&links["b"], |p| p.endpoint = "198.51.100.1:4000".into());
+        if let Link::Wg { ways, .. } = &mut by_hop {
+            *ways = Ways { hop_entry: Some("198.51.100.1".into()), ..Ways::default() };
+        }
+        assert_eq!(set(&["c"]), clashes(&straight, &with("c", by_hop.clone())));
+        let mut turned = links.clone();
+        turned.insert("c".into(), links["b"].clone());
+        turned.insert("b".into(), by_hop.clone());
+        assert_eq!(set(&["b"]), clashes(&straight, &turned), "the straight one stays, whichever comes first");
+        let other = peer_with(&by_hop, |p| p.endpoint = "198.51.100.2:4000".into());
+        turned.insert("c".into(), other);
+        assert_eq!(set(&["c"]), clashes(&straight, &turned), "of two by multi-hop the later gives way");
+    }
+
+    /// A tunnel in a disguise goes through its own V2Ray or Shadowsocks hop, which the engine accepts; one that can't be
+    /// used never reaches it, and no message names the password.
+    #[test]
+    fn a_disguised_tunnel_goes_through_its_hop() {
+        let s = with_route(&through(), "b", |r| Route { via: None, ..r });
+        let s = Setup { apps: pairs(&[("com.a", "a")]), ..s };
+        let links = through_links();
+        let b = |f: &dyn Fn(&mut WgPeer)| {
+            let mut out = links.clone();
+            out.insert("b".into(), peer_with(&links["b"], f));
+            with_links(&s, out)
+        };
+        let refused = |f: &dyn Fn(&mut WgPeer)| compile(&b(f)).unwrap_err().to_string();
+
+        let c = json(&b(&|p| p.vmess = Some(v2ray())));
+        assert_eq!((&json!("v2-r-b"), &Value::Null), (&endpoint(&c, "r-b")["detour"], &endpoint(&c, "r-a")["detour"]));
+        let o = outbound(&c, "v2-r-b");
+        assert_eq!(
+            json!(["vmess", "149.22.83.102", 80, v2ray().uuid, "http"]),
+            json!([o["type"], o["server"], o["server_port"], o["uuid"], o["transport"]["type"]])
+        );
+        for bad in [
+            Vmess { uuid: "x".into(), ..v2ray() },
+            Vmess { server: "10.0.0.1".into(), ..v2ray() },
+            Vmess { port: 0, ..v2ray() },
+        ] {
+            assert_eq!("Invalid V2Ray server", refused(&|p| p.vmess = Some(bad.clone())));
+        }
+
+        let c = json(&b(&|p| p.ss = Some(hop())));
+        let e = endpoint(&c, "r-b");
+        assert_eq!(
+            json!(["ss-r-b", "127.0.0.1", 51820]),
+            json!([e["detour"], e["peers"][0]["address"], e["peers"][0]["port"]]),
+            "WireGuard runs on the server the hop goes to"
+        );
+        let o = outbound(&c, "ss-r-b");
+        assert_eq!(
+            json!(["shadowsocks", "198.51.100.7", 8388, "aes-256-gcm", "udp"]),
+            json!([o["type"], o["server"], o["server_port"], o["method"], o["network"]])
+        );
+        for bad in [
+            SsHop { server: "10.0.0.1".into(), ..hop() },
+            SsHop { port: 0, ..hop() },
+            SsHop { method: "rc4-md5".into(), ..hop() },
+            SsHop { password: String::new(), ..hop() },
+        ] {
+            assert_eq!("Invalid Shadowsocks hop", refused(&|p| p.ss = Some(bad.clone())));
+        }
+        let no_port = refused(&|p| (p.ss, p.endpoint) = (Some(hop()), "1.2.3.4:x".into()));
+        assert!(no_port.contains("Invalid WireGuard port for its Shadowsocks hop"), "never 51820 instead: {no_port}");
+        let two = refused(&|p| (p.ss, p.vmess) = (Some(hop()), Some(v2ray())));
+        assert!(two.contains("can't use two disguises"), "{two}");
+    }
+
+    /// Together, as the engine checks them: a Via with a quantum-safe key and junk packets, beside a disguised tunnel. A
+    /// disguise with a Via is refused instead.
+    #[test]
+    fn via_junk_and_a_disguise_together() {
+        let c = route("c", Location::country("nord", 3, "FR", "France"), 2);
+        let s = Setup { opts: opts("nord", JUNK_OPT, "on"), ..plus(through(), vec![c], &[("x", "c")]) };
+        let mut links = through_links();
+        links.insert("b".into(), peer_with(&links["b"], |p| p.preshared_key = Some(PUB.into())));
+        let mut links = ported(&s, &links);
+        let third = wg_link(sv("c"), nord::peer(&sv("c"), KEY));
+        links.insert("c".into(), peer_with(&third, |p| p.vmess = Some(v2ray())));
+        let c = json(&with_links(&s, links.clone()));
+        let b = endpoint(&c, "r-b");
+        assert_eq!(json!(["r-a", 5, PUB]), json!([b["detour"], b["junk"], b["peers"][0]["pre_shared_key"]]));
+        assert_eq!((&json!(5), &json!("v2-r-c")), (&endpoint(&c, "r-a")["junk"], &endpoint(&c, "r-c")["detour"]));
+        assert_eq!(Value::Null, endpoint(&c, "r-c")["junk"]);
+        for disguise in [|p: &mut WgPeer| p.vmess = Some(v2ray()), |p: &mut WgPeer| p.ss = Some(hop())] {
+            let mut links = links.clone();
+            links.insert("b".into(), peer_with(&links["b"], disguise));
+            let e = compile(&with_links(&s, links)).unwrap_err().to_string();
+            assert!(e.contains("Disguise doesn't work with Via yet"), "{e}");
+        }
+    }
+
+    /// Junk packets follow the provider page's switch, for its own tunnels only.
+    #[test]
+    fn junk_packets_follow_the_provider_page() {
+        let own = Route { wg: Some(home_peer()), ..Route::new("own", Location::default()) };
+        let s = Setup {
+            routes: vec![nl(), own],
+            default_route: "nl".into(),
+            apps: pairs(&[("com.a", "own")]),
+            ..Setup::default()
+        };
+        let junk = |s: &Setup| {
+            let c = json(&with_links(s, ported(s, &links(s))));
+            [endpoint(&c, "r-nl")["junk"].clone(), endpoint(&c, "r-own")["junk"].clone()]
+        };
+        assert_eq!([Value::Null, Value::Null], junk(&s));
+        assert_eq!([json!(5), Value::Null], junk(&Setup { opts: opts("nord", JUNK_OPT, "on"), ..s.clone() }));
+        assert_eq!([Value::Null, Value::Null], junk(&Setup { opts: opts("mullvad", JUNK_OPT, "on"), ..s.clone() }));
+        // However many a tunnel asks for, a burst stays small.
+        let many = links(&s).iter().map(|(id, l)| (id.clone(), peer_with(l, |p| p.junk = 400))).collect();
+        assert_eq!(16, endpoint(&json(&with_links(&s, many)), "r-nl")["junk"]);
     }
 }
