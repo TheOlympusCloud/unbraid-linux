@@ -72,6 +72,9 @@ export global PickerPage {
     in property <string> protocol;
     // The provider's protocols; none makes the field read-only.
     in property <[Choice]> protocols;
+    // The route this one goes through first ("" hides the field), and those it can.
+    in property <string> via;
+    in property <[Choice]> vias;
     in-out property <string> query;
     in property <string> placeholder;
     in property <[PickRow]> rows;
@@ -92,6 +95,8 @@ export global PickerPage {
     callback add-provider();
     // "" is NordLynx.
     callback choose-protocol(key: string);
+    // Saved at once, apart from the location.
+    callback choose-via(key: string);
     callback search(text: string);
     // A place row's key: pick it, or star it.
     callback choose(key: string);
@@ -285,6 +290,8 @@ component Dropdown inherits Rectangle {
     in property <bool> enabled: true;
     // The menu ends with Add a provider.
     in property <bool> add;
+    // Heads the choices after the first.
+    in property <string> heading;
     in property <color> tint;
     callback chose(key: string);
     callback added();
@@ -342,14 +349,25 @@ component Dropdown inherits Rectangle {
             VerticalLayout {
                 padding-top: 8px;
                 padding-bottom: 8px;
-                for c in root.choices: MenuRow {
-                    text: c.label;
-                    sub: c.sub;
-                    on: c.on;
-                    enabled: c.enabled;
-                    tint: root.tint;
-                    clicked => {
-                        root.chose(c.key);
+                for c[i] in root.choices: VerticalLayout {
+                    if i == 1 && root.heading != "": HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        Caption {
+                            text: root.heading;
+                        }
+                    }
+                    MenuRow {
+                        text: c.label;
+                        sub: c.sub;
+                        on: c.on;
+                        enabled: c.enabled;
+                        tint: root.tint;
+                        clicked => {
+                            root.chose(c.key);
+                        }
                     }
                 }
                 if root.add: MenuRow {
@@ -1007,6 +1025,22 @@ export component PickerScreen inherits Rectangle {
                 }
                 if !PickerPage.mine && PickerPage.provider-id == "": Rectangle {
                     height: 8px;
+                }
+                if PickerPage.via != "": HorizontalLayout {
+                    padding-left: Metrics.gutter;
+                    padding-right: Metrics.gutter;
+                    padding-top: PickerPage.mine ? 8px : 0px;
+                    padding-bottom: 8px;
+                    Dropdown {
+                        label: "Via";
+                        value: PickerPage.via;
+                        choices: PickerPage.vias;
+                        heading: "Connect through another route first";
+                        tint: root.tint;
+                        chose(key) => {
+                            PickerPage.choose-via(key);
+                        }
+                    }
                 }
                 SearchField {
                     value <=> PickerPage.query;

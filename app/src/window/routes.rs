@@ -91,6 +91,9 @@ fn card(c: &logic::RouteCard) -> RouteCard {
         hue: c.hue,
         name: text(&c.name),
         place: text(&c.place),
+        entry: text(&c.entry),
+        entry_bad: c.entry_bad,
+        entry_said: text(&c.entry_said),
         server: text(&c.server),
         apps_label: text(&c.apps_label),
         no_apps: c.no_apps,
@@ -384,6 +387,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
                 .iter()
                 .map(|e| ExitRow {
                     code: text(&e.code),
+                    via: e.via,
                     hue: e.hue,
                     name: text(&e.name),
                     place: text(&e.place),
@@ -419,6 +423,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
                     in_use: r.in_use,
                     summary: text(&r.summary),
                     code: text(&r.code),
+                    via: r.via,
                     hue: r.hue,
                     direct: r.direct,
                 })

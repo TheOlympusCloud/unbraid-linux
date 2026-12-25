@@ -7,6 +7,7 @@ use super::Fetch;
 use crate::http;
 use crate::model::{Country, Location, Route, Server, Setup, eq_ignore_case};
 use crate::providers::{self, Protocol, Provider, nord::OPEN_VPN_ONLY};
+use crate::ui::routes::{via_entries, via_labels};
 use crate::vpn::TsNode;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
@@ -108,6 +109,53 @@ fn blocking_to_apply(pending: Option<bool>, now: bool) -> Option<bool> {
 /// The blocking to set with `loc` on `route`: it belongs to the route's provider, so only when the route stays with it.
 pub fn blocking_for(route: &Route, loc: &Location, pending: Option<bool>, now: bool) -> Option<bool> {
     blocking_to_apply(pending, now).filter(|_| !route.imported() && route.loc.provider == loc.provider)
+}
+
+/// What [`Choice::key`] of a route in the Via menu starts with when it is for one tunnel through it.
+const ONE_TUNNEL: &str = "one:";
+
+/// The Via field of route `r`: what it says, and its menu, straight to the server first; with `hops`, its provider's own
+/// multi-hop too. "" and no menu when the route can't go through another one: only WireGuard can. One that goes through
+/// another all the same (its protocol changed, say) keeps the field, so that can be undone.
+fn via(s: &Setup, r: &Route, hops: bool) -> (String, Vec<Choice>) {
+    let openvpn = r.loc.protocol.as_deref().is_some_and(|p| p.starts_with("openvpn"));
+    if r.via.is_none() && r.wg.is_none() && (r.imported() || openvpn) {
+        return (String::new(), vec![]);
+    }
+    let entries = via_entries(s, r);
+    let labels = via_labels(s, &entries);
+    let choice =
+        |key: String, label: String, sub: &str, on: bool| Choice { key, label, sub: sub.into(), on, enabled: true };
+    let straight = "Straight to the server".to_string();
+    let mut all = vec![choice(String::new(), straight.clone(), "", r.via.is_none())];
+    for e in entries {
+        let (label, on) = (&labels[&e.id], r.via.as_ref() == Some(&e.id));
+        all.push(choice(e.id.clone(), label.clone(), "", on && !r.via_native));
+        // The provider's own multi-hop: one tunnel, which its first server passes on.
+        if hops && !r.imported() && !e.imported() && e.loc.provider == r.loc.provider {
+            let sub = "Faster; your network can see the exit server";
+            let key = format!("{ONE_TUNNEL}{}", e.id);
+            all.push(choice(key, format!("{label}, one tunnel"), sub, on && r.via_native));
+        }
+    }
+    let says = match r.via.as_deref().map(|v| s.route(Some(v))) {
+        None => straight,
+        Some(None) => "Entry route removed".into(),
+        Some(Some(e)) => {
+            let label = labels.get(&e.id).cloned().unwrap_or_else(|| via_labels(s, &[e])[&e.id].clone());
+            if r.via_native { format!("{label}, one tunnel") } else { label }
+        }
+    };
+    (says, all)
+}
+
+/// What a click on a row of the Via menu asks for: the route to go through first (none: straight to the server), and
+/// whether in one tunnel.
+pub fn via_picked(key: &str) -> (Option<&str>, bool) {
+    match key.strip_prefix(ONE_TUNNEL) {
+        Some(id) => (Some(id), true),
+        None => (Some(key).filter(|k| !k.is_empty()), false),
+    }
 }
 
 /// What the picker says while a provider lists no location: loading (`fetch` under way or not started), why the last
@@ -377,6 +425,9 @@ pub struct PickerView {
     /// The protocol, and its menu: NordVPN's alone has one, else the field is read-only.
     pub protocol: String,
     pub protocols: Vec<Choice>,
+    /// The route this one goes through first, or that it goes straight to its server, and the menu; "" hides the field.
+    pub via: String,
+    pub vias: Vec<Choice>,
     /// The search, and what it searches.
     pub query: String,
     pub placeholder: String,
@@ -757,6 +808,8 @@ pub fn view(i: &Inputs) -> PickerView {
         }
         _ => "App settings".into(),
     };
+    let hops = |r: &Route| providers::get(&r.loc.provider).is_some_and(|p| p.native_hop());
+    let (via, vias) = route.map(|r| via(s, r, hops(r))).unwrap_or_default();
     PickerView {
         overline: match route {
             Some(r) => format!("{} route · location", r.code()),
@@ -814,6 +867,8 @@ pub fn view(i: &Inputs) -> PickerView {
                 }
             })
             .collect(),
+        via,
+        vias,
         query: p.query.clone(),
         placeholder: if p.mine { "Server or device" } else { "Country or city" }.into(),
         rows,
@@ -1116,6 +1171,58 @@ mod tests {
     }
 
     /// Search covers the open tab: favourites, then countries by name or code, then cities of the others.
+    /// A route that can go through another one first has the Via field: straight to its server, then the routes it can go
+    /// through, told apart. One that can't any more keeps it, so that it can be undone.
+    #[test]
+    fn a_route_goes_through_another_one_first() {
+        let mut w = World::new();
+        let field = |w: &World, target: &str| {
+            let v = w.view(target, &Picks::default());
+            let menu = v.vias.iter().map(|c| (c.key.clone(), c.label.clone(), c.on)).collect::<Vec<_>>();
+            (v.via, menu)
+        };
+        let row = |key: &str, label: &str, on| (key.to_string(), label.to_string(), on);
+        let straight = "Straight to the server";
+        let mut us = vec![
+            row("", straight, true),
+            row("nl", "Netherlands · Nord", false),
+            row("it", "Italy · Nord", false),
+            row("lab", "Home lab", false),
+        ];
+        assert_eq!((straight.to_string(), us.clone()), field(&w, "us"));
+        assert_eq!(straight, field(&w, "lab").0, "a WireGuard server of one's own");
+        assert_eq!((String::new(), vec![]), field(&w, "default"), "no route yet");
+        w.setup.routes[1].via = Some("it".into());
+        (us[0].2, us[2].2) = (false, true);
+        assert_eq!(("Italy · Nord".to_string(), us), field(&w, "us"));
+        assert_eq!(3, field(&w, "nl").1.len(), "one that goes through another isn't offered");
+        // Over OpenVPN it can't, whichever server type or protocol waits for a location.
+        let openvpn = Some("openvpn_tcp".to_string());
+        w.setup.routes[0].loc.protocol = openvpn.clone();
+        assert_eq!("", field(&w, "nl").0);
+        w.setup.routes[1].loc.protocol = openvpn;
+        assert_eq!("Italy · Nord", field(&w, "us").0, "still there to undo");
+        w.setup.routes.remove(2);
+        assert_eq!("Entry route removed", field(&w, "us").0);
+        assert!(field(&w, "us").1.iter().all(|c| !c.2));
+
+        let mut s = set_up();
+        (s.routes[1].via, s.routes[1].via_native) = (Some("nl".into()), true);
+        let (says, menu) = via(&s, &s.routes[1], true);
+        assert_eq!("Netherlands · Nord, one tunnel", says);
+        let one = menu.iter().filter(|c| via_picked(&c.key).1).collect::<Vec<_>>();
+        assert_eq!(
+            ["Netherlands · Nord, one tunnel", "Italy · Nord, one tunnel"],
+            one.iter().map(|c| c.label.as_str()).collect::<Vec<_>>()[..],
+            "routes of its provider only"
+        );
+        assert_eq!((true, false, false), (one[0].on, one[1].on, menu[1].on));
+        assert_eq!((Some("nl"), true), via_picked(&one[0].key));
+        assert_eq!(((Some("nl"), false), (None, false)), (via_picked(&menu[1].key), via_picked("")));
+        assert_eq!(4, via(&s, &s.routes[1], false).1.len());
+        assert_eq!(3, via(&s, &s.routes[3], true).1.len(), "an own server has no provider's multi-hop");
+    }
+
     #[test]
     fn search_finds_favourites_countries_and_cities() {
         let w = World::new();

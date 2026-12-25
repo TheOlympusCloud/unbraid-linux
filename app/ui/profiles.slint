@@ -15,6 +15,7 @@ export struct ProfileRow {
     in-use: bool,
     summary: string,
     code: string,
+    via: bool,
     hue: int,
     // Its default route is Direct, or not set yet.
     direct: bool,
@@ -367,6 +368,7 @@ component ProfileItem {
             alignment: center;
             RouteMark {
                 code: root.profile.code;
+                hops: root.profile.via ? 2 : 1;
                 color: root.profile.direct ? Ink.direct : Ink.route(root.profile.hue);
                 direct: root.profile.direct;
                 accessible-role: none;

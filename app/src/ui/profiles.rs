@@ -92,6 +92,8 @@ pub struct ProfileRow {
     pub in_use: bool,
     pub summary: String,
     pub code: String,
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
     pub hue: i32,
     /// Its default route is Direct, or not set yet.
     pub direct: bool,
@@ -124,6 +126,7 @@ pub fn view(s: &Setup) -> ProfilesView {
                     in_use: s.profile.as_ref() == Some(&p.name),
                     summary: summary(s, p),
                     code: route.map(Route::code).unwrap_or_default(),
+                    via: route.is_some_and(|r| r.via.is_some()),
                     hue: route.map_or(0, |r| r.hue),
                     direct: route.is_none(),
                 }
@@ -311,6 +314,7 @@ mod tests {
                 in_use: true,
                 summary: "Netherlands · 4 apps elsewhere".into(),
                 code: "NL".into(),
+                via: false,
                 hue: 0,
                 direct: false
             },

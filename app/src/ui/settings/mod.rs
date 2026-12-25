@@ -193,6 +193,8 @@ pub struct Row {
     pub danger: bool,
     pub tone: Tone,
     pub value: String,
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
     pub hue: i32,
     /// The title starts with the logo, its slash in the accent: "un/braid by Quiet Crafts" is " by Quiet Crafts".
     pub wordmark: bool,
@@ -217,6 +219,7 @@ fn row(title: impl Into<String>, sub: impl Into<String>) -> Row {
         danger: false,
         tone: Tone::Idle,
         value: String::new(),
+        via: false,
         hue: 0,
         wordmark: false,
     }

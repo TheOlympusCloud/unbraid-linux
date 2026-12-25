@@ -27,8 +27,8 @@ export enum SettingsGlyph { none, vpn-key, hub, home, tunnel, shield, layers, st
 export enum SettingsTone { good, warn, bad, idle }
 
 // One row. [checked]: a switch's state or the choice picked; [cta] the accent's title, [danger] the bad ink's; [value] a
-// route mark's code, key caps, the Remove button's dialog or a choice's value; [hue] a route mark's colour; [wordmark]:
-// the title follows the logo.
+// route mark's code, key caps, the Remove button's dialog or a choice's value; [via] and [hue] a route mark's second
+// slash and colour; [wordmark]: the title follows the logo.
 export struct SettingsRow {
     act: SettingsAct,
     arg: string,
@@ -41,6 +41,7 @@ export struct SettingsRow {
     danger: bool,
     tone: SettingsTone,
     value: string,
+    via: bool,
     hue: int,
     wordmark: bool,
 }
@@ -459,6 +460,7 @@ component Item inherits GroupRow {
     }
     if root.item.end == SettingsEnd.mark: RouteMark {
         code: root.item.value;
+        hops: root.item.via ? 2 : 1;
         color: Ink.route(root.item.hue);
         accessible-role: none;
     }

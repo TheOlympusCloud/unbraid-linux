@@ -63,6 +63,8 @@ pub struct SiteRow {
     pub bad: bool,
     /// Its route's mark, outlined while the rule doesn't apply.
     pub code: String,
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
     pub hue: i32,
     pub direct: bool,
     pub block: bool,
@@ -160,6 +162,7 @@ pub fn view(setup: &Setup, viewing: Option<&str>, reported: Option<&str>, table:
                 },
                 bad: route.is_none() && id != DIRECT && id != BLOCK,
                 code: route.map_or_else(|| "··".into(), Route::code),
+                via: route.is_some_and(|r| r.via.is_some()),
                 hue: route.map_or(-1, |r| r.hue),
                 direct: id == DIRECT,
                 block: id == BLOCK,

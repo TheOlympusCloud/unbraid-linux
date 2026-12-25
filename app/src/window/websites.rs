@@ -33,6 +33,7 @@ fn row(r: &logic::SiteRow) -> SiteRow {
         state: text(&r.state),
         bad: r.bad,
         code: text(&r.code),
+        via: r.via,
         hue: r.hue,
         direct: r.direct,
         block: r.block,

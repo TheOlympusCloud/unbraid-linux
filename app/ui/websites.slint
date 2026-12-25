@@ -17,6 +17,7 @@ export struct SiteRow {
     state: string,
     bad: bool,
     code: string,
+    via: bool,
     hue: int,
     direct: bool,
     block: bool,
@@ -141,6 +142,7 @@ component Row inherits Rectangle {
         }
         RouteMark {
             code: root.site.code;
+            hops: root.site.via ? 2 : 1;
             color: root.site.block ? Ink.bad : root.site.hue < 0 ? Ink.direct : Ink.route(root.site.hue);
             filled: root.site.applied;
             direct: root.site.direct;

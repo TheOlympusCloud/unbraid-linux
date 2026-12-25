@@ -157,6 +157,8 @@ pub struct AppRow {
     /// The route it goes out through, as its mark: the code, the colour (-1: Direct's), filled for the app's own
     /// choice and outlined when it follows the default or another app, Direct's or Block's glyph.
     pub code: String,
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
     pub hue: i32,
     pub filled: bool,
     pub direct: bool,
@@ -179,6 +181,8 @@ pub struct RouteChoice {
     /// The menu's words: the name, with "(default)" after the default route's.
     pub menu: String,
     pub code: String,
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
     /// The route's colour; -1 for Direct and Block.
     pub hue: i32,
     pub direct: bool,
@@ -336,6 +340,7 @@ pub(super) fn choices(setup: &Setup, offered: &[&Route], on: Option<&str>) -> Ve
             },
             menu: if default { format!("{} (default)", r.name()) } else { r.name() },
             code: r.code(),
+            via: r.via.is_some(),
             hue: r.hue,
             on: on == Some(&r.id),
             ..RouteChoice::default()
@@ -347,6 +352,7 @@ pub(super) fn choices(setup: &Setup, offered: &[&Route], on: Option<&str>) -> Ve
         sub: sub.into(),
         menu: name.into(),
         code: String::new(),
+        via: false,
         hue: -1,
         direct: id == DIRECT,
         block: id == BLOCK,
@@ -469,6 +475,7 @@ pub fn view(
                 kind: a.kind.into(),
                 unset,
                 code: route.map_or_else(|| "··".into(), Route::code),
+                via: route.is_some_and(|r| r.via.is_some()),
                 hue: route.map_or(-1, |r| r.hue),
                 filled: setup.apps.contains_key(&a.pkg),
                 direct: current == DIRECT,
@@ -527,6 +534,7 @@ pub fn view(
                 menu: if to.is_empty() { "Follow default".into() } else { format!("Follow default ({to})") },
                 sub: if to.is_empty() { "Not set yet".into() } else { to },
                 code: default.map_or_else(|| "··".into(), Route::code),
+                via: default.is_some_and(|r| r.via.is_some()),
                 hue: default.map_or(-1, |r| r.hue),
                 direct: setup.default_route == DIRECT,
                 block: false,
