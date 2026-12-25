@@ -976,10 +976,14 @@ impl Session {
     /// Until it runs the app's own tests have no way in.
     async fn run_last(&mut self) -> Outcome {
         let failed = |s: &Session| if s.restarting { Outcome::Failed } else { Outcome::Kept };
-        let (Some(last), Ok(next)) = (self.last_input.clone(), new_probe()) else { return failed(self) };
+        let (Some(mut last), Ok(next)) = (self.last_input.clone(), new_probe()) else { return failed(self) };
         // What ran, but never with tailnet DNS authority, a DNS rule or a sign-in way around the exit that was taken back
-        // since, nor receiving files again.
+        // since, nor receiving files again, nor plain or straight where a disguise or a Via is asked for since: that route
+        // waits blocked for the next change.
         let saved = self.store.current();
+        let exposed = link_picker::exposed_routes(&saved, Some(&last.setup), &last.links);
+        last.links.retain(|id, _| !exposed.contains(id));
+        last.blocked.extend(exposed.iter().cloned());
         let mut setup = dns_rules::held(last.setup.clone(), &saved);
         setup.home.ts_receive_off = saved.home.ts_receive_off;
         setup.home.ts_suffix_allowed = saved.home.ts_suffix_allowed;
@@ -1005,7 +1009,11 @@ impl Session {
         }
         let starts = self.starts;
         self.live.set_probe(Some(next));
-        self.live.state.send_modify(|v| v.restarted(starts));
+        self.live.tags.write().unwrap().retain(|id, _| !exposed.contains(id));
+        self.live.state.send_modify(|v| {
+            v.servers.retain(|id, _| !exposed.contains(id));
+            v.restarted(starts);
+        });
         self.last_input = Some(input);
         retime(); // a new engine, numbered afresh
         Outcome::Ran
@@ -1171,15 +1179,7 @@ impl Session {
             self.install(&setup, &ready, &accounts, r.health).await;
             return;
         }
-        // While a provider is asked for a server, apps moving off Direct already leave through their new route, or wait
-        // blocked if that is the one still waiting: never on their real address for the time it takes. A tunnel whose
-        // account was signed out or refused stops now too, not once the others are found.
-        let stop_now =
-            ready.blocked.iter().any(|(id, e)| matches!(e, Error::Auth { .. }) && self.links.contains_key(id));
-        let routes: IndexSet<String> = setup.active_routes().into_iter().map(|r| r.id.clone()).collect();
-        if (stop_now || link_picker::leaves_direct(self.applied.as_ref(), &setup, &routes))
-            && !self.install(&setup, &ready, &accounts, r.health).await
-        {
+        if self.cant_wait(&setup, &ready) && !self.install(&setup, &ready, &accounts, r.health).await {
             return;
         }
         let refused = self.refused_for(&setup, &accounts);
@@ -1217,6 +1217,27 @@ impl Session {
         });
     }
 
+    /// While a provider is asked for a server, apps moving off Direct already leave through their new route, or wait blocked
+    /// if that is the one still waiting (`ready`): never on their real address for the time it takes. A tunnel whose account
+    /// was signed out or refused stops now too, not once the others are found. So does one that goes another way now,
+    /// through another route or in a disguise, and what moves onto such a route leaves its old one.
+    fn cant_wait(&self, setup: &Setup, ready: &Picked) -> bool {
+        let was = self.applied.as_ref();
+        let running = |id: &String| self.links.contains_key(id);
+        let via = |s: &Setup, id: &String| s.route(Some(id)).and_then(|r| r.via.clone());
+        let blocked = |(id, e): (&String, &Error)| {
+            matches!(e, Error::Auth { .. }) && running(id)
+                || via(setup, id).is_some()
+                    && (running(id) || was.is_some_and(|w| link_picker::moved_onto(w, setup, id)))
+                || was.is_some_and(|w| link_picker::moved_onto_disguised(w, setup, id))
+        };
+        let routes: IndexSet<String> = setup.active_routes().into_iter().map(|r| r.id.clone()).collect();
+        ready.blocked.iter().any(blocked)
+            || self.links.keys().any(|id| via(setup, id) != was.and_then(|w| via(w, id)))
+            || !link_picker::exposed_routes(setup, was, &self.links).is_empty()
+            || link_picker::leaves_direct(was, setup, &routes)
+    }
+
     /// What the providers answered a reload: stopped, reloaded or edited meanwhile, the newer state wins (the watcher
     /// reloads an edit).
     async fn picked(&mut self, p: Pending, picked: Picked) {
@@ -1233,6 +1254,11 @@ impl Session {
         self.install(&p.setup, &picked, &p.accounts, p.health).await;
     }
 
+    /// What runs lacks a route that ran before ([`Session::run_last`]).
+    fn reduced(&self) -> bool {
+        self.last_input.as_ref().is_some_and(|i| i.links.len() < self.links.len())
+    }
+
     /// The setup or the accounts changed: reloaded, unless that is what runs or what the engine refused.
     async fn edited(&mut self, setup: Setup, accounts: IndexMap<String, String>) {
         if self.hold.is_some() {
@@ -1244,7 +1270,7 @@ impl Session {
             self.live.state.send_modify(|v| v.refused = 0);
         }
         let now = (setup, accounts);
-        if (self.applied.as_ref() != Some(&now.0) || now.1 != self.applied_accounts)
+        if (self.applied.as_ref() != Some(&now.0) || now.1 != self.applied_accounts || self.reduced())
             && self.rejected.as_ref() != Some(&now)
         {
             self.reload(Reload::default()).await;
@@ -1287,7 +1313,12 @@ impl Session {
         self.rejected = Some((setup.clone(), accounts.clone()));
         // The engine stops the old service before starting the new one: only then bring the last good config back. It
         // comes back with a new probe pair too: the old password may have been seen while the old engine's port was free.
-        let restarted = self.restarting;
+        // One that kept running doesn't go on plain or straight where a disguise or a Via is asked for since.
+        let exposed = self
+            .last_input
+            .as_ref()
+            .is_some_and(|i| !link_picker::exposed_routes(&self.store.current(), Some(&i.setup), &i.links).is_empty());
+        let restarted = self.restarting || exposed;
         if restarted && self.run_last().await != Outcome::Ran {
             self.lose(redact::message(&e, "Connection lost.")).await;
             return false;
@@ -1359,7 +1390,10 @@ impl Session {
     fn refused_for(&mut self, setup: &Setup, accounts: &IndexMap<String, String>) -> IndexMap<String, Error> {
         self.refusals.retain(|p, (account, _)| account.as_ref() == accounts.get(p));
         let mut out = IndexMap::new();
-        for r in setup.active_routes().into_iter().filter(|r| !r.imported()) {
+        // The first route of a provider's own multi-hop too: it isn't an active one, but its server is used.
+        let active = setup.active_routes();
+        let first = active.iter().filter(|r| r.via_native).filter_map(|r| setup.route(r.via.as_deref()));
+        for r in active.iter().copied().chain(first).filter(|r| !r.imported()) {
             let gone = || self.gone.get(&link_picker::gone_key(&r.loc)?);
             if let Some(e) = self.refusals.get(&r.loc.provider).map(|(_, e)| e).or_else(gone) {
                 out.insert(r.id.clone(), e.clone());
@@ -1377,6 +1411,10 @@ impl Session {
             }
             if let (Error::NoLongerOffered(_), Some(key)) = (e, link_picker::gone_key(&route.loc)) {
                 self.gone.insert(key, e.clone());
+            }
+            let first = setup.route(route.via.as_deref()).and_then(|r| link_picker::gone_key(&r.loc));
+            if let (Error::EntryGone { server, .. }, Some(key)) = (e, first) {
+                self.gone.insert(key, Error::NoLongerOffered(server.clone()));
             }
         }
     }
@@ -1406,13 +1444,18 @@ impl Session {
     }
 
     /// The engine start and whether the health checks asked for it, and the tunnels to check: tag → its routes, and tag →
-    /// its providers' servers. Pinned and Dedicated IP routes are checked too (to notice a removed device), but never moved.
+    /// its providers' servers. Pinned and Dedicated IP routes are checked too (to notice a removed device), but never moved,
+    /// and so is any route a provider's goes through first, as that one isn't moved while this one is down.
     fn checked_tags(&self) -> (i32, bool, ByTag, ByTag) {
         let (mut by_tag, mut servers) = (ByTag::new(), ByTag::new());
         if let Some(s) = self.live.running() {
             let tags = self.live.tags();
+            let two = s.active_routes().into_iter().filter(|r| !r.imported() && !r.via_native);
+            let firsts: IndexSet<&String> = two.filter_map(|r| r.via.as_ref()).collect();
             for (id, l) in &self.links {
-                let Some(r) = s.route(Some(id)).filter(|r| health::eligible(r)) else { continue };
+                let Some(r) = s.route(Some(id)).filter(|r| health::eligible(r) || firsts.contains(id)) else {
+                    continue;
+                };
                 let Some(t) = tags.get(id).filter(|t| *t != TS_TAG) else { continue };
                 by_tag.entry(t.clone()).or_default().push(id.clone());
                 if !r.imported() {
@@ -1423,10 +1466,13 @@ impl Session {
         (self.starts, self.starts == self.health_start, by_tag, servers)
     }
 
-    /// Automatic can try another port for route `id`'s tunnel.
+    /// Automatic can try another port for route `id`'s tunnel. One in a disguise, or forwarded by its provider, has one only.
     fn steps(&self, s: &Setup, id: &str) -> bool {
-        let ports = matches!(self.links.get(id), Some(Link::Wg { ports, .. }) if ports.len() > 1);
-        let auto = |r: &Route| !r.imported() && s.opt(&r.loc.provider, PORT_OPT).as_deref() == Some(AUTO);
+        let ports = matches!(self.links.get(id), Some(l @ Link::Wg { ports, .. }) if ports.len() > 1 && l.hop_entry().is_none());
+        let auto = |r: &Route| {
+            let p = &r.loc.provider;
+            !r.imported() && s.disguise(p).is_none() && s.opt(p, PORT_OPT).as_deref() == Some(AUTO)
+        };
         ports && s.route(Some(id)).is_some_and(auto)
     }
 
@@ -1466,7 +1512,20 @@ impl Session {
         if r.regular {
             c.slow = 1;
         }
+        // Tunnels whose first route fails too: no other server or port helps them while that one is down, so their own
+        // failures say nothing. They start afresh once it is back.
+        let fails = |t: &String| down.contains(t) || (!r.checked.contains(t) && c.streaks.contains_key(t));
+        let first_fails = |id: &String| {
+            let first = s.route(Some(id)).filter(|r| !r.via_native).and_then(|r| r.via.as_ref());
+            first.is_some_and(|v| r.by_tag.iter().any(|(t, ids)| ids.contains(v) && fails(t)))
+        };
+        let waiting: IndexSet<&String> =
+            down.iter().filter(|t| r.by_tag.get(*t).is_some_and(|ids| ids.iter().any(first_fails))).collect();
         for t in &r.checked {
+            if waiting.contains(t) {
+                c.streaks.remove(t);
+                continue;
+            }
             let ok = !down.contains(t);
             let s = health::next(&c.streaks.get(t).copied().unwrap_or_default(), ok, r.now);
             if s.fails == 0 {
@@ -2070,13 +2129,15 @@ async fn reachable(tags: &IndexSet<String>) -> HashMap<String, bool> {
 }
 
 /// Edits to the setup and sign-ins and sign-outs, once they stop for 400 ms; one that moves an app off Direct at once,
-/// since until it is applied that app is on its real address.
+/// since until it is applied that app is on its real address, and so one that asks for a disguise.
 async fn watch_edits(store: Arc<Store>, me: Inbox, live: &'static Live) {
     let (mut setup, mut accounts) = (store.setup(), store.accounts());
     let urgent = |s: &watch::Receiver<Setup>| {
         let s = s.borrow();
         let routes = s.active_routes().into_iter().map(|r| r.id.clone()).collect();
-        link_picker::leaves_direct(live.running.read().unwrap().as_ref(), &s, &routes)
+        let running = live.running.read().unwrap();
+        link_picker::leaves_direct(running.as_ref(), &s, &routes)
+            || link_picker::tightens_disguise(running.as_ref(), &s)
     };
     loop {
         while !urgent(&setup)
@@ -2164,11 +2225,12 @@ fn waits(p: &Picked) -> bool {
     p.blocked.values().any(link_picker::waiting)
 }
 
-/// Providers of `blocked` routes, and whether one refused its account.
+/// Providers of `blocked` routes, and whether one refused its account. A route blocked for its Via says nothing of its
+/// provider.
 fn stuck(setup: &Setup, blocked: &IndexMap<String, Error>) -> IndexMap<String, bool> {
     let mut out = IndexMap::<String, bool>::new();
     for (id, e) in blocked {
-        if let Some(r) = setup.route(Some(id)).filter(|r| !r.imported()) {
+        if let Some(r) = setup.route(Some(id)).filter(|r| !r.imported() && !matches!(e, Error::Via(_))) {
             *out.entry(r.loc.provider.clone()).or_default() |= matches!(e, Error::Auth { .. });
         }
     }
@@ -2197,12 +2259,14 @@ fn blocked_text(setup: &Setup, blocked: &IndexMap<String, Error>) -> Option<Stri
     (!said.is_empty()).then(|| said.join(" "))
 }
 
-/// One line on what runs: each active route's code with "default" or its number of apps and websites.
+/// One line on what runs: each active route's code with "default" or its number of apps and websites. One that is up only
+/// for another to go through isn't named.
 fn summary(setup: &Setup) -> String {
     let sites = crate::sites::applied(setup, None);
     let line = setup
         .active_routes()
-        .iter()
+        .into_iter()
+        .filter(|r| setup.carries(r))
         .map(|r| {
             if r.id == setup.default_route {
                 format!("{} default", r.code())
@@ -2642,6 +2706,12 @@ mod tests {
         assert_eq!("NL default  ·  US 2  ·  IT 0", summary(&s));
         s.sites.insert("example.com".into(), "it".into());
         assert_eq!("NL default  ·  US 2  ·  IT 1", summary(&s));
+        // One that only another goes through first carries no apps: it isn't an exit.
+        s.testing.clear();
+        s.sites.clear();
+        s.routes.iter_mut().find(|r| r.id == "us").unwrap().via = Some("it".into());
+        assert_eq!(3, s.active_routes().len());
+        assert_eq!("NL default  ·  US 2", summary(&s));
         assert_eq!(
             "Only selected apps",
             summary(&Setup { default_route: DIRECT.into(), apps: IndexMap::new(), ..base() })
@@ -2679,8 +2749,12 @@ mod tests {
         assert!(blocked_text(&gone, &io).unwrap().ends_with(&format!(" {MISSING_APPS}")));
         gone.sites.insert("example.com".into(), "gone".into());
         assert_eq!(Some(format!("{MISSING_APPS} {MISSING_SITES}")), blocked_text(&gone, &IndexMap::new()));
-        // Providers with blocked routes, and whether one refused its account; an imported route has no provider.
+        // Providers with blocked routes, and whether one refused its account; an imported route has no provider, and one
+        // blocked for its Via leaves its provider's others running.
         let mut s = base();
+        let via = IndexMap::from([("us".to_string(), Error::Via("United States waits for Netherlands".into()))]);
+        assert!(stuck(&s, &via).is_empty());
+        assert!(blocked_text(&s, &via).unwrap().ends_with("are blocked: United States waits for Netherlands"));
         s.routes.push(Route {
             wg: Some(WgPeer::new("Home", "k", vec![], "p", "h.example:51820", vec![])),
             ..Route::new("wg", Location::of("nord"))
@@ -2854,7 +2928,10 @@ mod tests {
         assert!(!told(moved.clone()).await);
         // Applied: the next edit waits again.
         *live.running.write().unwrap() = Some(moved.clone());
-        assert!(told(Setup { default_route: "it".into(), ..moved }).await);
+        assert!(told(Setup { default_route: "it".into(), ..moved.clone() }).await);
+        // Asking for a disguise doesn't: until then the tunnel runs without.
+        let opts: IndexMap<_, _> = [("nord".into(), [("disguise".into(), "v2ray".into())].into())].into();
+        assert!(!told(Setup { opts, ..moved }).await);
         watcher.abort();
     }
 
@@ -3169,6 +3246,52 @@ mod tests {
             assert_eq!((false, !pinned), said(&mut s, &mut c, &["r-us"], false));
             assert_eq!(usize::from(!pinned), c.moves.get("r-nl").map_or(0, |m| m.count));
         }
+    }
+
+    /// A provider's route isn't moved, nor its moves spent, while the route it goes through first fails, a FortiGate whose
+    /// own internet check is off too: nothing is said of that one. Once the first answers, the second gets the time any
+    /// other has before it moves.
+    #[tokio::test]
+    async fn a_route_isnt_moved_for_its_first_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let office = Route { forti: Some(FortiProfile::default()), ..Route::new("office", Location::default()) };
+        let mut setup = Setup { routes: vec![base().routes[0].clone(), office], ..base() };
+        setup.apps.clear();
+        let forti = Link::Forti { server: Server::default(), profile: FortiProfile::default() };
+        s.links = IndexMap::from([("nl".to_string(), disguisable("194.0.0.1")), ("office".to_string(), forti)]);
+        *s.live.tags.write().unwrap() =
+            IndexMap::from([("nl".to_string(), "r-nl".to_string()), ("office".to_string(), "r-office".to_string())]);
+        connected(&mut s, &setup);
+        assert_eq!(vec!["r-nl"], s.checked_tags().2.keys().collect::<Vec<_>>(), "its check is off");
+        setup.routes[0].via = Some("office".into());
+        connected(&mut s, &setup);
+
+        let (mut c, now) = (Checks { slow: 1, ..Checks::default() }, 10_000_000);
+        let r = round(&s, &mut c, now, &[], true);
+        assert_eq!(2, r.checked.len());
+        c.streaks.remove("r-office"); // it failed for the first time only now
+        assert!(s.judge(&mut c, &r).is_none());
+        assert!(c.moves.is_empty());
+        assert!(s.live.state().not_answering.is_empty() && s.live.state().stalled.is_empty());
+        let counted =
+            |c: &Checks| (c.streaks.get("r-nl").map_or(0, |s| s.fails), c.history.get("r-nl").map_or(0, Vec::len));
+        assert_eq!(((0, 0), true), (counted(&c), s.live.failing.read().unwrap().is_empty()), "nor its server blamed");
+        // Checked on its own between two rounds, it still waits: the first hasn't answered since.
+        let nl = || IndexSet::from(["r-nl".to_string()]);
+        let r = Round { now: now + health::QUICK, regular: false, checked: nl(), down: Some(nl()), ..r };
+        assert!(s.judge(&mut c, &r).is_none());
+        assert_eq!((0, 0), counted(&c));
+        // The first is back before the second.
+        let checked = r.by_tag.keys().cloned().collect();
+        let r = Round { now: now + health::COOLDOWN, regular: true, checked, ..r };
+        assert!(s.judge(&mut c, &r).is_none());
+        assert_eq!((1, 1), counted(&c));
+
+        let r = round(&s, &mut c, now + 2 * health::COOLDOWN, &["r-office"], true);
+        let m = s.judge(&mut c, &r).unwrap();
+        assert_eq!((vec!["office"], true), (m.keep.keys().map(String::as_str).collect(), m.any_movable));
+        assert_eq!(1, c.moves["r-nl"].count);
     }
 
     /// A route given up on is no longer said to be as soon as it is pointed elsewhere, before any check. Neither route has
@@ -3545,6 +3668,164 @@ mod tests {
         let waits: Vec<i64> = (0..9).map(lost_wait).collect();
         assert_eq!([5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 600_000, 600_000], waits[..]);
         assert_eq!(600_000, lost_wait(usize::MAX));
+    }
+
+    /// A tunnel to `ip`, which its provider's V2Ray server can also carry.
+    fn disguisable(ip: &str) -> Link {
+        let server = Server { name: ip.into(), host: ip.into(), ip: ip.into(), ..Server::default() };
+        let key = crate::compiler::tests::KEY;
+        let all = || vec!["0.0.0.0/0".to_string()];
+        let peer = WgPeer::new(
+            ip,
+            key,
+            vec!["10.64.0.2/32".into()],
+            crate::compiler::tests::PUB,
+            &format!("{ip}:51820"),
+            all(),
+        );
+        let vmess =
+            crate::model::Vmess { server: ip.into(), port: 443, uuid: "00000000-0000-0000-0000-000000000000".into() };
+        let ways = crate::model::Ways {
+            disguise: Some(crate::model::Disguise { vmess, wg_port: 2049 }),
+            ..Default::default()
+        };
+        Link::Wg { server, peer, ports: vec![51820, 443], entries: vec![], port_entry: Default::default(), ways }
+    }
+
+    fn asking_for_v2ray(s: &Setup) -> Setup {
+        Setup { opts: [("nord".into(), [("disguise".into(), "v2ray".into())].into())].into(), ..s.clone() }
+    }
+
+    /// What must not wait for a provider's answer: a tunnel that now goes another way, and what moves onto a route that
+    /// waits for the one it goes through or for its disguise.
+    #[tokio::test]
+    async fn a_route_that_goes_another_way_stops_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let on = |id: &str, app: &str| Setup { apps: [(app.to_string(), id.to_string())].into(), ..base() };
+        let via = |mut s: Setup, id: &str, first: Option<&str>| {
+            s.routes.iter_mut().find(|r| r.id == id).unwrap().via = first.map(String::from);
+            s
+        };
+        let was = on("us", "mpv");
+        connected(&mut s, &was);
+        s.links = ["nl", "us"].map(|id| (id.to_string(), disguisable("194.0.0.1"))).into();
+        let mut stops = |applied: &Setup, setup: &Setup, blocked: &[&str]| {
+            s.applied = Some(applied.clone());
+            let waiting = |id: &&str| (id.to_string(), Error::Fail(link_picker::WAITING.into()));
+            let blocked = blocked.iter().map(waiting).collect();
+            s.cant_wait(setup, &Picked { links: IndexMap::new(), remember: IndexMap::new(), blocked })
+        };
+        assert!(!stops(&was, &was, &[]) && !stops(&was, &on("it", "mpv"), &["it"]), "waits on its old route");
+        assert!(stops(&was, &via(was.clone(), "us", Some("nl")), &[]), "now through another");
+        assert!(stops(&via(was.clone(), "us", Some("nl")), &was, &[]), "now straight");
+        let through = via(was.clone(), "us", Some("it"));
+        assert!(stops(&through, &through, &["it", "us"]), "its first route is gone");
+        let through = via(on("nl", "mpv"), "it", Some("us"));
+        assert!(!stops(&through, &through, &["it"]));
+        assert!(stops(&through, &via(on("it", "mpv"), "it", Some("us")), &["it"]), "an app moved onto it");
+        assert!(stops(&was, &asking_for_v2ray(&was), &[]), "ran without the disguise");
+        let asked = asking_for_v2ray(&was);
+        assert!(!stops(&asked, &asked, &[]));
+        assert!(stops(&asked, &asking_for_v2ray(&on("it", "mpv")), &["it"]), "moved onto one that waits for it");
+    }
+
+    /// The first server of a provider's multi-hop found no longer offered stays so while connected, though no app uses its
+    /// route; and a tunnel by multi-hop or in a disguise has no other port to try.
+    #[tokio::test]
+    async fn a_multi_hops_first_server_stays_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let mut setup = base();
+        let pinned = Server { name: "nl1".into(), host: "nl1.example".into(), ..Server::default() };
+        setup.routes[0].loc.pinned = Some(pinned);
+        (setup.routes[1].via, setup.routes[1].via_native) = (Some("nl".into()), true);
+        setup.default_route = "us".into();
+        let gone = Error::EntryGone { message: "gone".into(), server: "nl1".into() };
+        let blocked = [("us".to_string(), gone)].into();
+        let accounts = IndexMap::new();
+        s.note_refusals(&setup, &accounts, &Picked { links: IndexMap::new(), remember: IndexMap::new(), blocked });
+        let refused = s.refused_for(&setup, &accounts);
+        assert!(matches!(&refused["nl"], Error::NoLongerOffered(name) if name == "nl1"));
+        assert!(!refused.contains_key("us"));
+
+        s.links = [("us".to_string(), disguisable("194.0.0.1"))].into();
+        setup.opts = [("nord".into(), [(PORT_OPT.into(), AUTO.into())].into())].into();
+        assert!(s.steps(&setup, "us"));
+        let mut disguised = setup.clone();
+        disguised.opts["nord"].insert("disguise".into(), "v2ray".into());
+        assert!(!s.steps(&disguised, "us"));
+        if let Some(Link::Wg { ways, .. }) = s.links.get_mut("us") {
+            ways.hop_entry = Some("194.0.0.2".into());
+        }
+        assert!(!s.steps(&setup, "us"));
+    }
+
+    /// A change that asks for a disguise or a Via and fails doesn't leave the plain or straight tunnel running, though the
+    /// engine never let go of it: that route is blocked and the other one goes on. With the change taken back, both run
+    /// again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_change_never_keeps_a_tunnel_that_shows_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((_engine, bin)) = daemon(dir.path()) else { return };
+        let mut engine = Engine::new(&dir.path().join("engine.sock"), &bin, dir.path());
+        // No TUN, and no packet leaves this computer.
+        engine.adapt = Some(Box::new(|config| {
+            let mut c: serde_json::Value = serde_json::from_str(config).unwrap();
+            c["inbounds"] = serde_json::json!([]);
+            c["route"]["rules"] = serde_json::json!([]);
+            for e in c["endpoints"].as_array_mut().into_iter().flatten() {
+                (e["peers"][0]["address"], e["peers"][0]["port"]) = ("127.0.0.1".into(), 9.into());
+            }
+            c.to_string()
+        }));
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let mut s = session_on(&store, engine).0;
+        let Link::Wg { peer, .. } = disguisable("194.0.0.2") else { unreachable!() };
+        let own = Route { wg: Some(peer), ..Route::new("own", Location::default()) };
+        let setup = Setup {
+            routes: vec![base().routes[0].clone(), own],
+            default_route: "nl".into(),
+            apps: [("mpv".to_string(), "own".to_string())].into(),
+            ..Setup::default()
+        };
+        connected(&mut s, &setup);
+        let accounts = IndexMap::new();
+        let links: IndexMap<String, Link> =
+            [("nl", "194.0.0.1"), ("own", "194.0.0.2")].map(|(id, ip)| (id.to_string(), disguisable(ip))).into();
+        let picked = |links: &IndexMap<String, Link>| Picked {
+            links: links.clone(),
+            remember: IndexMap::new(),
+            blocked: IndexMap::new(),
+        };
+        let runs = |s: &Session| {
+            let config: serde_json::Value = serde_json::from_str(s.last_good.as_ref().unwrap()).unwrap();
+            let tags = config["endpoints"].as_array().unwrap().iter().map(|e| e["tag"].as_str().unwrap().to_string());
+            (tags.collect::<Vec<_>>(), s.live.tags().keys().cloned().collect::<Vec<_>>())
+        };
+        let both = (vec!["r-nl".to_string(), "r-own".into()], vec!["nl".to_string(), "own".into()]);
+        assert!(s.install(&setup, &picked(&links), &accounts, false).await);
+        assert_eq!((both.clone(), false), (runs(&s), s.reduced()));
+
+        let mut bad = links.clone();
+        if let Some(Link::Wg { peer, .. }) = bad.get_mut("own") {
+            peer.private_key = "x".into(); // refused before the engine hears of it
+        }
+        let mut through = setup.clone();
+        through.routes[1].via = Some("nl".into());
+        for (asked, stops, stays) in [(asking_for_v2ray(&setup), "nl", "own"), (through, "own", "nl")] {
+            s.store.update(|_| asked.clone());
+            let starts = s.starts;
+            assert!(!s.install(&asked, &picked(&bad), &accounts, false).await);
+            assert_eq!((Phase::On, starts + 1, true), (s.phase(), s.starts, s.reduced()), "{stops}");
+            assert_eq!((vec![format!("r-{stays}")], vec![stays.to_string()]), runs(&s));
+            assert!(s.last_input.as_ref().unwrap().blocked.contains(stops));
+
+            s.store.update(|_| setup.clone());
+            s.edited(setup.clone(), accounts.clone()).await;
+            assert_eq!((both.clone(), false), (runs(&s), s.reduced()), "{stops}");
+        }
     }
 
     /// The engine restarted under connected apps, as an update of its package does, gone for longer, on a full disk,
