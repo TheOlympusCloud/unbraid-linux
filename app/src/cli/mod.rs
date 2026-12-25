@@ -214,7 +214,7 @@ pub enum Cmd {
     /// Your own servers: WireGuard, OpenVPN, Shadowsocks and FortiGate SSL VPN
     #[command(subcommand)]
     Server(ServerCmd),
-    /// Tailscale: your tailnet, its exit nodes, home subnets and sending files
+    /// Tailscale: your tailnet, its devices and exit nodes, home subnets, and sending and receiving files
     #[command(subcommand)]
     Tailscale(TailscaleCmd),
     /// Your home network through your router's own WireGuard

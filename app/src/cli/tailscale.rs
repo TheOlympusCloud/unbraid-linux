@@ -1,12 +1,13 @@
-//! `unbraid tailscale`: the tailnet, its exit nodes, home subnets and sending files.
+//! `unbraid tailscale`: the tailnet, its devices and exit nodes, home subnets, and sending and receiving files.
 
 use super::place::same;
 use super::serve::{WAIT, on_off, table, until};
 use super::*;
-use crate::taildrop;
+use crate::ts_devices::{self, TsDevice, TsDirectory};
 use crate::ts_login::{self, SignIn};
 use crate::ui::{Ui, server_change_text, settings as logic, tailscale_refused, tailscale_text};
 use crate::vpn::TsNode;
+use crate::{taildrop, ts_ping};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
@@ -57,11 +58,18 @@ pub enum TailscaleCmd {
     DnsSuffix { switch: Switch },
     /// The tailnet's exit nodes
     ExitNodes,
-    /// The tailnet's devices that take files
+    /// The tailnet's devices: their names in its admin console, addresses, and when they were last seen
     Devices,
+    /// Ping a device through Tailscale: five replies, or ten seconds
+    Ping {
+        /// The device: its name, address or Tailscale ID (unbraid tailscale devices)
+        device: String,
+    },
+    /// Let your tailnet's devices send files to this computer, or stop; off also ends the ones arriving
+    Receive { switch: Switch },
     /// Send files to a device on the tailnet
     Send {
-        /// The device: its name or Tailscale ID (unbraid tailscale devices)
+        /// The device: its name, address or Tailscale ID (unbraid tailscale devices)
         device: String,
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -73,8 +81,80 @@ pub enum TailscaleCmd {
     CancelSend,
 }
 
+/// What the first of `ways` that finds any finds; none when it finds several: files must not go to the wrong one.
+fn the_one<'a, T>(all: impl Iterator<Item = &'a T> + Clone, ways: &[&dyn Fn(&T) -> bool]) -> Option<&'a T> {
+    let mut found = ways.iter().map(|is| all.clone().filter(|x| is(x)).collect::<Vec<_>>());
+    match found.find(|x| !x.is_empty())?[..] {
+        [x] => Some(x),
+        _ => None,
+    }
+}
+
+/// The node `key` names: by its address, ID or MagicDNS name, by its name, or by the host name it gives itself, which
+/// was its name here before.
 pub(super) fn find_node<'a>(nodes: &'a [TsNode], key: &str) -> Option<&'a TsNode> {
-    nodes.iter().find(|n| n.ip == key || n.id == key || same(&n.name, key))
+    let exact = |n: &TsNode| n.ip == key || n.id == key || is_dns(&n.dns, key);
+    the_one(nodes.iter(), &[&exact, &|n| same(&n.name, key), &|n| same(&n.host, key)])
+}
+
+/// The device `key` names, this computer too: by an address, its ID or MagicDNS name, or by its name.
+fn find_device<'a>(d: &'a TsDirectory, key: &str) -> Option<&'a TsDevice> {
+    let exact =
+        |x: &TsDevice| !key.is_empty() && [&x.ipv4, &x.ipv6, &x.id].contains(&&key.into()) || is_dns(&x.dns, key);
+    the_one(d.me.iter().chain(d.others()), &[&exact, &|x| same(&x.name, key)])
+}
+
+fn is_dns(dns: &str, key: &str) -> bool {
+    !dns.is_empty() && same(dns, key.trim_end_matches('.'))
+}
+
+/// This computer, then the others as the Devices page lists them.
+fn devices_reply(d: Option<&TsDirectory>) -> Reply {
+    let Some(d) = d else {
+        return Reply::ok("No devices: Tailscale lists them while unbraid is connected").with(json!([]));
+    };
+    let now = chrono::Utc::now().timestamp();
+    let (mut rows, mut data) = (vec![], vec![]);
+    let mine = d.me.iter().map(|m| (m, None));
+    for (x, owner) in mine.chain(d.owners.iter().flat_map(|o| o.devices.iter().map(|d| (d, Some(&o.label))))) {
+        let mut said = vec![if x.online { "online" } else { "offline" }.to_string()];
+        said.extend(ts_devices::seen(x.last_seen, now).filter(|_| !x.online));
+        said.extend(owner.is_none().then(|| "this computer".into()));
+        said.extend(x.exit_option.then(|| "exit node".into()));
+        said.extend((x.takes_files && owner.is_some()).then(|| "takes files".into()));
+        said.extend(x.shared_from.as_ref().map(|o| format!("shared from {o}")));
+        rows.push(vec![x.name.clone(), x.ip().into(), x.id.clone(), said.join(", ")]);
+        data.push(json!({
+            "name": x.name, "ip": x.ip(), "id": x.id, "online": x.online, "ipv6": x.ipv6, "dns": x.dns, "os": x.os,
+            "last_seen": x.last_seen, "exit_node": x.exit_option, "files": x.takes_files && owner.is_some(),
+            "owner": owner, "this_computer": owner.is_none(),
+        }));
+    }
+    Reply::ok(table(&["NAME", "ADDRESS", "ID", ""], &rows)).with(json!(data))
+}
+
+/// Pings `x` and waits for the end, ten seconds at most.
+fn ping(ui: &Ui, x: &TsDevice) -> Reply {
+    if x.ip().is_empty() {
+        return Reply::fail(FAILED, format!("{} has no address yet", x.name));
+    }
+    let p = ui.rt().block_on(ts_ping::ping(crate::engine::get(), x.id.clone(), x.ip(), |_| ()));
+    ping_reply(x, &p)
+}
+
+fn ping_reply(x: &TsDevice, p: &ts_ping::Ping) -> Reply {
+    let lines: Vec<String> = p.replies.iter().map(ts_ping::line).chain(p.summary().map(String::from)).collect();
+    let replies: Vec<Value> = p
+        .replies
+        .iter()
+        .map(|r| match r {
+            Ok(r) => json!({ "ms": r.ms, "path": r.path }),
+            Err(e) => json!({ "error": e }),
+        })
+        .collect();
+    let data = json!({ "name": x.name, "ip": x.ip(), "id": x.id, "replies": replies, "timed_out": p.timed_out });
+    let text = lines.join("\n");
+    if p.answered() { Reply::ok(text).with(data) } else { Reply::fail(FAILED, text).with(data) }
 }
 
 fn nodes_reply(nodes: &[TsNode], what: &str) -> Reply {
@@ -119,7 +199,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             let node = *ui.store().ts_node.borrow();
             let signed_in = ts_login::signed_in(node).filter(|_| s.tailscale());
             let text = format!(
-                "{}\n{}{}{}{}",
+                "{}\n{}{}{}{}{}",
                 logic::tailscale_sub(h, &v),
                 h.ts_control_url
                     .as_deref()
@@ -134,11 +214,13 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 } else {
                     format!("\nThrough Tailscale: {}", [h.subnets.clone(), h.domains.clone()].concat().join(", "))
                 },
+                if h.ts_receive_off { "\nReceiving files is off" } else { "" },
             );
             Reply::ok(text).with(json!({
                 "on": h.tailscale, "state": v.ts_state, "login_url": v.ts_login_url, "control_url": h.ts_control_url,
                 "auth_key_set": h.ts_auth_key.is_some(), "subnets": h.subnets, "domains": h.domains, "dns_suffix": v.ts_suffix,
                 "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": node.is_some(),
+                "receive": !h.ts_receive_off,
                 "signed_in": signed_in.map(|how| match how { SignIn::Key => "key", SignIn::Browser => "browser", _ => "unknown" }),
             }))
         }
@@ -235,10 +317,29 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             }
         },
         TailscaleCmd::ExitNodes => nodes_reply(&v.ts_exit_nodes, "exit nodes"),
-        TailscaleCmd::Devices => nodes_reply(&v.ts_targets, "devices that take files"),
+        TailscaleCmd::Devices => devices_reply(v.ts_devices.as_deref().filter(|_| s.tailscale())),
+        TailscaleCmd::Ping { device } => {
+            match v.ts_devices.as_deref().filter(|_| s.tailscale()).map(|d| (d, find_device(d, device))) {
+                None => Reply::fail(FAILED, "Tailscale isn't running: connect with it on"),
+                Some((_, None)) => {
+                    Reply::fail(NOT_FOUND, format!("No one device is {device} (unbraid tailscale devices)"))
+                }
+                Some((d, Some(x))) if d.me.as_ref() == Some(x) => {
+                    Reply::fail(USAGE, format!("{} is this computer", x.name))
+                }
+                Some((_, Some(x))) => ping(ui, x),
+            }
+        }
+        TailscaleCmd::Receive { switch } => {
+            ui.store().edit(|x| logic::set_receiving(x, switch.on()));
+            Reply::ok("")
+        }
         TailscaleCmd::Send { device, files, wait } => {
             let Some(n) = find_node(&v.ts_targets, device).cloned() else {
-                return Reply::fail(NOT_FOUND, format!("No device {device} takes files (unbraid tailscale devices)"));
+                return Reply::fail(
+                    NOT_FOUND,
+                    format!("No one device that takes files is {device} (unbraid tailscale devices)"),
+                );
             };
             let mut rx = taildrop::sending().subscribe();
             rx.borrow_and_update();
@@ -270,6 +371,7 @@ mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
     use crate::model::{Home, Location, Route, Setup};
+    use crate::ts_devices::TsOwner;
     use crate::ui::tests::{base, ctl, signing_out};
     use std::sync::atomic::Ordering;
 
@@ -297,6 +399,147 @@ mod tests {
         let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
         assert_eq!((OK, format!("{who}\n{}", crate::ui::TAILSCALE_LEFT)), sign_out(false));
         assert!(w.setup().route(Some("ts")).is_none() && w.setup().apps.is_empty());
+    }
+
+    /// A tailnet with this computer, and a renamed device beside one that has its old name.
+    fn tailnet() -> TsDirectory {
+        let device = |id: &str, name: &str, n: u8| TsDevice {
+            id: id.into(),
+            name: name.into(),
+            dns: format!("{name}.tail1234.ts.net"),
+            ipv4: format!("100.64.0.{n}"),
+            ipv6: format!("fd7a::{n}"),
+            os: "linux".into(),
+            ..TsDevice::default()
+        };
+        let phone = TsDevice { online: true, takes_files: true, ..device("n2", "phone", 2) };
+        let nas =
+            TsDevice { exit_option: true, last_seen: 1, shared_from: Some("co@x".into()), ..device("n3", "nas", 3) };
+        TsDirectory {
+            me: Some(TsDevice { online: true, takes_files: true, ..device("n1", "laptop", 1) }),
+            owners: vec![
+                TsOwner { label: "me@x".into(), devices: vec![phone] },
+                TsOwner { label: "co@x".into(), devices: vec![nas] },
+            ],
+        }
+    }
+
+    /// Every device is listed, this computer first, for people and for scripts, while Tailscale is on.
+    #[test]
+    fn devices_are_listed() {
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = nord(s);
+        let ask = || ask(&w, Cmd::Tailscale(TailscaleCmd::Devices));
+        assert_eq!((OK, json!([])), (ask().code, ask().data));
+        assert!(ask().text.starts_with("No devices"));
+        w.live.state.send_modify(|v| v.ts_devices = Some(Arc::new(tailnet())));
+        let r = ask();
+        let lines: Vec<&str> = r.text.lines().collect();
+        assert_eq!(4, lines.len());
+        assert!(lines[1].starts_with("laptop") && lines[1].ends_with("online, this computer"), "{}", lines[1]);
+        assert!(lines[2].contains("100.64.0.2") && lines[2].ends_with("online, takes files"), "{}", lines[2]);
+        assert!(lines[3].contains(" days ago, exit node, shared from co@x"), "{}", lines[3]);
+        let phone = json!({
+            "name": "phone", "ip": "100.64.0.2", "id": "n2", "online": true, "ipv6": "fd7a::2",
+            "dns": "phone.tail1234.ts.net", "os": "linux", "last_seen": 0, "exit_node": false, "files": true,
+            "owner": "me@x", "this_computer": false,
+        });
+        assert_eq!(phone, r.data[1]);
+        assert_eq!((json!(null), json!(true), json!(false)), {
+            let me = &r.data[0];
+            (me["owner"].clone(), me["this_computer"].clone(), me["files"].clone())
+        });
+        w.ui.store().edit(|s| logic::set_tailscale(s, false));
+        assert_eq!(json!([]), ask().data);
+    }
+
+    /// A node is found by address, ID, MagicDNS name, its name in the admin console, or the host name it had here before;
+    /// a name two of them share finds neither.
+    #[test]
+    fn nodes_are_found_by_one_name() {
+        let node = |id: &str, name: &str, host: &str| TsNode {
+            name: name.into(),
+            ip: format!("100.64.0.{id}"),
+            online: true,
+            id: format!("n{id}"),
+            dns: format!("{name}.{}.ts.net", if id == "5" { "other" } else { "mine" }),
+            host: host.into(),
+        };
+        let nodes = [
+            node("1", "unbraid", "unbraid"),
+            node("2", "unbraid-1", "unbraid"),
+            node("3", "office", "NAS-Box"),
+            node("4", "laptop", "a"),
+            node("5", "laptop", "b"),
+        ];
+        let found = |key: &str| find_node(&nodes, key).map(|n| n.id.as_str());
+        for (key, want) in [
+            ("100.64.0.2", Some("n2")),
+            ("n3", Some("n3")),
+            ("Office", Some("n3")),
+            ("nas-box", Some("n3")),
+            ("unbraid", Some("n1")), // its name, though the other one's host name too
+            ("laptop", None),
+            ("laptop.other.ts.net.", Some("n5")),
+            ("", None),
+            ("gone", None),
+        ] {
+            assert_eq!(want, found(key), "{key:?}");
+        }
+        let d = tailnet();
+        for (key, want) in
+            [("fd7a::3", Some("n3")), ("NAS", Some("n3")), ("laptop", Some("n1")), ("n2", Some("n2")), ("", None)]
+        {
+            assert_eq!(want, find_device(&d, key).map(|x| x.id.as_str()), "{key:?}");
+        }
+        let nameless = TsDirectory { me: Some(TsDevice::default()), owners: vec![] };
+        assert_eq!(None, find_device(&nameless, "100.64.0.1"));
+    }
+
+    /// A ping says each reply and how it travelled; without any it fails, so a script can tell.
+    #[test]
+    fn pings_answer_scripts_too() {
+        use crate::ts_ping::{Ping, Reply as Pong};
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = nord(s);
+        let ping = |device: &str| {
+            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Ping { device: device.into() }));
+            (r.code, r.text)
+        };
+        assert_eq!((FAILED, "Tailscale isn't running: connect with it on".into()), ping("nas"));
+        w.live.state.send_modify(|v| v.ts_devices = Some(Arc::new(tailnet())));
+        assert_eq!(NOT_FOUND, ping("gone").0);
+        assert_eq!((USAGE, "laptop is this computer".into()), ping("laptop"));
+
+        let nas = find_device(&tailnet(), "nas").unwrap().clone();
+        let replies = vec![Ok(Pong { ms: 23.4, path: Some("direct".into()) }), Err("i/o timeout".into())];
+        let r = ping_reply(&nas, &Ping { replies, done: true, ..Ping::default() });
+        assert_eq!((OK, "23 ms · direct\nNo reply: i/o timeout"), (r.code, r.text.as_str()));
+        let data = json!({
+            "name": "nas", "ip": "100.64.0.3", "id": "n3", "timed_out": false,
+            "replies": [{ "ms": 23.4, "path": "direct" }, { "error": "i/o timeout" }],
+        });
+        assert_eq!(data, r.data);
+        let r = ping_reply(&nas, &Ping { done: true, timed_out: true, ..Ping::default() });
+        assert_eq!((FAILED, true), (r.code, r.text.starts_with("No answer in 10 s")));
+    }
+
+    /// Receiving files goes off and on, and the status says which.
+    #[test]
+    fn receiving_is_switched() {
+        let w = nord(base());
+        let on = || {
+            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Status));
+            assert_eq!(r.data["receive"] == false, r.text.ends_with("\nReceiving files is off"));
+            r.data["receive"].clone()
+        };
+        assert_eq!(json!(true), on());
+        for switch in [Switch::Off, Switch::On] {
+            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Receive { switch }));
+            assert_eq!((OK, json!(switch == Switch::On), json!(!w.setup().home.ts_receive_off)), (r.code, on(), on()));
+        }
     }
 
     fn server(url: Option<&str>, key: Option<&str>, yes: bool) -> Cmd {
