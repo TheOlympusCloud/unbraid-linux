@@ -7,7 +7,7 @@
 
 use crate::compiler::{self, Input, MISSING_DEFAULT, TS_TAG};
 use crate::engine::{self, Engine};
-use crate::engine_api::daemon::{TailscaleEndpointStatus, TailscalePeer};
+use crate::engine_api::daemon::TailscaleEndpointStatus;
 use crate::error::{Error, Result};
 use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
@@ -17,6 +17,7 @@ use crate::model::{Link, Location, Route, Server, Setup, TailnetDns};
 use crate::net::NetMonitor;
 use crate::providers::{self, AUTO, PORT_OPT};
 use crate::store::Store;
+use crate::ts_devices::{self, TsDirectory};
 use crate::ts_login::{self, SignIn};
 use crate::{
     APP, app, apps, clock, desktop, dns_rules, linux_pass, log, redact, rotation, speed_test, stats, taildrop, ts_dns,
@@ -42,6 +43,8 @@ pub struct TsNode {
     pub id: String,
     /// Its full MagicDNS name ("nas.tail1234.ts.net"), without the final dot; empty when it has none.
     pub dns: String,
+    /// The host name it gives itself, which may not be its name in the admin console.
+    pub host: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -71,6 +74,8 @@ pub struct VpnState {
     /// The tailnet lets this computer send and receive files (Taildrop), to `ts_targets`.
     pub ts_files: bool,
     pub ts_targets: Vec<TsNode>,
+    /// The tailnet's devices, while Tailscale runs.
+    pub ts_devices: Option<Arc<TsDirectory>>,
     /// While paused: when the connection comes back (epoch ms), 0 = only when resumed by hand.
     pub paused_until: i64,
     /// While paused: when the pause began (epoch ms), for the countdown ring.
@@ -1594,28 +1599,8 @@ impl Session {
 
     /// `rules`: the tailnet's own DNS rules, when a running Tailscale says them.
     async fn tailscale(&mut self, ep: &TailscaleEndpointStatus, rules: Option<TailnetDns>) {
-        let nodes = |pick: fn(&TailscalePeer) -> bool| {
-            let mut nodes: Vec<TsNode> = ep
-                .user_groups
-                .iter()
-                .flat_map(|g| &g.peers)
-                .filter(|p| pick(p) && !p.tailscale_i_ps.is_empty())
-                .map(|p| TsNode {
-                    name: if p.host_name.is_empty() {
-                        p.dns_name.split('.').next().unwrap_or_default().into()
-                    } else {
-                        p.host_name.clone()
-                    },
-                    ip: p.tailscale_i_ps[0].clone(),
-                    online: p.online,
-                    id: p.stable_id.clone(),
-                    dns: p.dns_name.trim_end_matches('.').into(),
-                })
-                .collect();
-            nodes.sort_by_key(|n| n.name.to_lowercase());
-            nodes
-        };
-        let (targets, nodes) = (nodes(|p| p.can_receive_files), nodes(|p| p.exit_node_option));
+        let (targets, nodes) = (ts_devices::send_targets(ep), ts_devices::exit_nodes(ep));
+        let devices = ts_devices::directory(ep).map(Arc::new);
         let running = ep.backend_state == "Running";
         let suffix = compiler::ts_suffix(Some(&ep.magic_dns_suffix));
         let stored = self.store.ts_suffix();
@@ -1639,6 +1624,7 @@ impl Session {
             v.ts_exit_nodes = nodes;
             v.ts_files = running && ep.can_share_files;
             v.ts_targets = targets;
+            v.ts_devices = devices;
             v.ts_suffix = reported;
         });
         // The sign-in pages' way around the exit opens with a sign-in link and closes only once signed in: a restarted
@@ -3292,15 +3278,13 @@ mod tests {
             ip: ip.into(),
             online,
             id: id.into(),
+            host: name.into(),
             ..TsNode::default()
         };
-        assert_eq!(
-            vec![
-                node("NAS", "100.64.0.5", false, "nNas"),
-                TsNode { dns: "pi.tail1234.ts.net".into(), ..node("pi", "100.64.0.6", true, "nPi") }
-            ],
-            v.ts_exit_nodes
-        );
+        let pi =
+            TsNode { dns: "pi.tail1234.ts.net".into(), host: String::new(), ..node("pi", "100.64.0.6", true, "nPi") };
+        assert_eq!(vec![node("NAS", "100.64.0.5", false, "nNas"), pi], v.ts_exit_nodes);
+        assert_eq!(None, v.ts_devices);
         assert!(s.ts_login_pending);
         // Files go to the devices the tailnet names, once it runs and lets this computer send them.
         assert_eq!(vec![node("laptop", "100.64.0.7", true, "nLaptop")], v.ts_targets);
@@ -3312,6 +3296,7 @@ mod tests {
         s.tailscale(&ep, None).await;
         let v = s.live.state();
         assert!(v.ts_files);
+        assert_eq!(4, v.ts_devices.unwrap().others().count());
         assert_eq!((None, Some("tail1234.ts.net")), (v.ts_login_url.as_deref(), v.ts_suffix.as_deref()));
         assert!(!s.ts_login_pending);
         assert_eq!(Some("tail1234.ts.net".into()), s.store.ts_suffix());

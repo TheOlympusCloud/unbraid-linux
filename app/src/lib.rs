@@ -46,6 +46,7 @@ pub mod stats;
 pub mod store;
 pub mod taildrop;
 pub mod tray;
+pub mod ts_devices;
 pub mod ts_dns;
 pub mod ts_login;
 pub mod ui;
