@@ -427,7 +427,8 @@ impl Store {
         self.setup.send_if_modified(|s| {
             let new = f(s);
             let gone = s.routes.iter().map(|r| r.id.clone()).filter(|id| new.route(Some(id)).is_none()).collect();
-            let new = new.tidy(&gone).after(s);
+            let mut new = new.tidy(&gone).after(s);
+            new.home = std::mem::take(&mut new.home).trust_following(&s.home);
             let applies =
                 self.reserved.lock().unwrap().values().all(|going| new.refuses_removing(&going(&new), "").is_none());
             if applies {
@@ -796,7 +797,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Location, OvpnProfile, Profile, Route, Server, WgPeer};
+    use crate::model::{Home, Location, OvpnProfile, Profile, Route, Server, WgPeer};
     use std::os::unix::fs::PermissionsExt;
 
     fn key() -> [u8; 32] {
@@ -1495,5 +1496,33 @@ mod tests {
         assert!(noted().is_some());
         s.set_ts_node(None);
         assert_eq!((None, None), (*s.ts_node.borrow(), noted()));
+    }
+
+    /// The trusted networks belong to the home tunnel they were chosen for: its name or address can change, not its key.
+    /// Whatever changes the tunnel, they go in the same save.
+    #[test]
+    fn trusted_wifi_goes_with_the_home_tunnel() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let with = |key: &str, endpoint: &str| Some(WgPeer::new("Home", A, vec![], key, endpoint, vec![]));
+        let trusts = || {
+            let h = store(dir.path()).current().home;
+            (h.pause_on_wifi, h.trusted_wifi.len())
+        };
+        let set = |wg: Option<WgPeer>| s.update(|x| Setup { home: Home { wg, ..x.home.clone() }, ..x.clone() });
+        assert!(set(with("one", "h:1")));
+        s.update(|x| {
+            let home = Home { pause_on_wifi: true, trusted_wifi: vec!["My house".into()], ..x.home.clone() };
+            Setup { home, ..x.clone() }
+        });
+        assert_eq!((true, 1), trusts());
+        assert!(set(with("one", "h:2")));
+        assert_eq!((true, 1), trusts());
+        assert!(set(with("two", "h:2")));
+        assert_eq!((false, 0), trusts());
+        s.update(|x| Setup { home: Home { pause_on_wifi: true, ..x.home.clone() }, ..x.clone() });
+        assert_eq!((true, 0), trusts());
+        assert!(set(None));
+        assert_eq!((false, 0), trusts());
     }
 }
