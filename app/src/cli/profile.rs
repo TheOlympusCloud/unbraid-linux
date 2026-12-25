@@ -2,9 +2,10 @@
 
 use super::serve::{keep_view, no_profile, settle, table};
 use super::*;
-use crate::model::PREVIOUS;
+use crate::model::{CABLE, PREVIOUS, Setup, WIFI};
 use crate::ui::Ui;
-use crate::ui::profiles::goes_with;
+use crate::ui::profiles::{self, goes_with};
+use crate::{auto_switch, networks};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -46,6 +47,27 @@ pub enum ProfileCmd {
         #[arg(allow_negative_numbers = true)]
         by: i32,
     },
+    /// The profile unbraid switches to by itself on a network; without arguments, every such rule and the network now
+    Network {
+        #[arg(requires = "then")]
+        network: Option<NetKind>,
+        /// The profile to switch to
+        #[arg(group = "then", value_name = "PROFILE")]
+        to: Option<String>,
+        /// Don't switch on that network
+        #[arg(long, group = "then")]
+        off: bool,
+        /// Only on the Wi-Fi called this, exactly, which must ask for a password
+        #[arg(long, requires = "network")]
+        name: Option<String>,
+    },
+}
+
+#[derive(ValueEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetKind {
+    Wifi,
+    Cable,
 }
 
 pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
@@ -134,6 +156,19 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
             ui.forget_profile(name);
             Reply::ok(gone.unwrap_or_default())
         }
+        ProfileCmd::Network { network: None, .. } => rules(&s, &ui.live().network.borrow()),
+        ProfileCmd::Network { network: Some(kind), to, name, .. } => {
+            let key = match (kind, name) {
+                (NetKind::Wifi, Some(n)) => auto_switch::named(n),
+                (NetKind::Wifi, None) => WIFI.into(),
+                (NetKind::Cable, None) => CABLE.into(),
+                (NetKind::Cable, Some(_)) => return Reply::fail(USAGE, "--name is for a Wi-Fi: a cable has no name"),
+            };
+            match to {
+                Some(p) if !exists(p) => no_profile(p),
+                p => ui.set_rule(&key, p.as_deref()).map_or_else(|why| Reply::fail(FAILED, why), |()| Reply::ok("")),
+            }
+        }
         ProfileCmd::Move { name, .. } if !exists(name) => no_profile(name),
         ProfileCmd::Move { name, by } => {
             ui.move_profile(name, *by);
@@ -142,12 +177,49 @@ pub(super) fn profile(ui: &Arc<Ui>, c: &ProfileCmd, req: &Request) -> Reply {
     }
 }
 
+/// Which profile each network takes, and the network now.
+fn rules(s: &Setup, now: &networks::Status) -> Reply {
+    let nets = profiles::view(s, now).nets;
+    let rows: Vec<Vec<String>> = nets
+        .rows
+        .iter()
+        .map(|r| {
+            let profile = if r.profile.is_empty() { "Don't switch" } else { &r.profile };
+            vec![r.title.clone(), profile.into(), if r.profile.is_empty() { String::new() } else { r.sub.clone() }]
+        })
+        .collect();
+    let here = match &now.net {
+        _ if now.missing => nets.missing.clone(),
+        None => "Now: no network".into(),
+        Some(n) => match (n.kind, &n.name) {
+            (Some(WIFI), Some(name)) if n.secure => format!("Now: {name}"),
+            (Some(WIFI), Some(name)) => format!("Now: {name}, with no password"),
+            (Some(WIFI), None) => "Now: a Wi-Fi whose name can't be read".into(),
+            (Some(_), _) => "Now: a cable".into(),
+            (None, _) => "Now: another kind of network".into(),
+        },
+    };
+    let text = if rows.is_empty() {
+        "No saved profiles".into()
+    } else {
+        format!("{}\n{here}", table(&["NETWORK", "PROFILE", ""], &rows))
+    };
+    let kind = |k: &str| if k == CABLE { "cable" } else { "wifi" };
+    let rule = |k: &str, name: Option<&str>, p: &str| json!({ "network": kind(k), "name": name, "profile": p });
+    let named = s.on_wifi.iter().map(|(n, p)| rule(WIFI, Some(n), p));
+    let all: Vec<Value> = named.chain(s.on_net.iter().map(|(k, p)| rule(k, None, p))).collect();
+    let net = now.net.as_ref().map(|n| json!({ "network": n.kind.map(kind), "name": n.name, "secure": n.secure }));
+    Reply::ok(text).with(json!({ "rules": all, "now": net, "network_manager": !now.missing }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
     use crate::model::{DIRECT, Profile};
+    use crate::networks::{Net, Status};
     use crate::ui::tests::base;
+    use indexmap::IndexMap;
 
     /// A setup no profile holds is saved as Previous before a switch, unless --discard says to lose it.
     #[test]
@@ -239,5 +311,58 @@ mod tests {
         assert_eq!(NOT_FOUND, p(ProfileCmd::Remove { name: "Trip".into() }).code);
         let list = p(ProfileCmd::List);
         assert_eq!(1, list.data.as_array().unwrap().len());
+    }
+
+    /// The rules the window's Profiles page shows, set and read by name; a rule for a profile that can't be used, or for a
+    /// cable's name, is refused.
+    #[test]
+    fn profiles_by_network() {
+        let mut s = base();
+        s.profiles = [("Home", "nl"), ("Trip", "us"), ("Bare", "")].map(|(n, r)| Profile::new(n, r)).to_vec();
+        let w = nord(s);
+        let run = |args: &str| {
+            let words = ["unbraid", "profile", "network"].into_iter().chain(args.split_terminator('|'));
+            let cli = Cli::try_parse_from(words).unwrap();
+            assert_eq!(None, cli.profile, "not the profile to change");
+            ask(&w, cli.cmd.unwrap())
+        };
+        let r = run("");
+        assert_eq!(OK, r.code);
+        assert_eq!((json!([]), json!(null)), (r.data["rules"].clone(), r.data["now"].clone()));
+        assert_eq!(OK, run("cable|Trip").code);
+        assert_eq!(OK, run("wifi|Home").code);
+        assert_eq!(OK, run("wifi|Trip|--name|My house").code);
+        let on = |k: &str, p: &str| IndexMap::from([(k.to_string(), p.to_string())]);
+        assert_eq!(on("My house", "Trip"), w.setup().on_wifi);
+        assert_eq!(Some("Trip"), w.setup().on_net.get(CABLE).map(String::as_str));
+        assert_eq!(NOT_FOUND, run("wifi|Nobody").code);
+        assert_eq!(
+            (FAILED, "Bare needs a default route first.".into()),
+            (run("wifi|Bare").code, run("wifi|Bare").text)
+        );
+        assert_eq!(USAGE, run("cable|Trip|--name|x").code);
+        assert_eq!((FAILED, crate::auto_switch::WIFI_NAME.into()), {
+            let r = run("wifi|Trip|--name| ");
+            (r.code, r.text)
+        });
+        let net = Net { kind: Some(WIFI), name: Some("My house".into()), secure: true, ..Net::default() };
+        w.ui.live().network.send_replace(Status { missing: false, net: Some(net) });
+        let r = run("");
+        for line in ["My house         Trip", "Any other Wi-Fi  Home", "Cable            Trip", "Now: My house"] {
+            assert!(r.text.contains(line), "{line}: {}", r.text);
+        }
+        assert_eq!(3, r.data["rules"].as_array().unwrap().len());
+        assert_eq!(json!({ "network": "wifi", "name": "My house", "secure": true }), r.data["now"]);
+        assert_eq!(OK, run("wifi|--off|--name|My house").code);
+        assert_eq!(OK, run("cable|--off").code);
+        assert_eq!((on(WIFI, "Home"), IndexMap::new()), (w.setup().on_net, w.setup().on_wifi));
+        w.ui.live().network.send_replace(Status { missing: true, net: None });
+        let r = run("");
+        assert!(r.text.contains("NetworkManager isn't running"), "{}", r.text);
+        assert_eq!(json!(false), r.data["network_manager"]);
+        for bad in ["wifi", "wifi|Home|--off", "phone|Home"] {
+            let words = ["unbraid", "profile", "network"].into_iter().chain(bad.split('|'));
+            assert!(Cli::try_parse_from(words).is_err(), "{bad}");
+        }
     }
 }
