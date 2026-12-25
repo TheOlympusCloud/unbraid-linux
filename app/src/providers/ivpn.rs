@@ -536,7 +536,7 @@ impl Provider for Ivpn {
     }
 
     fn options(&self, _account: &str) -> Vec<Opt> {
-        fetch().map(|l| options(&l)).unwrap_or_default()
+        options(&fetch().unwrap_or_default())
     }
 
     fn fields(&self) -> Vec<Field> {
@@ -678,12 +678,8 @@ pub(crate) fn options(l: &ServerList) -> Vec<Opt> {
             ..Opt::new(PORT_OPT, "Port", "Automatic tries 2049 first, then other ports when a network blocks it")
         },
     ];
-    // What the list has nothing for isn't offered.
-    all.retain(|o| match o.key.as_str() {
-        LIST => !o.choices.is_empty(),
-        DISGUISE_OPT => !l.config.ports.v2ray.id.trim().is_empty(),
-        _ => true,
-    });
+    // Disguise stays even when the list names no V2Ray or can't be read: its blocked routes say to turn it off here.
+    all.retain(|o| o.key != LIST || !o.choices.is_empty());
     all
 }
 
@@ -1850,8 +1846,10 @@ mod tests {
     #[test]
     fn a_disguise_uses_v2ray() {
         let v2 = with_v2ray(V2RAY_ID, 15351);
-        let offers = |l: &ServerList| options(l).iter().any(|o| o.key == DISGUISE_OPT);
-        assert!(offers(&v2) && !offers(&list()));
+        // It can always be turned off: also when the list names no V2Ray, or can't be read.
+        let offers = |o: Vec<Opt>| o.iter().any(|o| o.key == DISGUISE_OPT);
+        assert!(offers(options(&v2)) && offers(options(&list())));
+        assert!(offers(fake::answering(|_| (503, String::new()), || Ivpn.options(""))));
         let route = Route::new("nl", by_code("ivpn", "NL"));
         let l = link(Some(&v2), &route.loc, &acct()).unwrap();
         let (_, host) = v2.host(&l.server().host).unwrap();
