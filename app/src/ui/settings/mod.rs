@@ -195,6 +195,7 @@ pub enum Glyph {
     Routes,
     Sliders,
     Wifi,
+    Lock,
 }
 
 /// One row of a group.

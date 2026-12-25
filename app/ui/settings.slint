@@ -21,7 +21,7 @@ export enum SettingsAct {
 export enum SettingsEnd { none, chevron, dot, toggle, radio, external, delete, mark, keys, remove, expand }
 
 // A row's leading icon, in its squircle.
-export enum SettingsGlyph { none, vpn-key, hub, home, tunnel, shield, layers, stats, bolt, info, file, phone, dns, lan, router, power, routes, sliders, wifi }
+export enum SettingsGlyph { none, vpn-key, hub, home, tunnel, shield, layers, stats, bolt, info, file, phone, dns, lan, router, power, routes, sliders, wifi, lock }
 
 // A provider's status, as its dot's colour.
 export enum SettingsTone { good, warn, bad, idle }
@@ -239,7 +239,7 @@ export global SettingsPage {
             : g == SettingsGlyph.file ? Icons.file : g == SettingsGlyph.phone ? Icons.phone : g == SettingsGlyph.dns ? Icons.dns
             : g == SettingsGlyph.lan ? Icons.lan : g == SettingsGlyph.router ? Icons.router : g == SettingsGlyph.power ? Icons.power
             : g == SettingsGlyph.routes ? Icons.routes : g == SettingsGlyph.sliders ? Icons.sliders
-            : g == SettingsGlyph.wifi ? Icons.wifi : "";
+            : g == SettingsGlyph.wifi ? Icons.wifi : g == SettingsGlyph.lock ? Icons.lock : "";
     }
 
     // What a click on [r] does; [a] is what's typed in its dialog's field.

@@ -15,6 +15,7 @@ use unbraid::engine::Engine;
 use unbraid::engine_api::unbraid::ProtonSignIn;
 use unbraid::fake_pool::{CAPACITY, Step, step};
 use unbraid::prefs::SharedPreferences;
+use unbraid::providers::ivpn::kyber;
 use unbraid::store::Store;
 use unbraid::vpn;
 
@@ -26,7 +27,14 @@ fn folder() -> &'static Path {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("engine.sock");
-        for (var, value) in [("XDG_DATA_HOME", &dir), ("XDG_RUNTIME_DIR", &dir), ("UNBRAID_ENGINE_SOCKET", &socket)] {
+        let built = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/out/unbraid-engine"));
+        let bin = std::env::var_os("UNBRAID_ENGINE_BIN").map_or(built, PathBuf::from);
+        for (var, value) in [
+            ("XDG_DATA_HOME", &dir),
+            ("XDG_RUNTIME_DIR", &dir),
+            ("UNBRAID_ENGINE_SOCKET", &socket),
+            ("UNBRAID_ENGINE_BIN", &bin),
+        ] {
             // SAFETY: set before anything reads them: each test asks for the engine first, and waits for this.
             unsafe { std::env::set_var(var, value) };
         }
@@ -37,8 +45,7 @@ fn folder() -> &'static Path {
 /// The engine to run, if it is built: $UNBRAID_ENGINE_BIN, else the one engine/build.sh built.
 fn engine() -> Option<PathBuf> {
     folder();
-    let built = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/out/unbraid-engine"));
-    let bin = std::env::var_os("UNBRAID_ENGINE_BIN").map_or(built, PathBuf::from);
+    let bin = PathBuf::from(std::env::var_os("UNBRAID_ENGINE_BIN")?);
     if !bin.is_file() {
         eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN)");
         return None;
@@ -116,6 +123,23 @@ GO86yMV4zDZEZcDSJo0fgr8A/AlupGN9EdHlsrZLmTA1vhIx+rOgxdEff28N
 kvNM7qIK
 =q6vu
 -----END PGP SIGNATURE-----";
+
+/// IVPN's sign-in asks the app's engine for its key pair and for the key in the reply, on a thread that may block.
+#[tokio::test]
+async fn ivpns_keys_come_from_the_engine() {
+    if engine().is_none() {
+        return;
+    }
+    let asked = tokio::task::spawn_blocking(|| {
+        let (public, private) = kyber::key_pair().unwrap();
+        let psk = kyber::psk(&private, &BASE64_STANDARD.encode([7; 1568])).unwrap();
+        (public, psk, kyber::psk(&private, "").unwrap_err().to_string())
+    });
+    let (public, psk, refused) = asked.await.unwrap();
+    let size = |s: &str| BASE64_STANDARD.decode(s).unwrap().len();
+    assert_eq!((1568, 32), (size(&public), size(&psk)));
+    assert_eq!("Couldn't make a quantum-safe key: bad Kyber-1024 ciphertext", refused);
+}
 
 /// Signing in needs no engine service, only the worker: there is none on this socket.
 #[tokio::test]
