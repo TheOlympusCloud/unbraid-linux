@@ -152,6 +152,8 @@ pub enum Act {
     TailnetRules,
     /// Checks for a newer version, about once a day.
     Updates,
+    /// Copies the report for a bug report.
+    Report,
 }
 
 /// What ends a row.
@@ -443,6 +445,8 @@ pub struct Inputs<'a> {
     pub close_to_tray: bool,
     pub remember_window: bool,
     pub updates: &'a UpdateState,
+    /// The report was copied since this page was opened.
+    pub copied: bool,
     /// The statistics file's size in bytes ([`crate::stats::size`]).
     pub stats_size: u64,
     /// Where the key that seals the setup sits in a file, home as "~" ([`crate::keyring::in_file`]); none in a keyring.
@@ -624,6 +628,7 @@ pub(super) mod tests {
         pub(super) network: Status,
         pub(super) paused_on: Option<String>,
         pub(super) updates: UpdateState,
+        pub(super) copied: bool,
     }
 
     impl World {
@@ -674,6 +679,7 @@ pub(super) mod tests {
                 network: Status::default(),
                 paused_on: None,
                 updates: UpdateState::default(),
+                copied: false,
             }
         }
 
@@ -712,6 +718,7 @@ pub(super) mod tests {
                 close_to_tray: true,
                 remember_window: true,
                 updates: &self.updates,
+                copied: self.copied,
                 stats_size: self.size,
                 key_file: None,
                 wg_error: None,

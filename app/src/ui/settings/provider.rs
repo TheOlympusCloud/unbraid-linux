@@ -444,6 +444,7 @@ mod tests {
             network: &w.network,
             paused_on: None,
             updates: &UpdateState::default(),
+            copied: false,
             now: 0,
         });
         let rows = &v.groups[0].rows;

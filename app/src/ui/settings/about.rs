@@ -116,7 +116,20 @@ pub(super) fn about_page(i: &Inputs) -> Vec<Group> {
                 row("The Android app's source", "github.com/Quiet-Crafts/unbraid").act(Act::Url, "https://github.com/Quiet-Crafts/unbraid").end(End::External),
             ],
         ),
-        group("Support", vec![row("Free and open source", "Made by one person. A donation helps keep it going.").act(Act::Url, "https://unbraid.app/donate/").end(End::External)]),
+        Group {
+            caption: "A report lists your Linux distribution and desktop, the providers and countries you use, and app counts.".into(),
+            ..group(
+                "Support",
+                vec![
+                    row("Free and open source", "Made by one person. A donation helps keep it going.").act(Act::Url, "https://unbraid.app/donate/").end(End::External),
+                    row(
+                        "Copy a report",
+                        if i.copied { "Copied. Paste it into your bug report." } else { "For bug reports. No keys, accounts, addresses or app names." },
+                    )
+                    .act(Act::Report, ""),
+                ],
+            )
+        },
     ]
 }
 
@@ -286,6 +299,14 @@ mod tests {
         assert_eq!(("You have the latest version".into(), String::new()), on(Some(updates::INSTALLED)));
         assert_eq!(("Version 999.0.0-1 is out".into(), updates::DOWNLOAD.into()), on(Some("999.0.0-1")));
         assert!(updates::DOWNLOAD.starts_with(SOURCE));
+    }
+
+    #[test]
+    fn copying_a_report_says_so() {
+        let row = |copied| World { copied, ..World::new() }.at(&["about"]).view().groups[3].rows[1].clone();
+        assert_eq!(("Copy a report", Act::Report), (row(false).title.as_str(), row(false).act));
+        assert!(row(false).sub.contains("No keys, accounts, addresses or app names"));
+        assert!(row(true).sub.starts_with("Copied."));
     }
 
     /// Single line breaks inside a paragraph become a space; blank lines and list items keep theirs.

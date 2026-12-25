@@ -48,6 +48,8 @@ pub struct Glue {
     /// The Devices page: what's typed in its search, and the device whose sheet is open, as it was listed then.
     query: String,
     device_open: Option<TsDevice>,
+    /// The report was copied since the page shown was opened.
+    copied: bool,
 }
 
 macro_rules! same {
@@ -59,7 +61,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -277,6 +279,10 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| super::start::tour_to(win, 0));
     });
     p.on_set_updates(|on| app::store().updates.edit(|u| u.answer(on)));
+    p.on_copy_report(|| {
+        with(|win| desktop::copy(&crate::report::text(&win.ui)));
+        page(|g| g.copied = true);
+    });
     p.on_adding(|| page(|g| g.import_error = None));
     p.on_add_provider(|| {
         with(Win::add_provider);
@@ -453,6 +459,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         g.login = Some((a.enabled(), a.connects(), a.minimised()));
         g.stats_size = stats::size();
         g.login_for = Some(stack.clone());
+        g.copied = false;
     }
     read_provider(&mut g, stack.last().map(String::as_str), &accounts);
     let setting_up = providers::setting_up(now);
@@ -510,6 +517,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         close_to_tray: *ds::close_to_tray().borrow(),
         remember_window: *ds::remember_window().borrow(),
         updates: &app::store().updates.state(),
+        copied: g.copied,
         stats_size: g.stats_size,
         key_file: key_file.as_deref(),
         wg_error: g.wg_error.as_deref(),

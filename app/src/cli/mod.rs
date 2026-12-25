@@ -14,6 +14,7 @@ mod place;
 mod profile;
 mod provider;
 mod recovery;
+mod report;
 mod route;
 pub mod serve;
 mod server;
@@ -234,6 +235,8 @@ pub enum Cmd {
     /// What unbraid asks you to agree to before it starts, and reads your apps
     #[command(subcommand)]
     Consent(ConsentCmd),
+    /// Print a report to paste into a bug report: no keys, accounts, addresses or app names
+    Report,
     /// Sign out of every provider and Tailscale, and forget your own servers' routes: back to the first run
     SignOutAll {
         /// Yes, sign out of everything

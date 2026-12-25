@@ -147,6 +147,7 @@ fn run(ui: &Arc<Ui>, req: &Request) -> Reply {
         Cmd::Stats(c) => stats::statistics(ui, c),
         Cmd::SpeedTest(a) => speed_test::speed(ui, a),
         Cmd::Consent(c) => consent::consent(ui, c),
+        Cmd::Report => report::report(ui),
         Cmd::SignOutAll { yes } => sign_out_all::sign_out_all(ui, *yes),
         Cmd::Recovery(c) => recovery::recovery(ui, c),
     }

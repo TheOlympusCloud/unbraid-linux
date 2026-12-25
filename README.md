@@ -236,6 +236,7 @@ unbraid home trusted-wifi add                             # trust the Wi-Fi you'
 unbraid home trusted-wifi on                              # reach home directly on the Wi-Fi you trust
 unbraid settings direct-ping on                           # ping over your normal connection
 unbraid settings updates on                               # tell you when a new version is out; off until you say so
+unbraid report                                            # a text for a bug report: no names, keys or addresses
 unbraid tailscale server --url https://headscale.example.com --auth-key-file ~/.ts-key
 unbraid tailscale devices                                 # everything on your tailnet, by the name the console gives it
 unbraid tailscale ping my-phone                           # directly or through a relay, and how long it takes
@@ -575,6 +576,10 @@ user ID, which they can't change.
 On a computer with several users, the connection belongs to the user who started it. While it runs, every user's
 programs follow that user's routes, and that user's statistics list their connections too. Another user takes it over
 with an administrator's password.
+
+For a bug report, *Copy a report* (Settings, About & support) or `unbraid report` gives a text with your versions, the
+providers and countries your routes use, a few settings and counts. It holds no keys, accounts, addresses, app names or
+names you typed, and unbraid sends it nowhere: paste it where you want it.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 

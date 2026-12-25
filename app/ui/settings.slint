@@ -14,7 +14,7 @@ export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
-    delete-stats, limit, port, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates
+    delete-stats, limit, port, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report
 }
 
 // What ends a row.
@@ -195,6 +195,7 @@ export global SettingsPage {
     callback set-theme(theme: string);
     callback tour();
     callback set-updates(on: bool);
+    callback copy-report();
     // Add connection opened: the importer's last error goes.
     callback adding();
     callback add-provider();
@@ -353,6 +354,8 @@ export global SettingsPage {
             self.set-tailnet-rules(!r.checked);
         } else if r.act == SettingsAct.updates {
             self.set-updates(!r.checked);
+        } else if r.act == SettingsAct.report {
+            self.copy-report();
         }
     }
 }

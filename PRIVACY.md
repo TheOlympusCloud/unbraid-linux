@@ -21,6 +21,10 @@ connects to, and why.
   and never sent anywhere.
 - Statistics, when you turn them on, and speed test results are kept only on your computer. They hold how much data
   each app moved, and each website you gave a route of its own; nothing else of where you browse.
+- *Copy a report* (Settings, About & support) and `unbraid report` only give you a text to paste where you choose;
+  unbraid sends it nowhere. It names the versions of unbraid and your system, your desktop, the providers and countries
+  of your routes, a few settings and counts. It holds no keys, accounts, addresses, app names, websites or names you
+  typed.
 
 ## What it connects to
 
