@@ -6,6 +6,7 @@ import { Icons } from "icons.slint";
 import { Metrics, Tappable, Screen, SectionLabel, GroupRow, RowKind, Primary, Secondary } from "components.slint";
 import { Chevron, PillField, CaptionRow, Prompt } from "inputs.slint";
 import { Tonal } from "settings.slint";
+import { WebLink } from "welcome.slint";
 
 // A way in without a provider.
 export enum Other { file, shadowsocks, fortinet, tailscale }
@@ -319,6 +320,21 @@ export component SignInScreen inherits Rectangle {
                     if SignInPage.import-error != "": CaptionRow {
                         text: SignInPage.import-error;
                         color: Ink.bad;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        padding-left: Metrics.gutter;
+                        padding-top: 20px;
+                        padding-bottom: 4px;
+                        WebLink {
+                            text: "Need a VPN account?";
+                            clicked => {
+                                SignInPage.open-link("https://unbraid.app/providers/#need-a-vpn");
+                            }
+                        }
+                    }
+                    CaptionRow {
+                        text: "Opens unbraid.app, the site of the Android app unbraid for Linux is based on. Links marked Affiliate link may earn its maker, Quiet Crafts, a commission if you subscribe.";
                     }
                 }
             }

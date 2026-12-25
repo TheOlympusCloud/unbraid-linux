@@ -293,7 +293,7 @@ component Places inherits VerticalLayout {
 }
 
 // A link to a page on the web: a pill with the external mark.
-component WebLink inherits Rectangle {
+export component WebLink inherits Rectangle {
     in property <string> text;
     callback clicked();
     height: 40px;

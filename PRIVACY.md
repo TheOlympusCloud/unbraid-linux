@@ -95,7 +95,8 @@ connects to, and why.
 
 Each of these services handles what it receives under its own privacy policy.
 
-Links in the app, such as a provider's account page, open in your web browser. unbraid downloads nothing else: the
-introduction film, the fonts and the icons come in the package.
+Links in the app, such as a provider's account page, open in your web browser. *Need a VPN account?* opens a page of
+unbraid.app, the Android app's website, whose links to providers may earn Quiet Crafts a commission; unbraid adds nothing
+to the address. unbraid downloads nothing else: the introduction film, the fonts and the icons come in the package.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).

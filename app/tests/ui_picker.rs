@@ -766,6 +766,22 @@ fn sign_in_as_approved() {
     }
 }
 
+/// Under every way in, where to get an account: a page in the browser, and who may earn from it.
+#[test]
+fn need_a_vpn_account() {
+    headless();
+    for (light, file, w, h) in [(false, "sign-in-end.png", 1280, 800), (true, "sign-in-end-small-light.png", 880, 600)]
+    {
+        let (c, state) = sign_in_card(SignIn::default(), light);
+        shoot(&c, w, h, Duration::from_secs(1));
+        let position = LogicalPosition::new(w as f32 / 2.0, 400.0);
+        c.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -5000.0 });
+        render(&c, w, h, &shots_dir().join(file));
+        click(c.window(), w as f32 / 2.0 - 200.0, h as f32 - 125.0);
+        assert_eq!(["open-link https://unbraid.app/providers/#need-a-vpn"], state.borrow().asked[..], "{file}");
+    }
+}
+
 /// A provider's form: typing lands in the view model's form; Esc in the field goes back to the list and the form is
 /// forgotten (UiFlowTest's sign-in); Enter sends a filled one.
 #[test]
