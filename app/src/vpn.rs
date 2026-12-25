@@ -303,6 +303,7 @@ pub async fn forget_tailscale(store: &Store) -> std::result::Result<(), tonic::S
         return Err(e);
     }
     store.set_ts_node(None);
+    taildrop::forget_waiting();
     Ok(())
 }
 

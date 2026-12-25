@@ -7,15 +7,36 @@ use std::fs::File;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tonic::Code;
 use unbraid::compiler::fake_ranges;
 use unbraid::engine::Engine;
 use unbraid::engine_api::unbraid::ProtonSignIn;
 use unbraid::fake_pool::{CAPACITY, Step, step};
+use unbraid::prefs::SharedPreferences;
+use unbraid::store::Store;
+use unbraid::vpn;
+
+/// Where the app of this process keeps its data and finds the engine, instead of the user's own.
+fn folder() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join("unbraid-engine-calls");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("engine.sock");
+        for (var, value) in [("XDG_DATA_HOME", &dir), ("XDG_RUNTIME_DIR", &dir), ("UNBRAID_ENGINE_SOCKET", &socket)] {
+            // SAFETY: set before anything reads them: each test asks for the engine first, and waits for this.
+            unsafe { std::env::set_var(var, value) };
+        }
+        dir
+    })
+}
 
 /// The engine to run, if it is built: $UNBRAID_ENGINE_BIN, else the one engine/build.sh built.
 fn engine() -> Option<PathBuf> {
+    folder();
     let built = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/out/unbraid-engine"));
     let bin = std::env::var_os("UNBRAID_ENGINE_BIN").map_or(built, PathBuf::from);
     if !bin.is_file() {
@@ -129,6 +150,20 @@ async fn sign_in_calls_need_no_service() {
     assert_eq!([256; 3], [&proof.client_ephemeral, &proof.client_proof, &proof.expected_server_proof].map(|p| size(p)));
     let unsigned = ProtonSignIn { modulus: "unsigned modulus".into(), ..sign_in };
     assert_eq!(Code::InvalidArgument, e.proton_sign_in_proof(unsigned).await.unwrap_err().code());
+}
+
+/// Signing out deletes the node with the files that wait in its folder, and what was noted of them here.
+#[tokio::test]
+async fn signing_out_forgets_the_files_that_waited() {
+    let Some(bin) = engine() else { return };
+    let store = Store::new(folder(), Box::new(|_| Ok([5; 32])));
+    let waiting = SharedPreferences::named("taildrop").unwrap();
+    waiting.edit(|e| e.put_long("1/cv.pdf", 1));
+    vpn::forget_tailscale(&store).await.unwrap_err();
+    assert!(waiting.contains("1/cv.pdf"), "nothing was deleted: there is no engine");
+    let _daemon = daemon(&bin, folder());
+    vpn::forget_tailscale(&store).await.unwrap();
+    assert!(!waiting.contains("1/cv.pdf"));
 }
 
 /// Every address of a block given out: each name gets its own and keeps it, then new names are refused rather than given

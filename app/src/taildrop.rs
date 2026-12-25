@@ -451,6 +451,13 @@ fn forget_gone(files: &[TaildropFile], waiting: Option<&SharedPreferences>) {
     }
 }
 
+/// Drops every note: the engine's folder was deleted with the node, and the files with it.
+pub fn forget_waiting() {
+    if let Ok(w) = SharedPreferences::named("taildrop") {
+        w.retain(|_| false);
+    }
+}
+
 /// Moves `f` from the engine's folder to `dir`, or lets it wait there: what the desktop is told, if anything. `waiting`
 /// has when each file that waits was first refused, also by the app's last run; `later` when a file is due again.
 async fn receive(
@@ -480,6 +487,9 @@ async fn receive(
     };
     let why = match got {
         Ok(path) => {
+            if let Some(w) = waiting {
+                w.retain(|k| k != key);
+            }
             if let Err(e) = engine.delete(&f.name).await {
                 log::w(TAG, &format!("delete: {}", redact::log(&e)));
                 later.insert(key, i64::MAX); // or it would be saved again with the next update
@@ -513,7 +523,10 @@ async fn receive(
         return None;
     }
     match engine.delete(&f.name).await {
-        Ok(()) => Some(("A file was deleted", format!("{shown}{from} couldn't be saved for 24 hours: {why}"))),
+        Ok(()) => {
+            waiting.retain(|k| k != key);
+            Some(("A file was deleted", format!("{shown}{from} couldn't be saved for 24 hours: {why}")))
+        }
         Err(e) => {
             log::w(TAG, &format!("delete: {}", redact::log(&e)));
             None
@@ -680,6 +693,8 @@ mod tests {
         let gone = "A file was deleted: lost from pixel couldn't be saved for 24 hours: Downloads has no room for it";
         assert_eq!(Some(gone.to_string()), h.offer("lost", FULL, day + HOLD + 1).await);
         assert!(!h.kept("lost"));
+        // Saved or deleted, a file leaves no trace of its name.
+        assert_eq!([0; 3], ["big", "late", "lost"].map(|f| h.waiting().get_long(&arrival(&arrived(f, 1)), 0)));
     }
 
     /// A file on the disk that has the engine's copy already only passes through: what the engine took there, this takes
