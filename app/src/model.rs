@@ -20,11 +20,23 @@ pub const MAX_PROFILES: usize = 20;
 pub const PREVIOUS: &str = "Previous";
 /// A profile name's length in characters people see: an emoji or an accented letter counts once.
 pub const PROFILE_NAME: usize = 12;
+/// The kinds of network a profile can follow ([`Setup::on_net`]).
+pub const WIFI: &str = "wifi";
+pub const CABLE: &str = "ethernet";
+/// The most Wi-Fi names with a profile of their own ([`Setup::on_wifi`]), and the most trusted ones ([`Home::trusted_wifi`]).
+pub const MAX_WIFI_RULES: usize = 64;
 /// The current [`Setup::version`]: 1 up to 2.8.2, 2 since the port of 3.7.4. The store keeps a copy of an older setup.
 pub const VERSION: i32 = 2;
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
+}
+
+/// Whether `name` can be a Wi-Fi network's in a rule. Names are kept as they are, case and spaces included, so a rule
+/// matches that network and no other: none that is blank, holds a control character, or is longer than the 32 bytes a
+/// Wi-Fi name can be.
+pub fn wifi_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 32 && !name.chars().any(char::is_control)
 }
 
 /// Where a route exits. Only `provider` set = that provider's fastest server anywhere.
@@ -494,6 +506,22 @@ pub struct Home {
     /// Files other devices send here (Taildrop) are refused; they arrive unless the user switched that off.
     #[serde(skip_serializing_if = "is_default")]
     pub ts_receive_off: bool,
+    /// Pause on trusted Wi-Fi: on the networks in `trusted_wifi`, the ranges of `wg` go straight onto the local network
+    /// instead of through its tunnel. Off until the user turns it on.
+    #[serde(skip_serializing_if = "is_default")]
+    pub pause_on_wifi: bool,
+    /// The Wi-Fi networks where the pause applies, by name ([`wifi_name`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub trusted_wifi: Vec<String>,
+}
+
+impl Home {
+    /// These settings after `old`: the pause and its networks stay only with the same home peer. Another one (its public
+    /// key changed) can't be trusted where the old one was; an edited endpoint or name keeps them.
+    pub fn trust_following(self, old: &Home) -> Home {
+        let key = |h: &Home| h.wg.as_ref().map(|w| w.public_key.clone());
+        if key(&self) == key(old) { self } else { Home { pause_on_wifi: false, trusted_wifi: vec![], ..self } }
+    }
 }
 
 /// A tailnet's split DNS settings and whose they are: the control server, tailnet and user the engine reported them for.
@@ -768,6 +796,12 @@ pub struct Setup {
     /// The profile in use's `added`, kept live like `default_route` and `apps`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
+    /// The profile to switch to by itself on a kind of network ([`crate::auto_switch`]): [`WIFI`] or [`CABLE`] → its name.
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub on_net: IndexMap<String, String>,
+    /// Each Wi-Fi network's own profile, before the one for any Wi-Fi: its exact name ([`wifi_name`]) → a profile's name.
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub on_wifi: IndexMap<String, String>,
     /// The profile in use; its saved copy follows every edit ([`Setup::saved`]). None = none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -803,6 +837,8 @@ impl Default for Setup {
             opts: IndexMap::new(),
             profiles: vec![],
             added: vec![],
+            on_net: IndexMap::new(),
+            on_wifi: IndexMap::new(),
             profile: None,
             pristine: false,
             testing: IndexSet::new(),
@@ -921,7 +957,8 @@ impl Setup {
         let mine = Profile { name: name.into(), ..self.live() };
         match profiles.iter().position(|p| eq_ignore_case(&p.name, name)) {
             Some(i) if profiles[i].name == target => return None,
-            Some(i) => profiles[i] = mine,
+            // Under the name the older one has: a network's rule ([`Setup::on_net`]) that names it still does.
+            Some(i) => profiles[i] = Profile { name: profiles[i].name.clone(), ..mine },
             None if profiles.len() < MAX_PROFILES => profiles.push(mine),
             None => return None,
         }
@@ -1024,6 +1061,8 @@ impl Setup {
     }
 
     pub fn rename(&self, old: &str, new: &str) -> Setup {
+        let mut s = self.clone();
+        s.on_net.values_mut().chain(s.on_wifi.values_mut()).filter(|p| *p == old).for_each(|p| *p = new.into());
         Setup {
             profiles: self
                 .profiles
@@ -1031,7 +1070,7 @@ impl Setup {
                 .map(|p| if p.name == old { Profile { name: new.into(), ..p.clone() } } else { p.clone() })
                 .collect(),
             profile: if self.profile.as_deref() == Some(old) { Some(new.into()) } else { self.profile.clone() },
-            ..self.clone()
+            ..s
         }
     }
 
@@ -1039,10 +1078,13 @@ impl Setup {
     /// one in use.
     pub fn forget(&self, name: &str) -> Setup {
         let own = self.profiles.iter().find(|p| p.name == name).map(Profile::own).unwrap_or_default();
+        let mut s = self.clone();
+        s.on_net.retain(|_, p| p != name);
+        s.on_wifi.retain(|_, p| p != name);
         Setup {
             profiles: self.profiles.iter().filter(|p| p.name != name).cloned().collect(),
             profile: self.profile.clone().filter(|p| p != name),
-            ..self.clone()
+            ..s
         }
         .without_unlisted(&own)
     }
@@ -2610,5 +2652,56 @@ mod tests {
         let saved = serde_json::to_string(&hop).unwrap();
         assert!(saved.contains(r#""via":"nl","viaNative":true"#), "{saved}");
         assert_eq!(hop, serde_json::from_str(&saved).unwrap());
+    }
+
+    fn by_network() -> Setup {
+        Setup {
+            on_net: apps(&[(CABLE, "Home"), (WIFI, "Travel")]),
+            on_wifi: apps(&[("Home-5G", "Home"), ("Cafe Bianco", "Travel"), (" home-5g ", "Home")]),
+            ..base().save_as("Home").save_as("Travel")
+        }
+    }
+
+    /// A renamed profile's networks follow its new name; a deleted one's go with it. The other profiles' stay.
+    #[test]
+    fn networks_follow_their_profile() {
+        let s = by_network();
+        let renamed = s.rename("Home", "Flat");
+        assert_eq!(apps(&[(CABLE, "Flat"), (WIFI, "Travel")]), renamed.on_net);
+        assert_eq!(apps(&[("Home-5G", "Flat"), ("Cafe Bianco", "Travel"), (" home-5g ", "Flat")]), renamed.on_wifi);
+        let gone = s.forget("Home");
+        assert_eq!((apps(&[(WIFI, "Travel")]), apps(&[("Cafe Bianco", "Travel")])), (gone.on_net, gone.on_wifi));
+        let other = s.forget("Nobody");
+        assert_eq!((s.on_net, s.on_wifi), (other.on_net, other.on_wifi));
+    }
+
+    /// A Wi-Fi's name is kept as it is, or refused when it can't be one: at most 32 bytes, however few characters.
+    #[test]
+    fn what_a_wifi_name_can_be() {
+        let long = |c: &str, n| c.repeat(n);
+        for name in ["Home 5G", " Home ", "Double  space", "Cafe\u{301} Bianco", "<unknown ssid>"] {
+            assert!(wifi_name(name), "{name:?}");
+        }
+        for name in ["", "   ", "Cafe\0", "Home\t5G", "Home\n5G"] {
+            assert!(!wifi_name(name), "{name:?}");
+        }
+        for (c, most) in [("a", 32), ("é", 16), ("🏠", 8)] {
+            assert_eq!((true, false), (wifi_name(&long(c, most)), wifi_name(&long(c, most + 1))), "{c}");
+        }
+    }
+
+    /// Settings that use neither feature are written as before it existed, and older ones read as without it.
+    #[test]
+    fn a_setup_without_networks_is_written_as_before() {
+        let wg = Some(WgPeer::new("Home", "a", vec![], "b", "h:1", vec![]));
+        let plain = Setup { home: Home { wg, ..Home::default() }, ..base().save_as("Home") };
+        let text = serde_json::to_string(&plain).unwrap();
+        for field in ["onNet", "onWifi", "pauseOnWifi", "trustedWifi"] {
+            assert!(!text.contains(field), "{field}");
+        }
+        assert_eq!(plain, serde_json::from_str::<Setup>(&text).unwrap());
+        let mut used = by_network();
+        used.home = Home { pause_on_wifi: true, trusted_wifi: strs(&["Home-5G"]), ..plain.home };
+        assert_eq!(used, serde_json::from_str::<Setup>(&serde_json::to_string(&used).unwrap()).unwrap());
     }
 }
