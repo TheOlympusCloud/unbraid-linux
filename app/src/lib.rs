@@ -30,6 +30,7 @@ pub mod manual;
 pub mod model;
 pub mod ndt7;
 pub mod net;
+pub mod networks;
 pub mod paths;
 pub mod prefs;
 pub mod probe;

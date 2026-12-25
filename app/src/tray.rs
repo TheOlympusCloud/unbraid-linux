@@ -317,7 +317,7 @@ async fn follow(handle: ksni::Handle<Sni>, mut rx: watch::Receiver<State>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{Location, Profile, Route};
 
@@ -503,14 +503,19 @@ mod tests {
     /// the item registers with it, and a host's clicks (dbusmenu's Event, the icon's Activate) arrive as their actions.
     #[test]
     fn private_bus_round_trip() {
-        // ksni joins the bus DBUS_SESSION_BUS_ADDRESS names: the test runs again in a process with a bus of its own.
-        if std::env::var_os("UNBRAID_TRAY_BUS").is_none() {
+        on_own_bus("tray::tests::private_bus_round_trip", round_trip());
+    }
+
+    /// Runs `f`, the body of the test `name`, on a session bus of its own: the test runs again in a process with one, as
+    /// ksni joins the bus DBUS_SESSION_BUS_ADDRESS names.
+    pub(crate) fn on_own_bus(name: &str, f: impl Future<Output = ()>) {
+        if std::env::var_os("UNBRAID_TEST_BUS").is_none() {
             let exe = std::env::current_exe().unwrap();
             let Ok(out) = std::process::Command::new("dbus-run-session")
                 .arg("--")
                 .arg(exe)
-                .args(["--exact", "tray::tests::private_bus_round_trip"])
-                .env("UNBRAID_TRAY_BUS", "1")
+                .args(["--exact", name])
+                .env("UNBRAID_TEST_BUS", "1")
                 .output()
             else {
                 eprintln!("skipped: no dbus-run-session");
@@ -524,7 +529,7 @@ mod tests {
             );
             return;
         }
-        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(round_trip());
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(f);
     }
 
     /// Each entry's id and label in a dbusmenu layout, `(ia{sv}av)`, children included.
