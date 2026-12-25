@@ -167,14 +167,20 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                     })
                     .collect();
                 let limit = p.limit(account);
+                let quantum_safe = p.quantum_safe(account);
                 let device = p.device(account);
                 let plan = p.plan(account);
                 let live = ui.live();
                 let in_use =
                     live.counts.ask(p, account, || live.tunnels(p.id())).or(device.as_ref().and_then(|d| d.used));
                 text = format!(
-                    "{text}\nSigned in{}{}\nConnection limit: {} {}s{}{}\n{}",
+                    "{text}\nSigned in{}{}{}\nConnection limit: {} {}s{}{}\n{}",
                     plan.as_ref().map_or(String::new(), |v| format!(" · {v}")),
+                    quantum_safe.map_or("", |on| if on {
+                        "\nQuantum-safe connection: on"
+                    } else {
+                        "\nQuantum-safe connection: not yet, it comes with the next new key"
+                    }),
                     device.as_ref().map_or(String::new(), |d| format!("\n{}", d.line)),
                     s.opt(p.id(), LIMIT_OPT).or(limit.value.map(|v| v.to_string())).unwrap_or_else(|| "unknown".into()),
                     limit.unit,

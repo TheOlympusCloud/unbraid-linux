@@ -5,7 +5,7 @@
 use crate::error::{Error, Result};
 use crate::keyring::Ask;
 use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
-use crate::providers::{encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, windscribe};
+use crate::providers::{Provider, encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, windscribe};
 use crate::ts_login::SignIn;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -39,11 +39,21 @@ fn fingerprint(provider: &str, blob: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `blob` as the account it stands for: AirVPN's without the note that a new key was asked for, saved before the key is
-/// ([`crate::providers::Provider::rotate`]). Until then the tunnels are still that account's.
+/// `blob` as the account it stands for: without what a provider notes of a new key before it has it
+/// ([`Provider::rotate`]), AirVPN's that it was asked for and IVPN's the key itself. Until then the tunnels are still
+/// that account's.
 fn without_intent<'b>(provider: &str, blob: &'b str) -> Cow<'b, str> {
-    let account = key_provider::account(blob).ok().filter(|a| provider == "airvpn" && a.renewing != 0);
-    let plain = account.and_then(|a| encode(&key_provider::Account { renewing: 0, renewal_key_seen: false, ..a }).ok());
+    let plain = match provider {
+        "airvpn" => key_provider::account(blob)
+            .ok()
+            .filter(|a| a.renewing != 0)
+            .and_then(|a| encode(&key_provider::Account { renewing: 0, renewal_key_seen: false, ..a }).ok()),
+        "ivpn" => ivpn::account(blob)
+            .ok()
+            .filter(|a| a.pending.is_some())
+            .and_then(|a| encode(&ivpn::Account { pending: None, ..a }).ok()),
+        _ => None,
+    };
     plain.map_or(Cow::Borrowed(blob), Cow::Owned)
 }
 
@@ -73,7 +83,7 @@ fn owns(provider: &str, blob: &str, link: &Link) -> bool {
         "expressvpn" => expressvpn::account(blob).is_ok_and(|a| login(&a.username, &a.password)),
         "pia" => pia::account(blob).is_ok_and(|a| key(&a.private_key)),
         "mullvad" => mullvad::account(blob).is_ok_and(|a| key(&a.private_key)),
-        "ivpn" => ivpn::account(blob).is_ok_and(|a| key(&a.private_key)),
+        "ivpn" => ivpn::account(blob).is_ok_and(|a| key(&a.private_key)) && ivpn::Ivpn.trusts(link, blob),
         "windscribe" => windscribe::account(blob).is_ok_and(|a| {
             key(&a.private_key) && preshared(Some(&a.preshared_key)) && peer.is_some_and(|p| p.address == a.address)
         }),
@@ -913,6 +923,36 @@ mod tests {
         assert!(!same_account("mullvad", Some(&old), Some(&asked)), "AirVPN's note only");
         assert!(s.replace_account("airvpn", &asked, &new));
         assert!(usable(dir.path()).is_empty() && !same_account("airvpn", Some(&asked), Some(&new)));
+    }
+
+    /// IVPN's new key is saved before the request that registers it. The tunnels made with the key still in use stay the
+    /// account's, also once the change is withdrawn, and go when the new key and its quantum-safe key are saved.
+    #[test]
+    fn a_staged_ivpn_key_keeps_the_tunnels_it_will_replace() {
+        let blob = |key: &str, psk: &str| {
+            format!(
+                r#"{{"accountId":"i","sessionToken":"t","privateKey":"{key}","ipAddress":"10.64.0.1","psk":"{psk}"}}"#
+            )
+        };
+        let old = blob(A, "psk");
+        let pending = format!(r#"{{"privateKey":"{B}","publicKey":"p","kemPublic":"k","kemPrivate":"q"}}"#);
+        let staged = old.replace(r#""psk":"psk""#, &format!(r#""psk":"psk","pending":{pending}"#));
+        assert!(ivpn::key_pending(&staged) && !ivpn::key_pending(&old));
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        let at = |place: &str| IndexMap::from([(format!("ivpn|{place}"), wg(A, Some("psk")))]);
+        assert!(s.account("ivpn", Some(&old)));
+        s.remember_links(&at("CH"), &one("ivpn", &old));
+        assert!(s.replace_account("ivpn", &old, &staged));
+        assert_eq!(vec!["ivpn|CH"], usable(dir.path()));
+        s.remember_links(&at("DE"), &one("ivpn", &staged));
+        assert_eq!(vec!["ivpn|CH", "ivpn|DE"], usable(dir.path()));
+        assert!(s.replace_account("ivpn", &staged, &old));
+        assert_eq!(vec!["ivpn|CH", "ivpn|DE"], usable(dir.path()));
+        assert!(s.replace_account("ivpn", &old, &blob(B, "other")));
+        assert!(usable(dir.path()).is_empty());
+        s.remember_links(&at("CH"), &one("ivpn", &old)); // picked under the key before
+        assert!(usable(dir.path()).is_empty());
     }
 
     /// Records from older versions carry no tag: one is kept only where the account's own key or login is in it. A tag

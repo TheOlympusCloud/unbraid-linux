@@ -56,10 +56,17 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
         Some(u) => row("This computer", &d.line).act(Act::Url, u).icon(Glyph::Info).end(End::External),
         None => row("This computer", &d.line).icon(Glyph::Info),
     });
-    let mut groups = vec![group(
-        "",
-        [Some(row("Account", plan).icon(Glyph::VpnKey)), Some(counted), list, device].into_iter().flatten().collect(),
-    )];
+    let quantum_safe = pr.quantum_safe(acc).map(|on| {
+        let sub = if on {
+            "On · recorded traffic stays safe from future quantum computers".to_string()
+        } else {
+            format!("Not yet · it comes with the next new key, when {APP} connects")
+        };
+        row("Quantum-safe connection", sub).icon(Glyph::Lock)
+    });
+    let account = row("Account", plan).icon(Glyph::VpnKey);
+    let mut groups =
+        vec![group("", [Some(account), quantum_safe, Some(counted), list, device].into_iter().flatten().collect())];
 
     let opt_row = |o: &Opt| {
         let v = s.opt(id, &o.key);

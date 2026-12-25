@@ -184,6 +184,7 @@ pub enum Glyph {
     Power,
     Routes,
     Sliders,
+    Lock,
 }
 
 /// One row of a group.

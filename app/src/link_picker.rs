@@ -190,6 +190,11 @@ pub fn pick<'p>(
             blocked.insert(r.id.clone(), e.clone());
             continue;
         }
+        let account = accounts.get(&r.loc.provider).filter(|_| !r.imported());
+        if let Some(e) = account.zip(providers(&r.loc.provider)).and_then(|(a, p)| p.blocked(a)) {
+            blocked.insert(r.id.clone(), e);
+            continue;
+        }
         // Before its provider is asked anything: PIA's set-up would contact the server directly.
         if let Some(why) = setup.via_problem_with(r, providers) {
             blocked.insert(r.id.clone(), Error::Via(why));

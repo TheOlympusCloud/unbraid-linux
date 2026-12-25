@@ -214,6 +214,14 @@ pub trait Provider: Send + Sync {
     fn trusts(&self, _link: &Link, _account: &str) -> bool {
         true
     }
+    /// Why no tunnel of `account` can work, one made earlier included; none when nothing is known against it.
+    fn blocked(&self, _account: &str) -> Option<Error> {
+        None
+    }
+    /// Whether `account`'s tunnels have a quantum-safe key; none for a provider without them.
+    fn quantum_safe(&self, _account: &str) -> Option<bool> {
+        None
+    }
     fn protection(&self) -> Option<Opt> {
         None
     }
