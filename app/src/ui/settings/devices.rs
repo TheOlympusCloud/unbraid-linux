@@ -55,26 +55,25 @@ pub(super) fn devices_row(i: &Inputs) -> Row {
     row("Devices", sub).act(Act::Open, "devices").icon(Glyph::Phone).end(End::Chevron)
 }
 
-/// Whether `d` is reachable now, or since when it isn't, and whether it offers an exit. This computer is.
-fn state(d: &TsDevice, me: bool, now: i64) -> String {
-    let mut said = vec![if d.online || me { "Online" } else { "Offline" }.to_string()];
-    said.extend(seen(d.last_seen, now / 1000).filter(|_| !d.online && !me));
+/// Whether `d` is reachable now, or since when it isn't, and whether it offers an exit.
+fn state(d: &TsDevice, now: i64) -> String {
+    let mut said = vec![if d.online { "Online" } else { "Offline" }.to_string()];
+    said.extend(seen(d.last_seen, now / 1000).filter(|_| !d.online));
     said.extend(d.exit_option.then(|| "Exit node".into()));
     said.join(" · ")
 }
 
 pub(super) fn devices_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let Some(d) = directory(i) else { return (vec![caption(waits(i.vpn))], vec![]) };
-    let one = |d: &TsDevice, me: bool| {
-        let sub = [state(d, me, i.now), d.ip().into()].join(" · ");
-        let tone = if d.online || me { Tone::Good } else { Tone::Idle };
+    let one = |d: &TsDevice| {
+        let sub = [state(d, i.now), d.ip().into()].join(" · ");
+        let tone = if d.online { Tone::Good } else { Tone::Idle };
         Row { tone, ..row(&d.name, sub.trim_end_matches(" · ")).act(Act::Device, &d.id).end(End::Dot) }
     };
     let found = |d: &&TsDevice| matches(d, i.query);
-    let mut groups: Vec<Group> =
-        d.me.iter().filter(found).map(|m| group("This computer", vec![one(m, true)])).collect();
+    let mut groups: Vec<Group> = d.me.iter().filter(found).map(|m| group("This computer", vec![one(m)])).collect();
     for o in &d.owners {
-        let rows: Vec<Row> = o.devices.iter().filter(found).map(|d| one(d, false)).collect();
+        let rows: Vec<Row> = o.devices.iter().filter(found).map(one).collect();
         if !rows.is_empty() {
             groups.push(group(&format!("{} · {}", o.label, rows.len()), rows));
         }
@@ -94,14 +93,13 @@ pub(super) fn device_sheet(i: &Inputs) -> Option<DeviceSheet> {
     let dir = directory(i);
     let now = dir.and_then(|d| d.device(&last.id));
     let d = now.unwrap_or(last);
-    let me = dir.and_then(|x| x.me.as_ref()).is_some_and(|m| m.id == d.id);
     let owner = d.shared_from.as_ref().map(|o| format!("Shared from {o}"));
     let about = match now {
-        Some(_) => state(d, me, i.now),
+        Some(_) => state(d, i.now),
         None if dir.is_some() => "No longer on your tailnet".into(),
         None => waits(i.vpn),
     };
-    let about = [Some(about), Some(d.os.clone()), me.then(|| "This computer".into()), owner];
+    let about = [Some(about), Some(d.os.clone()), d.me.then(|| "This computer".into()), owner];
     let addresses = [("IPv4", &d.ipv4), ("IPv6", &d.ipv6), ("MagicDNS name", &d.dns)];
     let mut sheet = DeviceSheet {
         id: d.id.clone(),
@@ -114,7 +112,7 @@ pub(super) fn device_sheet(i: &Inputs) -> Option<DeviceSheet> {
             .collect(),
         ..DeviceSheet::default()
     };
-    if me {
+    if d.me {
         return Some(sheet);
     }
     let busy = i.sending.filter(|s| s.running());
@@ -168,7 +166,7 @@ mod tests {
         let shared =
             TsDevice { shared_from: Some("co@x".into()), ipv4: String::new(), ..device("co", "printer", true) };
         w.vpn.ts_devices = Some(Arc::new(TsDirectory {
-            me: Some(device("me", "laptop", false)),
+            me: Some(TsDevice { me: true, ..device("me", "laptop", true) }),
             owners: vec![
                 TsOwner { label: "me@x".into(), devices: vec![device("phone", "phone", true), nas] },
                 TsOwner { label: "co@x".into(), devices: vec![shared] },
@@ -227,7 +225,6 @@ mod tests {
         assert_eq!(vec!["This computer", "me@x · 2", "co@x · 1"], labels(&page));
         assert_eq!(vec!["phone", "nas"], titles(&page.groups[1]));
         let row = |r: &Row| (r.act, r.arg.clone(), r.sub.clone(), r.tone);
-        // This computer is online, whatever its own entry says.
         assert_eq!((Act::Device, "me".into(), "Online · 100.64.0.2".into(), Tone::Good), row(&page.groups[0].rows[0]));
         assert_eq!("Offline · seen just now · Exit node · 100.64.0.3", page.groups[1].rows[1].sub);
         assert_eq!("Online", page.groups[2].rows[0].sub, "no address yet");
@@ -319,6 +316,11 @@ mod tests {
         assert_eq!("Waiting for Tailscale… · linux", left(&w));
         w.vpn.ts_devices = Some(Arc::new(TsDirectory { owners: vec![], ..(*directory.unwrap()).clone() }));
         assert_eq!("No longer on your tailnet · linux", left(&w));
+        // This computer's is still its own, with no button to offer.
+        open(&mut w, "me");
+        w.vpn.ts_devices = None;
+        let d = w.view().device.unwrap();
+        assert_eq!(("Waiting for Tailscale… · linux · This computer", "", ""), (&*d.about, &*d.send, &*d.ping));
     }
 
     /// Receiving files is on until switched off, whether unbraid is on or not, and there only with Tailscale.

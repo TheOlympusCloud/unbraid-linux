@@ -632,7 +632,7 @@ fn devices_and_their_sheet() {
     let shared = TsDevice { shared_from: Some("ana@example.com".into()), ..device("printer", 9, true) };
     let mine = vec![device("pixel-8", 2, true), TsDevice { exit_option: true, ..device("nas", 3, false) }];
     world.vpn.ts_devices = Some(std::sync::Arc::new(TsDirectory {
-        me: Some(device("laptop", 1, true)),
+        me: Some(TsDevice { me: true, ..device("laptop", 1, true) }),
         owners: vec![
             TsOwner { label: "me@example.com".into(), devices: mine },
             TsOwner { label: "ana@example.com".into(), devices: vec![shared] },

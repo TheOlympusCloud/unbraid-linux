@@ -15,6 +15,8 @@ const OTHER: &str = "Other devices";
 pub struct TsDevice {
     pub id: String,
     pub name: String,
+    /// This computer.
+    pub me: bool,
     /// Its full MagicDNS name, without the final dot; empty when it has none, as its addresses are.
     pub dns: String,
     pub ipv4: String,
@@ -117,6 +119,7 @@ fn device(p: &TailscalePeer) -> TsDevice {
     TsDevice {
         id: p.stable_id.clone(),
         name: shown_name(p),
+        me: false,
         dns: p.dns_name.trim().trim_end_matches('.').into(),
         ipv4: ip(false),
         ipv6: ip(true),
@@ -158,7 +161,8 @@ pub fn directory(ep: &TailscaleEndpointStatus) -> Option<TsDirectory> {
         }
     }
     owners.sort_by_cached_key(|o| (Reverse(o.devices.len()), o.label.clone()));
-    Some(TsDirectory { me: me.map(device), owners })
+    // Its own entry may say otherwise, but Tailscale runs here.
+    Some(TsDirectory { me: me.map(|p| TsDevice { me: true, online: true, ..device(p) }), owners })
 }
 
 /// Whether `d` answers a search for `query`: its name, its MagicDNS name or an address. An empty one finds everything.
@@ -237,13 +241,17 @@ mod tests {
     /// The bigger owner comes first; a peer known only through a share is hidden, and this computer is no other's.
     #[test]
     fn devices_are_grouped_by_owner() {
-        let me = online(peer("me", "laptop"));
+        let me = peer("me", "laptop");
         let ana = [me.clone(), peer("mac", "mac"), online(peer("pc", "pc")), sharee(peer("lent", "lent"))];
         let d =
             directory(&status(Some(me), &[group("", &[peer("nas", "nas")]), group("ana@x.com", &ana)], "t")).unwrap();
         assert_eq!(vec!["ana@x.com", OTHER], d.owners.iter().map(|o| o.label.as_str()).collect::<Vec<_>>());
         assert_eq!((vec!["pc", "mac"], vec!["nas"]), (names(&d.owners[0]), names(&d.owners[1])));
         assert_eq!((3, Some("laptop")), (d.others().count(), d.me.as_ref().map(|m| m.name.as_str())));
+        assert!(
+            d.me.as_ref().is_some_and(|m| m.me && m.online) && !d.others().any(|o| o.me),
+            "online, whatever it says"
+        );
         assert_eq!(["me", "nas"], ["me", "nas"].map(|id| d.device(id).unwrap().id.as_str()));
         assert_eq!([None, None], ["lent", ""].map(|id| d.device(id)));
     }

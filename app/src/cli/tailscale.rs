@@ -119,15 +119,15 @@ fn devices_reply(d: Option<&TsDirectory>) -> Reply {
     for (x, owner) in mine.chain(d.owners.iter().flat_map(|o| o.devices.iter().map(|d| (d, Some(&o.label))))) {
         let mut said = vec![if x.online { "online" } else { "offline" }.to_string()];
         said.extend(ts_devices::seen(x.last_seen, now).filter(|_| !x.online));
-        said.extend(owner.is_none().then(|| "this computer".into()));
+        said.extend(x.me.then(|| "this computer".into()));
         said.extend(x.exit_option.then(|| "exit node".into()));
-        said.extend((x.takes_files && owner.is_some()).then(|| "takes files".into()));
+        said.extend((x.takes_files && !x.me).then(|| "takes files".into()));
         said.extend(x.shared_from.as_ref().map(|o| format!("shared from {o}")));
         rows.push(vec![x.name.clone(), x.ip().into(), x.id.clone(), said.join(", ")]);
         data.push(json!({
             "name": x.name, "ip": x.ip(), "id": x.id, "online": x.online, "ipv6": x.ipv6, "dns": x.dns, "os": x.os,
-            "last_seen": x.last_seen, "exit_node": x.exit_option, "files": x.takes_files && owner.is_some(),
-            "owner": owner, "this_computer": owner.is_none(),
+            "last_seen": x.last_seen, "exit_node": x.exit_option, "files": x.takes_files && !x.me,
+            "owner": owner, "this_computer": x.me,
         }));
     }
     Reply::ok(table(&["NAME", "ADDRESS", "ID", ""], &rows)).with(json!(data))
@@ -416,7 +416,7 @@ mod tests {
         let nas =
             TsDevice { exit_option: true, last_seen: 1, shared_from: Some("co@x".into()), ..device("n3", "nas", 3) };
         TsDirectory {
-            me: Some(TsDevice { online: true, takes_files: true, ..device("n1", "laptop", 1) }),
+            me: Some(TsDevice { me: true, online: true, takes_files: true, ..device("n1", "laptop", 1) }),
             owners: vec![
                 TsOwner { label: "me@x".into(), devices: vec![phone] },
                 TsOwner { label: "co@x".into(), devices: vec![nas] },
