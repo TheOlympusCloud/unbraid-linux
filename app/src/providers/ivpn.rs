@@ -376,10 +376,6 @@ fn preshared(kem_private: &str, cipher: Option<&str>) -> Option<String> {
     kyber::psk(kem_private, cipher?).ok().filter(|k| valid_wg_key(k))
 }
 
-fn no_quantum_safe_key() -> String {
-    format!("IVPN didn't send a quantum-safe key, so {APP} didn't finish signing in. Try again later")
-}
-
 pub struct Ivpn;
 
 impl Provider for Ivpn {
@@ -564,16 +560,9 @@ impl Provider for Ivpn {
         match (signed, opened(&reply)) {
             // The session this sign-in just took is of no use without an address and a quantum-safe key: its slot is
             // given back.
-            (Err(Error::Fail(why)), Some(token)) if !close(&token) => {
-                let sent = if why == no_quantum_safe_key() {
-                    "didn't send a quantum-safe key".to_string()
-                } else {
-                    format!("sent this sign-in an address {APP} can't use")
-                };
-                Err(Error::DeviceLeft(format!(
-                    "IVPN {sent}, so {APP} didn't finish signing in, and it couldn't free the device this sign-in took. Remove it in the IVPN client area, then try again later"
-                )))
-            }
+            (Err(Error::Fail(why)), Some(token)) if !close(&token) => Err(Error::DeviceLeft(format!(
+                "{why}. The device this sign-in took is still in use: remove it in the IVPN client area first"
+            ))),
             (signed, _) => signed,
         }
     }
@@ -907,7 +896,9 @@ pub(crate) fn session(
     let (ip, cipher) = o.wireguard.map(|w| (w.ip_address, w.kem_cipher)).unwrap_or_default();
     let ip = ip.ok_or_else(|| Error::Fail("IVPN didn't assign a WireGuard address. Try again later".into()))?;
     let ip = addr::assigned(&ip).ok_or_else(|| addr::unexpected("IVPN"))?;
-    let psk = preshared(kem_private, cipher.as_deref()).ok_or_else(|| Error::Fail(no_quantum_safe_key()))?;
+    let psk = preshared(kem_private, cipher.as_deref()).ok_or_else(|| {
+        Error::Fail(format!("IVPN didn't send a quantum-safe key, so {APP} didn't finish signing in. Try again later"))
+    })?;
     encode(&Account {
         account_id: account.into(),
         session_token: token,
@@ -1465,15 +1456,12 @@ mod tests {
         assert_eq!(Some(PSK), peer(&link(Some(&list()), &nl, &ok).unwrap()).preshared_key.as_deref());
         // A session of no use, without the key or with an address that isn't one, is given back.
         let keyless = "IVPN didn't send a quantum-safe key, so unbraid didn't finish";
-        for (tunnel, given_back, kept) in [
-            (r#""ip_address":"172.16.1.2""#, keyless, keyless),
-            (r#""ip_address":"172.16.1.2","kem_cipher1":"bad""#, keyless, keyless),
-            (r#""ip_address":"172.16.1.2","kem_cipher1":"short""#, keyless, keyless),
-            (
-                r#""ip_address":"172.16.1.2.3","kem_cipher1":"good""#,
-                "Unexpected reply from IVPN",
-                "IVPN sent this sign-in an address unbraid can't use",
-            ),
+        for (tunnel, why) in [
+            (r#""ip_address":"172.16.1.2""#, keyless),
+            (r#""ip_address":"172.16.1.2","kem_cipher1":"bad""#, keyless),
+            (r#""ip_address":"172.16.1.2","kem_cipher1":"short""#, keyless),
+            (r#""ip_address":"172.16.1.2.3","kem_cipher1":"good""#, "Unexpected reply from IVPN"),
+            (r#""kem_cipher1":"good""#, "IVPN didn't assign a WireGuard address"),
         ] {
             let reply = format!(r#"{{"status":200,"token":"tok2","wireguard":{{{tunnel}}}}}"#);
             for (freed, left) in [(200, false), (503, true)] {
@@ -1489,7 +1477,7 @@ mod tests {
                 };
                 let e = fake::served(answer, || Ivpn.sign_in(&input(&[("account", "i-ABCD-EFGH-IJKL")]))).unwrap_err();
                 assert_eq!(1, closed.get());
-                assert!(e.to_string().starts_with(if left { kept } else { given_back }), "{e}");
+                assert!(e.to_string().starts_with(why), "{e}");
                 assert_eq!(left, matches!(e, Error::DeviceLeft(_)));
                 assert_eq!(left, e.to_string().contains("IVPN client area"));
             }
