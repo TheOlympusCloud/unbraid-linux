@@ -131,6 +131,7 @@ fn card(c: &logic::RouteCard) -> RouteCard {
         more: c.more,
         exit: exit(&c.exit),
         warning: text(&c.warning),
+        note: text(&c.note),
         wide: c.wide,
         menu: list(c.menu.iter().map(action).collect()),
         sheet: sheet(&c.sheet),
@@ -325,6 +326,7 @@ fn routes_view(s: &Setup, viewing: Option<&str>, apps: &[logic::App], vpn: &VpnS
         exits: &exits,
         asking: false,
         setting_up: &setting_up,
+        key_pending: false,
         tailnet: None,
         live: None,
         now: 0,
@@ -465,6 +467,28 @@ fn a_via_routes_entry() {
     };
     assert_eq!(0, red(480..550), "United States, through the Netherlands");
     assert!(red(550..630) > 20, "Italy, whose first route is gone");
+}
+
+/// A note on a route's card stands where a warning would, but dim: nothing is asked of the user. A warning takes its place.
+#[test]
+fn a_note_is_quieter_than_a_warning() {
+    headless();
+    let s = set_up();
+    let mut v = routes_view(&s, None, &listed(), &VpnState::default());
+    let shot = routes_shot(&s, None, &listed(), false, true);
+    let bad = |px: &[Rgb8Pixel]| px.iter().filter(|p| [p.r, p.g, p.b] == BAD).count();
+    let plain = shoot(&shot, 1280, 800, Duration::from_secs(20));
+    v.default_route.note = "IVPN key change pending. unbraid will retry if needed.".into();
+    show_routes(&shot, &v);
+    let noted = render(&shot, 1280, 800, &shots_dir().join("routes-note.png"));
+    assert!(noted != plain && bad(&noted) == bad(&plain));
+    v.default_route.warning = "Doesn't work on this network".into();
+    show_routes(&shot, &v);
+    let warned = shoot(&shot, 1280, 800, Duration::from_secs(20));
+    assert!(bad(&warned) > bad(&plain));
+    v.default_route.note.clear();
+    show_routes(&shot, &v);
+    assert!(shoot(&shot, 1280, 800, Duration::from_secs(20)) == warned, "only the warning shows");
 }
 
 /// An own server's sheet has its internet check, whose switch calls the page. A lost connection shows in red while it is
@@ -672,6 +696,7 @@ fn routes_connected() {
         exits: &exits,
         asking: true,
         setting_up: &setting_up,
+        key_pending: false,
         tailnet: None,
         live: Some(&live),
         now: 3_724_000,

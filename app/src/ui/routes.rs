@@ -1,5 +1,6 @@
 //! The Routes page: where each route goes out, the default route and the connection.
 
+use crate::APP;
 use crate::compiler::MISSING_DEFAULT;
 use crate::exit_check::ExitReport;
 use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Server, Setup};
@@ -52,6 +53,8 @@ pub struct Inputs<'a> {
     pub asking: bool,
     /// Providers whose new key may not reach all their servers yet ([`providers::setting_up`]).
     pub setting_up: &'a HashSet<String>,
+    /// IVPN's key change is saved but unfinished ([`providers::ivpn::key_pending`]).
+    pub key_pending: bool,
     /// The tailnet's domain as Tailscale reported it: a website it answers isn't on its route.
     pub tailnet: Option<&'a str>,
     /// Live speeds; read while statistics are recorded.
@@ -176,6 +179,8 @@ pub struct RouteCard {
     pub exit: ExitLine,
     /// Why it carries nothing now, in the bad ink; "" when it does.
     pub warning: String,
+    /// Something about it that needs nothing from the user, dim; "" for none, and under a warning.
+    pub note: String,
     /// An IPv6 exit address, which takes a line of its own under the row.
     pub wide: bool,
     /// What its right click offers.
@@ -409,6 +414,16 @@ fn warning(vpn: &VpnState, r: &Route) -> String {
         // A provider's downloaded file may simply have expired.
         None => "Not answering. If this file came from a provider, it may have expired: download a new one.".into(),
     }
+}
+
+/// The note on IVPN route `r` while its key change is `pending`: the tunnel may still work with the old key. Nothing once
+/// IVPN refused the account, or while the route has no tunnel: the errors say more then.
+fn key_note(vpn: &VpnState, r: &Route, pending: bool) -> String {
+    let refused = vpn.stuck.get("ivpn").is_some_and(|account| *account || !vpn.servers.contains_key(&r.id));
+    if !pending || r.imported() || r.loc.provider != "ivpn" || refused {
+        return String::new();
+    }
+    format!("IVPN key change pending. {APP} will retry if needed.")
 }
 
 /// Server name and, where the provider publishes it, its load: "nl1256 · 9% load". Nothing for an own server: its name
@@ -822,6 +837,11 @@ pub fn view(i: &Inputs) -> RoutesView {
         let (menu, sheet) = route_actions(s, &shown, draft, i.apps, id);
         let exit =
             if route.is_some() && offline_exit(vpn, route).is_none() { exit_of(id) } else { ExitLine::default() };
+        let warning = route.and_then(|r| s.via_problem(r).or_else(|| lit.then(|| warning(vpn, r)))).unwrap_or_default();
+        let note = route
+            .filter(|r| lit && warning.is_empty() && s.active_routes().iter().any(|a| a.id == r.id))
+            .map(|r| key_note(vpn, r, i.key_pending))
+            .unwrap_or_default();
         RouteCard {
             id: id.into(),
             direct: route.is_none() && id != BLOCK,
@@ -848,7 +868,8 @@ pub fn view(i: &Inputs) -> RoutesView {
             more,
             wide: exit.ip && exit.text.contains(':'),
             exit,
-            warning: route.and_then(|r| s.via_problem(r).or_else(|| lit.then(|| warning(vpn, r)))).unwrap_or_default(),
+            warning,
+            note,
             menu,
             sheet,
         }
@@ -1113,6 +1134,7 @@ mod tests {
         apps: Vec<App>,
         exits: IndexMap<String, ExitReport>,
         setting_up: HashSet<String>,
+        key_pending: bool,
     }
 
     impl Fixture {
@@ -1123,6 +1145,7 @@ mod tests {
                 apps: listed(),
                 exits: IndexMap::new(),
                 setting_up: HashSet::new(),
+                key_pending: false,
             }
         }
         fn view(&self, viewing: Option<&str>) -> RoutesView {
@@ -1137,6 +1160,7 @@ mod tests {
                 exits: &self.exits,
                 asking: false,
                 setting_up: &self.setting_up,
+                key_pending: self.key_pending,
                 tailnet: None,
                 live: None,
                 now: 0,
@@ -1394,6 +1418,7 @@ mod tests {
             exits: &f.exits,
             asking: true,
             setting_up: &f.setting_up,
+            key_pending: false,
             tailnet: None,
             live: None,
             now: 3_723_000 + 1_000,
@@ -1617,6 +1642,42 @@ mod tests {
         assert!(warnings(f.view(None)).is_empty());
     }
 
+    /// An unfinished IVPN key change is said, quietly, on the active IVPN routes that still have a tunnel.
+    #[test]
+    fn a_pending_ivpn_key_is_noted_on_its_routes() {
+        let ivpn = |id: &str| Route::new(id, Location { provider: "ivpn".into(), ..Location::default() });
+        let mut s = set_up();
+        s.routes.extend([ivpn("iv"), ivpn("spare")]);
+        s.apps.insert("backup".into(), "iv".into());
+        let s = s.save_as("Home").save_as("Work");
+        let mut f = Fixture::new(s);
+        f.vpn.phase = Phase::On;
+        let noted = |f: &Fixture, viewing| -> Vec<(String, String)> {
+            let v = f.view(viewing);
+            let cards = [v.default_route].into_iter().chain(v.exceptions);
+            cards.filter(|c| !c.note.is_empty()).map(|c| (c.id, c.note)).collect()
+        };
+        assert!(noted(&f, None).is_empty());
+        f.key_pending = true;
+        let note = "IVPN key change pending. unbraid will retry if needed.";
+        assert_eq!(vec![("iv".to_string(), note.to_string())], noted(&f, None));
+        assert!(noted(&f, Some("Home")).is_empty());
+        // Refused, or failing for now without a tunnel: the errors say it. Another route's tunnel says nothing of this one.
+        f.vpn.stuck = [("ivpn".to_string(), true)].into_iter().collect();
+        f.vpn.servers = [("iv".to_string(), Server::default())].into_iter().collect();
+        assert!(noted(&f, None).is_empty());
+        f.vpn.stuck = [("ivpn".to_string(), false)].into_iter().collect();
+        assert_eq!(1, noted(&f, None).len());
+        f.vpn.servers.clear();
+        assert!(noted(&f, None).is_empty());
+        f.vpn.stuck.clear();
+        f.vpn.not_answering.insert("iv".into());
+        assert!(noted(&f, None).is_empty(), "the warning takes its place");
+        f.vpn.not_answering.clear();
+        f.vpn.phase = Phase::Connecting;
+        assert!(noted(&f, None).is_empty());
+    }
+
     /// An own server's sheet has its internet check, as chosen or as its config says; a provider's route and a profile not
     /// in use have none. One behind a Shadowsocks plugin says it carries no UDP.
     #[test]
@@ -1664,6 +1725,7 @@ mod tests {
                 exits: &f.exits,
                 asking: false,
                 setting_up: &setting_up,
+                key_pending: false,
                 tailnet: None,
                 live: None,
                 now: 0,
