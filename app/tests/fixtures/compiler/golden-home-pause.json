@@ -1,0 +1,691 @@
+{
+  "dns": {
+    "cache_capacity": 4096,
+    "final": "dns-r-nl",
+    "optimistic": {
+      "enabled": true,
+      "timeout": "1h"
+    },
+    "rules": [
+      {
+        "domain_suffix": [
+          "ts.net",
+          "tail1234.ts.net"
+        ],
+        "server": "dns-tailnet"
+      },
+      {
+        "action": "predefined",
+        "domain_suffix": [
+          "corp.example"
+        ],
+        "query_type": [
+          "HTTPS",
+          "SVCB"
+        ],
+        "rcode": "NOERROR"
+      },
+      {
+        "action": "evaluate",
+        "disable_optimistic_cache": true,
+        "domain_suffix": [
+          "corp.example"
+        ],
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "server": "dns-rule-0"
+      },
+      {
+        "mode": "and",
+        "rewrite_ttl": 1,
+        "rules": [
+          {
+            "domain_suffix": [
+              "corp.example"
+            ],
+            "query_type": [
+              "A",
+              "AAAA"
+            ]
+          },
+          {
+            "ip_accept_any": true,
+            "match_response": true
+          }
+        ],
+        "server": "fake",
+        "type": "logical"
+      },
+      {
+        "action": "respond",
+        "domain_suffix": [
+          "corp.example"
+        ],
+        "match_response": true,
+        "query_type": [
+          "A",
+          "AAAA"
+        ]
+      },
+      {
+        "action": "reject",
+        "domain_suffix": [
+          "corp.example"
+        ],
+        "query_type": [
+          "A",
+          "AAAA"
+        ]
+      },
+      {
+        "disable_cache": true,
+        "domain_suffix": [
+          "corp.example"
+        ],
+        "server": "dns-rule-0"
+      },
+      {
+        "action": "predefined",
+        "domain_suffix": [
+          "lan"
+        ],
+        "query_type": [
+          "HTTPS",
+          "SVCB"
+        ],
+        "rcode": "NOERROR"
+      },
+      {
+        "action": "evaluate",
+        "disable_optimistic_cache": true,
+        "domain_suffix": [
+          "lan"
+        ],
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "server": "dns-rule-1"
+      },
+      {
+        "mode": "and",
+        "rewrite_ttl": 1,
+        "rules": [
+          {
+            "domain_suffix": [
+              "lan"
+            ],
+            "query_type": [
+              "A",
+              "AAAA"
+            ]
+          },
+          {
+            "ip_accept_any": true,
+            "match_response": true
+          }
+        ],
+        "server": "fake",
+        "type": "logical"
+      },
+      {
+        "action": "respond",
+        "domain_suffix": [
+          "lan"
+        ],
+        "match_response": true,
+        "query_type": [
+          "A",
+          "AAAA"
+        ]
+      },
+      {
+        "action": "reject",
+        "domain_suffix": [
+          "lan"
+        ],
+        "query_type": [
+          "A",
+          "AAAA"
+        ]
+      },
+      {
+        "disable_cache": true,
+        "domain_suffix": [
+          "lan"
+        ],
+        "server": "dns-rule-1"
+      },
+      {
+        "domain_suffix": [
+          "local",
+          "lan",
+          "home.arpa",
+          "fritz.box"
+        ],
+        "server": "local"
+      },
+      {
+        "preferred_by": [
+          "local"
+        ],
+        "server": "local"
+      },
+      {
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "rewrite_ttl": 1,
+        "server": "fake"
+      },
+      {
+        "mode": "or",
+        "rules": [
+          {
+            "process_path_regex": [
+              "^/opt/firefox/"
+            ]
+          },
+          {
+            "process_name": [
+              "firefox"
+            ]
+          }
+        ],
+        "server": "dns-r-se",
+        "type": "logical"
+      }
+    ],
+    "servers": [
+      {
+        "inet4_range": "198.18.0.0/18",
+        "tag": "fake",
+        "type": "fakeip"
+      },
+      {
+        "tag": "local",
+        "type": "local"
+      },
+      {
+        "detour": "home-wg",
+        "server": "9.9.9.9",
+        "tag": "dns-rule-0",
+        "type": "udp"
+      },
+      {
+        "detour": "wg-home",
+        "server": "192.168.178.1",
+        "tag": "dns-rule-1",
+        "type": "udp"
+      },
+      {
+        "detour": "wg-home",
+        "server": "192.168.178.53",
+        "server_port": 53,
+        "tag": "dns-r-nl",
+        "type": "udp"
+      },
+      {
+        "detour": "wg-home",
+        "server": "192.168.178.53",
+        "server_port": 53,
+        "tag": "dns-r-se",
+        "type": "udp"
+      },
+      {
+        "accept_default_resolvers": false,
+        "endpoint": "home-ts",
+        "tag": "dns-tailnet",
+        "type": "tailscale"
+      }
+    ],
+    "strategy": "ipv4_only",
+    "timeout": "5s"
+  },
+  "endpoints": [
+    {
+      "address": [
+        "10.5.0.2/32"
+      ],
+      "mtu": 1280,
+      "peers": [
+        {
+          "address": "185.1.1.1",
+          "allowed_ips": [
+            "0.0.0.0/0"
+          ],
+          "persistent_keepalive_interval": 25,
+          "port": 51820,
+          "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30="
+        }
+      ],
+      "private_key": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI=",
+      "tag": "r-nl",
+      "type": "wireguard"
+    },
+    {
+      "address": [
+        "10.5.0.2/32"
+      ],
+      "mtu": 1400,
+      "peers": [
+        {
+          "address": "185.2.2.2",
+          "allowed_ips": [
+            "0.0.0.0/0"
+          ],
+          "persistent_keepalive_interval": 25,
+          "port": 51820,
+          "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30="
+        }
+      ],
+      "private_key": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI=",
+      "tag": "r-se",
+      "type": "wireguard"
+    },
+    {
+      "address": [
+        "192.168.178.201/24"
+      ],
+      "mtu": 1280,
+      "peers": [
+        {
+          "address": "abc.myfritz.net",
+          "allowed_ips": [
+            "0.0.0.0/0"
+          ],
+          "persistent_keepalive_interval": 25,
+          "port": 51820,
+          "pre_shared_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=",
+          "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30="
+        }
+      ],
+      "private_key": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI=",
+      "tag": "home-wg",
+      "type": "wireguard"
+    },
+    {
+      "accept_routes": true,
+      "hostname": "unbraid",
+      "state_directory": "tailscale",
+      "tag": "home-ts",
+      "type": "tailscale"
+    }
+  ],
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30"
+      ],
+      "auto_route": true,
+      "mtu": 9000,
+      "stack": "gvisor",
+      "strict_route": true,
+      "tag": "tun",
+      "type": "tun",
+      "udp_timeout": "30m"
+    },
+    {
+      "listen": "127.0.0.1",
+      "listen_port": 40000,
+      "tag": "probe",
+      "type": "mixed",
+      "users": [
+        {
+          "password": "golden-pw",
+          "username": "r-nl"
+        },
+        {
+          "password": "golden-pw",
+          "username": "r-se"
+        },
+        {
+          "password": "golden-pw",
+          "username": "home-ts"
+        }
+      ]
+    }
+  ],
+  "log": {
+    "level": "warn",
+    "timestamp": false
+  },
+  "outbounds": [
+    {
+      "tag": "direct",
+      "type": "direct"
+    },
+    {
+      "default": "home-wg",
+      "interrupt_exist_connections": true,
+      "outbounds": [
+        "home-wg",
+        "lan-40000"
+      ],
+      "tag": "wg-home",
+      "type": "selector"
+    },
+    {
+      "outbounds": [
+        "direct"
+      ],
+      "tag": "lan-40000",
+      "type": "selector"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "local",
+    "final": "r-nl",
+    "find_process": true,
+    "rules": [
+      {
+        "action": "reject",
+        "inbound": [
+          "r-nl",
+          "r-se",
+          "home-wg",
+          "home-ts"
+        ]
+      },
+      {
+        "action": "hijack-dns",
+        "inbound": [
+          "tun"
+        ],
+        "protocol": "dns"
+      },
+      {
+        "action": "hijack-dns",
+        "inbound": [
+          "tun"
+        ],
+        "network": "udp",
+        "port": 53
+      },
+      {
+        "action": "reject",
+        "ip_cidr": [
+          "198.18.64.0/18",
+          "198.18.128.0/18",
+          "198.18.192.0/18",
+          "198.19.0.0/18",
+          "198.19.64.0/18",
+          "198.19.128.0/18",
+          "198.19.192.0/18"
+        ],
+        "no_drop": true
+      },
+      {
+        "action": "resolve",
+        "inbound": [
+          "tun"
+        ],
+        "process_path": [
+          "/usr/lib/unbraid/bin/unbraid"
+        ],
+        "server": "local"
+      },
+      {
+        "inbound": [
+          "tun"
+        ],
+        "outbound": "direct",
+        "process_path": [
+          "/usr/lib/unbraid/bin/unbraid"
+        ]
+      },
+      {
+        "action": "reject",
+        "ip_cidr": [
+          "172.19.0.2/32"
+        ],
+        "network": "tcp",
+        "no_drop": true,
+        "port": 53
+      },
+      {
+        "action": "resolve",
+        "auth_user": [
+          "r-nl"
+        ],
+        "inbound": "probe",
+        "server": "dns-r-nl"
+      },
+      {
+        "auth_user": [
+          "r-nl"
+        ],
+        "inbound": "probe",
+        "outbound": "r-nl"
+      },
+      {
+        "action": "resolve",
+        "auth_user": [
+          "r-se"
+        ],
+        "inbound": "probe",
+        "server": "dns-r-se"
+      },
+      {
+        "auth_user": [
+          "r-se"
+        ],
+        "inbound": "probe",
+        "outbound": "r-se"
+      },
+      {
+        "action": "resolve",
+        "auth_user": [
+          "home-ts"
+        ],
+        "inbound": "probe",
+        "server": "dns-r-nl"
+      },
+      {
+        "auth_user": [
+          "home-ts"
+        ],
+        "inbound": "probe",
+        "outbound": "home-ts"
+      },
+      {
+        "ip_cidr": [
+          "192.168.178.0/24"
+        ],
+        "outbound": "wg-home"
+      },
+      {
+        "ip_cidr": [
+          "100.64.0.0/10",
+          "192.168.178.0/24"
+        ],
+        "outbound": "home-ts"
+      },
+      {
+        "ip_cidr": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "169.254.0.0/16",
+          "224.0.0.0/4",
+          "255.255.255.255/32"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "action": "reject",
+        "domain_suffix": [
+          "ts.net",
+          "tail1234.ts.net"
+        ],
+        "no_drop": true
+      },
+      {
+        "action": "resolve",
+        "disable_optimistic_cache": true,
+        "domain_suffix": [
+          "corp.example"
+        ],
+        "server": "dns-rule-0",
+        "strategy": "ipv4_only"
+      },
+      {
+        "domain_suffix": [
+          "corp.example"
+        ],
+        "outbound": "home-wg"
+      },
+      {
+        "action": "resolve",
+        "disable_optimistic_cache": true,
+        "domain_suffix": [
+          "lan"
+        ],
+        "server": "dns-rule-1",
+        "strategy": "ipv4_only"
+      },
+      {
+        "mode": "and",
+        "outbound": "wg-home",
+        "rules": [
+          {
+            "domain_suffix": [
+              "lan"
+            ]
+          },
+          {
+            "ip_cidr": [
+              "192.168.178.0/24"
+            ]
+          }
+        ],
+        "type": "logical"
+      },
+      {
+        "domain_suffix": [
+          "lan"
+        ],
+        "outbound": "home-wg"
+      },
+      {
+        "action": "resolve",
+        "mode": "or",
+        "rules": [
+          {
+            "process_path_regex": [
+              "^/opt/firefox/"
+            ]
+          },
+          {
+            "process_name": [
+              "firefox"
+            ]
+          }
+        ],
+        "server": "dns-r-se",
+        "type": "logical"
+      },
+      {
+        "ip_cidr": [
+          "192.168.178.0/24"
+        ],
+        "outbound": "wg-home"
+      },
+      {
+        "ip_cidr": [
+          "100.64.0.0/10",
+          "192.168.178.0/24"
+        ],
+        "outbound": "home-ts"
+      },
+      {
+        "ip_cidr": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "169.254.0.0/16",
+          "224.0.0.0/4",
+          "255.255.255.255/32"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "mode": "or",
+        "outbound": "r-se",
+        "rules": [
+          {
+            "process_path_regex": [
+              "^/opt/firefox/"
+            ]
+          },
+          {
+            "process_name": [
+              "firefox"
+            ]
+          }
+        ],
+        "type": "logical"
+      },
+      {
+        "action": "reject",
+        "mode": "and",
+        "rules": [
+          {
+            "mode": "and",
+            "rules": [
+              {
+                "user_id": [
+                  1000
+                ]
+              },
+              {
+                "invert": true,
+                "process_path_regex": [
+                  "."
+                ]
+              }
+            ],
+            "type": "logical"
+          },
+          {
+            "invert": true,
+            "network": "icmp"
+          }
+        ],
+        "type": "logical"
+      },
+      {
+        "action": "resolve",
+        "server": "dns-r-nl"
+      },
+      {
+        "ip_cidr": [
+          "192.168.178.0/24"
+        ],
+        "outbound": "wg-home"
+      },
+      {
+        "ip_cidr": [
+          "100.64.0.0/10",
+          "192.168.178.0/24"
+        ],
+        "outbound": "home-ts"
+      },
+      {
+        "ip_cidr": [
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "169.254.0.0/16",
+          "224.0.0.0/4",
+          "255.255.255.255/32"
+        ],
+        "outbound": "direct"
+      }
+    ]
+  }
+}
