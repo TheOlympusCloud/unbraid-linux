@@ -1370,6 +1370,23 @@ impl Ui {
         );
     }
 
+    /// Route `id` goes through route `via` first (none: straight to its server); `native`: in one tunnel, the provider's
+    /// own multi-hop. The first route may be a tunnel more, so the limit is checked.
+    pub fn set_via(&self, id: &str, via: Option<&str>, native: bool) {
+        let (id, via) = (id.to_string(), via.map(str::to_string));
+        self.guarded(
+            || {},
+            move |s| {
+                let mut s = s.clone();
+                for r in s.routes.iter_mut().filter(|r| r.id == id) {
+                    r.via = via.clone();
+                    r.via_native = native && via.is_some();
+                }
+                s
+            },
+        );
+    }
+
     /// A new route for `loc` (or the one already exiting there) for app `pkg`, as one change; in the profile being
     /// viewed.
     pub fn add_route_for(&self, pkg: &str, loc: &Location) {
@@ -1399,13 +1416,15 @@ impl Ui {
 
     /// Saves `f`, unless it takes a provider over its limit ([`limits::over`]): then nothing changes until the user
     /// answers [`Ui::limit_ask`]. With one route of that provider already on a server, it offers to put both routes on
-    /// that server. `after` runs once `f` is saved, whether at once or on the user's yes.
+    /// that server, but not when one of them goes through another route or carries one: they can't meet there. `after`
+    /// runs once `f` is saved, whether at once or on the user's yes.
     fn guarded(&self, after: impl Fn() + Send + Sync + 'static, f: impl Fn(&Setup) -> Setup + Send + Sync + 'static) {
         let old = self.store.current();
         let accounts = self.store.current_accounts();
         let others = |p: &str| self.live.counts.others(p, accounts.get(p));
         let limit = |p: &str| accounts.get(p).and_then(|a| providers::get(p).map(|pr| pr.limit(a)));
-        let Some(o) = limits::over(&old, &f(&old), others, limit) else {
+        let new = f(&old);
+        let Some(o) = limits::over(&old, &new, others, limit) else {
             self.store.edit(&f);
             after();
             return;
@@ -1414,8 +1433,13 @@ impl Ui {
         // Only a route the engine runs as saved has a server worth sharing; checked again when the user answers.
         let running = self.live.running();
         let mut of = old.active_routes().into_iter().filter(|r| !r.imported() && r.loc.provider == o.provider);
+        let theirs = |r: &Route| !r.imported() && r.loc.provider == o.provider;
+        let paired = new
+            .active_routes()
+            .iter()
+            .any(|r| r.via.is_some() && (theirs(r) || new.route(r.via.as_deref()).is_some_and(theirs)));
         let anchor = match (of.next(), of.next()) {
-            (Some(a), None) => Some(a.clone())
+            (Some(a), None) if !paired => Some(a.clone())
                 .filter(|a| running.as_ref().and_then(|s| s.route(Some(&a.id))).is_some_and(|r| r.loc == a.loc)),
             _ => None,
         };
@@ -2386,6 +2410,35 @@ pub(crate) mod tests {
         let pinned = Location { pinned: Some(sv), ..us().loc };
         assert_eq!(apps(&[("code", "nl")]), s.apps);
         assert_eq!((&pinned, &pinned), (&s.route(Some("us")).unwrap().loc, &s.route(Some("nl")).unwrap().loc));
+    }
+
+    /// A route put through another one first may open a tunnel more, so the limit is asked about; the two can never share
+    /// a server, so that isn't offered.
+    #[test]
+    fn a_via_asks_before_the_limit() {
+        let mut s = base();
+        s.opts.insert("nord".into(), IndexMap::from([(LIMIT_OPT.to_string(), "1".to_string())]));
+        let w = world(s, &[("nord", "{}")]);
+        let via = |id: &str| w.setup().route(Some(id)).map(|r| (r.via.clone(), r.via_native)).unwrap();
+        w.ui.set_via("us", Some("nl"), false);
+        assert_eq!((Some("nl".to_string()), false), via("us"), "a route nothing uses opens no tunnel");
+        w.ui.set_via("us", None, true);
+        assert_eq!((None, false), via("us"));
+
+        let sv = Server { name: "nl1".into(), host: "nl1.nordvpn.com".into(), ..Server::default() };
+        *w.live.running.write().unwrap() = Some(w.setup());
+        w.live.state.send_replace(VpnState {
+            phase: Phase::On,
+            servers: IndexMap::from([("nl".to_string(), sv)]),
+            ..VpnState::default()
+        });
+        w.ui.set_via("nl", Some("us"), false);
+        let ask = w.ui.limit_ask.borrow().clone().expect("asked");
+        assert!(ask.text.contains("This would make it 2."), "{}", ask.text);
+        assert!(ask.share.is_none());
+        assert_eq!((None, false), via("nl"), "nothing changes before the answer");
+        (ask.apply)();
+        assert_eq!((Some("us".to_string()), false), via("nl"));
     }
 
     /// New routes get unique ids ("r" and 8 hex digits) and the first free of seven hues, then one per route. A place
