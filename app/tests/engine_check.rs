@@ -6,7 +6,7 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{TcpListener, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tonic::transport::Channel;
 use unbraid::apps::Matchers;
-use unbraid::compiler::{Input, compile};
+use unbraid::compiler::{HOME_SWITCH, HOME_WG, Input, compile, home_lan};
 use unbraid::engine::{Engine, channel};
 use unbraid::engine_api::daemon::managed_service_client::ManagedServiceClient;
 use unbraid::engine_api::daemon::started_service_client::StartedServiceClient;
@@ -108,7 +108,11 @@ fn port() -> u16 {
 
 /// A web server that answers with the address it saw.
 fn echo() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    echo_at("127.0.0.1")
+}
+
+fn echo_at(ip: &str) -> u16 {
+    let l = TcpListener::bind((ip, 0)).unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut s in l.incoming().flatten() {
@@ -127,7 +131,11 @@ fn resolver() -> u16 {
 
 /// A DNS server that answers every question with `ip`: its port, and the addresses it was asked from.
 fn answering(ip: [u8; 4]) -> (u16, Arc<Mutex<Vec<String>>>) {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    answering_at("127.0.0.1", ip)
+}
+
+fn answering_at(at: &str, ip: [u8; 4]) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let socket = UdpSocket::bind((at, 0)).unwrap();
     let port = socket.local_addr().unwrap().port();
     let asked = Arc::new(Mutex::new(vec![]));
     let by = asked.clone();
@@ -819,6 +827,7 @@ impl Servers {
                           {"type": "direct", "tag": "from3", "inet4_bind_address": "127.0.0.3"}],
             "route": {"rules": [{"inbound": ["one"], "network": "tcp", "outbound": "from2", "override_address": "127.0.0.1"},
                                 {"inbound": ["two"], "network": "tcp", "outbound": "from3", "override_address": "127.0.0.1"},
+                                {"inbound": ["two"], "outbound": "from3"},
                                 {"inbound": ["v2ray"], "outbound": "out", "override_address": "127.0.0.1", "override_port": ports[0]},
                                 {"inbound": ["hop"], "outbound": "out", "override_address": "127.0.0.1", "override_port": ports[1]}],
                       "final": "out"},
@@ -846,6 +855,116 @@ fn asked_on(config: &mut Value, proxy: u16) {
     config["inbounds"] = json!([{"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}]);
 }
 
+/// This computer's address on its network, none without one. Nothing is sent.
+fn own_address() -> Option<std::net::Ipv4Addr> {
+    let to = |s: UdpSocket| s.connect("192.0.2.1:9").and_then(|()| s.local_addr());
+    match UdpSocket::bind("0.0.0.0:0").and_then(to).ok()?.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        _ => None,
+    }
+}
+
+/// A connection to `ip`:`port` through the engine's inbound on `proxy`, kept open: what is written comes back.
+fn held(proxy: u16, ip: [u8; 4], port: u16) -> TcpStream {
+    let mut s = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(&[5, 1, 0]).unwrap();
+    s.read_exact(&mut [0; 2]).unwrap();
+    s.write_all(&[&[5, 1, 0, 1], &ip[..], &port.to_be_bytes()[..]].concat()).unwrap();
+    s.read_exact(&mut [0; 10]).unwrap();
+    s
+}
+
+fn alive(s: &mut TcpStream) -> bool {
+    s.write_all(b"x").is_ok() && s.read_exact(&mut [0; 1]).is_ok()
+}
+
+/// Sends back what each connection writes: its port.
+fn mirror(ip: &str) -> u16 {
+    let l = TcpListener::bind((ip, 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            std::thread::spawn(move || std::io::copy(&mut s.try_clone().unwrap(), &mut &s));
+        }
+    });
+    port
+}
+
+/// Pause on trusted Wi-Fi, in the engine that runs: what goes home, by address or by a name of a rule of its own, leaves
+/// the home tunnel for the network and comes back to it. What was open through it closes; a connection on another tunnel
+/// stays open throughout. An engine that starts again is on the tunnel.
+#[tokio::test]
+async fn pausing_the_home_tunnel_leaves_the_others_up() {
+    let (Some(bin), Some(own)) = (engine().filter(|_| Path::new("/usr/bin/curl").exists()), own_address()) else {
+        eprintln!("skipped: needs the engine (UNBRAID_ENGINE_BIN), curl and a network");
+        return;
+    };
+    if !own.is_private() {
+        eprintln!("skipped: this computer's address isn't a home network's");
+        return;
+    }
+    let (ip, own) = (own.octets(), own.to_string());
+    let tmp = tempfile::tempdir().unwrap();
+    // The tunnels' servers answer as this computer's loopback; its own network answers at its own address.
+    let web = echo_at(&own);
+    let port_of_both = |f: fn(&str) -> u16| (f("127.0.0.1"), f(&own));
+    let (mirrored, mirrored_home) = port_of_both(mirror);
+    let proxy = port();
+    let servers = Servers::start(&bin, tmp.path(), "servers-pause").await;
+    let mut setup = servers.setup("a");
+    let home = setup.routes.pop().unwrap().wg.unwrap();
+    setup.home.wg = Some(WgPeer { allowed_ips: vec![format!("{own}/32")], ..home });
+    setup.home.pause_on_wifi = true;
+    setup.prefs.dns_rules = vec![DnsRule { names: "lan".into(), server: own.clone(), via: "wg".into() }];
+    let mut config = compiled(setup);
+    asked_on(&mut config, proxy);
+    for e in config["endpoints"].as_array_mut().unwrap() {
+        let port = if e["tag"] == HOME_WG { servers.ports[1] } else { servers.ports[0] };
+        (e["peers"][0]["address"], e["peers"][0]["port"]) = (json!("127.0.0.1"), json!(port));
+    }
+    let (dns, asked) = answering_at(&own, ip);
+    let rule = config["dns"]["servers"].as_array_mut().unwrap().iter_mut().find(|s| s["server"] == own.as_str());
+    rule.unwrap()["server_port"] = json!(dns);
+    // The home tunnel's server is this computer too: its loopback, for a connection.
+    let loopback = echo();
+    let app = daemon(&bin, tmp.path(), "pause");
+    start(&app, config.to_string()).await;
+    let engine = Engine::new(&tmp.path().join("pause.sock"), &bin, tmp.path());
+    let get = |host: &str, port: u16| seen_at(Path::new("/usr/bin/curl"), proxy, host, port);
+    let first = |host: &str, port: u16| (0..4).map(|_| get(host, port)).find(|a| !a.is_empty()).unwrap_or_default();
+
+    assert_eq!("127.0.0.2", first("203.0.113.80", loopback), "the default route's tunnel");
+    assert_eq!("127.0.0.3", first(&own, loopback), "home, through its tunnel");
+    assert_eq!("127.0.0.3", first("printer.lan", loopback), "and by a name of its own");
+    assert_eq!(Some("127.0.0.3"), asked.lock().unwrap().last().map(String::as_str), "asked through it");
+    let mut other = held(proxy, [203, 0, 113, 80], mirrored);
+    let mut at_home = held(proxy, ip, mirrored);
+    assert!(alive(&mut other) && alive(&mut at_home));
+
+    let lan = home_lan(None);
+    engine.select_outbound(HOME_SWITCH, &lan).await.unwrap();
+    assert!(!alive(&mut at_home), "what was open through the tunnel closes");
+    // A name not asked for before: its server is asked straight on the network too.
+    assert_eq!([own.as_str(); 2], [get(&own, web), get("scanner.lan", web)], "straight on the network");
+    assert_eq!(Some(&own), asked.lock().unwrap().last());
+    assert!(alive(&mut held(proxy, ip, mirrored_home)));
+
+    engine.select_outbound(HOME_SWITCH, HOME_WG).await.unwrap();
+    assert_eq!(["127.0.0.3"; 2], [get(&own, loopback), get("printer.lan", loopback)], "back in the tunnel");
+    assert!(alive(&mut other), "the other tunnel's connection was never closed");
+
+    // The engine starts a switch where it was left, unless that side has another name now, as in each start of the app's.
+    engine.select_outbound(HOME_SWITCH, &lan).await.unwrap();
+    start(&app, config.to_string()).await;
+    assert_eq!(own, first(&own, web));
+    let next = config.to_string().replace(&lan, &home_lan(Some(&(40_000, String::new()))));
+    start(&app, next).await;
+    assert_eq!("127.0.0.3", first(&own, loopback), "a new start is on the tunnel");
+    let missing = engine.select_outbound("nothing", "direct").await.unwrap_err();
+    assert_eq!(tonic::Code::NotFound, missing.code(), "a config without the pause has no such switch");
+}
+
 /// A route that goes through another one first: its tunnel's packets reach its server only out of the first tunnel. While
 /// the first carries nothing the second sends nothing by any other way, though its server could be reached without it.
 #[tokio::test]
@@ -854,9 +973,8 @@ async fn a_second_tunnel_runs_only_inside_the_first() {
         eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
         return;
     };
-    // This computer's address on its network, which the engine reaches with or without the first tunnel. Nothing is sent.
-    let own = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and_then(|()| s.local_addr()));
-    let Ok(own) = own.map(|a| a.ip().to_string()) else {
+    // The engine reaches it with or without the first tunnel.
+    let Some(own) = own_address().map(|a| a.to_string()) else {
         eprintln!("skipped: needs a network");
         return;
     };
