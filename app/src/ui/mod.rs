@@ -179,32 +179,56 @@ pub struct Forms {
     pub challenges: IndexMap<String, Challenge>,
     /// Providers whose every device slot is taken and that can sign the other devices out, once the user agrees.
     pub full: IndexMap<String, SlotsFull>,
+    /// Those of `full` the user agreed to, while the sign-in each was for is under way or waits for an answer. Kept here
+    /// only, never with the question: whoever answers one later hasn't agreed to anything.
+    agreed: IndexMap<String, SlotsFull>,
 }
 
 impl Forms {
-    /// Forgets what provider `id` last answered: its error, link, question and offer.
+    /// Forgets what provider `id` last answered: its error, link, question and offer, agreed to or not.
     pub fn forget_answer(&mut self, id: &str) {
         self.errors.shift_remove(id);
         self.links.shift_remove(id);
         self.challenges.shift_remove(id);
         self.full.shift_remove(id);
+        self.agreed.shift_remove(id);
     }
 
     /// A sign-in to `id` starts: its last error and offer go. The hidden values to send along: the answered question's
-    /// and, if the user `agreed` to the offer, the offer's.
+    /// and those of an offer the user `agreed` to, now or before that question.
     fn begin(&mut self, id: &str, agreed: bool) -> IndexMap<String, String> {
         self.errors.shift_remove(id);
         self.links.shift_remove(id);
-        let offer = self.full.shift_remove(id).filter(|_| agreed);
+        if let Some(offer) = self.full.shift_remove(id).filter(|_| agreed) {
+            self.agreed.insert(id.into(), offer);
+        }
         let mut hidden = self.challenges.get(id).map(|c| c.keep.clone()).unwrap_or_default();
-        hidden.extend(offer.map(|o| o.retry).unwrap_or_default());
+        hidden.extend(self.agreed.get(id).map(|o| o.retry.clone()).unwrap_or_default());
         hidden
+    }
+
+    /// Takes back what the user agreed to for `id`: it is on offer again. A question asked meanwhile stays, to be answered
+    /// without it.
+    fn withdraw(&mut self, id: &str) {
+        if let Some(offer) = self.agreed.shift_remove(id) {
+            self.full.insert(id.into(), offer);
+        }
     }
 
     /// How a sign-in to `id` ended, in words: `failure`'s link, question or offer goes with it.
     fn end(&mut self, id: &str, failure: Option<&Error>, error: Option<&String>) {
         if let Some(e) = error {
             self.errors.insert(id.into(), e.clone());
+        }
+        // A new question replaces the last one (its answer is spent); any other outcome ends the questions, and what was
+        // agreed to with them.
+        if let Some(Error::Challenge(c)) = failure {
+            self.form.shift_remove(&form_key(id, &c.field.key));
+            self.challenges.insert(id.into(), (**c).clone());
+        } else {
+            self.challenges.shift_remove(id);
+            self.full.shift_remove(id);
+            self.agreed.shift_remove(id);
         }
         match failure {
             Some(Error::Auth { url: Some(u), .. }) => {
@@ -215,13 +239,6 @@ impl Forms {
                 self.full.insert(id.into(), (**o).clone());
             }
             _ => {}
-        }
-        // A new question replaces the last one (its answer is spent); any other outcome ends the questions.
-        if let Some(Error::Challenge(c)) = failure {
-            self.form.shift_remove(&form_key(id, &c.field.key));
-            self.challenges.insert(id.into(), (**c).clone());
-        } else {
-            self.challenges.shift_remove(id);
         }
     }
 }
@@ -688,12 +705,19 @@ impl Ui {
         });
     }
 
-    /// Drops every agreement to sign out other devices, and every question asked under one: Add provider was left.
+    /// Drops every offer to sign out other devices, agreed to or not, also for a sign-in under way: Add provider was left.
+    /// A question that is open, or still comes, is answered without it.
     pub fn discard_forced(&self) {
         self.forms.send_modify(|f| {
             f.full.clear();
-            f.challenges.retain(|_, c| !c.keep.contains_key("force"));
+            f.agreed.clear();
         });
+    }
+
+    /// Takes back an agreement to sign out `id`'s other devices, also for a sign-in under way: nothing after that one
+    /// signs them out unless the user agrees again.
+    pub fn withdraw_forced(&self, id: &str) {
+        self.forms.send_modify(|f| f.withdraw(id));
     }
 
     /// Signs in to `provider` using `input` as typed: secrets are never trimmed. The outcome lands in [`Forms::errors`]
@@ -3075,8 +3099,8 @@ pub(crate) mod tests {
         assert_eq!(None, w.ui.import_draft.borrow().link);
     }
 
-    /// A full account's offer goes along only with the sign-in the user agrees to, and only the once. A question asked
-    /// under it keeps the agreement, until Add provider is left.
+    /// A full account's offer goes along only with the sign-in the user agrees to, and only the once. The answer to a
+    /// question asked meanwhile takes it along too, until it is taken back or Add provider is left.
     #[test]
     fn signing_out_the_others_is_agreed_to_each_time() {
         let w = world(base(), &[]);
@@ -3101,16 +3125,39 @@ pub(crate) mod tests {
         assert_eq!(agreed, f.begin("ivpn", true));
         let field = Field { secret: false, ..Field::new("confirmation", "Code") };
         let question = |keep| Challenge { message: "Enter the code".into(), field: field.clone(), image: None, keep };
-        f.end("ivpn", Some(&Error::Challenge(Box::new(question(agreed.clone())))), Some(&"Enter the code".to_string()));
-        assert_eq!(agreed, f.clone().begin("ivpn", false));
-        f.full.insert("pia".into(), offered.full["ivpn"].clone());
-        f.challenges.insert("mullvad".into(), question(IndexMap::new()));
-        w.ui.forms.send_replace(f.clone());
-        w.ui.discard_forced();
-        assert!(w.ui.forms.borrow().full.is_empty());
-        assert_eq!(["mullvad"], w.ui.forms.borrow().challenges.keys().collect::<Vec<_>>()[..]);
-        f.end("ivpn", None, None);
-        assert!(!f.challenges.contains_key("ivpn"));
+        let captcha = IndexMap::from([("captcha_id".to_string(), "c-1".to_string())]);
+        let asks = Error::Challenge(Box::new(question(captcha.clone())));
+        let under_way = f.clone();
+        f.end("ivpn", Some(&asks), Some(&"Enter the code".to_string()));
+        let both: IndexMap<_, _> = captcha.clone().into_iter().chain(agreed.clone()).collect();
+        assert_eq!(both, f.clone().begin("ivpn", false));
+        // Left or taken back, before the question comes or after it: the question stays, and its answer signs nothing out.
+        for asked in [true, false] {
+            for left in [true, false] {
+                w.ui.forms.send_replace(if asked { f.clone() } else { under_way.clone() });
+                if left {
+                    w.ui.discard_forced()
+                } else {
+                    w.ui.withdraw_forced("ivpn")
+                }
+                let mut f = w.ui.forms.borrow().clone();
+                if !asked {
+                    f.end("ivpn", Some(&asks), Some(&"Enter the code".to_string()));
+                }
+                assert_eq!(!left, f.full.contains_key("ivpn"));
+                assert_eq!(if left { &captcha } else { &both }, &f.clone().begin("ivpn", true), "agreed to again");
+                assert_eq!(captcha, f.begin("ivpn", false));
+            }
+        }
+        // Over, however it ended: neither the question nor the agreement is left.
+        for (failure, taken_back) in [(None, true), (Some(&Error::State(String::new())), false)] {
+            let mut f = f.clone();
+            if taken_back {
+                f.withdraw("ivpn");
+            }
+            f.end("ivpn", failure, None);
+            assert!(f.full.is_empty() && f.begin("ivpn", true).is_empty());
+        }
         w.ui.forms.send_replace(offered);
         w.ui.discard_form("ivpn");
         let f = w.ui.forms.borrow().clone();

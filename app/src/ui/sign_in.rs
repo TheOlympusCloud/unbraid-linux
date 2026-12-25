@@ -161,8 +161,9 @@ pub fn view(i: &Inputs) -> SignInView {
     let form = i.step.and_then(providers::get).map(|p| {
         let id = p.id();
         let asked = i.challenges.get(id);
-        let full = i.full.get(id).filter(|_| !i.signing.contains(id));
         let list = fields(i, id);
+        let ready = list.iter().all(|f| !text(i, id, &f.key).trim().is_empty());
+        let full = i.full.get(id).filter(|_| ready && !i.signing.contains(id));
         let n = list.len();
         FormView {
             id: id.into(),
@@ -205,7 +206,7 @@ pub fn view(i: &Inputs) -> SignInView {
             }),
             confirm: full.map(|o| o.confirm.clone()).unwrap_or_default(),
             help: format!("{} Stored encrypted on this computer.", p.help()),
-            ready: list.iter().all(|f| !text(i, id, &f.key).trim().is_empty()),
+            ready,
             busy: i.signing.contains(id),
             done: i.accounts.contains_key(id),
         }
@@ -338,7 +339,7 @@ mod tests {
         assert!(view(&w.inputs()).form.done);
     }
 
-    /// A full account offers to sign out the others, asking first; not while a sign-in is under way.
+    /// A full account offers to sign out the others, asking first; not while a sign-in is under way or an answer missing.
     #[test]
     fn a_full_account_offers_to_sign_out_the_others() {
         let mut w = World { step: Some("ivpn".into()), ..World::default() };
@@ -350,6 +351,8 @@ mod tests {
             retry: IndexMap::from([("force".to_string(), "i-ABCD-EFGH-IJKL".to_string())]),
         };
         w.full.insert("ivpn".into(), offer);
+        assert!(view(&w.inputs()).form.offer.is_empty());
+        w.form.insert(form_key("ivpn", "account"), "i-ABCD-EFGH-IJKL".into());
         let f = view(&w.inputs()).form;
         assert_eq!(
             "IVPN signs out every other device on this account, then this computer signs in. You are asked first.",

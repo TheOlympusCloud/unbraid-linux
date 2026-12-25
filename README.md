@@ -349,7 +349,8 @@ finished is tried again, and the route says so meanwhile.
 
 If all the devices of your plan are in use, you can sign out the others from the sign-in form, which asks first. That
 signs out every other device on the account, phones and IVPN's own apps too. On the command line, `unbraid provider
-sign-in ivpn` stops with exit code 4 then, until you repeat it with `--sign-out-others`.
+sign-in ivpn` stops with exit code 4 then, until you repeat it with `--sign-out-others`. If IVPN also asks for a code,
+give the option again with it.
 
 ### Websites and Block
 

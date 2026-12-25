@@ -838,11 +838,7 @@ pub(crate) fn session(
 ) -> Result<String> {
     let o: SessionReply = http::parsed("IVPN", || serde_json::from_str(&body))?;
     let auth = |message: String, url: Option<&str>| Error::Auth { message, url: url.map(String::from) };
-    // A forced sign-in that IVPN still has a question for (two-factor, a captcha) stays forced when it is answered.
-    let agreed = IndexMap::from([(FORCE.to_string(), account.to_string())]);
-    let kept = if force { agreed.clone() } else { IndexMap::new() };
-    let challenge = |message: &str, field: Field, image: Option<Vec<u8>>, mut keep: IndexMap<String, String>| {
-        keep.extend(kept.clone());
+    let challenge = |message: &str, field: Field, image: Option<Vec<u8>>, keep: IndexMap<String, String>| {
         Error::Challenge(Box::new(Challenge { message: message.into(), field, image, keep }))
     };
     match o.status.unwrap_or(code as i64) {
@@ -858,7 +854,7 @@ pub(crate) fn session(
                 message: format!("All {}IVPN devices are in use.", limit.map(|n| format!("{n} ")).unwrap_or_default()),
                 url: CLIENT_AREA.into(),
                 confirm: "IVPN signs out every other device on this account, including the IVPN app on this computer, on your phones and on other computers. They stay off until someone signs in on them again. Then this computer signs in and takes a free slot.".into(),
-                retry: agreed,
+                retry: IndexMap::from([(FORCE.to_string(), account.to_string())]),
             })));
         }
         702 => return Err(auth("This IVPN account isn't active. Renew it first.".into(), None)),
@@ -1425,11 +1421,11 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // One that IVPN still has a question for stays agreed to when it is answered.
+        // A question asked under it never holds the agreement: the form does, and can take it back.
         for (body, kept) in [
-            (r#"{"status":70011}"#, pairs(&[("force", "a")])),
-            (r#"{"status":70012}"#, pairs(&[("force", "a")])),
-            (r#"{"status":70001,"captcha_id":"c-2"}"#, pairs(&[("captcha_id", "c-2"), ("force", "a")])),
+            (r#"{"status":70011}"#, pairs(&[])),
+            (r#"{"status":70012}"#, pairs(&[])),
+            (r#"{"status":70001,"captcha_id":"c-2"}"#, pairs(&[("captcha_id", "c-2")])),
         ] {
             match replied(400, body, true) {
                 Err(Error::Challenge(c)) => assert_eq!(kept, c.keep),
