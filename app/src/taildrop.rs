@@ -263,7 +263,7 @@ fn numbered(name: &str, n: u32) -> String {
 
 /// The name a received file gets here: the sender's, without the control and direction characters that make one read as
 /// another ("exe.txt" for "txt.exe"). Joiners stay, which real names have.
-fn shown_name(name: &str) -> String {
+fn saved_name(name: &str) -> String {
     static HIDDEN: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]--[\x{200C}\x{200D}]]").unwrap());
     match HIDDEN.replace_all(name, "").trim() {
@@ -311,7 +311,7 @@ where
     let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(here)?;
     let temp = Temp(path);
     write(chunks, tokio::fs::File::from_std(f)).await?;
-    place(&temp.0, dir, &shown_name(name))
+    place(&temp.0, dir, &saved_name(name))
 }
 
 /// Free space for this user where `dir` is, or will be; none when the system doesn't say.
@@ -471,7 +471,7 @@ async fn receive(
         Err(Unsaved::Here(e)) => e,
     };
     log::w(TAG, &format!("save: {why}"));
-    let shown = shown_name(&f.name);
+    let shown = saved_name(&f.name);
     // Nowhere to note its day: it stays in the engine, and is tried again with the next connection.
     let Some(waiting) = waiting else {
         later.insert(key, i64::MAX);
@@ -569,7 +569,7 @@ mod tests {
             (" \t", "file"),
             (".\u{200E}.", "file"),
         ] {
-            assert_eq!(want, shown_name(raw), "{raw:?}");
+            assert_eq!(want, saved_name(raw), "{raw:?}");
         }
     }
 
