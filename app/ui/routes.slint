@@ -61,7 +61,7 @@ export struct AppMark {
 
 // A route's row: the default route's, or an exception's. Direct is no route: no code, no colour. [entry] is the code of
 // the route it goes through first, "" with none ([entry-bad]: it can't), [entry-said] that in words. [warning] is why it
-// carries nothing now, in the bad ink.
+// carries nothing now, in the bad ink; without one, [note] is something that needs nothing from the user.
 export struct RouteCard {
     id: string,
     direct: bool,
@@ -81,6 +81,7 @@ export struct RouteCard {
     more: int,
     exit: ExitLine,
     warning: string,
+    note: string,
     wide: bool,
     menu: [RouteAction],
     sheet: Sheet,
@@ -502,7 +503,7 @@ component RouteRow {
             border-bottom-left-radius: root.bottom-r;
             border-bottom-right-radius: root.bottom-r;
             label: root.card.name + ", " + root.card.place + root.card.entry-said + ", " + root.card.apps-label
-                + (root.card.warning != "" ? ". " + root.card.warning : "");
+                + (root.card.warning != "" ? ". " + root.card.warning : root.card.note != "" ? ". " + root.card.note : "");
             clicked => {
                 root.clicked();
             }
@@ -586,9 +587,9 @@ component RouteRow {
                     overflow: elide;
                     accessible-role: none;
                 }
-                if root.card.warning != "": Caption {
-                    text: root.card.warning;
-                    color: Ink.bad;
+                if root.card.warning != "" || root.card.note != "": Caption {
+                    text: root.card.warning != "" ? root.card.warning : root.card.note;
+                    color: root.card.warning != "" ? Ink.bad : Ink.dim;
                     horizontal-alignment: right;
                     wrap: word-wrap;
                     accessible-role: none;
