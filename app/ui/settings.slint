@@ -13,7 +13,7 @@ import { ImporterPage } from "importer.slint";
 export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
-    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets,
+    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
     delete-stats, limit, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules
 }
 
@@ -21,7 +21,7 @@ export enum SettingsAct {
 export enum SettingsEnd { none, chevron, dot, toggle, radio, external, delete, mark, keys, remove, expand }
 
 // A row's leading icon, in its squircle.
-export enum SettingsGlyph { none, vpn-key, hub, home, tunnel, shield, layers, stats, bolt, info, file, phone, dns, lan, router, power, routes, sliders }
+export enum SettingsGlyph { none, vpn-key, hub, home, tunnel, shield, layers, stats, bolt, info, file, phone, dns, lan, router, power, routes, sliders, wifi }
 
 // A provider's status, as its dot's colour.
 export enum SettingsTone { good, warn, bad, idle }
@@ -217,6 +217,10 @@ export global SettingsPage {
     callback stop-ping();
     callback copy(text: string);
     callback set-subnets(text: string);
+    // The home tunnel pauses on trusted Wi-Fi; trusts the Wi-Fi called [name], or stops.
+    callback set-pause-on-wifi(on: bool);
+    callback trust-wifi(name: string);
+    callback distrust-wifi(name: string);
     // The user's own limit for [provider], as typed ("" for the provider's).
     callback set-limit(provider: string, text: string);
     callback sign-out(provider: string);
@@ -234,7 +238,8 @@ export global SettingsPage {
             : g == SettingsGlyph.stats ? Icons.stats : g == SettingsGlyph.bolt ? Icons.bolt : g == SettingsGlyph.info ? Icons.info
             : g == SettingsGlyph.file ? Icons.file : g == SettingsGlyph.phone ? Icons.phone : g == SettingsGlyph.dns ? Icons.dns
             : g == SettingsGlyph.lan ? Icons.lan : g == SettingsGlyph.router ? Icons.router : g == SettingsGlyph.power ? Icons.power
-            : g == SettingsGlyph.routes ? Icons.routes : g == SettingsGlyph.sliders ? Icons.sliders : "";
+            : g == SettingsGlyph.routes ? Icons.routes : g == SettingsGlyph.sliders ? Icons.sliders
+            : g == SettingsGlyph.wifi ? Icons.wifi : "";
     }
 
     // What a click on [r] does; [a] is what's typed in its dialog's field.
@@ -323,6 +328,12 @@ export global SettingsPage {
             self.dialog = "device";
         } else if r.act == SettingsAct.subnets {
             self.set-subnets(a);
+        } else if r.act == SettingsAct.pause-wifi {
+            self.set-pause-on-wifi(!r.checked);
+        } else if r.act == SettingsAct.trust-wifi {
+            self.trust-wifi(r.arg != "" ? r.arg : a);
+        } else if r.act == SettingsAct.distrust-wifi {
+            self.distrust-wifi(r.arg);
         } else if r.act == SettingsAct.delete-stats {
             self.delete-stats();
         } else if r.act == SettingsAct.limit {
@@ -1016,7 +1027,7 @@ export component SettingsDialogs inherits Rectangle {
             }
             if d.error != "" && !SettingsPage.valid(d.key, root.a): Caption {
                 text: d.error;
-                color: Ink.bad;
+                color: root.a != "" ? Ink.bad : Ink.dim;
                 wrap: word-wrap;
             }
             if d.other.title != "": HorizontalLayout {
