@@ -16,10 +16,14 @@ pub struct DeviceSheet {
     pub addresses: Vec<(String, String)>,
     pub send: String,
     pub sends: bool,
+    /// The button stops the send that runs.
+    pub cancels: bool,
     /// How the last send to it went, or goes.
     pub sending: String,
     pub ping: String,
     pub pings: bool,
+    /// The button stops the ping that runs.
+    pub stops: bool,
     pub replies: Vec<String>,
     pub note: String,
 }
@@ -118,16 +122,17 @@ pub(super) fn device_sheet(i: &Inputs) -> Option<DeviceSheet> {
     let busy = i.sending.filter(|s| s.running());
     let here = i.sending.filter(|s| s.peer == d.id);
     if d.takes_files && i.vpn.ts_files || here.is_some() {
-        let cancel = busy.is_some() && here.is_some();
-        sheet.send = if cancel { "Cancel sending" } else { "Send files" }.into();
-        sheet.sends = cancel || busy.is_none() && now.is_some_and(|d| d.online && d.takes_files) && i.vpn.ts_files;
+        sheet.cancels = busy.is_some() && here.is_some();
+        sheet.send = if sheet.cancels { "Cancel sending" } else { "Send files" }.into();
+        sheet.sends =
+            sheet.cancels || busy.is_none() && now.is_some_and(|d| d.online && d.takes_files) && i.vpn.ts_files;
         sheet.sending = here.map(sending_row).map(|r| format!("{} · {}", r.title, r.sub)).unwrap_or_default();
     }
     if !d.ip().is_empty() {
         let ping = i.ping.filter(|p| p.peer == d.id);
-        let runs = ping.is_some_and(|p| !p.done);
-        sheet.ping = if runs { "Stop" } else { "Ping" }.into();
-        sheet.pings = runs || now.is_some();
+        sheet.stops = ping.is_some_and(|p| !p.done);
+        sheet.ping = if sheet.stops { "Stop" } else { "Ping" }.into();
+        sheet.pings = sheet.stops || now.is_some();
         sheet.replies = ping.map(|p| p.replies.iter().map(line).collect()).unwrap_or_default();
         sheet.note = ping.and_then(Ping::summary).unwrap_or_default().into();
     }
@@ -268,8 +273,10 @@ mod tests {
         assert_eq!(("Online · linux · This computer", "", ""), (d.about.as_str(), d.send.as_str(), d.ping.as_str()));
 
         w.ping = Some(Ping { peer: "phone".into(), ..Ping::default() });
-        assert_eq!(("Ping", true), (open(&mut w, "nas").ping.as_str(), open(&mut w, "nas").replies.is_empty()));
-        assert_eq!(("Stop", true), (open(&mut w, "phone").ping.as_str(), open(&mut w, "phone").pings));
+        let d = open(&mut w, "nas");
+        assert_eq!(("Ping", false, true), (d.ping.as_str(), d.stops, d.replies.is_empty()));
+        let d = open(&mut w, "phone");
+        assert_eq!(("Stop", true, true), (d.ping.as_str(), d.stops, d.pings));
         let replies = vec![Ok(Reply { ms: 23.4, path: Some("direct".into()) }), Err("i/o timeout".into())];
         w.ping = Some(Ping { peer: "phone".into(), replies, done: true, timed_out: true });
         let d = open(&mut w, "phone");
@@ -285,6 +292,7 @@ mod tests {
         let mut w = world();
         let of = |w: &mut World, id: &str| {
             let d = open(w, id);
+            assert_eq!(d.cancels, d.send == "Cancel sending");
             (d.send, d.sends, d.sending)
         };
         assert_eq!(("Send files".into(), true, String::new()), of(&mut w, "phone"));

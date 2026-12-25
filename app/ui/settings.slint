@@ -112,7 +112,8 @@ export struct SettingsAddress {
 }
 
 // The sheet of tailnet device [id] ("" none open): what it is, its addresses, then the buttons to send files to it and to
-// ping it, their titles the text ("" none) and whether they can be used now, with how the last send and ping went.
+// ping it, their titles the text ("" none), whether they can be used now and whether they stop what runs, with how the
+// last send and ping went.
 export struct SettingsDevice {
     id: string,
     name: string,
@@ -120,9 +121,11 @@ export struct SettingsDevice {
     addresses: [SettingsAddress],
     send: string,
     sends: bool,
+    cancels: bool,
     sending: string,
     ping: string,
     pings: bool,
+    stops: bool,
     replies: [string],
     note: string,
 }
@@ -904,7 +907,7 @@ component DeviceSheet inherits BottomSheet {
                 text: SettingsPage.device.ping;
                 enabled: SettingsPage.device.pings;
                 clicked => {
-                    if SettingsPage.device.ping == "Stop" {
+                    if SettingsPage.device.stops {
                         SettingsPage.stop-ping();
                     } else {
                         SettingsPage.ping-device();
@@ -914,9 +917,9 @@ component DeviceSheet inherits BottomSheet {
             if SettingsPage.device.send != "": Secondary {
                 text: SettingsPage.device.send;
                 enabled: SettingsPage.device.sends;
-                color: !SettingsPage.device.sends ? Ink.faint : SettingsPage.device.send == "Cancel sending" ? Ink.bad : Ink.accent;
+                color: !SettingsPage.device.sends ? Ink.faint : SettingsPage.device.cancels ? Ink.bad : Ink.accent;
                 clicked => {
-                    if SettingsPage.device.send == "Cancel sending" {
+                    if SettingsPage.device.cancels {
                         SettingsPage.cancel-send();
                     } else {
                         SettingsPage.send-files(SettingsPage.device.id);

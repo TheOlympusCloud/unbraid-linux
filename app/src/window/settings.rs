@@ -129,9 +129,11 @@ fn device(d: &logic::DeviceSheet) -> SettingsDevice {
         addresses: list(d.addresses.iter().map(|(l, v)| SettingsAddress { label: text(l), value: text(v) }).collect()),
         send: text(&d.send),
         sends: d.sends,
+        cancels: d.cancels,
         sending: text(&d.sending),
         ping: text(&d.ping),
         pings: d.pings,
+        stops: d.stops,
         replies: list(d.replies.iter().map(|r| text(r)).collect()),
         note: text(&d.note),
     }
