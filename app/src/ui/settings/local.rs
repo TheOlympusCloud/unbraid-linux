@@ -182,7 +182,6 @@ pub(super) fn trusted_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     if !h.pause_on_wifi {
         return (groups, vec![]);
     }
-    let wifi = i.network.net.as_ref().filter(|n| n.kind == Some(WIFI));
     let trusted: Vec<Row> = h
         .trusted_wifi
         .iter()
@@ -195,12 +194,10 @@ pub(super) fn trusted_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let none = if trusted.is_empty() { "None yet. Nothing is paused until you add one." } else { "" };
     groups.push(Group { caption: none.into(), ..group("Trusted Wi-Fi", trusted) });
     let add = row("Add the Wi-Fi I'm on now", "").icon(Glyph::Wifi);
-    let add = match wifi.map(|w| (w.name.as_deref(), w.secure)) {
-        None => Row { sub: "Not on Wi-Fi now".into(), ..add },
-        Some((None, _)) => Row { sub: "Can't read the Wi-Fi's name".into(), ..add },
-        Some((_, false)) => Row { sub: "This Wi-Fi isn't secure enough".into(), ..add },
-        Some((Some(n), _)) if h.trusted_wifi.iter().any(|t| t == n) => Row { sub: "Already trusted".into(), ..add },
-        Some((Some(n), _)) => Row { sub: n.into(), cta: true, ..add }.act(Act::TrustWifi, n),
+    let add = match i.network.wifi() {
+        Err(why) => Row { sub: why.into(), ..add },
+        Ok(n) if h.trusted_wifi.iter().any(|t| t == n) => Row { sub: "Already trusted".into(), ..add },
+        Ok(n) => Row { sub: n.into(), cta: true, ..add }.act(Act::TrustWifi, n),
     };
     groups.push(if h.trusted_wifi.len() < MAX_WIFI_RULES {
         group("", vec![add, row("Type a name", "").act(Act::Dialog, "wifi").end(End::Chevron)])
@@ -415,9 +412,7 @@ mod tests {
         w.network = wifi(Some("My house"), true);
         assert_eq!(is("Already trusted", Act::None), add(&w));
         w.network = wifi(Some("Cafe"), false);
-        assert_eq!(is("This Wi-Fi isn't secure enough", Act::None), add(&w));
-        w.network = wifi(None, true);
-        assert_eq!(is("Can't read the Wi-Fi's name", Act::None), add(&w));
+        assert_eq!(is("This Wi-Fi isn't protected by WPA2 or newer", Act::None), add(&w));
         w.network = wifi(Some("Cafe"), true);
         assert_eq!(is("Cafe", Act::TrustWifi), add(&w));
         let v = w.view();

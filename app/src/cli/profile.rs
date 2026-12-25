@@ -193,7 +193,7 @@ fn rules(s: &Setup, now: &networks::Status) -> Reply {
         None => "Now: no network".into(),
         Some(n) => match (n.kind, &n.name) {
             (Some(WIFI), Some(name)) if n.secure => format!("Now: {name}"),
-            (Some(WIFI), Some(name)) => format!("Now: {name}, with no password"),
+            (Some(WIFI), Some(name)) => format!("Now: {name}, not protected by WPA2 or newer"),
             (Some(WIFI), None) => "Now: a Wi-Fi whose name can't be read".into(),
             (Some(_), _) => "Now: a cable".into(),
             (None, _) => "Now: another kind of network".into(),
@@ -345,8 +345,13 @@ mod tests {
             let r = run("wifi|Trip|--name| ");
             (r.code, r.text)
         });
-        let net = Net { kind: Some(WIFI), name: Some("My house".into()), secure: true, ..Net::default() };
-        w.ui.live().network.send_replace(Status { missing: false, net: Some(net) });
+        let joins = |secure| {
+            let net = Net { kind: Some(WIFI), name: Some("My house".into()), secure, ..Net::default() };
+            w.ui.live().network.send_replace(Status { missing: false, net: Some(net) });
+        };
+        joins(false);
+        assert!(run("").text.ends_with("Now: My house, not protected by WPA2 or newer"));
+        joins(true);
         let r = run("");
         for line in ["My house         Trip", "Any other Wi-Fi  Home", "Cable            Trip", "Now: My house"] {
             assert!(r.text.contains(line), "{line}: {}", r.text);

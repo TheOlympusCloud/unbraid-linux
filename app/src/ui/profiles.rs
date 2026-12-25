@@ -156,13 +156,11 @@ fn nets(s: &Setup, now: &Status) -> NetsView {
     let (title, on) = if rows.is_empty() { ("Any Wi-Fi", "any Wi-Fi") } else { ("Any other Wi-Fi", "any other Wi-Fi") };
     rows.push(net(WIFI.into(), title, on, "Public ones too", s.on_net.get(WIFI), false));
     rows.push(net(CABLE.into(), "Cable", "a cable", "", s.on_net.get(CABLE), false));
-    let (add, add_sub) = match now.net.as_ref().filter(|n| n.kind == Some(WIFI)) {
-        None => (None, "Not on Wi-Fi now".to_string()),
-        Some(n) => match &n.name {
-            None => (None, "Can't read the Wi-Fi's name".into()),
-            Some(_) if !n.secure => (None, "No password: this Wi-Fi can't get its own profile".into()),
-            Some(name) => (Some(auto_switch::named(name)), name.clone()),
-        },
+    let (add, add_sub) = match now.wifi() {
+        Ok(name) => (auto_switch::named(name), name),
+        // `missing` says so for all of it.
+        Err(_) if now.missing => (String::new(), ""),
+        Err(why) => (String::new(), why),
     };
     NetsView {
         missing: if now.missing {
@@ -171,8 +169,8 @@ fn nets(s: &Setup, now: &Status) -> NetsView {
             String::new()
         },
         rows,
-        add: add.unwrap_or_default(),
-        add_sub: if now.missing { String::new() } else { add_sub },
+        add,
+        add_sub: add_sub.into(),
         choices: auto_switch::choices(s),
     }
 }
@@ -546,7 +544,7 @@ mod tests {
         assert_eq!(NetsView::default(), view(&base(), &Status::default()).nets, "nothing to switch to");
     }
 
-    /// The Wi-Fi in use can be added when its name can be read and it asks for a password; the page says why it can't.
+    /// The Wi-Fi in use can be added when its name can be read and WPA2 or newer protects it; the page says why it can't.
     #[test]
     fn the_wifi_in_use() {
         let add = |now: &Status| {
@@ -555,10 +553,8 @@ mod tests {
         };
         let is = |key: &str, sub: &str| (key.to_string(), sub.to_string(), String::new());
         assert_eq!(is("wifi:Loft", "Loft"), add(&on(WIFI, Some("Loft"), true)));
-        assert_eq!(is("", "No password: this Wi-Fi can't get its own profile"), add(&on(WIFI, Some("Loft"), false)));
-        assert_eq!(is("", "Can't read the Wi-Fi's name"), add(&on(WIFI, None, true)));
+        assert_eq!(is("", "This Wi-Fi isn't protected by WPA2 or newer"), add(&on(WIFI, Some("Loft"), false)));
         assert_eq!(is("", "Not on Wi-Fi now"), add(&on(CABLE, None, false)));
-        assert_eq!(is("", "Not on Wi-Fi now"), add(&Status::default()));
         let (key, sub, missing) = add(&Status { missing: true, net: None });
         assert_eq!(("", ""), (key.as_str(), sub.as_str()));
         assert!(missing.starts_with("NetworkManager isn't running on this computer: without it"), "{missing}");

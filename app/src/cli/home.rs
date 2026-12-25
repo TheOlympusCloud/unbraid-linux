@@ -1,7 +1,6 @@
 //! `unbraid home`: the home network through the router's own WireGuard.
 
 use super::*;
-use crate::model::WIFI;
 use crate::ui::{Ui, settings as logic};
 use serde_json::json;
 use std::sync::Arc;
@@ -69,22 +68,13 @@ fn trusted(ui: &Arc<Ui>, c: &TrustedCmd) -> Reply {
             Reply::ok("")
         }
         TrustedCmd::Add { name } => {
-            let here = now.net.filter(|n| n.kind == Some(WIFI));
-            let name = match (name, here) {
-                (Some(n), _) => n.clone(),
-                (None, None) if now.missing => {
-                    return Reply::fail(FAILED, "NetworkManager isn't running here: give the Wi-Fi's name");
-                }
-                (None, None) => return Reply::fail(FAILED, "Not on Wi-Fi now: give its name"),
-                (None, Some(n)) if n.name.is_none() => {
-                    return Reply::fail(FAILED, "Can't read the Wi-Fi's name: give it");
-                }
-                (None, Some(n)) if !n.secure => return Reply::fail(FAILED, "This Wi-Fi isn't secure enough"),
-                (None, Some(n)) => n.name.unwrap_or_default(),
+            let name = match name.as_deref().map_or_else(|| now.wifi(), Ok) {
+                Ok(name) => name,
+                Err(why) => return Reply::fail(FAILED, format!("{why}: give the name of the Wi-Fi to trust")),
             };
             let mut said = Ok(());
             ui.store().edit(|s| {
-                logic::trust_wifi(s, &name).unwrap_or_else(|why| {
+                logic::trust_wifi(s, name).unwrap_or_else(|why| {
                     said = Err(why);
                     s.clone()
                 })
@@ -136,15 +126,11 @@ mod tests {
             s.home.wg = Some(crate::compiler::tests::home_peer());
             s
         });
-        assert_eq!((FAILED, "Not on Wi-Fi now: give its name".into()), run("add"));
-        w.ui.live().network.send_replace(Status { missing: true, net: None });
-        assert_eq!((FAILED, "NetworkManager isn't running here: give the Wi-Fi's name".into()), run("add"));
+        assert_eq!((FAILED, "Not on Wi-Fi now: give the name of the Wi-Fi to trust".into()), run("add"));
         assert_eq!((OK, "Not used until you turn it on: unbraid home trusted-wifi on".into()), run("add|Office"));
         assert_eq!((OK, String::new()), run("on"));
         on(Some("Cafe"), false);
-        assert_eq!((FAILED, "This Wi-Fi isn't secure enough".into()), run("add"));
-        on(None, true);
-        assert_eq!((FAILED, "Can't read the Wi-Fi's name: give it".into()), run("add"));
+        assert!(run("add").1.starts_with("This Wi-Fi isn't protected by WPA2 or newer: give"));
         on(Some("My house"), true);
         assert_eq!((OK, String::new()), run("add"));
         assert_eq!((OK, String::new()), run("add"), "already there");

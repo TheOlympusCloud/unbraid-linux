@@ -24,7 +24,7 @@ pub struct Net {
     pub kind: Option<&'static str>,
     /// The Wi-Fi's name; none when a rule couldn't hold it ([`wifi_name`]) or it isn't text.
     pub name: Option<String>,
-    /// Joining it took a password or an account ([`secured`]).
+    /// WPA2 or newer protects it ([`secured`]).
     pub secure: bool,
     /// Its interface, as the default route names it.
     pub interface: String,
@@ -38,9 +38,22 @@ pub struct Status {
     pub net: Option<Net>,
 }
 
+impl Status {
+    /// The name of the Wi-Fi in use, for a rule or the trusted list; or why it can't be one there.
+    pub fn wifi(&self) -> Result<&str, &'static str> {
+        if self.missing {
+            return Err("NetworkManager isn't running here");
+        }
+        let wifi = self.net.as_ref().filter(|n| n.kind == Some(WIFI)).ok_or("Not on Wi-Fi now")?;
+        let name = wifi.name.as_deref().ok_or("Can't read the Wi-Fi's name")?;
+        if wifi.secure { Ok(name) } else { Err("This Wi-Fi isn't protected by WPA2 or newer") }
+    }
+}
+
 /// The Wi-Fi in use whose name `home` trusts, where its tunnel may pause: secured, so that an open network with a copied
 /// name changes nothing. `running` is what the engine runs: the pause has to be in it, with the home peer saved now.
-/// `route` is the interface of the default route: under a VPN of another program the home network isn't next door.
+/// `route` is the interface of the default route: where another program's VPN replaced it, the home network isn't next
+/// door. One that keeps to a routing table of its own (wg-quick) doesn't show there.
 pub fn trusted(home: &Home, running: Option<&Setup>, net: Option<&Net>, route: Option<&str>) -> Option<String> {
     let ran = &running?.home;
     let peer = |h: &Home| h.wg.as_ref().map(|w| w.public_key.clone());
@@ -49,14 +62,15 @@ pub fn trusted(home: &Home, running: Option<&Setup>, net: Option<&Net>, route: O
     net.name.clone().filter(|n| pauses && home.trusted_wifi.contains(n))
 }
 
-/// Whether an access point's flags say that joining took a password (WPA2's or WPA3's) or an account (802.1X). Not WEP,
-/// nor Enhanced Open, which is encrypted but lets anyone in.
-fn secured(wpa: u32, rsn: u32) -> bool {
+/// Whether an access point's `RsnFlags`, which are WPA2's and WPA3's, say that joining takes a password or an account
+/// (802.1X). Not Enhanced Open, which is encrypted but lets anyone in. WEP has no flags like these, and the first WPA,
+/// weaker than what followed, has its own (`WpaFlags`).
+fn secured(rsn: u32) -> bool {
     const PSK: u32 = 0x100;
     const ACCOUNT: u32 = 0x200;
     const SAE: u32 = 0x400;
     const ACCOUNT_192: u32 = 0x2000;
-    (wpa | rsn) & (PSK | ACCOUNT | SAE | ACCOUNT_192) != 0
+    rsn & (PSK | ACCOUNT | SAE | ACCOUNT_192) != 0
 }
 
 fn kind(of: &str) -> Option<&'static str> {
@@ -116,8 +130,8 @@ async fn follow(bus: &Connection, now: &watch::Sender<Status>) -> zbus::Result<(
 
 /// Whether a change is one [`look`] reads. A Wi-Fi's strength and speed change every few seconds.
 fn matters(m: &Message) -> bool {
-    const READ: [&str; 8] =
-        ["PrimaryConnection", "Type", "Devices", "Interface", "ActiveAccessPoint", "Ssid", "WpaFlags", "RsnFlags"];
+    const READ: [&str; 7] =
+        ["PrimaryConnection", "Type", "Devices", "Interface", "ActiveAccessPoint", "Ssid", "RsnFlags"];
     let body = m.body();
     let Ok((_, now, gone)) = body.deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>() else {
         return false;
@@ -149,8 +163,7 @@ async fn look(bus: &Connection) -> zbus::Result<Status> {
             let point = path(get(bus, device, ".Device.Wireless", "ActiveAccessPoint").await?)?;
             if point != NOTHING {
                 let of = async |name| get(bus, &point, ".AccessPoint", name).await;
-                let (wpa, rsn) = (u32::try_from(of("WpaFlags").await?)?, u32::try_from(of("RsnFlags").await?)?);
-                net.secure = secured(wpa, rsn);
+                net.secure = secured(u32::try_from(of("RsnFlags").await?)?);
                 net.name = String::from_utf8(Vec::try_from(of("Ssid").await?)?).ok().filter(|n| wifi_name(n));
             }
         }
@@ -275,11 +288,17 @@ mod tests {
             let home = until("home", &|s| named(s, "Home 5G")).await.net.unwrap();
             assert_eq!((Some(WIFI), true, "wlan0"), (home.kind, home.secure, home.interface.as_str()));
 
-            // Another access point of the same network: the same stay. An open one of that name isn't secured.
-            let open = nm.point(20, b"Home 5G", 0, 0);
-            nm.set(&wlan, ".Device.Wireless", "ActiveAccessPoint", path(&open)).await;
-            let s = until("open", &|s| s.net.as_ref().is_some_and(|n| !n.secure)).await.net.unwrap();
-            assert_eq!(Net { secure: false, ..home.clone() }, s);
+            // Another access point of the same network: the same stay. An open one of that name isn't secured, nor is one
+            // that has only the first WPA; one with WPA2 beside it is.
+            for (n, what, wpa) in [(20, "open", 0), (21, "the first WPA", PSK | 0x8)] {
+                let point = nm.point(n, b"Home 5G", wpa, 0);
+                nm.set(&wlan, ".Device.Wireless", "ActiveAccessPoint", path(&point)).await;
+                let s = until(what, &|s| s.net.as_ref().is_some_and(|n| !n.secure)).await.net.unwrap();
+                assert_eq!(Net { secure: false, ..home.clone() }, s, "{what}");
+                let both = nm.point(n + 10, b"Home 5G", wpa, PSK);
+                nm.set(&wlan, ".Device.Wireless", "ActiveAccessPoint", path(&both)).await;
+                assert_eq!(home, until("WPA2", &|s| s.net.as_ref().is_some_and(|n| n.secure)).await.net.unwrap());
+            }
             // The access point gone under the look: the stay goes on without a name, and is looked at again.
             nm.set(&wlan, ".Device.Wireless", "ActiveAccessPoint", path(&format!("{ROOT}/AccessPoint/99"))).await;
             let s = until("no name", &|s| s.net.as_ref().is_some_and(|n| n.name.is_none())).await.net.unwrap();
@@ -321,15 +340,34 @@ mod tests {
         });
     }
 
-    /// Protected by WPA2 or WPA3, or an account; never open, WEP or Enhanced Open.
+    /// Protected by WPA2 or WPA3, with a password or an account; never open or Enhanced Open.
     #[test]
     fn which_wifi_is_secured() {
         const CIPHERS: u32 = 0x8 | 0x80;
-        for (wpa, rsn) in [(0, PSK | CIPHERS), (PSK | CIPHERS, 0), (0, SAE), (0, PSK | SAE), (0, 0x200), (0, 0x2000)] {
-            assert!(secured(wpa, rsn), "{wpa:#x} {rsn:#x}");
+        for rsn in [PSK | CIPHERS, SAE, PSK | SAE, 0x200, 0x2000] {
+            assert!(secured(rsn), "{rsn:#x}");
         }
-        for (wpa, rsn) in [(0, 0), (0x1 | 0x2, 0), (0, 0x800 | CIPHERS), (0, 0x1000)] {
-            assert!(!secured(wpa, rsn), "{wpa:#x} {rsn:#x}");
+        for rsn in [0, CIPHERS, 0x800 | CIPHERS, 0x1000] {
+            assert!(!secured(rsn), "{rsn:#x}");
+        }
+    }
+
+    /// The Wi-Fi in use by name, or the first thing in the way of a rule for it.
+    #[test]
+    fn the_wifi_in_use() {
+        let on = |kind, name: Option<&str>, secure| {
+            let net = Net { kind: Some(kind), name: name.map(String::from), secure, ..Net::default() };
+            Status { missing: false, net: Some(net) }
+        };
+        assert_eq!(Ok("Loft"), on(WIFI, Some("Loft"), true).wifi());
+        for (now, why) in [
+            (Status { missing: true, net: None }, "NetworkManager isn't running here"),
+            (Status::default(), "Not on Wi-Fi now"),
+            (on(CABLE, Some("Loft"), true), "Not on Wi-Fi now"),
+            (on(WIFI, None, false), "Can't read the Wi-Fi's name"),
+            (on(WIFI, Some("Loft"), false), "This Wi-Fi isn't protected by WPA2 or newer"),
+        ] {
+            assert_eq!(Err(why), now.wifi());
         }
     }
 
