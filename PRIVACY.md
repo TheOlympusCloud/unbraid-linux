@@ -12,7 +12,8 @@ connects to, and why.
   to try that again. It is deleted once the device is released, you dismiss the notice about it, or unbraid gives up:
   after six tries, or a failed one two weeks after you signed out.
 - The engine never writes the running configuration to disk. A Tailscale node's keys, and a file your devices send
-  until unbraid has saved it in your Downloads folder, stay in the engine's own folder, which only root can read.
+  until unbraid has saved it in your Downloads folder, stay in the engine's own folder, which only root can read. A file
+  that can't be saved for 24 hours is deleted.
 - The list of installed apps is read on your computer, so you can assign routes, and never leaves it.
 - Statistics, when you turn them on, and speed test results are kept only on your computer. They hold how much data
   each app moved, and each website you gave a route of its own; nothing else of where you browse.
