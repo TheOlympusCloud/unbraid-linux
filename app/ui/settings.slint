@@ -1,9 +1,9 @@
 // Settings: its subjects on the left, the page of the one picked beside them, and the dialogs and sheets its rows open.
 // Every row comes from the page's groups: its words, what ends it and what its click does.
 
-import { Ink, Type, Overline, Small, Title, Body, Sub, Caption } from "theme.slint";
+import { Ink, Type, Overline, Small, Code, Title, Body, Sub, Caption } from "theme.slint";
 import { Icons, Icon } from "icons.slint";
-import { Metrics, Tappable, IconTap, SectionLabel, GroupRow, RowKind, RowText, Toggle, RouteMark, Keys, Secondary, Primary, ListView } from "components.slint";
+import { Metrics, Tappable, IconTap, SectionLabel, GroupRow, RowKind, RowText, Toggle, RouteMark, Keys, Secondary, Primary, ListView, SearchField } from "components.slint";
 import { Chevron, CaptionRow, Prompt, DialogField } from "inputs.slint";
 import { PageHeader, Desk } from "shell.slint";
 import { BottomSheet } from "limit_sheet.slint";
@@ -13,7 +13,7 @@ import { ImporterPage } from "importer.slint";
 export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
-    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, subnets,
+    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets,
     delete-stats, limit, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules
 }
 
@@ -106,6 +106,27 @@ export struct SettingsDialog {
     stays: bool,
 }
 
+export struct SettingsAddress {
+    label: string,
+    value: string,
+}
+
+// The sheet of tailnet device [id] ("" none open): what it is, its addresses, then the buttons to send files to it and to
+// ping it, their titles the text ("" none) and whether they can be used now, with how the last send and ping went.
+export struct SettingsDevice {
+    id: string,
+    name: string,
+    about: string,
+    addresses: [SettingsAddress],
+    send: string,
+    sends: bool,
+    sending: string,
+    ping: string,
+    pings: bool,
+    replies: [string],
+    note: string,
+}
+
 export global SettingsPage {
     // "Version 2.8.2".
     in property <string> version;
@@ -123,6 +144,9 @@ export global SettingsPage {
     in property <[SettingsGroup]> groups;
     in property <[SettingsLicence]> licences;
     in property <[SettingsDialog]> dialogs;
+    // The Devices page: what's typed in its search, and the sheet of the device open (dialog "device").
+    in-out property <string> device-query;
+    in property <SettingsDevice> device;
     // The dialog open, by key ("" none); [fresh]: just opened, its fields not yet filled.
     in-out property <string> dialog;
     in-out property <bool> fresh;
@@ -179,6 +203,15 @@ export global SettingsPage {
     // Opens the file chooser for files to send to tailnet device [id]; stops the send that runs.
     callback send-files(id: string);
     callback cancel-send();
+    // Files the tailnet's devices send are taken, or not.
+    callback set-receiving(on: bool);
+    // The Devices page: its search; a device's sheet, opened and closed; pinging the device open, and stopping that.
+    callback search-devices(text: string);
+    callback open-device(id: string);
+    callback close-device();
+    callback ping-device();
+    callback stop-ping();
+    callback copy(text: string);
     callback set-subnets(text: string);
     // The user's own limit for [provider], as typed ("" for the provider's).
     callback set-limit(provider: string, text: string);
@@ -279,6 +312,11 @@ export global SettingsPage {
             self.send-files(r.arg);
         } else if r.act == SettingsAct.cancel-send {
             self.cancel-send();
+        } else if r.act == SettingsAct.receive {
+            self.set-receiving(!r.checked);
+        } else if r.act == SettingsAct.device {
+            self.open-device(r.arg);
+            self.dialog = "device";
         } else if r.act == SettingsAct.subnets {
             self.set-subnets(a);
         } else if r.act == SettingsAct.delete-stats {
@@ -734,6 +772,17 @@ export component SettingsScreen inherits Rectangle {
                                 }
                             }
                         }
+                        if SettingsPage.page == "devices" && (SettingsPage.device-query != "" || SettingsPage.groups.length > 1
+                            || SettingsPage.groups[0].rows.length > 0): VerticalLayout {
+                            padding-top: 8px;
+                            SearchField {
+                                placeholder: "Search name or address";
+                                value <=> SettingsPage.device-query;
+                                changed(text) => {
+                                    SettingsPage.search-devices(text);
+                                }
+                            }
+                        }
                         for g in SettingsPage.groups: Group {
                             group: g;
                             open: root.advanced == SettingsPage.page;
@@ -788,6 +837,117 @@ export component SettingsScreen inherits Rectangle {
     }
 }
 
+// One of the tailnet's devices: what it is, its addresses to copy, sending files to it and pinging it.
+component DeviceSheet inherits BottomSheet {
+    private property <string> copied;
+    label: SettingsPage.device.name;
+    VerticalLayout {
+        padding-bottom: 24px;
+        spacing: 12px;
+        VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            spacing: 4px;
+            Title {
+                text: SettingsPage.device.name;
+                wrap: word-wrap;
+            }
+            Caption {
+                text: SettingsPage.device.about;
+                wrap: word-wrap;
+            }
+        }
+        for a in SettingsPage.device.addresses: HorizontalLayout {
+            padding-left: Metrics.gutter;
+            padding-right: Metrics.gutter;
+            Rectangle {
+                min-height: 60px;
+                border-radius: 22px;
+                background: Ink.surface-top;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 8px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 12px;
+                    cross-axis-alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Caption {
+                            text: a.label;
+                        }
+                        // A MagicDNS name is long: it wraps rather than being cut.
+                        Code {
+                            text: a.value;
+                            wrap: char-wrap;
+                        }
+                    }
+                    IconTap {
+                        icon: root.copied == a.value ? Icons.check : Icons.copy;
+                        label: (root.copied == a.value ? "Copied " : "Copy ") + a.label;
+                        tint: Ink.dim;
+                        clicked => {
+                            SettingsPage.copy(a.value);
+                            root.copied = a.value;
+                        }
+                    }
+                }
+            }
+        }
+        if SettingsPage.device.send != "" || SettingsPage.device.ping != "": HorizontalLayout {
+            padding-left: Metrics.gutter;
+            padding-right: Metrics.gutter;
+            spacing: 12px;
+            if SettingsPage.device.ping != "": Primary {
+                horizontal-stretch: 1;
+                text: SettingsPage.device.ping;
+                enabled: SettingsPage.device.pings;
+                clicked => {
+                    if SettingsPage.device.ping == "Stop" {
+                        SettingsPage.stop-ping();
+                    } else {
+                        SettingsPage.ping-device();
+                    }
+                }
+            }
+            if SettingsPage.device.send != "": Secondary {
+                text: SettingsPage.device.send;
+                enabled: SettingsPage.device.sends;
+                color: !SettingsPage.device.sends ? Ink.faint : SettingsPage.device.send == "Cancel sending" ? Ink.bad : Ink.accent;
+                clicked => {
+                    if SettingsPage.device.send == "Cancel sending" {
+                        SettingsPage.cancel-send();
+                    } else {
+                        SettingsPage.send-files(SettingsPage.device.id);
+                    }
+                }
+            }
+        }
+        if SettingsPage.device.sending != "": HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            Caption {
+                text: SettingsPage.device.sending;
+                wrap: word-wrap;
+            }
+        }
+        if SettingsPage.device.replies.length > 0 || SettingsPage.device.note != "": VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            spacing: 4px;
+            for r in SettingsPage.device.replies: Code {
+                text: r;
+                wrap: word-wrap;
+            }
+            if SettingsPage.device.note != "": Caption {
+                text: SettingsPage.device.note;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
 // The dialog or sheet open, over the whole window: make it the window's last child.
 export component SettingsDialogs inherits Rectangle {
     // What's typed in the open dialog's field; for local names also their server, the tunnel picked and why saving failed.
@@ -807,6 +967,12 @@ export component SettingsDialogs inherits Rectangle {
         }
     }
 
+    if SettingsPage.dialog == "device" && SettingsPage.device.id != "": DeviceSheet {
+        close => {
+            SettingsPage.dialog = "";
+            SettingsPage.close-device();
+        }
+    }
     for d in SettingsPage.dialogs: Rectangle {
         if d.key == SettingsPage.dialog && !d.sheet && d.inputs.length < 2: Prompt {
             title: d.title;

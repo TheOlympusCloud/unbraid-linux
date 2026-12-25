@@ -512,6 +512,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(recorded::live());
     follow(crate::speed_test::run());
     follow(crate::taildrop::sending().subscribe());
+    follow(crate::ts_ping::pinging().subscribe());
     follow(crate::speed_test::all());
 }
 
