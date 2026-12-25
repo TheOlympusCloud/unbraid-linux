@@ -229,7 +229,8 @@ unbraid route default direct --profile Travel             # edit a saved profile
 unbraid profile use Travel                                # what no profile holds yet is saved first, as Previous
 unbraid profile network wifi Travel                       # switch to it by itself on any Wi-Fi; cable too
 unbraid profile network wifi Home --name "My house"       # one Wi-Fi's own profile; --off ends it
-unbraid home trusted-wifi add                             # pause the home tunnel on the Wi-Fi you're on (then: on)
+unbraid home trusted-wifi add                             # trust the Wi-Fi you're on
+unbraid home trusted-wifi on                              # reach home directly on the Wi-Fi you trust
 unbraid settings direct-ping on                           # ping over your normal connection
 unbraid tailscale server --url https://headscale.example.com --auth-key-file ~/.ts-key
 unbraid tailscale devices                                 # everything on your tailnet, by the name the console gives it
@@ -328,11 +329,11 @@ towards a provider's connection limit, and the second is slower, as its traffic 
 
 On Routes, Profiles, *Switch by itself*, choose the profile to use on any Wi-Fi, on a cable and on Wi-Fi networks you
 name. While connected, unbraid switches a few seconds after the network changes, and never while one of its dialogs is
-open. A named Wi-Fi's own profile wins over the one for any Wi-Fi, but only where that Wi-Fi asks for a password or an
-account: anyone can copy the name of an open one. A profile you pick yourself stays until the computer joins another
-network, rejoins this one, or you change this network's profile. When a switch can't be made, because there is no room
-to keep your current setup as a profile or it would take a provider over its connection limit, Routes and a notification
-say why, and unbraid tries again once that is solved.
+open. A named Wi-Fi's own profile wins over the one for any Wi-Fi, but only where that Wi-Fi is protected by WPA2 or
+newer: anyone can copy the name of an open one. A profile you pick yourself stays until the computer joins another
+network, rejoins this one, you change this network's profile, or unbraid restarts. When a switch can't be made, because
+there is no room to keep your current setup as a profile or it would take a provider over its connection limit, Routes
+and a notification say why, and unbraid tries again once that is solved.
 
 unbraid learns the network from NetworkManager. On a computer without it (with systemd-networkd or iwd alone) nothing
 switches by itself, and the page says so.
@@ -344,9 +345,9 @@ trusted Wi-Fi* reaches them directly on the Wi-Fi networks you list, and through
 the VPN stays on, and no other tunnel reconnects when the pause starts or ends; connections to home open again. *Local
 names* that are answered at home are asked directly there too.
 
-It pauses only on Wi-Fi protected by a password or an account (WPA2 or newer) whose name NetworkManager gives, and not
-while another VPN carries the computer's traffic. Another network with the same name and a password can't be told apart:
-if the computer joins it, the home tunnel pauses there too. Changing to another home tunnel empties the list.
+It pauses only on Wi-Fi protected by WPA2 or newer whose name NetworkManager gives, and not while another VPN has
+replaced the computer's default route. Another protected network with the same name can't be told apart: if the computer
+joins it, the home tunnel pauses there too. Changing to another home tunnel empties the list.
 
 ### Networks that block VPNs
 

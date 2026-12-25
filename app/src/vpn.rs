@@ -2440,8 +2440,8 @@ pub mod home_pause {
 
     /// Turns the switch with `turn`, to the tunnel or onto the local network ([`home_lan`]), whenever the network now is
     /// trusted or no longer is, and in each engine that starts: that one is on the tunnel, but the last call may have been
-    /// meant for the one before. `route`: the default route's interface, looked at every few seconds too, as another program's VPN takes it
-    /// without NetworkManager saying so.
+    /// meant for the one before. `route`: the default route's interface, looked at every few seconds too, as another
+    /// program's VPN can replace that route without NetworkManager saying so.
     pub(super) async fn follow(
         store: &Store,
         live: &Live,
