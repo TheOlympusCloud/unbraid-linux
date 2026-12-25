@@ -37,6 +37,7 @@ pub fn message(e: &(dyn std::error::Error + 'static), fallback: &str) -> String 
     match e.downcast_ref::<Error>() {
         Some(
             Error::Auth { .. }
+            | Error::SlotsFull(_)
             | Error::Fail(_)
             | Error::Via(_)
             | Error::DeviceLeft(_)
@@ -60,6 +61,7 @@ pub fn log(e: &(dyn std::error::Error + 'static)) -> String {
     let kind = match e.downcast_ref::<Error>() {
         Some(Error::Auth { .. }) => "Auth",
         Some(Error::Challenge(_)) => "Challenge",
+        Some(Error::SlotsFull(_)) => "SlotsFull",
         Some(Error::NoLongerOffered(_)) => "NoLongerOffered",
         Some(Error::EntryGone { .. }) => "EntryGone",
         Some(Error::BadAddress(_)) => "BadAddress",

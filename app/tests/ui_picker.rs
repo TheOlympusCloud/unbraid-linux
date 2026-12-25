@@ -44,7 +44,7 @@ slint::slint! {
 
 mod card {
     slint::slint! {
-        import { SignInScreen, SignInPage } from "../ui/sign_in.slint";
+        import { SignInScreen, SignInPage, SignInDialogs } from "../ui/sign_in.slint";
         import { Ink } from "../ui/theme.slint";
         export { SignInPage, Ink }
         export { ProviderRow, OtherRow, Other, FormField, FormView } from "../ui/sign_in.slint";
@@ -72,6 +72,7 @@ mod card {
                     }
                 }
             }
+            SignInDialogs { }
         }
     }
 }
@@ -607,6 +608,7 @@ struct SignIn {
     errors: IndexMap<String, String>,
     links: IndexMap<String, String>,
     challenges: IndexMap<String, unbraid::error::Challenge>,
+    full: IndexMap<String, unbraid::error::SlotsFull>,
     asked: Vec<String>,
     fields: Rc<VecModel<FormField>>,
 }
@@ -624,6 +626,7 @@ impl SignIn {
             errors: &self.errors,
             links: &self.links,
             challenges: &self.challenges,
+            full: &self.full,
         }
     }
 }
@@ -688,6 +691,8 @@ fn show_sign_in(c: &Card, s: &SignIn) {
         question: f.question,
         link: text(&f.link),
         link_label: text(&f.link_label),
+        offer: text(&f.offer),
+        confirm: text(&f.confirm),
         help: text(&f.help),
         ready: f.ready,
         busy: f.busy,
@@ -726,6 +731,7 @@ fn sign_in_card(s: SignIn, light: bool) -> (Card, Rc<RefCell<SignIn>>) {
     on!(on_submit, |s, id| s
         .asked
         .push(format!("submit {id} {:?}", signin::submit(&s.inputs()).map(|a| a.into_values().collect::<Vec<_>>()))));
+    on!(on_sign_out_others, |s, id| s.asked.push(format!("sign-out-others {id}")));
     on!(on_close, |s| s.asked.push("close".into()));
     on!(on_import_file, |s| s.asked.push("import-file".into()));
     on!(on_shadowsocks, |s| s.asked.push("shadowsocks".into()));
@@ -822,4 +828,47 @@ fn a_providers_question() {
     let px = render(&c, 1280, 800, &shots_dir().join("sign-in-question.png"));
     assert_eq!(2, state.borrow().fields.row_count(), "the account and the question");
     assert!(inked(&px, 1280, (356, 300, 924, 520), [0xff, 0xff, 0xff]) > 2000, "the picture on white");
+}
+
+/// Every device slot is taken: the form offers to sign out the others, and asks first; Cancel leaves it at that.
+#[test]
+fn sign_in_offers_to_sign_out_the_others() {
+    headless();
+    let mut s = SignIn { step: Some("ivpn".into()), ..SignIn::default() };
+    s.form.insert("ivpn:account".into(), "i-AB12-CD34-EF56".into());
+    s.errors.insert("ivpn".into(), "All 5 IVPN devices are in use.".into());
+    s.links.insert("ivpn".into(), "https://www.ivpn.net/account".into());
+    let offer = unbraid::error::SlotsFull {
+        message: "All 5 IVPN devices are in use.".into(),
+        url: "https://www.ivpn.net/account".into(),
+        confirm: "IVPN signs out every other device on this account. Then this computer signs in.".into(),
+        retry: IndexMap::new(),
+    };
+    s.full.insert("ivpn".into(), offer);
+    let (c, state) = sign_in_card(s, false);
+    let page = SignInPage::get(&c);
+    render(&c, 1280, 800, &shots_dir().join("sign-in-full.png"));
+    // The offer's button, and the question's two.
+    let (offer, cancel, agree) = ((640.0, 478.0), (669.0, 448.0), (810.0, 448.0));
+    let press = |(x, y): (f32, f32)| {
+        click(c.window(), x, y);
+        shoot(&c, 1280, 800, Duration::from_secs(1));
+    };
+    press(offer);
+    assert!(page.get_asking());
+    render(&c, 1280, 800, &shots_dir().join("sign-in-full-asked.png"));
+    press(cancel);
+    assert!(!page.get_asking() && state.borrow().asked.is_empty(), "nothing without the answer");
+    press(offer);
+    press(agree);
+    assert_eq!(["sign-out-others ivpn"], state.borrow().asked[..]);
+    assert!(!page.get_asking());
+    // An offer that goes takes its question with it: the next one starts unasked.
+    press(offer);
+    let gone = state.borrow_mut().full.shift_remove("ivpn").unwrap();
+    show_sign_in(&c, &state.borrow());
+    render(&c, 1280, 800, &shots_dir().join("sign-in-full-gone.png"));
+    state.borrow_mut().full.insert("ivpn".into(), gone);
+    show_sign_in(&c, &state.borrow());
+    assert!(!page.get_asking());
 }

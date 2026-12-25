@@ -72,7 +72,34 @@ fn view(win: &Win, adding: bool) -> logic::SignInView {
         errors: &forms.errors,
         links: &forms.links,
         challenges: &forms.challenges,
+        full: &forms.full,
     })
+}
+
+/// Sends the open form, once it is filled; `agreed`: the account's other devices may be signed out for it.
+fn submit(id: &str, agreed: bool) {
+    with(|win| {
+        let adding = win.s.borrow().adding;
+        let ui = &win.ui;
+        let (accounts, forms, signing) =
+            (ui.accounts().borrow().clone(), ui.forms.borrow().clone(), ui.signing.borrow().clone());
+        let answers = logic::submit(&logic::Inputs {
+            adding,
+            accounts: &accounts,
+            notice: None,
+            import_error: None,
+            step: Some(id),
+            form: &forms.form,
+            signing: &signing,
+            errors: &forms.errors,
+            links: &forms.links,
+            challenges: &forms.challenges,
+            full: &forms.full,
+        });
+        if let Some(a) = answers {
+            ui.sign_in(id, a, agreed);
+        }
+    });
 }
 
 /// A file picked for field `key` of provider `id`'s form, `picture` for a QR code.
@@ -115,37 +142,14 @@ pub(super) fn wire(w: &AppWindow) {
                 f.form.insert(form_key(&id, &key), typed.into());
                 // An edit clears the last error, unless it is the answer to the provider's question.
                 if f.challenges.get(id.as_str()).is_none_or(|c| c.field.key != key.as_str()) {
-                    f.errors.shift_remove(id.as_str());
-                    f.links.shift_remove(id.as_str());
-                    f.challenges.shift_remove(id.as_str());
+                    f.forget_answer(&id);
                 }
             });
             win.refresh();
         });
     });
-    p.on_submit(|id| {
-        with(|win| {
-            let adding = win.s.borrow().adding;
-            let ui = &win.ui;
-            let (accounts, forms, signing) =
-                (ui.accounts().borrow().clone(), ui.forms.borrow().clone(), ui.signing.borrow().clone());
-            let answers = logic::submit(&logic::Inputs {
-                adding,
-                accounts: &accounts,
-                notice: None,
-                import_error: None,
-                step: Some(id.as_str()),
-                form: &forms.form,
-                signing: &signing,
-                errors: &forms.errors,
-                links: &forms.links,
-                challenges: &forms.challenges,
-            });
-            if let Some(a) = answers {
-                ui.sign_in(&id, a);
-            }
-        });
-    });
+    p.on_submit(|id| submit(&id, false));
+    p.on_sign_out_others(|id| submit(&id, true));
     p.on_scan_qr(|id, key| {
         with(|win| pick_for(win, &id, &key, true));
     });
@@ -222,6 +226,8 @@ pub(super) fn show(win: &Win, adding: bool) {
         question: f.question,
         link: text(&f.link),
         link_label: text(&f.link_label),
+        offer: text(&f.offer),
+        confirm: text(&f.confirm),
         help: text(&f.help),
         ready: f.ready,
         busy: f.busy,

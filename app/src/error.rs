@@ -11,6 +11,9 @@ pub enum Error {
     /// A sign-in needs one more answer (a two-factor code, a captcha's characters): see [`Challenge`].
     #[error("{}", .0.message)]
     Challenge(Box<Challenge>),
+    /// The sign-in found every device slot taken, and the provider can sign the others out: see [`SlotsFull`].
+    #[error("{}", .0.message)]
+    SlotsFull(Box<SlotsFull>),
     /// The provider's list was read and no longer has a pinned server: final, so no older copy of it is used instead.
     #[error("{0} is no longer offered. Pick another server")]
     NoLongerOffered(String),
@@ -58,6 +61,17 @@ pub struct Challenge {
     pub field: Field,
     pub image: Option<Vec<u8>>,
     pub keep: IndexMap<String, String>,
+}
+
+/// A sign-in that would work if every other device were signed out, which the user must agree to first: `confirm` says
+/// what it does. The same sign-in then goes through when it is sent again with the hidden `retry` values. `url`: where
+/// the user can sign out just one of them.
+#[derive(Debug, Clone)]
+pub struct SlotsFull {
+    pub message: String,
+    pub url: String,
+    pub confirm: String,
+    pub retry: IndexMap<String, String>,
 }
 
 impl From<std::io::Error> for Error {

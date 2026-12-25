@@ -4,7 +4,8 @@
 import { Ink, Sub, Caption } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Metrics, Tappable, Screen, SectionLabel, GroupRow, RowKind, Primary, Secondary } from "components.slint";
-import { Chevron, PillField, CaptionRow } from "inputs.slint";
+import { Chevron, PillField, CaptionRow, Prompt } from "inputs.slint";
+import { Tonal } from "settings.slint";
 
 // A way in without a provider.
 export enum Other { file, shadowsocks, fortinet, tailscale }
@@ -36,7 +37,8 @@ export struct FormField {
     asked: bool,
 }
 
-// A provider's form; [id] "" while none is open. [captcha] is the picture of the provider's question.
+// A provider's form; [id] "" while none is open. [captcha] is the picture of the provider's question. [offer]: every
+// device slot is taken, and the others can be signed out ("" otherwise); [confirm] is what the question before it says.
 export struct FormView {
     id: string,
     name: string,
@@ -46,6 +48,8 @@ export struct FormView {
     question: bool,
     link: string,
     link-label: string,
+    offer: string,
+    confirm: string,
     help: string,
     ready: bool,
     busy: bool,
@@ -80,6 +84,34 @@ export global SignInPage {
     callback choose-file(id: string, key: string);
     callback open-link(url: string);
     callback submit(id: string);
+    // Signing out the account's other devices is being asked about; agreed to, the sign-in is sent again.
+    in-out property <bool> asking;
+    callback sign-out-others(id: string);
+}
+
+// The question before a sign-in signs out the account's other devices; gone with the offer it is about.
+export component SignInDialogs inherits Rectangle {
+    private property <string> offer: SignInPage.form.offer;
+    changed offer => {
+        SignInPage.asking = false;
+    }
+    if SignInPage.asking && root.offer != "": Prompt {
+        title: "Sign out your other \{SignInPage.form.name} devices?";
+        confirm: "Sign out the others";
+        danger: true;
+        confirmed => {
+            SignInPage.asking = false;
+            SignInPage.sign-out-others(SignInPage.form.id);
+        }
+        dismissed => {
+            SignInPage.asking = false;
+        }
+        Sub {
+            text: SignInPage.form.confirm;
+            color: Ink.text;
+            wrap: word-wrap;
+        }
+    }
 }
 
 // A note in the bad ink, in the page's gutters; a click puts it away.
@@ -352,6 +384,25 @@ export component SignInScreen inherits Rectangle {
                             text: SignInPage.form.link-label;
                             clicked => {
                                 SignInPage.open-link(SignInPage.form.link);
+                            }
+                        }
+                    }
+                    if SignInPage.form.offer != "": VerticalLayout {
+                        padding-top: 8px;
+                        spacing: 10px;
+                        Tonal {
+                            text: "Sign out your other devices";
+                            icon: Icons.logout;
+                            clicked => {
+                                SignInPage.asking = true;
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Caption {
+                                text: SignInPage.form.offer;
+                                wrap: word-wrap;
                             }
                         }
                     }

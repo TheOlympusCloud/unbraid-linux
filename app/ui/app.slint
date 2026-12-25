@@ -20,7 +20,7 @@ import { RecoveryScreen, RecoveryPage } from "recovery.slint";
 import { WelcomeScreen, WelcomePage } from "welcome.slint";
 import { TourOverlay, TourPage } from "tour.slint";
 import { PickerDialog, PickerPage } from "picker.slint";
-import { SignInScreen, SignInPage } from "sign_in.slint";
+import { SignInScreen, SignInPage, SignInDialogs } from "sign_in.slint";
 
 export { Ink, Motion, Desk, RoutesPage, ProfilesPage, LimitSheetPage, AppsPage, WebsitesPage, StatsPage, SettingsPage, ImporterPage }
 export { RecoveryPage, WelcomePage, TourPage, PickerPage, SignInPage }
@@ -367,6 +367,7 @@ export component AppWindow inherits Window {
             }
         }
         if root.stage >= 1: ImportDialogs { }
+        if root.stage == 1 || root.stage == 3: SignInDialogs { }
         if root.stage == -1 && RecoveryPage.asking: Prompt {
             title: "Start fresh?";
             confirm: "Start fresh";

@@ -13,7 +13,7 @@
 
 use super::mullvad::wg_keys;
 use super::{AUTO, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, encode};
-use crate::error::{Challenge, Error, Result};
+use crate::error::{Challenge, Error, Result, SlotsFull};
 use crate::manual::require;
 use crate::model::{City, Country, Link, Location, Note, Server, WgPeer, eq_ignore_case, stable_id};
 use crate::wg_conf::valid_wg_key;
@@ -240,6 +240,8 @@ const OISD: &str = "10.0.254.2|10.0.254.3";
 const LIST: &str = "list";
 const HARDCORE: &str = "hardcore";
 const CLIENT_AREA: &str = "https://www.ivpn.net/account/";
+/// The user's agreement to sign out every other device: the ID of the account it was given for.
+const FORCE: &str = "force";
 const CODE: &str = "confirmation";
 const CAPTCHA: &str = "captcha";
 const CAPTCHA_ID: &str = "captcha_id";
@@ -354,7 +356,7 @@ impl Provider for Ivpn {
         let keys = wg_keys::generate();
         let mut body: IndexMap<&str, Value> = IndexMap::from([
             ("username", acct.clone().into()),
-            ("force", false.into()),
+            ("force", forced(&acct, input).into()),
             ("wg_public_key", keys.public.clone().into()),
         ]);
         // The answers to an earlier reply's two-factor or captcha question.
@@ -366,7 +368,7 @@ impl Provider for Ivpn {
             }
         }
         let reply = http::post_json(&format!("{API}/v4/session/new"), &encode(&body)?, &[])?;
-        match (session(reply.clone(), &acct, &keys.private), opened(&reply)) {
+        match (session(reply.clone(), &acct, &keys.private, forced(&acct, input)), opened(&reply)) {
             // The session this sign-in just took is of no use without an address: its slot is given back.
             (Err(Error::Fail(_)), Some(token)) if !close(&token) => Err(Error::DeviceLeft(format!(
                 "IVPN sent this sign-in an address {APP} can't use, so {APP} didn't finish signing in, and it couldn't free the device this sign-in took. Remove it in the IVPN client area, then try again later"
@@ -467,20 +469,38 @@ pub(crate) fn session_gone((code, body): &(u16, String)) -> bool {
     status == 601 || status == 401
 }
 
-pub(crate) fn session((code, body): (u16, String), account: &str, private_key: &str) -> Result<String> {
+/// Whether the user agreed to sign out every other device of `acct`: the agreement holds its ID, so another account
+/// typed or scanned since never inherits it.
+fn forced(acct: &str, input: &IndexMap<String, String>) -> bool {
+    !acct.is_empty() && input.get(FORCE).is_some_and(|agreed| agreed == acct)
+}
+
+/// The account `(code, body)` signed `account` in to. `force`: every other device was to be signed out for it.
+pub(crate) fn session((code, body): (u16, String), account: &str, private_key: &str, force: bool) -> Result<String> {
     let o: SessionReply = http::parsed("IVPN", || serde_json::from_str(&body))?;
     let auth = |message: String, url: Option<&str>| Error::Auth { message, url: url.map(String::from) };
-    let challenge = |message: &str, field: Field, image: Option<Vec<u8>>, keep: IndexMap<String, String>| {
+    // A forced sign-in that IVPN still has a question for (two-factor, a captcha) stays forced when it is answered.
+    let agreed = IndexMap::from([(FORCE.to_string(), account.to_string())]);
+    let kept = if force { agreed.clone() } else { IndexMap::new() };
+    let challenge = |message: &str, field: Field, image: Option<Vec<u8>>, mut keep: IndexMap<String, String>| {
+        keep.extend(kept.clone());
         Error::Challenge(Box::new(Challenge { message: message.into(), field, image, keep }))
     };
     match o.status.unwrap_or(code as i64) {
         200 => {}
         401 => return Err(auth("IVPN doesn't recognise that account ID".into(), None)),
         602 => {
-            return Err(auth(
-                limits::full("IVPN", o.data.as_ref().map(Status::device_limit).filter(|n| *n > 0), "device"),
-                Some(CLIENT_AREA),
-            ));
+            let limit = o.data.as_ref().map(Status::device_limit).filter(|n| *n > 0);
+            if force {
+                return Err(auth(limits::full("IVPN", limit, "device"), Some(CLIENT_AREA)));
+            }
+            // IVPN's own apps offer the same: "force login to logout of all other devices".
+            return Err(Error::SlotsFull(Box::new(SlotsFull {
+                message: format!("All {}IVPN devices are in use.", limit.map(|n| format!("{n} ")).unwrap_or_default()),
+                url: CLIENT_AREA.into(),
+                confirm: "IVPN signs out every other device on this account, including the IVPN app on this computer, on your phones and on other computers. They stay off until someone signs in on them again. Then this computer signs in and takes a free slot.".into(),
+                retry: agreed,
+            })));
         }
         702 => return Err(auth("This IVPN account isn't active. Renew it first.".into(), None)),
         status @ (70001 | 70002) => {
@@ -661,6 +681,7 @@ fn server(g: &Gateway, h: &Host) -> Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::tests::pairs;
     use crate::providers::is_io;
     use crate::providers::tests::{by_code, fixture, input, peer, pinned_to};
     use std::collections::HashSet;
@@ -759,7 +780,7 @@ mod tests {
     #[test]
     fn a_malformed_tunnel_address_is_refused() {
         let reply = r#"{"status":200,"token":"tok","service_status":{"is_active":true},"wireguard":{"status":200,"ip_address":"172.16.1"}}"#;
-        let e = session((200, reply.into()), "i-ABCD-EFGH-IJKL", "priv").unwrap_err();
+        let e = session((200, reply.into()), "i-ABCD-EFGH-IJKL", "priv", false).unwrap_err();
         assert!(matches!(e, Error::Fail(_)) && e.to_string().starts_with("Unexpected reply"), "{e}");
     }
 
@@ -894,31 +915,22 @@ mod tests {
             device: String::new(),
             limit: 0,
         };
-        assert_eq!(expected, account(&session((200, ok.into()), "i-ABCD-EFGH-IJKL", "priv").unwrap()).unwrap());
+        assert_eq!(expected, account(&session((200, ok.into()), "i-ABCD-EFGH-IJKL", "priv", false).unwrap()).unwrap());
         // The device name and the plan's limit, for the IVPN page.
         let named = r#"{"status":200,"token":"tok","device_name":"Brave Owl","service_status":{"current_plan":"IVPN Standard","available_plans":[{"name":"Pro","device_limit":10},{"name":"Standard","device_limit":5}]},"wireguard":{"ip_address":"172.16.1.2"}}"#;
-        let a = account(&session((200, named.into()), "a", "p").unwrap()).unwrap();
+        let a = account(&session((200, named.into()), "a", "p", false).unwrap()).unwrap();
         assert_eq!(("Brave Owl", 5), (a.device.as_str(), a.limit));
         // A full account says how many devices and links to where they are listed.
-        let full =
-            r#"{"status":602,"message":"You've reached the maximum number of connected devices","data":{"limit":5}}"#;
-        match session((400, full.into()), "a", "p") {
-            Err(Error::Auth { message, url }) => {
-                assert_eq!("All 5 IVPN devices are in use. Sign out another device, then try again.", message);
-                assert!(url.unwrap().starts_with("https://www.ivpn.net/"));
-            }
-            other => panic!("{other:?}"),
-        }
         for body in [
             r#"{"status":401,"message":"The provided Account ID is not valid"}"#,
             r#"{"status":702,"message":"inactive"}"#,
             r#"{"status":70001}"#,
         ] {
-            assert!(matches!(session((400, body.into()), "a", "p"), Err(Error::Auth { .. })), "{body}");
+            assert!(matches!(session((400, body.into()), "a", "p", false), Err(Error::Auth { .. })), "{body}");
         }
         // Two-factor and captcha are one more question, then the same sign-in again.
         for status in [70011, 70012] {
-            match session((400, format!(r#"{{"status":{status}}}"#)), "a", "p") {
+            match session((400, format!(r#"{{"status":{status}}}"#)), "a", "p", false) {
                 Err(Error::Challenge(c)) => assert!(c.field.key == "confirmation" && c.image.is_none()),
                 other => panic!("{other:?}"),
             }
@@ -928,7 +940,7 @@ mod tests {
             r#"{{"status":70002,"captcha_id":"c-1","captcha_image":"data:image/png;base64,{}"}}"#,
             B64.encode(png)
         );
-        match session((400, captcha), "a", "p") {
+        match session((400, captcha), "a", "p", false) {
             Err(Error::Challenge(c)) => {
                 assert_eq!("captcha", c.field.key);
                 assert_eq!(IndexMap::from([("captcha_id".to_string(), "c-1".to_string())]), c.keep);
@@ -937,14 +949,15 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(
-            session((502, "<html>".into()), "a", "p").is_err_and(|e| is_io(&e) && !matches!(e, Error::Auth { .. }))
+            session((502, "<html>".into()), "a", "p", false)
+                .is_err_and(|e| is_io(&e) && !matches!(e, Error::Auth { .. }))
         );
     }
 
     #[test]
     fn parse_failures_do_not_quote_the_reply() {
         let failures = [
-            session((200, r#"{"status":200,"token":"SECRET-TOKEN" "#.into()), "a", "p").err(),
+            session((200, r#"{"status":200,"token":"SECRET-TOKEN" "#.into()), "a", "p", false).err(),
             account(r#"{"sessionToken":"SECRET" "#).err(),
             parse("SECRET-LIST").err(),
         ];
@@ -953,13 +966,53 @@ mod tests {
             assert!(is_io(&e) && !e.to_string().contains("SECRET"), "{e}");
         }
         assert!(
-            session((200, r#"{"status":200,"token":"t"}"#.into()), "a", "p")
+            session((200, r#"{"status":200,"token":"t"}"#.into()), "a", "p", false)
                 .is_err_and(|e| is_io(&e) && !matches!(e, Error::Auth { .. }))
         );
         assert!(
-            session((400, r#"{"status":999,"message":"echoes SECRET"}"#.into()), "a", "p")
+            session((400, r#"{"status":999,"message":"echoes SECRET"}"#.into()), "a", "p", false)
                 .is_err_and(|e| is_io(&e) && !e.to_string().contains("SECRET"))
         );
+    }
+
+    /// A full account says how many devices it has and where they are listed, and offers to sign out the others: all of
+    /// them, for that account only, and only once agreed to.
+    #[test]
+    fn a_full_account_offers_to_sign_out_the_others() {
+        let full =
+            r#"{"status":602,"message":"You've reached the maximum number of connected devices","data":{"limit":5}}"#;
+        let Err(Error::SlotsFull(offer)) = session((400, full.into()), "a", "p", false) else { panic!("no offer") };
+        assert_eq!("All 5 IVPN devices are in use.", offer.message);
+        assert!(offer.url.starts_with("https://www.ivpn.net/"));
+        assert!(offer.confirm.contains("every other device"));
+        assert_eq!(pairs(&[("force", "a")]), offer.retry);
+        let force = forced;
+        assert!(!force("a", &input(&[("account", "a")])));
+        assert!(force("a", &offer.retry));
+        // Another ID typed or scanned since, or any other value, is never forced.
+        assert!(!force("b", &offer.retry));
+        for v in ["true", "yes", ""] {
+            assert!(!force("a", &input(&[("force", v)])) && !force("", &input(&[("force", v)])), "{v}");
+        }
+        // Still full after that: no second offer, the plain message.
+        match session((400, full.into()), "a", "p", true) {
+            Err(Error::Auth { message, url }) => {
+                assert_eq!("All 5 IVPN devices are in use. Sign out another device, then try again.", message);
+                assert!(url.is_some());
+            }
+            other => panic!("{other:?}"),
+        }
+        // One that IVPN still has a question for stays agreed to when it is answered.
+        for (body, kept) in [
+            (r#"{"status":70011}"#, pairs(&[("force", "a")])),
+            (r#"{"status":70012}"#, pairs(&[("force", "a")])),
+            (r#"{"status":70001,"captcha_id":"c-2"}"#, pairs(&[("captcha_id", "c-2"), ("force", "a")])),
+        ] {
+            match session((400, body.into()), "a", "p", true) {
+                Err(Error::Challenge(c)) => assert_eq!(kept, c.keep),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

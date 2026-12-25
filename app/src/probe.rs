@@ -297,6 +297,7 @@ pub(crate) fn kind(e: &Error) -> &'static str {
     match e {
         Error::Auth { .. } => "Auth",
         Error::Challenge(_) => "Challenge",
+        Error::SlotsFull(_) => "SlotsFull",
         Error::NoLongerOffered(_) => "NoLongerOffered",
         Error::EntryGone { .. } => "EntryGone",
         Error::BadAddress(_) => "BadAddress",

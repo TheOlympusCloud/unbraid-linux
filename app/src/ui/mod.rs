@@ -24,7 +24,7 @@ pub mod welcome;
 
 use crate::APP;
 use crate::clock::elapsed_realtime;
-use crate::error::{Challenge, Error};
+use crate::error::{Challenge, Error, SlotsFull};
 use crate::exit_check::{self, ExitReport};
 use crate::manual::clean_name;
 use crate::model::{
@@ -32,7 +32,7 @@ use crate::model::{
     Prefs, Profile, Route, Setup, SsProfile, WgPeer,
 };
 use crate::prefs::SharedPreferences;
-use crate::providers::{self, PROTECT, Provider, nord};
+use crate::providers::{self, Field, PROTECT, Provider, nord};
 use crate::store::Store;
 use crate::ts_login::{self, SignIn};
 use crate::ui::apps::AppInfo;
@@ -177,6 +177,53 @@ pub struct Forms {
     pub links: IndexMap<String, String>,
     /// A question the provider asked before it signs in (a two-factor code, a captcha), per provider id.
     pub challenges: IndexMap<String, Challenge>,
+    /// Providers whose every device slot is taken and that can sign the other devices out, once the user agrees.
+    pub full: IndexMap<String, SlotsFull>,
+}
+
+impl Forms {
+    /// Forgets what provider `id` last answered: its error, link, question and offer.
+    pub fn forget_answer(&mut self, id: &str) {
+        self.errors.shift_remove(id);
+        self.links.shift_remove(id);
+        self.challenges.shift_remove(id);
+        self.full.shift_remove(id);
+    }
+
+    /// A sign-in to `id` starts: its last error and offer go. The hidden values to send along: the answered question's
+    /// and, if the user `agreed` to the offer, the offer's.
+    fn begin(&mut self, id: &str, agreed: bool) -> IndexMap<String, String> {
+        self.errors.shift_remove(id);
+        self.links.shift_remove(id);
+        let offer = self.full.shift_remove(id).filter(|_| agreed);
+        let mut hidden = self.challenges.get(id).map(|c| c.keep.clone()).unwrap_or_default();
+        hidden.extend(offer.map(|o| o.retry).unwrap_or_default());
+        hidden
+    }
+
+    /// How a sign-in to `id` ended, in words: `failure`'s link, question or offer goes with it.
+    fn end(&mut self, id: &str, failure: Option<&Error>, error: Option<&String>) {
+        if let Some(e) = error {
+            self.errors.insert(id.into(), e.clone());
+        }
+        match failure {
+            Some(Error::Auth { url: Some(u), .. }) => {
+                self.links.insert(id.into(), u.clone());
+            }
+            Some(Error::SlotsFull(o)) => {
+                self.links.insert(id.into(), o.url.clone());
+                self.full.insert(id.into(), (**o).clone());
+            }
+            _ => {}
+        }
+        // A new question replaces the last one (its answer is spent); any other outcome ends the questions.
+        if let Some(Error::Challenge(c)) = failure {
+            self.form.shift_remove(&form_key(id, &c.field.key));
+            self.challenges.insert(id.into(), (**c).clone());
+        } else {
+            self.challenges.shift_remove(id);
+        }
+    }
 }
 
 /// What the forms' background work checks before it lands, taken together with the forms' own changes.
@@ -637,15 +684,22 @@ impl Ui {
         let prefix = format!("{id}:");
         self.forms.send_modify(|f| {
             f.form.retain(|k, _| !k.starts_with(&prefix));
-            f.errors.shift_remove(id);
-            f.links.shift_remove(id);
-            f.challenges.shift_remove(id);
+            f.forget_answer(id);
+        });
+    }
+
+    /// Drops every agreement to sign out other devices, and every question asked under one: Add provider was left.
+    pub fn discard_forced(&self) {
+        self.forms.send_modify(|f| {
+            f.full.clear();
+            f.challenges.retain(|_, c| !c.keep.contains_key("force"));
         });
     }
 
     /// Signs in to `provider` using `input` as typed: secrets are never trimmed. The outcome lands in [`Forms::errors`]
-    /// (or the accounts on success). Ignored while one is already running for this provider.
-    pub fn sign_in(self: &Arc<Self>, provider: &str, input: IndexMap<String, String>) {
+    /// (or the accounts on success). Ignored while one is already running for this provider. `agreed`: the user has just
+    /// agreed to the offer in [`Forms::full`].
+    pub fn sign_in(self: &Arc<Self>, provider: &str, input: IndexMap<String, String>, agreed: bool) {
         let Some(p) = providers::get(provider) else { return };
         let id = p.id();
         if self.signing.borrow().contains(id) {
@@ -658,17 +712,16 @@ impl Ui {
             return;
         }
         let asked = self.forms.borrow().challenges.get(id).cloned();
-        self.forms.send_modify(|f| {
-            f.errors.shift_remove(id);
-            f.links.shift_remove(id);
-        });
+        let mut hidden = IndexMap::new();
+        self.forms.send_modify(|f| hidden = f.begin(id, agreed));
         self.signing.send_modify(|s| {
             s.insert(id.into());
         });
         let ui = self.clone();
         self.rt.spawn(async move {
             let u = ui.clone();
-            let failure = match tokio::task::spawn_blocking(move || u.signed_in_to(p, &input, asked.as_ref())).await {
+            let question = asked.map(|c| c.field);
+            let failure = match tokio::task::spawn_blocking(move || u.signed_in_to(p, &input, question, hidden)).await {
                 Ok(done) => done.err(),
                 // A sign-in that broke down is explained as one that went wrong.
                 Err(_) => Some(Error::State(String::new())),
@@ -685,19 +738,7 @@ impl Ui {
                     f.form.retain(|k, _| !k.starts_with(&format!("{id}:")));
                 }
                 if !pending.dismissed.remove(id) {
-                    if let Some(e) = &error {
-                        f.errors.insert(id.into(), e.clone());
-                    }
-                    if let Some(Error::Auth { url: Some(u), .. }) = &failure {
-                        f.links.insert(id.into(), u.clone());
-                    }
-                    // A new question replaces the last one (its answer is spent); any other outcome ends the questions.
-                    if let Some(Error::Challenge(c)) = &failure {
-                        f.form.shift_remove(&form_key(id, &c.field.key));
-                        f.challenges.insert(id.into(), (**c).clone());
-                    } else {
-                        f.challenges.shift_remove(id);
-                    }
+                    f.end(id, failure.as_ref(), error.as_ref());
                 } else if let (Some(Error::DeviceLeft(_)), Some(e)) = (&failure, &error) {
                     ui.warn(e); // no form to show it in, but the device still has to be removed by hand
                 }
@@ -709,15 +750,17 @@ impl Ui {
     }
 
     /// The sign-in itself: the account saved, a fresh install's placeholder route pointed at it, its countries read.
+    /// `question` is the field the provider asked for besides its own; `hidden` goes along with what was typed.
     fn signed_in_to(
         self: &Arc<Self>,
         p: &'static dyn Provider,
         input: &IndexMap<String, String>,
-        asked: Option<&Challenge>,
+        question: Option<Field>,
+        hidden: IndexMap<String, String>,
     ) -> Result<(), Error> {
         let id = p.id();
         let mut fields = p.fields();
-        fields.extend(asked.map(|c| c.field.clone()));
+        fields.extend(question);
         let mut clean: IndexMap<String, String> = fields
             .iter()
             .map(|f| {
@@ -725,7 +768,7 @@ impl Ui {
                 (f.key.clone(), if f.secret { v.to_string() } else { v.trim().to_string() })
             })
             .collect();
-        clean.extend(asked.map(|c| c.keep.clone()).unwrap_or_default());
+        clean.extend(hidden);
         // No release of this provider runs meanwhile: it could remove the device this sign-in uses.
         let turn = crate::rotation::turn(id);
         let saved = {
@@ -789,9 +832,7 @@ impl Ui {
                 }
                 Some(t) => {
                     f.form.insert(form_key, t.trim().chars().take(200).collect());
-                    f.errors.shift_remove(&provider);
-                    f.links.shift_remove(&provider);
-                    f.challenges.shift_remove(&provider);
+                    f.forget_answer(&provider);
                 }
             });
         });
@@ -1020,10 +1061,7 @@ impl Ui {
             }
             // Nothing a provider asked or linked to outlives signing out of everything.
             ui.forms.send_modify(|f| {
-                f.form.clear();
-                f.errors.clear();
-                f.links.clear();
-                f.challenges.clear();
+                *f = Forms::default();
             });
             ui.import_draft.send_modify(Draft::clear);
             ui.signed_in.send_replace(false);
@@ -3035,6 +3073,63 @@ pub(crate) mod tests {
         let f = w.ui.forms.borrow().clone();
         assert!(f.form.is_empty() && f.errors.is_empty());
         assert_eq!(None, w.ui.import_draft.borrow().link);
+    }
+
+    /// A full account's offer goes along only with the sign-in the user agrees to, and only the once. A question asked
+    /// under it keeps the agreement, until Add provider is left.
+    #[test]
+    fn signing_out_the_others_is_agreed_to_each_time() {
+        let w = world(base(), &[]);
+        let agreed = IndexMap::from([("force".to_string(), "i-ABCD-EFGH-IJKL".to_string())]);
+        let offer = SlotsFull {
+            message: "All 5 IVPN devices are in use.".into(),
+            url: "https://www.ivpn.net/account".into(),
+            confirm: "They lose their connection.".into(),
+            retry: agreed.clone(),
+        };
+        let full = Error::SlotsFull(Box::new(offer));
+        let said = http::explain(&full, "IVPN");
+        assert_eq!("All 5 IVPN devices are in use.", said);
+        let mut f = Forms::default();
+        f.end("ivpn", Some(&full), Some(&said));
+        assert_eq!((&said, "https://www.ivpn.net/account"), (&f.errors["ivpn"], f.links["ivpn"].as_str()));
+        let offered = f.clone();
+        assert!(f.begin("ivpn", false).is_empty() && f.errors.is_empty() && f.links.is_empty() && f.full.is_empty());
+        assert!(f.begin("ivpn", true).is_empty(), "the offer is spent");
+        f = offered.clone();
+        assert!(f.begin("mullvad", true).is_empty() && f.full.contains_key("ivpn"));
+        assert_eq!(agreed, f.begin("ivpn", true));
+        let field = Field { secret: false, ..Field::new("confirmation", "Code") };
+        let question = |keep| Challenge { message: "Enter the code".into(), field: field.clone(), image: None, keep };
+        f.end("ivpn", Some(&Error::Challenge(Box::new(question(agreed.clone())))), Some(&"Enter the code".to_string()));
+        assert_eq!(agreed, f.clone().begin("ivpn", false));
+        f.full.insert("pia".into(), offered.full["ivpn"].clone());
+        f.challenges.insert("mullvad".into(), question(IndexMap::new()));
+        w.ui.forms.send_replace(f.clone());
+        w.ui.discard_forced();
+        assert!(w.ui.forms.borrow().full.is_empty());
+        assert_eq!(["mullvad"], w.ui.forms.borrow().challenges.keys().collect::<Vec<_>>()[..]);
+        f.end("ivpn", None, None);
+        assert!(!f.challenges.contains_key("ivpn"));
+        w.ui.forms.send_replace(offered);
+        w.ui.discard_form("ivpn");
+        let f = w.ui.forms.borrow().clone();
+        assert!(f.errors.is_empty() && f.links.is_empty() && f.full.is_empty());
+    }
+
+    /// The offer's hidden values reach the provider with what was typed.
+    #[test]
+    fn an_agreed_sign_in_says_so_to_the_provider() {
+        let w = world(base(), &[]);
+        let answer = |_: &str, url: &str, body: &str| {
+            assert!(url.ends_with("/v4/session/new") && body.contains(r#""force":true"#), "{url}");
+            (400, r#"{"status":602,"data":{"limit":5}}"#.to_string())
+        };
+        let typed = IndexMap::from([("account".to_string(), " i-ABCD-EFGH-IJKL ".to_string())]);
+        let hidden = IndexMap::from([("force".to_string(), "i-ABCD-EFGH-IJKL".to_string())]);
+        let p = providers::get("ivpn").unwrap();
+        let full = http::fake::served(answer, || w.ui.signed_in_to(p, &typed, None, hidden));
+        assert!(matches!(full, Err(Error::Auth { .. })), "still full: nothing more to offer");
     }
 
     /// While a profile not in use is shown, a route it shares gets a copy of its own before it changes, so the live
