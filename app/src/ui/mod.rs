@@ -39,7 +39,7 @@ use crate::ui::apps::AppInfo;
 use crate::ui::importer::Draft;
 use crate::ui::sign_in::form_key;
 use crate::vpn::{Live, Phase, VpnState, vpn_on};
-use crate::{app, desktop, http, limits, wg_conf};
+use crate::{app, auto_switch, desktop, http, limits, wg_conf};
 use image::RgbaImage;
 use indexmap::{IndexMap, IndexSet};
 use resvg::{tiny_skia, usvg};
@@ -1420,11 +1420,8 @@ impl Ui {
     /// runs once `f` is saved, whether at once or on the user's yes.
     fn guarded(&self, after: impl Fn() + Send + Sync + 'static, f: impl Fn(&Setup) -> Setup + Send + Sync + 'static) {
         let old = self.store.current();
-        let accounts = self.store.current_accounts();
-        let others = |p: &str| self.live.counts.others(p, accounts.get(p));
-        let limit = |p: &str| accounts.get(p).and_then(|a| providers::get(p).map(|pr| pr.limit(a)));
         let new = f(&old);
-        let Some(o) = limits::over(&old, &new, others, limit) else {
+        let Some(o) = self.live.over(&old, &new, &self.store.current_accounts()) else {
             self.store.edit(&f);
             after();
             return;
@@ -1932,13 +1929,15 @@ impl Ui {
 
     /// Switches to profile `name`, at once or after the user's yes to a provider's limit. With `keep_as`, a setup in use
     /// that no profile holds is first saved as that profile. False, changing nothing, when it can't be: too many
-    /// profiles already, or `keep_as` is `name` itself.
+    /// profiles already, or `keep_as` is `name` itself. Once in use it holds on the network the computer is on, the one in
+    /// use picked again too ([`auto_switch::Auto::picked`]).
     pub fn use_profile(self: &Arc<Self>, name: &str, keep_as: Option<&str>) -> bool {
         ctl::profiles::refused().send_replace(None);
         let s = self.store.current();
         let Some(p) = s.profiles.iter().find(|p| p.name == name) else { return true };
         if s.profile.as_deref() == Some(name) {
             self.viewing.send_replace(None);
+            self.live.auto.picked(&s);
             return true;
         }
         // An empty profile can't be used yet: it is shown, to be given a default route.
@@ -1958,9 +1957,11 @@ impl Ui {
         let after = move || {
             // A switch confirmed later may find no room left to keep the setup, and then changes nothing.
             if let Some(ui) = me.upgrade()
-                && ui.store.current().profile.as_deref() == Some(&to)
+                && let s = ui.store.current()
+                && s.profile.as_deref() == Some(&to)
             {
                 ui.viewing.send_replace(None);
+                ui.live.auto.picked(&s);
                 ctl::profiles::started(&to);
             }
         };
@@ -1988,15 +1989,19 @@ impl Ui {
 
     pub fn rename_profile(&self, old: &str, name: &str) {
         self.store.edit(|s| s.profile_name(name, Some(old)).map_or_else(|| s.clone(), |n| s.rename(old, &n)));
+        if self.store.current().profiles.iter().any(|p| p.name == old) {
+            return;
+        }
+        self.live.auto.renamed(old, name.trim());
         // Renamed while shown: keep showing it under its new name.
-        let gone = !self.store.current().profiles.iter().any(|p| p.name == old);
-        if gone && self.viewing.borrow().as_deref() == Some(old) {
+        if self.viewing.borrow().as_deref() == Some(old) {
             self.viewing.send_replace(Some(name.trim().into()));
         }
     }
 
     pub fn forget_profile(&self, name: &str) {
         self.store.edit(|s| s.forget(name));
+        self.live.auto.deleted(name);
         if self.viewing.borrow().as_deref() == Some(name) {
             self.viewing.send_replace(None);
         }
@@ -2004,6 +2009,22 @@ impl Ui {
 
     pub fn move_profile(&self, name: &str, by: i32) {
         self.store.edit(|s| s.move_profile(name, by));
+    }
+
+    /// On the network of the rule `key` ([`auto_switch::rules`]) the app switches to `profile` by itself; none = it
+    /// doesn't. What is wrong when it can't be.
+    pub fn set_rule(&self, key: &str, profile: Option<&str>) -> Result<(), String> {
+        let mut said = Ok(());
+        self.store.edit(|s| {
+            auto_switch::with_rule(s, key, profile).unwrap_or_else(|why| {
+                said = Err(why);
+                s.clone()
+            })
+        });
+        if said.is_ok() {
+            self.live.auto.rule_edited(key);
+        }
+        said
     }
 
     /// App `pkg` chose route `route_id` (the default too: it stays there when the default changes); none = it follows the

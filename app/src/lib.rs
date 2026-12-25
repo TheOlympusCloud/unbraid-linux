@@ -4,6 +4,7 @@
 pub mod addr;
 pub mod app;
 pub mod apps;
+pub mod auto_switch;
 pub mod autostart;
 pub mod catalog;
 pub mod cli;
