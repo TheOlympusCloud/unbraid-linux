@@ -2,17 +2,17 @@
 
 use super::*;
 use crate::limits::{self, LIMIT_OPT};
-use crate::providers::{self, MTU, PROTECT};
+use crate::providers::{self, JUNK, MTU, PROTECT};
 use crate::ui::routes::used_by;
 use crate::ui::status::published_on;
 
-/// A provider page's settings, in order: its own blocking, its options and, unless it's OpenVPN, the MTU. Blocks on
-/// the provider's server list: call it off the window's thread.
+/// A provider page's settings, in order: its own blocking, its options and, unless it's OpenVPN, the MTU and
+/// junk packets. Blocks on the provider's server list: call it off the window's thread.
 pub fn provider_opts(p: &dyn Provider, account: &str) -> Vec<Opt> {
     p.protection()
         .into_iter()
         .chain(p.options(account))
-        .chain((p.protocol() != "OpenVPN").then(|| MTU.clone()))
+        .chain([&MTU, &JUNK].into_iter().filter(|_| p.protocol() != "OpenVPN").map(|o| (*o).clone()))
         .collect()
 }
 
@@ -260,6 +260,7 @@ mod tests {
         let adv = v.groups.iter().find(|g| g.advanced).expect("Advanced settings");
         assert_eq!("Advanced settings", adv.rows[0].title);
         assert!(adv.rows[0].sub.contains("MTU: Default (1280)"), "{}", adv.rows[0].sub);
+        assert!(adv.rows[0].sub.contains("Junk packets: off"), "{}", adv.rows[0].sub);
         let out = v.groups.last().unwrap();
         assert_eq!(
             (
