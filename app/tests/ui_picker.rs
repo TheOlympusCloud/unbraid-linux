@@ -546,6 +546,27 @@ fn a_route_goes_through_another_first() {
     assert_eq!(None, state.borrow().setup.routes[1].via, "straight to its server again");
 }
 
+/// With more routes than the smallest window has room for, the Via menu scrolls to the last one.
+#[test]
+fn a_long_via_menu_scrolls() {
+    headless();
+    let mut p = Picker::new("us");
+    let land = |i| Route::new(&format!("r{i}"), Location::country("nord", 300 + i, "XX", &format!("Land {i}")));
+    p.setup.routes.extend((0..22).map(land));
+    let (shot, state) = open(p, false, false);
+    let window = shot.window();
+    shoot(&shot, 880, 600, Duration::from_secs(1));
+    click(window, 240.0, 353.0);
+    let px = render(&shot, 880, 600, &shots_dir().join("picker-via-long.png"));
+    let menu = |y| [0x23, 0x2a, 0x2e] == at(&px, 880, 60, y);
+    assert_eq!((false, true, true), (menu(40), menu(56), menu(596)), "as tall as the dialog");
+    let (position, delta_x) = (LogicalPosition::new(240.0, 300.0), 0.0);
+    window.dispatch_event(WindowEvent::PointerScrolled { position, delta_x, delta_y: -2000.0 });
+    shoot(&shot, 880, 600, Duration::from_secs(1));
+    click(window, 240.0, 568.0);
+    assert_eq!(Some("r21"), state.borrow().setup.routes[1].via.as_deref());
+}
+
 /// My servers, for a route through a saved server: the tailnet's devices, online first, and the servers saved in
 /// Settings, the route's own checked; a device picks it as the route's exit.
 #[test]
