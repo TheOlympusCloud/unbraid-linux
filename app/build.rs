@@ -16,5 +16,11 @@ fn main() {
         .skip_debug([".unbraid.ProtonSignIn"])
         .compile_fds(fds)
         .expect("generate the engine client");
+    // The packages' revision, the last part of a release's tag, is written in one place only: the script that makes them.
+    let packages = "../packaging/build.sh";
+    println!("cargo:rerun-if-changed={packages}");
+    let script = std::fs::read_to_string(packages).expect("read the packages' script");
+    let revision = script.lines().find_map(|l| l.strip_prefix("PKGREL=")).expect("the packages' revision");
+    println!("cargo:rustc-env=UNBRAID_PKGREL={revision}");
     slint_build::compile("ui/app.slint").expect("compile the UI");
 }

@@ -247,9 +247,16 @@ fn a_welcome_and_sign_in() {
     click(&win.w, 873.0, 738.0); // Next
     shot(&win, "2-welcome-routes", 1280, 800);
     click(&win.w, 873.0, 736.0); // Next
+    shot(&win, "2-welcome-updates", 1280, 800);
+    click(&win.w, 600.0, 462.0); // Don't check: the app is a real one here, and would ask GitHub
+    shoot(&win.w, 1280, 800, Duration::from_millis(500));
+    click(&win.w, 873.0, 736.0); // Next
     shot(&win, "3-welcome-start", 1280, 800);
+    assert!(!app::store().updates.state().asked, "an answer counts only once the welcome is done");
     click(&win.w, START.0, START.1); // Get started, with nothing to tick
     wait_until(&win, "sign-in", |w| w.w.get_stage() == 1);
+    let updates = app::store().updates.state();
+    assert_eq!((true, false), (updates.asked, updates.enabled), "no checking for updates, as chosen");
     let page = SignInPage::get(&win.w);
     assert!(
         [page.get_overline(), page.get_title(), page.get_sub()].iter().any(|t| t.contains("Choose your VPN")),

@@ -147,6 +147,9 @@ export global RoutesPage {
     in property <string> missing-apps;
     // Websites on a route that no longer exists, said once with Remove; "" when none.
     in property <string> missing-sites;
+    // A newer version, or whether to check for one ("" for neither), and the card's button.
+    in property <string> update;
+    in property <string> update-action;
     // The profile a switch waits for, asked about first: no profile holds the setup in use ("" for none). [previous]:
     // an older Previous profile would be replaced.
     in property <string> switch-to;
@@ -176,6 +179,8 @@ export global RoutesPage {
     callback follow-default();
     // The websites on a route that no longer exists go from the list.
     callback remove-missing-sites();
+    callback update-acted();
+    callback update-dismissed();
     // The answer to [switch-to]: the setup in use saved as [name] (blank: Previous), then the switch; what is wrong
     // with the name, or "". Then: the switch without saving, and neither.
     callback save-and-switch(name: string) -> string;
@@ -1355,6 +1360,18 @@ export component RoutesScreen inherits Rectangle {
                         stays: true;
                         acted => {
                             RoutesPage.remove-missing-sites();
+                        }
+                    }
+                    if RoutesPage.update != "": Notice {
+                        icon: Icons.info;
+                        tint: Ink.accent;
+                        text: RoutesPage.update;
+                        action: RoutesPage.update-action;
+                        acted => {
+                            RoutesPage.update-acted();
+                        }
+                        dismissed => {
+                            RoutesPage.update-dismissed();
                         }
                     }
                     SectionLabel {

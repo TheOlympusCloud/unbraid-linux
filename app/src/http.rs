@@ -327,7 +327,9 @@ fn exchange(
         return Err(Error::Invalid("HTTPS only".into()));
     }
     #[cfg(test)]
-    if let Some((code, body)) = fake::reply(method.as_str(), url.as_str(), body.as_ref().map_or("", |(b, _)| b)) {
+    if let Some((code, body)) =
+        fake::reply(method.as_str(), url.as_str(), headers, body.as_ref().map_or("", |(b, _)| b))
+    {
         return Ok((code, Box::new(std::io::Cursor::new(body))));
     }
     let addrs = match addresses(&url) {
@@ -392,6 +394,8 @@ pub(crate) mod fake {
     type Answer = Box<dyn FnMut(&str, &str, &str) -> (u16, String)>;
     thread_local!(static ANSWER: RefCell<Option<Answer>> = const { RefCell::new(None) });
 
+    thread_local!(static HEADERS: RefCell<Vec<(String, String)>> = const { RefCell::new(vec![]) });
+
     type Shared = Box<dyn FnMut(&str, &str) -> (u16, String) + Send>;
     static ELSEWHERE: Mutex<Option<(&str, Shared)>> = Mutex::new(None);
 
@@ -426,7 +430,16 @@ pub(crate) mod fake {
         result
     }
 
-    pub(super) fn reply(method: &str, url: &str, body: &str) -> Option<(u16, String)> {
+    /// As [`answering`], with the headers the last request of `f` was given.
+    pub(crate) fn sent<T>(
+        answer: impl FnMut(&str) -> (u16, String) + 'static,
+        f: impl FnOnce() -> T,
+    ) -> (T, Vec<(String, String)>) {
+        (answering(answer, f), HEADERS.take())
+    }
+
+    pub(super) fn reply(method: &str, url: &str, headers: &[(&str, &str)], body: &str) -> Option<(u16, String)> {
+        HEADERS.set(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
         ANSWER.with(|a| a.borrow_mut().as_mut().map(|f| f(method, url, body))).or_else(|| {
             let mut all = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner);
             let (host, answer) = all.as_mut()?;

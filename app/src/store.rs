@@ -7,6 +7,7 @@ use crate::keyring::Ask;
 use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
 use crate::providers::{Provider, encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, windscribe};
 use crate::ts_login::SignIn;
+use crate::updates::Updates;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use indexmap::{IndexMap, IndexSet};
@@ -154,6 +155,7 @@ pub struct Store {
     reserved: Mutex<BTreeMap<u64, Going>>,
     /// Set when a change was dropped because it would make one of them a default, for a command to say so.
     pub held_back: AtomicBool,
+    pub updates: Updates,
     queued: Arc<AtomicBool>,
     writer: Mutex<mpsc::Sender<Job>>,
 }
@@ -201,6 +203,7 @@ impl Store {
                 changing: Mutex::new(()),
                 reserved: Mutex::default(),
                 held_back: AtomicBool::new(false),
+                updates: Updates::open(dir.join("updates.properties")),
                 queued,
                 writer: Mutex::new(tx),
             }

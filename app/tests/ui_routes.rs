@@ -15,6 +15,7 @@ use slint::{ComponentHandle, Global, LogicalPosition, ModelRc, Rgb8Pixel, Shared
 use unbraid::model::{CABLE, DIRECT, Location, Profile, Route, Setup, WIFI, WgPeer};
 use unbraid::networks::{Net, Status};
 use unbraid::ui::{limit_sheet, profiles as plogic, routes as logic};
+use unbraid::updates::{Release, UpdateState};
 use unbraid::vpn::{self, VpnState};
 
 slint::slint! {
@@ -175,6 +176,8 @@ fn show_routes(shot: &Shot, v: &logic::RoutesView) {
     page.set_default_missing(v.default_missing);
     page.set_missing_apps(text(&v.missing_apps));
     page.set_missing_sites(text(&v.missing_sites));
+    page.set_update(text(&v.update));
+    page.set_update_action(text(&v.update_action));
     page.set_default_route(card(&v.default_route));
     page.set_exceptions(list(v.exceptions.iter().map(card).collect()));
     page.set_all_default(v.all_default);
@@ -327,6 +330,23 @@ fn listed() -> Vec<logic::App> {
 }
 
 fn routes_view(s: &Setup, viewing: Option<&str>, apps: &[logic::App], vpn: &VpnState) -> logic::RoutesView {
+    routes_told(s, viewing, apps, vpn, &unasked())
+}
+
+/// Whether to check for new versions, answered: Routes has no card about it.
+fn unasked() -> UpdateState {
+    let mut u = UpdateState::default();
+    u.answer(false);
+    u
+}
+
+fn routes_told(
+    s: &Setup,
+    viewing: Option<&str>,
+    apps: &[logic::App],
+    vpn: &VpnState,
+    updates: &UpdateState,
+) -> logic::RoutesView {
     let exits = IndexMap::new();
     let setting_up = HashSet::new();
     logic::view(&logic::Inputs {
@@ -345,6 +365,7 @@ fn routes_view(s: &Setup, viewing: Option<&str>, apps: &[logic::App], vpn: &VpnS
         key_pending: false,
         tailnet: None,
         live: None,
+        updates,
         now: 0,
     })
 }
@@ -706,6 +727,28 @@ fn a_switch_held_back() {
     }
 }
 
+/// Whether to check for new versions, asked on Routes of an install that has no answer yet; then a version that is out.
+#[test]
+fn a_new_version() {
+    headless();
+    let s = set_up();
+    let mut out = unasked();
+    out.answer(true);
+    out.latest = Release::of("999.0.0-1").expect("a release");
+    for (u, light, wide, w, h, file) in [
+        (&UpdateState::default(), false, true, 1280, 800, "routes-updates.png"),
+        (&UpdateState::default(), true, false, 880, 600, "routes-updates-light-smallest.png"),
+        (&out, false, false, 880, 600, "routes-new-version-smallest.png"),
+        (&out, true, true, 1280, 800, "routes-new-version-light.png"),
+    ] {
+        let shot = routes_shot(&s, None, &listed(), light, wide);
+        show_routes(&shot, &routes_told(&s, None, &listed(), &VpnState::default(), u));
+        let px = render(&shot, w, h, &shots_dir().join(file));
+        let surface = if light { [0xff; 3] } else { SURFACE };
+        assert_eq!(surface, at(&px, w, 400, 284), "{file}: the card, on the ground under the band");
+    }
+}
+
 /// "Switch by itself" on the Profiles page: its networks in both themes and the smallest window, and without
 /// NetworkManager; then each of its dialogs.
 #[test]
@@ -851,6 +894,7 @@ fn routes_connected() {
         key_pending: false,
         tailnet: None,
         live: Some(&live),
+        updates: &unasked(),
         now: 3_724_000,
     });
     let shot = routes_shot(&s, None, &apps, false, true);

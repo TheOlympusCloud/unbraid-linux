@@ -223,7 +223,7 @@ pub enum Cmd {
     /// Protection: unbraid's DNS filter, where it applies, and local names
     #[command(subcommand)]
     Dns(DnsCmd),
-    /// The local network, starting at login, the tray, the window and the theme
+    /// The local network, starting at login, the tray, the window, the theme and checking for updates
     #[command(subcommand)]
     Settings(SettingsCmd),
     /// Statistics, recorded only on this computer

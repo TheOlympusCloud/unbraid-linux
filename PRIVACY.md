@@ -83,10 +83,15 @@ connects to, and why.
   (`locate.measurementlab.net`) and the M-Lab server it names, through the exit being tested. M-Lab publishes every
   result with the address it came from, which is that exit's: see
   [M-Lab's privacy policy](https://www.measurementlab.net/privacy/).
+- **Checks for a new version**, only after you turn them on: the welcome asks, or Routes does once, and *Check for
+  updates* (Settings, About & support) or `unbraid settings updates off` turns them off again. unbraid then asks GitHub
+  (`api.github.com`) for this project's latest release about once a day, or an hour later when GitHub gave no answer. The
+  request names only unbraid and its version. It uses your normal connection, not the VPN, so GitHub sees your own IP
+  address. Nothing is downloaded or installed.
 
 Each of these services handles what it receives under its own privacy policy.
 
-Links in the app, such as a provider's account page, open in your web browser. unbraid doesn't check for updates or
-download anything else: the introduction film, the fonts and the icons come in the package.
+Links in the app, such as a provider's account page, open in your web browser. unbraid downloads nothing else: the
+introduction film, the fonts and the icons come in the package.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).

@@ -108,6 +108,7 @@ pub(super) fn about_page(i: &Inputs) -> Vec<Group> {
     ];
     vec![
         group("", first.into_iter().flatten().collect()),
+        updates_group(i.updates),
         group(
             "Credits",
             vec![
@@ -117,6 +118,25 @@ pub(super) fn about_page(i: &Inputs) -> Vec<Group> {
         ),
         group("Support", vec![row("Free and open source", "Made by one person. A donation helps keep it going.").act(Act::Url, "https://unbraid.app/donate/").end(End::External)]),
     ]
+}
+
+/// Checking for a newer version: off until the user turns it on.
+fn updates_group(u: &UpdateState) -> Group {
+    // Only a release GitHub really named says what is newest; otherwise just the installed version.
+    let known = match u.newer() {
+        Some(r) => row("Updates", format!("Version {r} is out")).act(Act::Url, updates::DOWNLOAD).end(End::External),
+        None if u.answered() => row("Updates", "You have the latest version"),
+        None => row("Updates", format!("Version {}", updates::INSTALLED)),
+    };
+    let check = row("Check for updates", "About once a day, asks GitHub for the newest version number")
+        .act(Act::Updates, "")
+        .switch(u.enabled);
+    Group {
+        caption: format!(
+            "The check sends only {APP}'s name and version. It uses your normal connection, not your VPN, so GitHub sees your own IP address."
+        ),
+        ..group("", u.enabled.then_some(known).into_iter().chain([check]).collect())
+    }
 }
 
 /// Every notice in `notices.txt`, its title then its paragraphs, reflowed to the page.
@@ -201,7 +221,7 @@ mod tests {
     fn about_and_licences() {
         let v = World::new().at(&["about"]).view();
         assert_eq!("Unbraid by TheOlympus 2.8.2", v.groups[0].rows[1].title);
-        assert!(v.groups[1].rows[0].wordmark && v.groups[1].rows[0].title == " by Quiet Crafts");
+        assert!(v.groups[2].rows[0].wordmark && v.groups[2].rows[0].title == " by Quiet Crafts");
         let legal = World::new().at(&["legal"]).view();
         let built = titles(&legal.groups[1]);
         assert!(
@@ -245,6 +265,27 @@ mod tests {
             .map(|r| r.title.as_str())
             .collect();
         assert_eq!(vec![" by Quiet Crafts", "The Android app's source", "Free and open source"], theirs);
+    }
+
+    /// Checking is off until turned on; while on, the page says what it knows: a newer version, with its page, that this is
+    /// the latest, or only which one this is.
+    #[test]
+    fn checking_for_updates() {
+        let page = |updates| World { updates, ..World::new() }.at(&["about"]).view().groups[1].clone();
+        let off = page(UpdateState::default());
+        assert_eq!(vec!["Check for updates"], titles(&off));
+        assert_eq!((Act::Updates, End::Toggle, false), (off.rows[0].act, off.rows[0].end, off.rows[0].checked));
+        assert!(off.caption.contains("GitHub sees your own IP address"));
+        let on = |latest: Option<&str>| {
+            let g = page(UpdateState::known(latest));
+            assert_eq!(vec!["Updates", "Check for updates"], titles(&g));
+            assert!(g.rows[1].checked);
+            (g.rows[0].sub.clone(), g.rows[0].arg.clone())
+        };
+        assert_eq!((format!("Version {}", updates::INSTALLED), String::new()), on(None));
+        assert_eq!(("You have the latest version".into(), String::new()), on(Some(updates::INSTALLED)));
+        assert_eq!(("Version 999.0.0-1 is out".into(), updates::DOWNLOAD.into()), on(Some("999.0.0-1")));
+        assert!(updates::DOWNLOAD.starts_with(SOURCE));
     }
 
     /// Single line breaks inside a paragraph become a space; blank lines and list items keep theirs.

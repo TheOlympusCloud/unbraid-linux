@@ -8,7 +8,7 @@ use super::{
 use crate::model::{PREVIOUS, Setup, eq_ignore_case};
 use crate::ui::{limit_sheet, profiles as plogic, routes as logic};
 use crate::vpn::{self, VpnState};
-use crate::{providers, stats};
+use crate::{app, desktop, providers, stats, updates};
 use slint::{Global, ModelRc};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -211,6 +211,12 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_dismiss_not_switched(|| {
         vpn::live().auto.not_switched.send_replace(None);
     });
+    // The card asks whether to check until that is answered; then it tells of a newer version.
+    page.on_update_acted(|| {
+        let u = &app::store().updates;
+        if u.state().asked { desktop::open(updates::DOWNLOAD) } else { u.edit(|s| s.answer(true)) }
+    });
+    page.on_update_dismissed(|| app::store().updates.edit(|s| if s.asked { s.dismiss() } else { s.answer(false) }));
     page.on_use_profile(|name| {
         with(|win| win.ui.choose_profile(&name));
     });
@@ -363,6 +369,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         key_pending: ui.accounts().borrow().get("ivpn").is_some_and(|a| providers::ivpn::key_pending(a)),
         tailnet: tailnet.as_deref(),
         live: setup.prefs.stats.then_some(&live),
+        updates: &app::store().updates.state(),
         now,
     });
     let mut g = win.routes.borrow_mut();
@@ -403,6 +410,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_default_missing(v.default_missing);
     page.set_missing_apps(text(&v.missing_apps));
     page.set_missing_sites(text(&v.missing_sites));
+    page.set_update(text(&v.update));
+    page.set_update_action(text(&v.update_action));
     if old.is_none_or(|o| o.default_route != v.default_route) {
         page.set_default_route(card(&v.default_route));
     }

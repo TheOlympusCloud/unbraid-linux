@@ -2,7 +2,7 @@
 
 use crate::store::Store;
 use crate::vpn::{self, Phase};
-use crate::{auto_switch, catalog, keyring, networks, providers, snapshot, stats};
+use crate::{auto_switch, catalog, keyring, networks, providers, snapshot, stats, updates};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Handle;
@@ -44,6 +44,7 @@ pub fn init(rt: &Handle, dir: &Path) {
     networks::start();
     auto_switch::watch(vpn::live(), store.clone());
     vpn::home_pause::watch(store.clone());
+    updates::watch(store.clone());
     // Statistics follow the connection while they're on: sessions from the phase, traffic from the running engine.
     stats::init(dir);
     let (mut state, mut setup) = (vpn::live().state.subscribe(), store.setup());

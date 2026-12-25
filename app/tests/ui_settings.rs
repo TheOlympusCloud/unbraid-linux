@@ -25,6 +25,7 @@ use unbraid::ts_ping::{Ping, Reply};
 use unbraid::ui::importer::{self as ilogic, Draft};
 use unbraid::ui::settings::{self as logic, Act, End, Glyph};
 use unbraid::ui::status::Tone;
+use unbraid::updates::UpdateState;
 use unbraid::vpn::{TsNode, VpnState};
 
 slint::slint! {
@@ -74,7 +75,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -292,6 +293,7 @@ impl World {
             theme: self.theme,
             close_to_tray: true,
             remember_window: true,
+            updates: &UpdateState::default(),
             stats_size: 0,
             key_file: None,
             wg_error: None,
@@ -771,6 +773,15 @@ fn about_legal_and_licences() {
         let px = render(&shot, 1280, 800, &dir.join(file));
         assert_eq!(SURFACE, at(&px, 1280, 1000, 140), "{file}: the first group");
     }
+    // Its switch, clicked.
+    let shot = World::new().at(&["about"]).shot(false, true);
+    let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+    let u = asked.clone();
+    SettingsPage::get(&shot).on_set_updates(move |on| u.borrow_mut().push(format!("updates {on}")));
+    shoot(&shot, 1280, 800, Duration::from_secs(1));
+    click(&shot, 900.0, 342.0);
+    assert_eq!(["updates true"], asked.borrow()[..]);
+    drop(shot);
     let shot = World::new().at(&["legal", "notices"]).shot(false, true);
     let started = std::time::Instant::now();
     let px = render(&shot, 1280, 800, &dir.join("settings-licences.png"));

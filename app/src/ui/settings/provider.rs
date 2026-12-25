@@ -443,6 +443,7 @@ mod tests {
             wg_error: None,
             network: &w.network,
             paused_on: None,
+            updates: &UpdateState::default(),
             now: 0,
         });
         let rows = &v.groups[0].rows;

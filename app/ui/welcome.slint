@@ -1,10 +1,12 @@
-// The welcome, before anything else on a new install: the idea, the four places, then what to know before starting.
-// Close skips to that last page. The window shows it in a card in the middle, as wide as reading wants.
+// The welcome, before anything else on a new install: the idea, the four places, whether to check for updates, then what
+// to know before starting. Close skips to that last page, or to the question while it has no answer. The window shows it
+// in a card in the middle, as wide as reading wants.
 
 import { Ink, Overline, Small, Title, Sub, Caption, Headline } from "theme.slint";
 import { Icons, Icon } from "icons.slint";
 import { Motion } from "motion.slint";
-import { Tappable, IconTap, RouteMark } from "components.slint";
+import { Metrics, Tappable, IconTap, RouteMark, GroupRow, RowKind } from "components.slint";
+import { RadioMark } from "settings.slint";
 import { Desk } from "shell.slint";
 import { Progress, NextPill, Para } from "tour.slint";
 
@@ -24,10 +26,12 @@ export struct Strand {
 }
 
 export global WelcomePage {
-    // The idea, the four places, what to know before starting.
+    // The idea, the four places, whether to check for updates, what to know before starting.
     in property <[WelcomeStep]> steps;
     in property <[Strand]> strands;
-    callback done();
+    // Whether to check for updates: 1 yes, 0 no, -1 not answered yet. It only counts once the welcome is done.
+    in-out property <int> updates: -1;
+    callback done(updates: bool);
     callback open-privacy();
 }
 
@@ -355,6 +359,50 @@ component Fact inherits HorizontalLayout {
     }
 }
 
+// Whether to check for updates: what a check does, then the choice, which only the user makes. Short enough for both
+// answers to show in the smallest window.
+component Updates inherits VerticalLayout {
+    VerticalLayout {
+        spacing: 16px;
+        Fact {
+            icon: Icons.clock;
+            text: "It asks GitHub for the newest version, about once a day.";
+        }
+        Fact {
+            icon: Icons.eye-off;
+            text: "It sends only its name and version. It uses your normal connection, so GitHub sees your own IP address.";
+        }
+    }
+    Rectangle {
+        height: 20px;
+    }
+    Rectangle {
+        height: choices.preferred-height;
+        // The rows' own gutters are the page's.
+        choices := VerticalLayout {
+            x: -Metrics.gutter;
+            width: parent.width + 2 * Metrics.gutter;
+            for choice[i] in [
+                { title: "Check for updates", sub: "A card on Routes and a notification when a new version is out" },
+                { title: "Don't check", sub: "Nothing is sent. Change this any time in Settings, About & support" },
+            ]: GroupRow {
+                i: i;
+                n: 2;
+                title: choice.title;
+                sub: choice.sub;
+                kind: RowKind.choice;
+                checked: WelcomePage.updates == 1 - i;
+                clicked => {
+                    WelcomePage.updates = 1 - i;
+                }
+                RadioMark {
+                    on: WelcomePage.updates == 1 - i;
+                }
+            }
+        }
+    }
+}
+
 // What to know before starting, and the privacy policy. Nothing to accept: the disclosures have their own sheets.
 component Facts inherits VerticalLayout {
     VerticalLayout {
@@ -441,7 +489,16 @@ component WelcomeBody inherits Rectangle {
                 }
                 Places { }
             }
-            if root.page == 2: Facts { }
+            if root.page == 2: VerticalLayout {
+                Lead {
+                    text: root.step.lead;
+                }
+                Rectangle {
+                    height: 20px;
+                }
+                Updates { }
+            }
+            if root.page == 3: Facts { }
         }
     }
 }
@@ -449,6 +506,7 @@ component WelcomeBody inherits Rectangle {
 // The welcome, filling the window's card. Esc steps back a page.
 export component WelcomeScreen inherits FocusScope {
     private property <int> page;
+    private property <int> skip-to: WelcomePage.updates < 0 ? 2 : 3;
     init => {
         self.focus();
     }
@@ -470,7 +528,7 @@ export component WelcomeScreen inherits FocusScope {
                 icon: Icons.close;
                 label: "Skip the introduction";
                 clicked => {
-                    root.page = 2;
+                    root.page = root.skip-to;
                 }
             }
         }
@@ -486,6 +544,10 @@ export component WelcomeScreen inherits FocusScope {
             vertical-stretch: 1;
             page: 2;
         }
+        if root.page == 3: WelcomeBody {
+            vertical-stretch: 1;
+            page: 3;
+        }
         HorizontalLayout {
             padding-left: 24px;
             padding-right: 24px;
@@ -495,7 +557,7 @@ export component WelcomeScreen inherits FocusScope {
             cross-axis-alignment: center;
             Progress {
                 horizontal-stretch: 1;
-                n: 3;
+                n: 4;
                 at: root.page;
             }
             if root.page > 0: IconTap {
@@ -506,16 +568,17 @@ export component WelcomeScreen inherits FocusScope {
                     root.page -= 1;
                 }
             }
-            if root.page < 2: NextPill {
+            if root.page < 3: NextPill {
                 text: "Next";
+                enabled: root.page < 2 || WelcomePage.updates >= 0;
                 clicked => {
                     root.page += 1;
                 }
             }
-            if root.page == 2: NextPill {
+            if root.page == 3: NextPill {
                 text: "Get started";
                 clicked => {
-                    WelcomePage.done();
+                    WelcomePage.done(WelcomePage.updates == 1);
                 }
             }
         }

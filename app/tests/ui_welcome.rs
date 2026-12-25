@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -171,6 +171,14 @@ fn press(window: &slint::Window, key: Key) {
     window.dispatch_event(WindowEvent::KeyReleased { text });
 }
 
+/// The welcome's answers to whether to check for updates, one for each time it is done.
+fn answers(w: &WelcomeWindow) -> Rc<RefCell<Vec<bool>>> {
+    let said = Rc::new(RefCell::new(vec![]));
+    let s = said.clone();
+    WelcomePage::get(w).on_done(move |updates| s.borrow_mut().push(updates));
+    said
+}
+
 fn counter() -> (Rc<Cell<i32>>, impl Fn() + 'static) {
     let n = Rc::new(Cell::new(0));
     let m = n.clone();
@@ -187,18 +195,21 @@ const BAR: [u8; 3] = [0x13, 0x17, 0x1a];
 const START_TILE: (u32, u32) = (367, 203);
 const START: (u32, u32) = (788, 736);
 const PRIVACY: (f32, f32) = (433.0, 371.0);
+/// On the page before it: Next, and the question's two answers.
+const NEXT: (u32, u32) = (840, 736);
+const CHECK: (f32, f32) = (600.0, 396.0);
+const DONT: (f32, f32) = (600.0, 462.0);
 
-/// A new install, as approved: the idea with the braid, the four places, then what to know before starting; each page
-/// reached by its Next, and Get started at once, with nothing to tick. Dark and light, and the idea at the smallest
-/// window.
+/// A new install, as approved: the idea with the braid, the four places, whether to check for updates, then what to know
+/// before starting; each page reached by its Next, and Get started at once. Dark and light, and the idea and the
+/// question at the smallest window.
 #[test]
 fn welcome_as_approved() {
     headless();
     let dir = shots_dir();
     let w = WelcomeWindow::new().expect("create the welcome");
     show_welcome(&w, &welcome::view());
-    let (done, finish) = counter();
-    WelcomePage::get(&w).on_done(finish);
+    let done = answers(&w);
 
     let px = render(&w, 1280, 800, &dir.join("welcome-dark.png"));
     assert_eq!(GROUND, at(&px, 1280, 100, 400), "the window's ground");
@@ -219,13 +230,21 @@ fn welcome_as_approved() {
     assert_eq!(SURFACE_HIGH, at(&px, 1280, 780, 736), "Back, filled");
 
     click(w.window(), 873.0, 736.0);
+    let px = render(&w, 1280, 800, &dir.join("welcome-updates-dark.png"));
+    assert_ne!(ACCENT, at(&px, 1280, NEXT.0, NEXT.1), "Next waits for an answer");
+    click(w.window(), NEXT.0 as f32, NEXT.1 as f32);
+    click(w.window(), CHECK.0, CHECK.1);
+    let px = render(&w, 1280, 800, &dir.join("welcome-updates-dark-yes.png"));
+    assert_eq!(ACCENT, at(&px, 1280, NEXT.0, NEXT.1), "Next, once answered");
+    assert!(done.borrow().is_empty(), "an answer counts only once the welcome is done");
+    click(w.window(), NEXT.0 as f32, NEXT.1 as f32);
     let px = render(&w, 1280, 800, &dir.join("welcome-start-dark.png"));
     assert_eq!(SURFACE_TOP, at(&px, 1280, START_TILE.0, START_TILE.1), "the first fact's tile");
     // Under the pointer that pressed Next, so in the accent's hover shade.
     let start = at(&px, 1280, START.0, START.1);
     assert!(near(start, [0xeb, 0x99, 0x62]), "Get started, in the accent from the first: {start:?}");
     click(w.window(), START.0 as f32, START.1 as f32);
-    assert_eq!(1, done.get(), "done");
+    assert_eq!([true], done.borrow()[..], "done, to check for updates");
     Ink::get(&w).set_light(true);
     render(&w, 1280, 800, &dir.join("welcome-start-light.png"));
     drop(w);
@@ -234,6 +253,13 @@ fn welcome_as_approved() {
     show_welcome(&w, &welcome::view());
     let px = render(&w, 880, 600, &dir.join("welcome-small.png"));
     assert_eq!(ACCENT, at(&px, 880, 680, 538), "Next stays in reach at the bottom of the card");
+    click(w.window(), 680.0, 538.0);
+    shoot(&w, 880, 600, Duration::from_secs(1));
+    click(w.window(), 680.0, 538.0);
+    Ink::get(&w).set_light(true);
+    let px = render(&w, 880, 600, &dir.join("welcome-updates-small-light.png"));
+    let row = |y| at(&px, 880, 440, y);
+    assert_eq!(([0xff; 3], [0xff; 3]), (row(375), row(480)), "both answers show whole, without scrolling");
 }
 
 /// The braid draws in and the page fades in; with the desktop's animations off both are there from the first frame.
@@ -250,7 +276,8 @@ fn reduced_motion_draws_at_once() {
     }
 }
 
-/// Skip goes straight to the last page; Esc and Back step back a page; the privacy policy asks for its page.
+/// Skip stops at the question while it has no answer, then goes straight to the last page; Esc and Back step back a
+/// page; the privacy policy asks for its page; no is an answer too.
 #[test]
 fn skip_back_and_links() {
     headless();
@@ -262,9 +289,19 @@ fn skip_back_and_links() {
     render(&w, 1280, 800, &dir);
     click(w.window(), 368.0, 54.0);
     let px = render(&w, 1280, 800, &dir);
-    assert_eq!(SURFACE_TOP, at(&px, 1280, START_TILE.0, START_TILE.1), "Skip opens the last page");
+    assert_ne!(ACCENT, at(&px, 1280, NEXT.0, NEXT.1), "Skip opens the question, whose Next waits");
+    click(w.window(), DONT.0, DONT.1);
+    press(w.window(), Key::Escape);
+    shoot(&w, 1280, 800, Duration::from_secs(1));
+    click(w.window(), 368.0, 54.0);
+    let px = render(&w, 1280, 800, &dir);
+    assert_eq!(SURFACE_TOP, at(&px, 1280, START_TILE.0, START_TILE.1), "Skip opens the last page, once answered");
+    let done = answers(&w);
+    click(w.window(), START.0 as f32, START.1 as f32);
+    assert_eq!([false], done.borrow()[..], "don't check");
     click(w.window(), PRIVACY.0, PRIVACY.1);
     assert_eq!(1, privacy.get(), "the privacy policy opens its page");
+    press(w.window(), Key::Escape);
     press(w.window(), Key::Escape);
     let px = render(&w, 1280, 800, &dir);
     assert_eq!(BAR, at(&px, 1280, 640, 512), "Esc steps back to the four places");
