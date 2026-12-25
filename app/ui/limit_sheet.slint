@@ -2,7 +2,7 @@
 // user answers. Also what the Routes page's sheets sit on, and its cards' clicks.
 
 import { Ink, Title, Body, Sub, Caption } from "theme.slint";
-import { StateLayer, Tappable, Primary, Secondary } from "components.slint";
+import { StateLayer, Tappable, Primary, Secondary, Dialogs } from "components.slint";
 
 // Material's modal bottom sheet: the page dimmed behind it (black 32 %), the sheet at the bottom, as wide as reading
 // wants (640 px at most), its drag handle on top. A click beside it or Esc closes it. It fills its parent: make it the
@@ -13,7 +13,14 @@ export component BottomSheet inherits Rectangle {
     callback close();
     background: #00000052;
     init => {
+        Dialogs.shows();
         keys.focus();
+    }
+    Timer {
+        interval: 1s;
+        triggered => {
+            Dialogs.shows();
+        }
     }
     TouchArea {
         clicked => {

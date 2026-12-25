@@ -44,6 +44,10 @@ pub struct Inputs<'a> {
     pub switching: Option<&'a str>,
     /// A switch the engine refused: the profile asked for, and the one still in use.
     pub refused: Option<(&'a str, Option<&'a str>)>,
+    /// A switch by network that didn't happen, while it still holds: why ([`crate::auto_switch::NotSwitched`]).
+    pub not_switched: Option<&'a str>,
+    /// The trusted Wi-Fi the home tunnel is paused on ([`crate::vpn::home_pause`]).
+    pub paused_on: Option<&'a str>,
     /// The installed apps, once listed (empty before).
     pub apps: &'a [App],
     /// What each route's exit reported, by route id.
@@ -240,6 +244,8 @@ pub struct RoutesView {
     pub refused: String,
     /// The profile Try again switches to.
     pub retry: String,
+    /// Why a switch by network didn't happen, with Switch; empty when none.
+    pub not_switched: String,
     /// A profile shown but not in use: what Use would switch to.
     pub use_bar: Option<UseBarView>,
     /// An empty profile's default route, not chosen yet.
@@ -898,17 +904,20 @@ pub fn view(i: &Inputs) -> RoutesView {
             exit: exit_of(&r.id),
         });
     let home = (s.home.tailscale || s.home.wg.is_some()).then(|| {
-        let via = if s.home.tailscale {
-            "Tailscale".into()
-        } else {
-            format!(
+        // Paused, the home tunnel isn't used: the row says where its traffic goes instead.
+        let paused = i.paused_on.map(|wifi| format!("Home tunnel paused · Direct on {wifi}"));
+        let via = match (s.home.tailscale, paused) {
+            (true, None) => "Tailscale".into(),
+            (true, Some(p)) => format!("Tailscale · {p}"),
+            (false, Some(p)) => p,
+            (false, None) => format!(
                 "WireGuard · {}",
                 s.home
                     .wg
                     .as_ref()
                     .map(|w| w.endpoint.rsplit_once(':').map_or(w.endpoint.as_str(), |(host, _)| host))
                     .unwrap_or_default()
-            )
+            ),
         };
         let reaches = [s.home.subnets.as_slice(), s.home.domains.as_slice()].concat().join(", ");
         HomeRow {
@@ -1012,6 +1021,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             })
             .unwrap_or_default(),
         retry: i.refused.map(|(to, _)| to.to_string()).unwrap_or_default(),
+        not_switched: i.not_switched.unwrap_or_default().into(),
         use_bar: draft.map(|d| use_bar(d, s.profile.as_deref(), s.profiles.iter().any(|p| p.name == d && p.ready()))),
         not_set: shown.default_route.is_empty(),
         default_missing: !shown.default_route.is_empty() && shown.default_missing(),
@@ -1033,7 +1043,7 @@ pub fn view(i: &Inputs) -> RoutesView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FortiProfile, Location, Profile, SsProfile, WgPeer};
+    use crate::model::{FortiProfile, Home, Location, Profile, SsProfile, WgPeer};
 
     const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 
@@ -1113,6 +1123,8 @@ mod tests {
         apps: Vec<App>,
         exits: IndexMap<String, ExitReport>,
         setting_up: HashSet<String>,
+        not_switched: Option<&'static str>,
+        paused_on: Option<&'static str>,
     }
 
     impl Fixture {
@@ -1123,6 +1135,8 @@ mod tests {
                 apps: listed(),
                 exits: IndexMap::new(),
                 setting_up: HashSet::new(),
+                not_switched: None,
+                paused_on: None,
             }
         }
         fn view(&self, viewing: Option<&str>) -> RoutesView {
@@ -1133,6 +1147,8 @@ mod tests {
                 asked: None,
                 switching: None,
                 refused: None,
+                not_switched: self.not_switched,
+                paused_on: self.paused_on,
                 apps: &self.apps,
                 exits: &self.exits,
                 asking: false,
@@ -1390,6 +1406,8 @@ mod tests {
             asked: None,
             switching: None,
             refused: None,
+            not_switched: None,
+            paused_on: None,
             apps: &f.apps,
             exits: &f.exits,
             asking: true,
@@ -1660,6 +1678,8 @@ mod tests {
                 asked: None,
                 switching,
                 refused,
+                not_switched: None,
+                paused_on: None,
                 apps: &[],
                 exits: &f.exits,
                 asking: false,
@@ -1880,5 +1900,24 @@ mod tests {
         s.apps.clear();
         let v = Fixture::new(s).view(None);
         assert!(v.all_default && !v.nord_note);
+    }
+
+    /// A paused home tunnel says where home goes instead; Tailscale beside it isn't paused. A switch by network that
+    /// didn't happen says why.
+    #[test]
+    fn what_the_network_changes() {
+        let wg = WgPeer::new("Home", "k", vec![], "k", "home.example:51820", vec![]);
+        let mut f = Fixture::new(Setup { home: Home { wg: Some(wg), ..Home::default() }, ..set_up() });
+        let home = |f: &Fixture| f.view(None).home.unwrap().sub;
+        assert_eq!("WireGuard · home.example", home(&f));
+        f.paused_on = Some("My house");
+        assert_eq!("Home tunnel paused · Direct on My house", home(&f));
+        f.setup.home.tailscale = true;
+        assert_eq!("Tailscale · Home tunnel paused · Direct on My house", home(&f));
+        f.paused_on = None;
+        assert_eq!("Tailscale", home(&f));
+        assert_eq!("", f.view(None).not_switched);
+        f.not_switched = Some("Not switched to Trip");
+        assert_eq!("Not switched to Trip", f.view(None).not_switched);
     }
 }

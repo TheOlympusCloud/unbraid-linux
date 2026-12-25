@@ -838,6 +838,11 @@ export component ListView inherits Flickable {
     @children
 }
 
+// Every dialog and sheet says it shows, when it opens and each second after: nothing under it changes by itself then.
+export global Dialogs {
+    callback shows();
+}
+
 // The layer a dialog sits on: the page dimmed behind it (black 60 %, as the desktop's dialogs dim it), the dialog
 // centred. A click beside the dialog or Esc closes it. Make it the window's last child, so it covers everything.
 export component Modal inherits Rectangle {
@@ -851,8 +856,15 @@ export component Modal inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: root.label;
     init => {
+        Dialogs.shows();
         keys.focus();
         root.opened();
+    }
+    Timer {
+        interval: 1s;
+        triggered => {
+            Dialogs.shows();
+        }
     }
     TouchArea {
         clicked => {

@@ -202,6 +202,12 @@ pub fn open() -> Rc<Win> {
     sign_in::wire(&win.w);
     start::wire(&win.w);
     recovery::wire(&win.w);
+    // An open dialog holds back a switch by network; one in a hidden window doesn't.
+    Dialogs::get(&win.w).on_shows(|| {
+        if VISIBLE.load(Ordering::SeqCst) {
+            vpn::live().auto.dialog_shows();
+        }
+    });
     follow_all(&win.ui);
     // What was asked before the window opened (a start's connect, a later start's show): done now, redrawn below.
     DIRTY.store(false, Ordering::SeqCst);
@@ -485,6 +491,10 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(live.asked.subscribe());
     follow(vpn::profiles::switching().subscribe());
     follow(vpn::profiles::refused().subscribe());
+    follow(live.home_paused.subscribe());
+    follow(live.network.subscribe());
+    follow(live.auto.model.subscribe());
+    follow(live.auto.not_switched.subscribe());
     follow(app::store().unsaved.subscribe());
     follow(app::store().unreadable.subscribe());
     follow(ui.signed_in.subscribe());

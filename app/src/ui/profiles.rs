@@ -1,9 +1,12 @@
 //! Profiles: saved setups to switch between, on Routes. The Profiles page lists them to rename, delete and reorder; a
 //! sheet names a new one or edits one; a bar under Routes' header offers Use for one shown but not in use.
 
+use crate::auto_switch;
 use crate::model::{
-    MAX_PROFILES, PREVIOUS, PROFILE_NAME, Profile, Route, Setup, eq_ignore_case, graphemes, take_graphemes,
+    CABLE, MAX_PROFILES, PREVIOUS, PROFILE_NAME, Profile, Route, Setup, WIFI, eq_ignore_case, graphemes,
+    take_graphemes, wifi_name,
 };
+use crate::networks::Status;
 use crate::ui::routes;
 use indexmap::IndexMap;
 
@@ -96,6 +99,102 @@ pub struct ProfileRow {
     pub direct: bool,
 }
 
+/// A network under "Switch by itself", and the profile the app switches to on it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetRow {
+    /// Its rule's key ([`auto_switch::rules`]).
+    pub key: String,
+    pub title: String,
+    /// Why its profile can't be used yet, or what the row counts.
+    pub sub: String,
+    /// "" none: it doesn't switch.
+    pub profile: String,
+    /// A Wi-Fi by its name, which can be removed.
+    pub named: bool,
+    /// Its picker's title: "On HomeWifi, switch to".
+    pub ask: String,
+}
+
+/// "Switch by itself" on the Profiles page; no rows with no profile to switch to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetsView {
+    /// Why nothing switches on this computer; "" when it does.
+    pub missing: String,
+    pub rows: Vec<NetRow>,
+    /// The rule key of the Wi-Fi the computer is on, for Add; "" when it can't be added, and `add_sub` says why.
+    pub add: String,
+    pub add_sub: String,
+    /// The profiles to choose from.
+    pub choices: Vec<String>,
+}
+
+/// Said when NetworkManager doesn't run here, before what it is needed for.
+pub const NEEDS_NM: &str = "NetworkManager isn't running on this computer:";
+
+fn nets(s: &Setup, now: &Status) -> NetsView {
+    if s.profiles.is_empty() {
+        return NetsView::default();
+    }
+    let net = |key: String, title: &str, on: &str, sub: &str, profile: Option<&String>, named| NetRow {
+        sub: match profile {
+            Some(p) if !s.profiles.iter().any(|x| x.name == *p && x.ready()) => {
+                "This profile needs a default route first"
+            }
+            _ => sub,
+        }
+        .into(),
+        ask: format!("On {on}, switch to"),
+        profile: profile.cloned().unwrap_or_default(),
+        title: title.into(),
+        key,
+        named,
+    };
+    let mut names: Vec<(&String, &String)> = s.on_wifi.iter().collect();
+    names.sort_by_key(|(n, _)| (n.to_lowercase(), *n));
+    let mut rows: Vec<NetRow> =
+        names.iter().map(|(n, p)| net(auto_switch::named(n), n, n, "", Some(p), true)).collect();
+    let (title, on) = if rows.is_empty() { ("Any Wi-Fi", "any Wi-Fi") } else { ("Any other Wi-Fi", "any other Wi-Fi") };
+    rows.push(net(WIFI.into(), title, on, "Public ones too", s.on_net.get(WIFI), false));
+    rows.push(net(CABLE.into(), "Cable", "a cable", "", s.on_net.get(CABLE), false));
+    let (add, add_sub) = match now.wifi() {
+        Ok(name) => (auto_switch::named(name), name),
+        // `missing` says so for all of it.
+        Err(_) if now.missing => (String::new(), ""),
+        Err(why) => (String::new(), why),
+    };
+    NetsView {
+        missing: if now.missing {
+            format!("{NEEDS_NM} without it {} can't tell which network this is, so nothing switches.", crate::APP)
+        } else {
+            String::new()
+        },
+        rows,
+        add,
+        add_sub: add_sub.into(),
+        choices: auto_switch::choices(s),
+    }
+}
+
+/// A Wi-Fi's name as typed: its rule's key, "" while it can't be one, then what is wrong once something is typed.
+pub fn typed_wifi(name: &str) -> (String, String) {
+    match name {
+        "" => (String::new(), String::new()),
+        n if wifi_name(n) => (auto_switch::named(n), String::new()),
+        _ => (String::new(), auto_switch::WIFI_NAME.into()),
+    }
+}
+
+/// What to ask before the rule `key` moves to `to`: the question and what follows; none when it has no other profile yet.
+pub fn moves(s: &Setup, key: &str, to: &str) -> Option<(String, String)> {
+    let rules = auto_switch::rules(s);
+    let from = rules.get(key).filter(|p| *p != to)?;
+    let name = key.strip_prefix(&auto_switch::named(""))?;
+    Some((
+        format!("Move {name} to {to}?"),
+        format!("{name} is assigned to {from} now. While connected, {} switches to {to} there instead.", crate::APP),
+    ))
+}
+
 /// The Profiles page.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfilesView {
@@ -106,14 +205,16 @@ pub struct ProfilesView {
     pub at_limit: bool,
     pub full_note: String,
     pub rows: Vec<ProfileRow>,
+    pub nets: NetsView,
 }
 
-pub fn view(s: &Setup) -> ProfilesView {
+pub fn view(s: &Setup, now: &Status) -> ProfilesView {
     let saved = s.saved();
     ProfilesView {
         sub: format!("{} of {MAX_PROFILES} · drag to reorder", saved.len()),
         at_limit: saved.len() >= MAX_PROFILES,
         full_note: format!("{MAX_PROFILES} profiles is the most. Delete one to add another."),
+        nets: nets(s, now),
         rows: saved
             .iter()
             .map(|p| {
@@ -219,6 +320,7 @@ pub fn sheet(s: &Setup, editing: Option<&str>, empty: bool, typed: &str) -> Prof
 mod tests {
     use super::*;
     use crate::model::{DIRECT, Location};
+    use crate::networks::Net;
 
     fn base() -> Setup {
         Setup {
@@ -307,7 +409,7 @@ mod tests {
     #[test]
     fn page() {
         let s = base().save_as("Home").add("Trip", true);
-        let v = view(&s);
+        let v = view(&s, &Status::default());
         assert_eq!(
             ("2 of 20 · drag to reorder", false, "20 profiles is the most. Delete one to add another."),
             (v.sub.as_str(), v.at_limit, v.full_note.as_str())
@@ -329,7 +431,7 @@ mod tests {
         for n in 0..MAX_PROFILES {
             full = full.add(&format!("P{n}"), true);
         }
-        assert!(view(&full).at_limit);
+        assert!(view(&full, &Status::default()).at_limit);
     }
 
     /// The sheet's words follow what it does: saving the setup, copying the one in use, empty, or editing.
@@ -400,5 +502,80 @@ mod tests {
             vec!["United States · 2 apps", "Italy · 1 app", "Direct · 1 app", "+1 more"],
             sheet(&many, None, false, "").keeps_exceptions
         );
+    }
+
+    fn on(kind: &'static str, name: Option<&str>, secure: bool) -> Status {
+        let net = Net { id: "1".into(), kind: Some(kind), name: name.map(String::from), secure, ..Net::default() };
+        Status { missing: false, net: Some(net) }
+    }
+
+    /// Home and Trip with a rule each, and one for a Wi-Fi whose profile lost its default route.
+    fn by_network() -> Setup {
+        let mut s = base().save_as("Home").add("Trip", true).add("Bare", true);
+        s = s.editing(Some("Trip"), |p| Profile { default_route: "us".into(), ..p });
+        s.on_net.insert(CABLE.into(), "Trip".into());
+        s.on_wifi = [("office", "Home"), ("Attic", "Bare")].map(|(n, p)| (n.into(), p.into())).into();
+        s
+    }
+
+    /// Each Wi-Fi with a profile of its own by name, then the kinds of network; what is wrong with a rule stands on it.
+    #[test]
+    fn networks() {
+        let v = view(&by_network(), &Status::default()).nets;
+        let rows: Vec<_> =
+            v.rows.iter().map(|r| (r.key.as_str(), r.title.as_str(), r.profile.as_str(), r.named)).collect();
+        assert_eq!(
+            vec![
+                ("wifi:Attic", "Attic", "Bare", true),
+                ("wifi:office", "office", "Home", true),
+                ("wifi", "Any other Wi-Fi", "", false),
+                ("ethernet", "Cable", "Trip", false),
+            ],
+            rows
+        );
+        let subs: Vec<_> = v.rows.iter().map(|r| r.sub.as_str()).collect();
+        assert_eq!(vec!["This profile needs a default route first", "", "Public ones too", ""], subs);
+        assert_eq!("On any other Wi-Fi, switch to", v.rows[2].ask);
+        assert_eq!(vec!["Home", "Trip"], v.choices, "none without a default route");
+        assert_eq!("", v.missing);
+        let mut s = by_network();
+        s.on_wifi.clear();
+        assert_eq!("Any Wi-Fi", view(&s, &Status::default()).nets.rows[0].title);
+        assert_eq!(NetsView::default(), view(&base(), &Status::default()).nets, "nothing to switch to");
+    }
+
+    /// The Wi-Fi in use can be added when its name can be read and WPA2 or newer protects it; the page says why it can't.
+    #[test]
+    fn the_wifi_in_use() {
+        let add = |now: &Status| {
+            let v = view(&by_network(), now).nets;
+            (v.add, v.add_sub, v.missing)
+        };
+        let is = |key: &str, sub: &str| (key.to_string(), sub.to_string(), String::new());
+        assert_eq!(is("wifi:Loft", "Loft"), add(&on(WIFI, Some("Loft"), true)));
+        assert_eq!(is("", "This Wi-Fi isn't protected by WPA2 or newer"), add(&on(WIFI, Some("Loft"), false)));
+        assert_eq!(is("", "Not on Wi-Fi now"), add(&on(CABLE, None, false)));
+        let (key, sub, missing) = add(&Status { missing: true, net: None });
+        assert_eq!(("", ""), (key.as_str(), sub.as_str()));
+        assert!(missing.starts_with("NetworkManager isn't running on this computer: without it"), "{missing}");
+    }
+
+    /// A typed name is a rule's key once it can be a Wi-Fi's, untrimmed; one that has another profile asks before it moves.
+    #[test]
+    fn typed_names() {
+        assert_eq!((String::new(), String::new()), typed_wifi(""));
+        assert_eq!(("wifi: Loft ".into(), String::new()), typed_wifi(" Loft "));
+        assert_eq!((String::new(), auto_switch::WIFI_NAME.into()), typed_wifi(&"é".repeat(17)));
+        let s = by_network();
+        assert_eq!(
+            Some((
+                "Move office to Trip?".into(),
+                "office is assigned to Home now. While connected, unbraid switches to Trip there instead.".into()
+            )),
+            moves(&s, "wifi:office", "Trip")
+        );
+        for (key, to) in [("wifi:office", "Home"), ("wifi:Loft", "Trip"), (CABLE, "Home")] {
+            assert_eq!(None, moves(&s, key, to), "{key}");
+        }
     }
 }
