@@ -6,8 +6,10 @@
 //! it void. One that couldn't be saved is made again. Only a save, a pick, or a network without a rule is [`State::acted`]
 //! on, so a profile picked by hand stays until the computer leaves the network or that network's rule changes.
 
+use crate::limits;
 use crate::model::{MAX_WIFI_RULES, PREVIOUS, Setup, WIFI, eq_ignore_case, wifi_name};
 use crate::networks::Net;
+use crate::providers;
 use crate::store::Store;
 use crate::vpn::{self, Live, Phase, profiles};
 use indexmap::IndexMap;
@@ -18,6 +20,8 @@ use tokio::time::Instant;
 
 /// How long a network must last before a switch, so a short drop passes without one.
 pub const SETTLE: Duration = Duration::from_secs(5);
+/// While a provider's limit holds a switch back, it is asked this often whether the account's other apps left room.
+const RECOUNT: Duration = Duration::from_secs(60);
 
 /// What the key of a Wi-Fi network's own rule starts with, before its name: it never meets a kind of network's key,
 /// whatever the network is called.
@@ -310,6 +314,24 @@ fn over(live: &Live, store: &Store) -> impl Fn(&Setup, &Setup) -> bool {
     move |old, new| live.over(old, new, &accounts).is_some()
 }
 
+/// The accounts to ask what is in use before `s` switches to `name`: those it opens more tunnels to, whose provider can
+/// say. None without room for the switch, as nothing changes then.
+fn counted(s: &Setup, name: &str, mut accounts: IndexMap<String, String>) -> IndexMap<String, String> {
+    let next = s.use_keeping(name, PREVIOUS);
+    accounts.retain(|id, account| {
+        limits::tunnels(&next, id) > limits::tunnels(s, id)
+            && providers::get(id).is_some_and(|p| p.counts_in_use(account))
+    });
+    accounts
+}
+
+/// Counts them again: the last count can be old, as it is only kept up while the window is open. Without an answer it
+/// stays, until it runs out. Blocks.
+fn recount(live: &Live, store: &Store, name: &str) {
+    let accounts = counted(&store.current(), name, store.current_accounts());
+    live.counts.ask_all(&accounts, |id| live.tunnels(id));
+}
+
 /// Follows the network for as long as the app runs. Call it inside the async runtime.
 pub fn watch(live: &'static Live, store: Arc<Store>) {
     let (mut state, mut setup, mut accounts) = (live.state.subscribe(), store.setup(), store.accounts());
@@ -318,10 +340,12 @@ pub fn watch(live: &'static Live, store: Arc<Store>) {
     tokio::spawn(async move {
         // The stay and the rules to decide on, and when: none once decided.
         let mut armed: (Option<(u32, Rules)>, Option<Instant>) = (None, None);
+        // When to count again for a switch that a limit holds back.
+        let mut again: Option<Instant> = None;
         loop {
             let on = state.borrow_and_update().phase == Phase::On;
             nets.borrow_and_update();
-            accounts.borrow_and_update();
+            let signed_in = accounts.borrow_and_update().clone();
             let s = setup.borrow_and_update().clone();
             let rules = rules(&s);
             refresh(live, &rules);
@@ -333,6 +357,9 @@ pub fn watch(live: &'static Live, store: Arc<Store>) {
                 armed = (visit.clone(), visit.map(|_| Instant::now() + SETTLE));
             }
             let due = armed.1;
+            let held = live.auto.not_switched.borrow().as_ref().map(|c| c.profile.clone());
+            let held = held.filter(|name| on && !counted(&s, name, signed_in).is_empty());
+            again = held.as_ref().map(|_| again.unwrap_or_else(|| Instant::now() + RECOUNT));
             tokio::select! {
                 _ = state.changed() => {}
                 _ = nets.changed() => {}
@@ -345,6 +372,11 @@ pub fn watch(live: &'static Live, store: Arc<Store>) {
                     // In a dialog, or not saved after all: decided again once the network lasted from here.
                     let done = !live.auto.dialog_open() && act(live, &store, stay).await;
                     armed.1 = (!done).then(|| Instant::now() + SETTLE);
+                }
+                _ = tokio::time::sleep_until(again.unwrap_or_else(Instant::now)), if again.is_some() => {
+                    again = None;
+                    let (st, name) = (store.clone(), held.unwrap_or_default());
+                    let _ = tokio::task::spawn_blocking(move || recount(live, &st, &name)).await;
                 }
             }
         }
@@ -381,7 +413,11 @@ async fn act(live: &'static Live, store: &Arc<Store>, stay: u32) -> bool {
     let now = rules(&store.current());
     let Some(d) = live.auto.step(|m| m.settled(stay, &now)) else { return true };
     let (st, to) = (store.clone(), d.clone());
-    let done = tokio::task::spawn_blocking(move || switch(live, &st, &to)).await;
+    let done = tokio::task::spawn_blocking(move || {
+        recount(live, &st, &to.profile);
+        switch(live, &st, &to)
+    });
+    let done = done.await;
     match done.unwrap_or(None) {
         None => return false,
         Some(Step::Nothing) => {}
@@ -434,7 +470,10 @@ mod tests {
     use super::*;
     use crate::model::{CABLE, Location, MAX_PROFILES, Profile, Route};
     use crate::networks::Status;
+    use crate::providers::airvpn;
     use rand::prelude::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn map(pairs: &[(&str, &str)]) -> Rules {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -990,6 +1029,9 @@ mod tests {
             }
             self.profile()
         }
+        fn held_back(&self) -> bool {
+            self.live.auto.card(&self.store.current()).is_some()
+        }
     }
 
     /// Only once a network lasted, only while connected, and never while a dialog is open.
@@ -1026,6 +1068,68 @@ mod tests {
         app.after(1).await;
         app.live.state.send_modify(|v| v.phase = Phase::On);
         assert_eq!(is("Work"), app.after(20).await);
+    }
+
+    /// AirVPN is asked what the account's other apps use before a switch that opens more tunnels to it, as the last count
+    /// may be old; and while they hold the switch back, every minute until they leave room. Never for another switch.
+    #[test]
+    fn other_apps_are_counted_before_a_switch() {
+        let _held = crate::providers::tests::offline();
+        let (asked, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(1)));
+        let (n, sessions) = (asked.clone(), open.clone());
+        *airvpn::API_CALL.write().unwrap() = Arc::new(move |_, _, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            let sessions = vec![json!({}); sessions.load(Ordering::SeqCst)];
+            Ok(json!({ "user": { "login": "x" }, "sessions": sessions }).to_string())
+        });
+        let account = json!({ "privateKey": "k", "address": ["10.0.0.2/32"], "dns": ["10.0.0.1"], "port": 1637,
+            "mtu": 1320, "apiKey": "a".repeat(32) })
+        .to_string();
+        let asked = || asked.swap(0, Ordering::SeqCst);
+        let is = |p: &str| Some(p.to_string());
+        let on_air = |s: Setup| {
+            let mut s = s.editing(Some("Trip"), |p| Profile { default_route: "ch".into(), ..p });
+            s.routes.push(Route::new("ch", Location::country("airvpn", 1, "CH", "Switzerland")));
+            s
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        rt.block_on(async {
+            let app = App::new(on_air(base()));
+            app.store.account("airvpn", Some(&account));
+            let count = || app.live.counts.others("airvpn", Some(&account));
+            app.live.counts.ask(providers::get("airvpn").unwrap(), &account, || 0);
+            app.live.counts.age(31 * 60_000);
+            assert_eq!((0, 1), (count(), asked()), "one of its five in use, but that count ran out");
+            open.store(5, Ordering::SeqCst);
+            app.on(cable("1"));
+            assert_eq!(is("Home"), app.after(6).await);
+            assert_eq!((5, 1, true), (count(), asked(), app.held_back()));
+            // Not connected, nothing would switch: not asked. Connected, once a minute.
+            app.live.state.send_modify(|v| v.phase = Phase::Paused);
+            app.after(300).await;
+            assert_eq!(0, asked());
+            app.live.state.send_modify(|v| v.phase = Phase::On);
+            for _ in 0..3 {
+                assert_eq!(is("Home"), app.after(45).await);
+            }
+            assert_eq!((2, true), (asked(), app.held_back()));
+            // One signs out, and nothing else changes: seen within a minute, and made once the network lasted from there.
+            open.store(4, Ordering::SeqCst);
+            assert_eq!(is("Trip"), app.after(66).await);
+            assert!(!app.held_back());
+            // To a profile without a tunnel to AirVPN, and with no switch held back: not asked.
+            asked();
+            app.on(wifi("2", None, false));
+            assert_eq!(is("Home"), app.after(300).await);
+            assert_eq!(0, asked());
+
+            // Held back for lack of room: no count helps.
+            let app = App::new(on_air(full()));
+            app.store.account("airvpn", Some(&account));
+            app.on(cable("1"));
+            assert_eq!(None, app.after(300).await);
+            assert_eq!((0, true), (asked(), app.held_back()));
+        });
     }
 
     /// No room: the card says so; a profile deleted, the switch is made and the card goes.

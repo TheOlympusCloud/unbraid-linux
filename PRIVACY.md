@@ -40,9 +40,11 @@ connects to, and why.
   - AirVPN: `airvpn.org`. With an API key, it is also asked how many connections your account has open, to warn you
     before you go over its limit: each time unbraid starts, its window opens, a login changes or AirVPN's page shows (in
     Settings, or with `unbraid provider show`), and every 25 minutes while the window stays open, or a minute after
-    AirVPN gave no usable answer. It makes a profile each time an OpenVPN route connects, and a new key for this
-    computer's device as often as you choose. It publishes how its servers did; when you ask about one (on its route's
-    page in Stats, or with `unbraid provider server`), it learns that server's name.
+    AirVPN gave no usable answer. It is asked too before unbraid switches by itself, for the network you're on, to a
+    profile with more AirVPN tunnels, and every minute while the limit holds that switch back. It makes a profile each
+    time an OpenVPN route connects, and a new key for this computer's device as often as you choose. It publishes how its
+    servers did; when you ask about one (on its route's page in Stats, or with `unbraid provider server`), it learns that
+    server's name.
   - ExpressVPN, Proton VPN, Surfshark and AirVPN: the server lists that the gluetun project publishes on GitHub
     (`raw.githubusercontent.com`). Nothing about you is sent with these requests.
 - **Tailscale**, when you turn it on: its control server (Tailscale's own, or your Headscale server), the relay servers
