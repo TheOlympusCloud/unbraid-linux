@@ -294,8 +294,6 @@ export component Dashed {
     }
 }
 
-// Its children top to bottom, centred: a half pixel goes down the page, so the lines sit where the approved look has
-// them.
 // The code of the route another one goes through first, outlined; in the bad ink when it can't.
 component EntryTag inherits Rectangle {
     in property <string> code;
@@ -324,6 +322,8 @@ component EntryTag inherits Rectangle {
     }
 }
 
+// Its children top to bottom, centred: a half pixel goes down the page, so the lines sit where the approved look has
+// them.
 component Middle inherits Rectangle {
     in property <length> spacing;
     horizontal-stretch: 0;

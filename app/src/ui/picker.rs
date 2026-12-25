@@ -1170,7 +1170,6 @@ mod tests {
         assert!(v.options_open && v.country.is_empty() && v.panel.is_empty());
     }
 
-    /// Search covers the open tab: favourites, then countries by name or code, then cities of the others.
     /// A route that can go through another one first has the Via field: straight to its server, then the routes it can go
     /// through, told apart. One that can't any more keeps it, so that it can be undone.
     #[test]
@@ -1223,6 +1222,7 @@ mod tests {
         assert_eq!(3, via(&s, &s.routes[3], true).1.len(), "an own server has no provider's multi-hop");
     }
 
+    /// Search covers the open tab: favourites, then countries by name or code, then cities of the others.
     #[test]
     fn search_finds_favourites_countries_and_cities() {
         let w = World::new();
