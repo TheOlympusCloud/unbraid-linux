@@ -554,17 +554,24 @@ pub fn tightens_disguise(old: Option<&Setup>, new: &Setup) -> bool {
     })
 }
 
-/// The routes whose tunnel in `links` runs as plain WireGuard though `saved` asks for a disguise, and those that go through
-/// one of them. `links` is what is about to be kept or started again, `ran` the setup it was compiled with: a link that
-/// offers the disguise still ran plain if `ran` had it off.
-pub fn plain_routes(saved: &Setup, ran: Option<&Setup>, links: &IndexMap<String, Link>) -> IndexSet<String> {
+/// The routes whose tunnel in `links` shows more than `saved` allows, and those that go through one of them: it runs as
+/// plain WireGuard though a disguise is asked for, or doesn't go through the route chosen as its Via. `links` is what is
+/// about to be kept or started again, `ran` the setup it was compiled with: a link that offers the disguise still ran
+/// plain if `ran` had it off.
+pub fn exposed_routes(saved: &Setup, ran: Option<&Setup>, links: &IndexMap<String, Link>) -> IndexSet<String> {
     let route = |id: &String| ran.and_then(|s| s.route(Some(id))).or_else(|| saved.route(Some(id)));
+    let past_via = |id: &String| {
+        let ran = ran.and_then(|s| s.route(Some(id)));
+        let wanted = saved.route(Some(id)).filter(|r| r.via.is_some());
+        wanted.is_some_and(|r| ran.is_none_or(|was| (&was.via, was.via_native) != (&r.via, r.via_native)))
+    };
     let plain = |id: &String, l: &Link| {
         let Some(p) = route(id).filter(|r| !r.imported()).map(|r| &r.loc.provider) else { return false };
         let Some(mode) = saved.disguise(p).filter(|_| matches!(l, Link::Wg { .. })) else { return false };
         !l.offers(&mode) || ran.and_then(|s| s.disguise(p)) != Some(mode)
     };
-    let broken: IndexSet<String> = links.iter().filter(|(id, l)| plain(id, l)).map(|(id, _)| id.clone()).collect();
+    let broken = links.iter().filter(|(id, l)| plain(id, l) || past_via(id)).map(|(id, _)| id.clone());
+    let broken: IndexSet<String> = broken.collect();
     let first = |id: &String| route(id).and_then(|r| r.via.clone());
     let through = links.keys().filter(|id| first(id).is_some_and(|v| broken.contains(&v)));
     broken.iter().chain(through).cloned().collect()
@@ -1998,22 +2005,35 @@ mod tests {
         }
     }
 
-    /// Which tunnels ran plain though the saved setup asks for a disguise now, and what goes through them: a link that
-    /// offers the disguise ran plain too when it was off.
+    /// Which tunnels ran plain or straight though the saved setup asks for a disguise or a Via now, and what goes through
+    /// them: a link that offers the disguise ran plain too when it was off.
     #[test]
-    fn plain_tunnels_are_told_from_disguised_ones() {
+    fn exposed_tunnels_are_told_from_the_others() {
         let set = |v: &[&str]| -> IndexSet<String> { v.iter().map(|s| s.to_string()).collect() };
         let own = Route { wg: Some(peer(&link(&b())).clone()), ..via(Route::new("own", Location::default()), "1") };
         let off = setup(vec![Route::new("1", loc("NL")), own]);
         let now = on(&off, "v2ray");
         let links = |l: Link| IndexMap::from([("1".to_string(), l), ("own".to_string(), link(&b()))]);
-        assert_eq!(set(&["1", "own"]), plain_routes(&now, Some(&off), &links(by_v2ray(&a()))));
-        assert_eq!(set(&["1", "own"]), plain_routes(&now, Some(&now), &links(link(&a()))));
-        assert_eq!(set(&["1", "own"]), plain_routes(&now, None, &links(by_v2ray(&a()))));
-        assert_eq!(set(&["1", "own"]), plain_routes(&now, Some(&on(&off, "shadowsocks")), &links(by_v2ray(&a()))));
-        assert_eq!(set(&[]), plain_routes(&now, Some(&now), &links(by_v2ray(&a()))));
-        assert_eq!(set(&[]), plain_routes(&off, Some(&now), &links(link(&a()))), "no longer asked for");
-        assert_eq!(set(&[]), plain_routes(&now, Some(&off), &none()), "no tunnel, none of them plain");
+        assert_eq!(set(&["1", "own"]), exposed_routes(&now, Some(&off), &links(by_v2ray(&a()))));
+        assert_eq!(set(&["1", "own"]), exposed_routes(&now, Some(&now), &links(link(&a()))));
+        assert_eq!(set(&["1", "own"]), exposed_routes(&now, None, &links(by_v2ray(&a()))));
+        assert_eq!(set(&["1", "own"]), exposed_routes(&now, Some(&on(&off, "shadowsocks")), &links(by_v2ray(&a()))));
+        assert_eq!(set(&[]), exposed_routes(&now, Some(&now), &links(by_v2ray(&a()))));
+        assert_eq!(set(&[]), exposed_routes(&off, Some(&now), &links(link(&a()))), "no longer asked for");
+        assert_eq!(set(&[]), exposed_routes(&now, Some(&off), &none()), "no tunnel, none of them plain");
+        // Nor straight to its server, or through another route, once a Via is chosen; without one again, any way will do.
+        let to = |first: Option<&str>, native: bool| {
+            let mut s = off.clone();
+            (s.routes[1].via, s.routes[1].via_native) = (first.map(String::from), native);
+            s
+        };
+        let through = to(Some("1"), false);
+        let tunnels = links(link(&a()));
+        for was in [to(None, false), to(Some("2"), false), to(Some("1"), true)] {
+            assert_eq!(set(&["own"]), exposed_routes(&through, Some(&was), &tunnels));
+        }
+        assert_eq!(set(&[]), exposed_routes(&through, Some(&through), &tunnels));
+        assert_eq!(set(&[]), exposed_routes(&to(None, false), Some(&through), &tunnels));
         assert!(tightens_disguise(Some(&off), &now));
         assert!(!tightens_disguise(None, &now) && !tightens_disguise(Some(&now), &now));
         assert!(!tightens_disguise(Some(&now), &off));

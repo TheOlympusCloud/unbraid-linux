@@ -952,11 +952,12 @@ impl Session {
         let failed = |s: &Session| if s.restarting { Outcome::Failed } else { Outcome::Kept };
         let (Some(mut last), Ok(next)) = (self.last_input.clone(), new_probe()) else { return failed(self) };
         // What ran, but never with tailnet DNS authority, a DNS rule or a sign-in way around the exit that was taken back
-        // since, nor as plain WireGuard where a disguise is asked for since: that route waits blocked for the next change.
+        // since, nor plain or straight where a disguise or a Via is asked for since: that route waits blocked for the next
+        // change.
         let saved = self.store.current();
-        let plain = link_picker::plain_routes(&saved, Some(&last.setup), &last.links);
-        last.links.retain(|id, _| !plain.contains(id));
-        last.blocked.extend(plain.iter().cloned());
+        let exposed = link_picker::exposed_routes(&saved, Some(&last.setup), &last.links);
+        last.links.retain(|id, _| !exposed.contains(id));
+        last.blocked.extend(exposed.iter().cloned());
         let mut setup = dns_rules::held(last.setup.clone(), &saved);
         setup.home.ts_suffix_allowed = saved.home.ts_suffix_allowed;
         let fake_block = compiler::next_block(self.last_block.unwrap_or(last.fake_block), false);
@@ -981,9 +982,9 @@ impl Session {
         }
         let starts = self.starts;
         self.live.set_probe(Some(next));
-        self.live.tags.write().unwrap().retain(|id, _| !plain.contains(id));
+        self.live.tags.write().unwrap().retain(|id, _| !exposed.contains(id));
         self.live.state.send_modify(|v| {
-            v.servers.retain(|id, _| !plain.contains(id));
+            v.servers.retain(|id, _| !exposed.contains(id));
             v.restarted(starts);
         });
         self.last_input = Some(input);
@@ -1205,7 +1206,7 @@ impl Session {
         let routes: IndexSet<String> = setup.active_routes().into_iter().map(|r| r.id.clone()).collect();
         ready.blocked.iter().any(blocked)
             || self.links.keys().any(|id| via(setup, id) != was.and_then(|w| via(w, id)))
-            || !link_picker::plain_routes(setup, was, &self.links).is_empty()
+            || !link_picker::exposed_routes(setup, was, &self.links).is_empty()
             || link_picker::leaves_direct(was, setup, &routes)
     }
 
@@ -1284,12 +1285,12 @@ impl Session {
         self.rejected = Some((setup.clone(), accounts.clone()));
         // The engine stops the old service before starting the new one: only then bring the last good config back. It
         // comes back with a new probe pair too: the old password may have been seen while the old engine's port was free.
-        // One that kept running doesn't go on with a plain tunnel where a disguise is asked for since.
-        let plain = self
+        // One that kept running doesn't go on plain or straight where a disguise or a Via is asked for since.
+        let exposed = self
             .last_input
             .as_ref()
-            .is_some_and(|i| !link_picker::plain_routes(&self.store.current(), Some(&i.setup), &i.links).is_empty());
-        let restarted = self.restarting || plain;
+            .is_some_and(|i| !link_picker::exposed_routes(&self.store.current(), Some(&i.setup), &i.links).is_empty());
+        let restarted = self.restarting || exposed;
         if restarted && self.run_last().await != Outcome::Ran {
             self.lose(redact::message(&e, "Connection lost.")).await;
             return false;
@@ -3683,10 +3684,11 @@ mod tests {
         assert!(!s.steps(&setup, "us"));
     }
 
-    /// A change that asks for a disguise and fails doesn't leave the plain tunnel running, though the engine never let go
-    /// of it: that route is blocked and the other one goes on. With the change taken back, both run again.
+    /// A change that asks for a disguise or a Via and fails doesn't leave the plain or straight tunnel running, though the
+    /// engine never let go of it: that route is blocked and the other one goes on. With the change taken back, both run
+    /// again.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_change_never_keeps_a_tunnel_without_its_disguise() {
+    async fn a_failed_change_never_keeps_a_tunnel_that_shows_more() {
         let dir = tempfile::tempdir().unwrap();
         let Some((_engine, bin)) = daemon(dir.path()) else { return };
         let mut engine = Engine::new(&dir.path().join("engine.sock"), &bin, dir.path());
@@ -3729,21 +3731,24 @@ mod tests {
         assert!(s.install(&setup, &picked(&links), &accounts, false).await);
         assert_eq!((both.clone(), false), (runs(&s), s.reduced()));
 
-        let asked = asking_for_v2ray(&setup);
-        s.store.update(|_| asked.clone());
         let mut bad = links.clone();
         if let Some(Link::Wg { peer, .. }) = bad.get_mut("own") {
             peer.private_key = "x".into(); // refused before the engine hears of it
         }
-        let starts = s.starts;
-        assert!(!s.install(&asked, &picked(&bad), &accounts, false).await);
-        assert_eq!((Phase::On, starts + 1, true), (s.phase(), s.starts, s.reduced()));
-        assert_eq!((vec!["r-own".to_string()], vec!["own".to_string()]), runs(&s));
-        assert!(s.last_input.as_ref().unwrap().blocked.contains("nl"));
+        let mut through = setup.clone();
+        through.routes[1].via = Some("nl".into());
+        for (asked, stops, stays) in [(asking_for_v2ray(&setup), "nl", "own"), (through, "own", "nl")] {
+            s.store.update(|_| asked.clone());
+            let starts = s.starts;
+            assert!(!s.install(&asked, &picked(&bad), &accounts, false).await);
+            assert_eq!((Phase::On, starts + 1, true), (s.phase(), s.starts, s.reduced()), "{stops}");
+            assert_eq!((vec![format!("r-{stays}")], vec![stays.to_string()]), runs(&s));
+            assert!(s.last_input.as_ref().unwrap().blocked.contains(stops));
 
-        s.store.update(|_| setup.clone());
-        s.edited(setup, accounts).await;
-        assert_eq!((both, false), (runs(&s), s.reduced()));
+            s.store.update(|_| setup.clone());
+            s.edited(setup.clone(), accounts.clone()).await;
+            assert_eq!((both.clone(), false), (runs(&s), s.reduced()), "{stops}");
+        }
     }
 
     /// The engine restarted under connected apps, as an update of its package does, gone for longer, on a full disk,
