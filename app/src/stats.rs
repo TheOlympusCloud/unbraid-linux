@@ -519,12 +519,12 @@ pub fn id_in(route_id: &str, setup: &Setup) -> String {
 }
 
 /// A route's id plus a digest of what carries it (provider and place, or the imported server), so a route moved to
-/// another provider or server starts a new history instead of relabelling the old one. Name, colour and the filter
-/// don't count. Only addresses, names and public keys go in, never a private key or password.
+/// another provider or server, or sent through another route first, starts a new history instead of relabelling the old
+/// one. Name, colour and the filter don't count. Only addresses, names and public keys go in, never a private key or password.
 pub fn id_of(r: &Route) -> String {
     let l = &r.loc;
     let text = |v: Option<String>| v.unwrap_or_else(|| "null".into());
-    let what: Vec<String> = if let Some(wg) = &r.wg {
+    let mut what: Vec<String> = if let Some(wg) = &r.wg {
         vec!["wg".into(), wg.endpoint.clone(), wg.public_key.clone()]
     } else if let Some(o) = &r.ovpn {
         [vec!["ovpn".to_string()], manual::ovpn_servers(o)].concat()
@@ -547,6 +547,9 @@ pub fn id_of(r: &Route) -> String {
             text(l.pinned.as_ref().map(|p| p.host.clone())),
         ]
     };
+    if let Some(v) = &r.via {
+        what.extend(["via".into(), v.clone(), if r.via_native { "one" } else { "two" }.into()]);
+    }
     let digest = Sha256::digest(what.join("\u{0}").as_bytes());
     format!("{}@{}", r.id, digest[..5].iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
@@ -1237,6 +1240,15 @@ mod tests {
     fn cosmetics_keep_the_history() {
         let nl = nl();
         assert_eq!(id_of(&nl), id_of(&Route { hue: 5, filter: Some(true), ..nl.clone() }));
+    }
+
+    #[test]
+    fn another_route_first_starts_a_new_history() {
+        let via = |first: Option<&str>, native: bool| {
+            id_of(&Route { via: first.map(String::from), via_native: native, ..nl() })
+        };
+        let all = [via(None, false), via(Some("r2"), false), via(Some("r3"), false), via(Some("r2"), true)];
+        assert_eq!(all.len(), all.iter().collect::<HashSet<_>>().len(), "{all:?}");
     }
 
     #[test]
