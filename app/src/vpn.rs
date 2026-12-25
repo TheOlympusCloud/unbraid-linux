@@ -1115,7 +1115,7 @@ impl Session {
                 format!("Apps use the normal connection until the engine is back. {}", engine::MISSING),
             ),
         };
-        log::w(TAG, &format!("lost ({state:?}): {why}"));
+        log::w(TAG, &format!("lost ({state:?})"));
         self.live.state.send_replace(VpnState {
             phase: Phase::Connecting,
             error: Some(error.clone()),
@@ -1835,7 +1835,10 @@ impl Session {
             return;
         }
         let why = match error.filter(|e| !e.trim().is_empty()) {
-            Some(e) => format!("The unbraid engine stopped: {}", redact::clean(&e)),
+            Some(e) => {
+                log::w(TAG, &format!("engine stopped: {}", redact::engine_text(&e)));
+                format!("The unbraid engine stopped: {}", redact::clean(&e))
+            }
             None => "The unbraid engine stopped.".into(),
         };
         // One that ended soon after its start isn't started again at once: it would only end again.
@@ -1850,7 +1853,7 @@ impl Session {
                 self.restarting = true; // nothing to give up any more
                 let again = steady && self.engine.ours().await.unwrap_or(false);
                 if again && self.run_last().await == Outcome::Ran {
-                    log::w(TAG, &format!("{why} Connected again."));
+                    log::w(TAG, "the engine stopped; connected again");
                 } else {
                     self.lose(why).await;
                 }

@@ -336,7 +336,7 @@ pub mod kyber {
     use tonic::Status;
 
     fn failed(s: Status) -> Error {
-        Error::Fail(format!("Couldn't make a quantum-safe key: {}", s.message()))
+        Error::Fail(format!("Couldn't make a quantum-safe key ({})", s.message()))
     }
 
     /// A new key pair: the public and the private key, in Base64. Like [`psk`], for a thread that may block.

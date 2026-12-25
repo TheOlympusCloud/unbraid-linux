@@ -498,7 +498,7 @@ async fn receive(
             return Some(("File received", format!("{shown}{from} is in Downloads")));
         }
         Err(Unsaved::Engine(e)) => {
-            log::w(TAG, &format!("save, tried again with the next update: {e}"));
+            log::w(TAG, &format!("save, tried again with the next update: {}", redact::engine_text(&e)));
             return None;
         }
         Err(Unsaved::Here(e)) => e,
