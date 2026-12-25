@@ -2210,11 +2210,12 @@ fn waits(p: &Picked) -> bool {
     p.blocked.values().any(link_picker::waiting)
 }
 
-/// Providers of `blocked` routes, and whether one refused its account.
+/// Providers of `blocked` routes, and whether one refused its account. A route blocked for its Via says nothing of its
+/// provider.
 fn stuck(setup: &Setup, blocked: &IndexMap<String, Error>) -> IndexMap<String, bool> {
     let mut out = IndexMap::<String, bool>::new();
     for (id, e) in blocked {
-        if let Some(r) = setup.route(Some(id)).filter(|r| !r.imported()) {
+        if let Some(r) = setup.route(Some(id)).filter(|r| !r.imported() && !matches!(e, Error::Via(_))) {
             *out.entry(r.loc.provider.clone()).or_default() |= matches!(e, Error::Auth { .. });
         }
     }
@@ -2733,8 +2734,12 @@ mod tests {
         assert!(blocked_text(&gone, &io).unwrap().ends_with(&format!(" {MISSING_APPS}")));
         gone.sites.insert("example.com".into(), "gone".into());
         assert_eq!(Some(format!("{MISSING_APPS} {MISSING_SITES}")), blocked_text(&gone, &IndexMap::new()));
-        // Providers with blocked routes, and whether one refused its account; an imported route has no provider.
+        // Providers with blocked routes, and whether one refused its account; an imported route has no provider, and one
+        // blocked for its Via leaves its provider's others running.
         let mut s = base();
+        let via = IndexMap::from([("us".to_string(), Error::Via("United States waits for Netherlands".into()))]);
+        assert!(stuck(&s, &via).is_empty());
+        assert!(blocked_text(&s, &via).unwrap().ends_with("are blocked: United States waits for Netherlands"));
         s.routes.push(Route {
             wg: Some(WgPeer::new("Home", "k", vec![], "p", "h.example:51820", vec![])),
             ..Route::new("wg", Location::of("nord"))

@@ -26,6 +26,10 @@ pub enum Error {
     /// A failure with a message meant for the user ([`crate::redact`] keeps secrets out of it).
     #[error("{0}")]
     Fail(String),
+    /// A route can't use its [`crate::model::Route::via`], or waits for the route it goes through first: no fault of its
+    /// provider's.
+    #[error("{0}")]
+    Via(String),
     /// A sign-in that failed, and left a device at the provider that the user has to remove by hand: told even when its
     /// form is closed.
     #[error("{0}")]

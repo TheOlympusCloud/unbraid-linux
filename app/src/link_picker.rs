@@ -192,7 +192,7 @@ pub fn pick<'p>(
         }
         // Before its provider is asked anything: PIA's set-up would contact the server directly.
         if let Some(why) = setup.via_problem_with(r, providers) {
-            blocked.insert(r.id.clone(), Error::Fail(why));
+            blocked.insert(r.id.clone(), Error::Via(why));
             continue;
         }
         let link = if let Some(w) = &r.wg {
@@ -344,7 +344,7 @@ pub fn pick<'p>(
             continue;
         };
         out.shift_remove(&r.id);
-        blocked.insert(r.id.clone(), Error::Fail(why));
+        blocked.insert(r.id.clone(), Error::Via(why));
     }
     let remember = setup
         .active_routes()
@@ -475,10 +475,10 @@ fn multi_hop<'p>(
     let name = r.name();
     let e = setup.route(r.via.as_deref()).ok_or_else(|| Error::State(format!("{name}: no route to go through")))?;
     let Link::Wg { server, peer, ports, entries, port_entry, ways } = l else {
-        return Err(Error::Fail(format!("{name}: multi-hop works for WireGuard routes only")));
+        return Err(Error::Via(format!("{name}: multi-hop works for WireGuard routes only")));
     };
     let Some(port) = ways.hop_port else {
-        return Err(Error::Fail(format!(
+        return Err(Error::Via(format!(
             "{name}: {} doesn't say how to reach it by multi-hop right now. Try again later, or use two tunnels",
             server.name
         )));
@@ -508,7 +508,7 @@ fn multi_hop<'p>(
         }
     };
     if first.ip == server.ip {
-        return Err(Error::Fail(format!("{name} and its entry are on the same server")));
+        return Err(Error::Via(format!("{name} and its entry are on the same server")));
     }
     let country = |s: &Server, r: &Route| match s.country.is_empty() {
         true => r.loc.country_code.clone().unwrap_or_default(),
@@ -516,7 +516,7 @@ fn multi_hop<'p>(
     };
     let (a, b) = (country(&first, e), country(server, r));
     if a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(&b) {
-        return Err(Error::Fail(format!(
+        return Err(Error::Via(format!(
             "{name} and its entry must be in two different countries. Pick servers in two countries"
         )));
     }
@@ -1894,6 +1894,12 @@ mod tests {
         p.blocked[id].to_string()
     }
 
+    /// The same, for its Via: its provider isn't at fault.
+    fn why_via(p: &Picked, id: &str) -> String {
+        assert!(matches!(p.blocked[id], Error::Via(_)), "{:?}", p.blocked[id]);
+        why(p, id)
+    }
+
     /// Moving an app, a website or the default onto a route is seen, by name and by the default; a disguise makes it count
     /// for a provider that asks for one.
     #[test]
@@ -2054,9 +2060,9 @@ mod tests {
         let up = pick_from(&s, &Fake::new(vec![a()]), &none(), &[]);
         assert_eq!(vec!["1", "own"], up.links.keys().collect::<Vec<_>>());
         let down = pick_from(&s, &Fake { online: false, ..Fake::new(vec![a()]) }, &none(), &[]);
-        assert!(why(&down, "own").contains("waits for"), "{down:?}");
+        assert!(why_via(&down, "own").contains("waits for"), "{down:?}");
         let gone = Setup { routes: s.routes[1..].to_vec(), ..s };
-        assert!(why(&pick_from(&gone, &Fake::new(vec![a()]), &none(), &[]), "own").contains("no longer exists"));
+        assert!(why_via(&pick_from(&gone, &Fake::new(vec![a()]), &none(), &[]), "own").contains("no longer exists"));
 
         let p = Fake { contacts: true, connect: Some(Box::new(|_| panic!("asked"))), ..Fake::new(vec![]) };
         let s = Setup {
@@ -2067,7 +2073,7 @@ mod tests {
             default_route: "2".into(),
             ..Setup::default()
         };
-        assert!(why(&pick_from(&s, &p, &none(), &[]), "2").contains("contacts its server directly"));
+        assert!(why_via(&pick_from(&s, &p, &none(), &[]), "2").contains("contacts its server directly"));
     }
 
     /// A tunnel through another route is smaller, an imported one too; and on the Automatic protocol it stays WireGuard.
@@ -2106,7 +2112,7 @@ mod tests {
         assert!(run(&s).blocked.is_empty());
         for p in ["one", "two"] {
             let r = run(&Setup { opts: opts(p, "disguise", "shadowsocks"), ..s.clone() });
-            assert!(why(&r, "exit").contains("Disguise doesn't work with Via yet"), "{p}");
+            assert!(why_via(&r, "exit").contains("Disguise doesn't work with Via yet"), "{p}");
             assert!(r.links.contains_key("entry"), "{p}");
         }
     }
@@ -2162,7 +2168,10 @@ mod tests {
         assert!(why(&r, "se").contains("on a server that's no longer offered"));
 
         let refused = |f: Connect| {
-            why(&pick_from(&s, &Fake { hops: true, connect: Some(f), ..Fake::new(vec![a(), b()]) }, &none(), &[]), "se")
+            why_via(
+                &pick_from(&s, &Fake { hops: true, connect: Some(f), ..Fake::new(vec![a(), b()]) }, &none(), &[]),
+                "se",
+            )
         };
         assert!(refused(Box::new(|_| Ok(link(&a())))).contains("doesn't say how to reach it by multi-hop"));
         assert!(refused(Box::new(move |_| Ok(forwards(&a())))).contains("are on the same server"));
@@ -2172,7 +2181,8 @@ mod tests {
         }));
         assert!(same_country.contains("must be in two different countries"), "{same_country}");
         assert!(
-            why(&pick_from(&s, &Fake::new(vec![a()]), &none(), &[]), "se").contains("two routes of the same provider"),
+            why_via(&pick_from(&s, &Fake::new(vec![a()]), &none(), &[]), "se")
+                .contains("two routes of the same provider"),
             "a provider without multi-hop"
         );
     }
