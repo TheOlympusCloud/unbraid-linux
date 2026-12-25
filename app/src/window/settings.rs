@@ -59,9 +59,9 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
-same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
+same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
 
 fn row(r: &logic::Row) -> SettingsRow {
@@ -225,6 +225,9 @@ pub(super) fn wire(w: &AppWindow) {
         edit(logic::remove_home_wg);
         page(|g| g.wg_error = None);
     });
+    p.on_set_pause_on_wifi(|on| edit(|s| logic::set_pause_on_wifi(s, on)));
+    p.on_trust_wifi(|name| edit(|s| logic::trust_wifi(s, &name).unwrap_or_else(|| s.clone())));
+    p.on_distrust_wifi(|name| edit(|s| logic::distrust_wifi(s, &name)));
     p.on_set_direct_ping(|on| edit(|s| logic::set_direct_ping(s, on)));
     p.on_choose_default(|name| {
         with(|win| win.choose_default(&name));
@@ -469,6 +472,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let sending = taildrop::sending().borrow().clone();
     let ping = ts_ping::pinging().borrow().clone();
     let key_file = paths::data().ok().filter(|d| keyring::in_file(d)).map(paths::shown);
+    let network = vpn::live().network.borrow().clone();
+    let paused_on = vpn::live().home_paused.borrow().clone();
     let waits = logic::ts_key_waits(*vpn::live().ts_try.borrow(), vpn);
     if !waits {
         g.key_waits = None;
@@ -506,6 +511,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         stats_size: g.stats_size,
         key_file: key_file.as_deref(),
         wg_error: g.wg_error.as_deref(),
+        network: &network,
+        paused_on: paused_on.as_deref(),
         now,
     });
     if g.last.as_ref() != Some(&v) {

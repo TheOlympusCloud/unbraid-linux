@@ -17,7 +17,10 @@ pub use about::{PRIVACY, reflow};
 pub use behaviour::set_direct_ping;
 pub use devices::DeviceSheet;
 pub use dns::{filter_summary, save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
-pub use local::{PICK_HOME_CONFIG, home_subnets, remove_home_wg, set_lan, set_subnets};
+pub use local::{
+    PICK_HOME_CONFIG, distrust_wifi, home_subnets, remove_home_wg, set_lan, set_pause_on_wifi, set_subnets, trust_wifi,
+    trusted_wifi,
+};
 pub use local_names::{
     Typed, check_names, home_tunnels, remove_names, rule_state, save_names, set_tailnet_rules, tailnet_lines, via_name,
 };
@@ -32,7 +35,7 @@ use behaviour::behaviour_page;
 use desktop::desktop_page;
 use devices::{device_sheet, devices_page};
 use dns::dns_page;
-use local::local_page;
+use local::{local_page, trusted_page};
 use local_names::local_names_page;
 use provider::provider_page;
 use providers::providers_page;
@@ -41,7 +44,8 @@ use tailscale::tailscale_page;
 
 use crate::desktop_settings::Theme;
 use crate::manual::clean_name;
-use crate::model::{CarriesDefault, Filter, Home, OWN, Route, Setup, own_dns, take_graphemes};
+use crate::model::{CarriesDefault, Filter, Home, OWN, Route, Setup, own_dns, take_graphemes, wifi_name};
+use crate::networks::Status;
 use crate::providers::{Device, Opt, Provider};
 use crate::taildrop::Sending;
 use crate::ts_devices::TsDevice;
@@ -124,6 +128,12 @@ pub enum Act {
     /// Opens the sheet of tailnet device `arg` (its Tailscale ID).
     Device,
     Subnets,
+    /// The home tunnel pauses on trusted Wi-Fi.
+    PauseWifi,
+    /// Trusts the Wi-Fi called `arg`, or what's typed with "".
+    TrustWifi,
+    /// Stops trusting the Wi-Fi called `arg`.
+    DistrustWifi,
     DeleteStats,
     /// Provider `arg`'s own limit, as typed.
     Limit,
@@ -184,6 +194,7 @@ pub enum Glyph {
     Power,
     Routes,
     Sliders,
+    Wifi,
 }
 
 /// One row of a group.
@@ -431,6 +442,9 @@ pub struct Inputs<'a> {
     pub key_file: Option<&'a str>,
     /// Why the home tunnel's config couldn't be imported.
     pub wg_error: Option<&'a str>,
+    /// The network now, and the trusted Wi-Fi the home tunnel is paused on ([`crate::vpn::home_pause`]).
+    pub network: &'a Status,
+    pub paused_on: Option<&'a str>,
     /// Now, epoch ms.
     pub now: i64,
 }
@@ -498,6 +512,7 @@ pub fn view(i: &Inputs) -> SettingsView {
         // Over it, the page it was opened from: Protection or Tailscale.
         "names" => (named(stack.iter().rev().nth(1).map_or("dns", String::as_str)), "Local names".into()),
         "devices" => (named("tailscale"), "Devices".into()),
+        "trusted" => (named("local"), "Trusted Wi-Fi".into()),
         p => ("Settings".into(), named(p)),
     };
     let (groups, dialogs) = match page.as_str() {
@@ -506,6 +521,7 @@ pub fn view(i: &Inputs) -> SettingsView {
         "tailscale" => tailscale_page(i),
         "devices" => devices_page(i),
         "local" => local_page(i),
+        "trusted" => trusted_page(i),
         "behaviour" => behaviour_page(i),
         "dns" => dns_page(i),
         "names" => local_names_page(i),
@@ -552,6 +568,7 @@ pub fn valid(key: &str, a: &str) -> bool {
         "tsserver" => a.trim().is_empty() || ts_login::control(a).is_some(),
         "tskey" => !a.trim().is_empty(),
         "subnets" => home_subnets(a).is_some(),
+        "wifi" => wifi_name(a),
         k if k.starts_with("limit:") => a.is_empty() || a.parse::<i32>().is_ok_and(|n| (1..=999).contains(&n)),
         k if k.starts_with("server:") => !clean_name(a, NAME).is_empty(),
         _ => true,
@@ -567,6 +584,7 @@ pub fn clean(key: &str, text: &str) -> String {
         k if k.starts_with("server:") => take_graphemes(text, NAME), // cleaned once saved: a space may be typed
         k if k.starts_with("filter:") => text.chars().take(600).collect(),
         "names" => text.chars().take(255).collect(),
+        "wifi" => text.chars().take(64).collect(),
         "address" => text.chars().take(40).collect(),
         _ => text.into(),
     }
@@ -593,6 +611,8 @@ pub(super) mod tests {
         pub(super) ts_node: Option<SignIn>,
         pub(super) ts_waiting: bool,
         pub(super) ts_key_slow: bool,
+        pub(super) network: Status,
+        pub(super) paused_on: Option<String>,
     }
 
     impl World {
@@ -640,6 +660,8 @@ pub(super) mod tests {
                 ts_node: None,
                 ts_waiting: false,
                 ts_key_slow: false,
+                network: Status::default(),
+                paused_on: None,
             }
         }
 
@@ -680,6 +702,8 @@ pub(super) mod tests {
                 stats_size: self.size,
                 key_file: None,
                 wg_error: None,
+                network: &self.network,
+                paused_on: self.paused_on.as_deref(),
                 now: 0,
             })
         }

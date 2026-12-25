@@ -316,6 +316,8 @@ mod tests {
             stats_size: 0,
             key_file: None,
             wg_error: None,
+            network: &w.network,
+            paused_on: None,
             now: 0,
         });
         let rows = &v.groups[0].rows;

@@ -15,7 +15,8 @@ use indexmap::IndexMap;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, ModelRc, Rgb8Pixel, SharedString, VecModel};
 use unbraid::desktop_settings::Theme;
-use unbraid::model::{DnsRule, Location, OwnServer, Route, Setup, TailnetDns, TsDnsRoute, TsDnsServer, WgPeer};
+use unbraid::model::{DnsRule, Location, OwnServer, Route, Setup, TailnetDns, TsDnsRoute, TsDnsServer, WIFI, WgPeer};
+use unbraid::networks::{Net, Status};
 use unbraid::providers::{self, Opt};
 use unbraid::taildrop::Sending;
 use unbraid::ts_devices::{TsDevice, TsDirectory, TsOwner};
@@ -73,9 +74,9 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
-same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
+same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
 
 fn row(r: &logic::Row) -> SettingsRow {
@@ -200,6 +201,8 @@ struct World {
     device_open: Option<TsDevice>,
     ping: Option<Ping>,
     ts_node: Option<SignIn>,
+    network: Status,
+    paused_on: Option<String>,
 }
 
 impl World {
@@ -247,6 +250,8 @@ impl World {
             device_open: None,
             ping: None,
             ts_node: None,
+            network: Status::default(),
+            paused_on: None,
         }
     }
 
@@ -290,6 +295,8 @@ impl World {
             stats_size: 0,
             key_file: None,
             wg_error: None,
+            network: &self.network,
+            paused_on: self.paused_on.as_deref(),
             now: 0,
         })
     }
@@ -791,4 +798,33 @@ fn dialogs_and_import() {
     ImporterPage::get(&shot).set_prompt(prompt(&ilogic::prompt(&d)));
     let px = render(&shot, 1280, 800, &dir.join("settings-import-fortigate.png"));
     assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the FortiGate prompt");
+}
+
+/// Trusted Wi-Fi: where the pause stands, its list and the Wi-Fi in use; before it is turned on, and in the smallest
+/// window. The question before a Wi-Fi goes.
+#[test]
+fn trusted_wifi() {
+    headless();
+    let mut world = World::new().at(&["local", "trusted"]);
+    world.vpn.phase = unbraid::vpn::Phase::On;
+    world.setup.home.wg = world.setup.routes[3].wg.clone();
+    let to = |name: &str| shots_dir().join(format!("settings-trusted-{name}.png"));
+    render(&world.shot(false, true), 1280, 800, &to("off"));
+    world.setup.home.pause_on_wifi = true;
+    world.setup.home.trusted_wifi = vec!["My house".into(), "Parents 5G".into()];
+    let net = Net { kind: Some(WIFI), name: Some("My house".into()), secure: true, ..Net::default() };
+    world.network = Status { missing: false, net: Some(net) };
+    world.paused_on = Some("My house".into());
+    render(&world.shot(true, true), 1280, 800, &to("light"));
+    render(&world.shot(false, false), 880, 600, &to("smallest"));
+    let shot = world.shot(false, true);
+    render(&shot, 1280, 800, &to("dark"));
+    let page = SettingsPage::get(&shot);
+    page.set_dialog("distrust:My house".into());
+    render(&shot, 1280, 800, &to("remove"));
+    page.set_dialog("wifi".into());
+    render(&shot, 1280, 800, &to("type"));
+    drop(shot);
+    let local = World { stack: vec!["local".into()], ..world };
+    render(&local.shot(false, true), 1280, 800, &shots_dir().join("settings-local-paused.png"));
 }
