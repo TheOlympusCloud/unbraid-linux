@@ -226,7 +226,10 @@ unbraid route default direct --profile Travel             # edit a saved profile
 unbraid profile use Travel                                # what no profile holds yet is saved first, as Previous
 unbraid settings direct-ping on                           # ping over your normal connection
 unbraid tailscale server --url https://headscale.example.com --auth-key-file ~/.ts-key
+unbraid tailscale devices                                 # everything on your tailnet, by the name the console gives it
+unbraid tailscale ping my-phone                           # directly or through a relay, and how long it takes
 unbraid tailscale send my-phone ~/photo.jpg
+unbraid tailscale receive off                             # refuse files other devices send here
 unbraid dns set adguard                                   # your first filter covers VPN routes at once
 unbraid dns set own --value "https://dns.example.com/dns-query, 9.9.9.9"  # up to three, asked in this order
 unbraid dns names set lan 192.168.1.1 --through tailscale  # printer.lan and the like, answered at home
@@ -256,6 +259,13 @@ connect before the change. `unbraid tailscale server` does the same and needs `-
 the same server changes nothing. If the saved sign-in can't be read, connecting says so and nothing is deleted: try
 again, or sign out of Tailscale and sign in again.
 
+### Your tailnet's devices
+
+With Tailscale on and unbraid connected, Settings, Tailscale, Devices lists every device on your tailnet by owner, under
+the names the admin console gives them, and finds one by name or address. Click a device to copy its addresses or its
+MagicDNS name, send it files, or ping it through Tailscale: up to five replies, each saying how long it took and whether
+it came directly or through a relay.
+
 ### Sending files over your tailnet
 
 With Tailscale on and unbraid connected, Settings, Tailscale lists the devices on your tailnet that take files, as
@@ -263,7 +273,14 @@ Tailscale's own Taildrop does: click one, pick one or more files, and they are s
 the send can be cancelled. Files your devices send to this computer are saved in your Downloads folder (a name already
 there gets a number, so nothing is overwritten), and a notification says so. Only your own devices can send you files,
 or those your tailnet's access rules allow, and the tailnet must allow sending files at all: on Tailscale, turn on Send
-Files in the admin console. A file is refused if it would leave less than 1 GB free on the disk the engine keeps it on.
+Files in the admin console.
+
+Receive files, on the same page, is on unless you turn it off. Off, every file is refused, and one arriving at that
+moment is stopped. A file is refused too if it would leave less than 1 GB free on the disk the engine keeps it on, and at
+most 32 arrive at once, 8 from one device. One that can't be saved because the disk your Downloads folder is on would be
+left with less than 1 GB, or for any other reason, waits in the engine and a notification says so. unbraid tries again
+every ten minutes while it is connected, and deletes the file if it still can't be saved after 24 hours. On a computer
+with one disk, a file needs room for itself twice while it moves to Downloads.
 
 ### Domains and networks through a route
 
@@ -465,7 +482,8 @@ We add no advertising or analytics of our own, and there is no unbraid account. 
 `~/.local/share/unbraid`, which only you can open, sealed with a key kept in your desktop keyring (or, without one, in a
 file only you can read), and are only sent to the service they belong to. The engine never writes the running
 configuration to disk. A Tailscale node's keys stay in the engine's own folder, which only root can read, as with
-Tailscale's own Linux daemon; so does a file your devices send, until unbraid has saved it in your Downloads folder.
+Tailscale's own Linux daemon; so does a file your devices send, until unbraid has saved it in your Downloads folder, or
+deleted it after trying for a day.
 The list of installed apps is read on your computer so you can assign routes, and it never
 leaves it. [PRIVACY.md](PRIVACY.md) lists every service the app connects to, and why.
 
