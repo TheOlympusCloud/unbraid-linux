@@ -4,7 +4,7 @@ use super::place::{Target, place, same};
 use super::serve::{as_shown, change, table};
 use super::*;
 use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Setup};
-use crate::ui::routes::{missing_apps_text, remove_text};
+use crate::ui::routes::{missing_apps_text, remove_text, unlisted_text};
 use crate::ui::{Ui, picker, settings as logic};
 use crate::vpn::MISSING_SITES;
 use indexmap::IndexMap;
@@ -47,6 +47,17 @@ pub enum RouteCmd {
         /// Look the domains up with this VPN's own DNS, even while unbraid's filter is on VPN routes
         #[arg(long)]
         vpn_dns: Option<Switch>,
+    },
+    /// Show or set the route a route goes through first: a WireGuard route inside another route's tunnel
+    Via {
+        /// The route: its id, its name, or "default"
+        route: String,
+        /// The route to go through first, one that goes straight to its server; "off" for none
+        entry: Option<String>,
+        /// In one tunnel, the provider's own multi-hop, between two routes of that provider: faster, but your network can
+        /// see the exit server
+        #[arg(long, requires = "entry")]
+        one_tunnel: bool,
     },
     /// Check that a route on one of your own servers still reaches the internet, and say so when it doesn't: on or off
     /// (for a server that only reaches a private network)
@@ -106,6 +117,13 @@ fn on(list: &IndexMap<String, String>, r: &Route) -> usize {
     list.values().filter(|v| **v == r.id).count()
 }
 
+/// The route `r` goes through first, in words: "Netherlands, one tunnel"; none when it goes straight to its server.
+fn entry_text(s: &Setup, r: &Route) -> Option<String> {
+    let via = r.via.as_deref()?;
+    let one = if r.via_native { ", one tunnel" } else { "" };
+    Some(s.route(Some(via)).map_or_else(|| "a route that no longer exists".into(), |e| format!("{}{one}", e.name())))
+}
+
 /// What the command line shows of a route: never its keys or passwords.
 fn route_json(s: &Setup, r: &Route) -> Value {
     let l = &r.loc;
@@ -117,6 +135,8 @@ fn route_json(s: &Setup, r: &Route) -> Value {
         "vpn_dns": r.vpn_dns, "protection": r.filter, "protected": s.protects(r), "apps": on(&s.apps, r),
         "websites": on(&s.sites, r),
         "check_internet": r.own_server().then(|| r.checks_internet()),
+        // "via" is who carries it: the route it goes through first is its entry, as the window calls it.
+        "entry": r.via, "one_tunnel": r.via_native,
     })
 }
 
@@ -132,7 +152,11 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             let rows: Vec<Vec<String>> = shown
                 .iter()
                 .map(|r| {
-                    let place = if r.imported() { r.source() } else { format!("{} · {}", r.source(), r.loc.label()) };
+                    let mut place =
+                        if r.imported() { r.source() } else { format!("{} · {}", r.source(), r.loc.label()) };
+                    if let Some(entry) = entry_text(&s, r) {
+                        place += &format!(", through {entry}");
+                    }
                     vec![
                         if s.default_route == r.id { "*".into() } else { String::new() },
                         r.id.clone(),
@@ -274,6 +298,37 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 Reply::ok("").with(json!({ "destinations": d, "vpn_dns": vpn_dns }))
             })
         }
+        RouteCmd::Via { route: key, entry, one_tunnel } => {
+            let r = match find_route(&s, key) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let via = match entry.as_deref() {
+                None => {
+                    let text = entry_text(&s, r).unwrap_or_else(|| "Straight to the server".into());
+                    return Reply::ok(text).with(json!({ "id": r.id, "entry": r.via, "one_tunnel": r.via_native }));
+                }
+                Some(off) if off.eq_ignore_ascii_case("off") => None,
+                Some(e) => match find_route(&s, e) {
+                    Ok(e) => Some(e.id.clone()),
+                    Err(e) => return e,
+                },
+            };
+            let mut after = s.clone();
+            for x in after.routes.iter_mut().filter(|x| x.id == r.id) {
+                (x.via, x.via_native) = (via.clone(), *one_tunnel && via.is_some());
+            }
+            // Also one that goes through this route, which then no longer goes straight to its server.
+            let theirs = |x: &&Route| via.is_some() && (x.id == r.id || x.via.as_ref() == Some(&r.id));
+            if let Some(why) = after.routes.iter().filter(theirs).find_map(|x| after.via_problem(x)) {
+                return Reply::fail(FAILED, why);
+            }
+            change(ui, req, || {
+                let own = ui.own_route(&r.id);
+                ui.set_via(&own, via.as_deref(), *one_tunnel);
+                Reply::ok("").with(json!({ "id": own, "entry": via, "one_tunnel": *one_tunnel && via.is_some() }))
+            })
+        }
         RouteCmd::CheckInternet { route: key, on } => match find_route(&s, key) {
             Err(e) => e,
             Ok(r) if !r.own_server() => {
@@ -326,7 +381,7 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             Ok(r) => change(ui, req, || {
                 ui.drop_route(&r.id);
                 let gone = ui.store().current().route(Some(&r.id)).is_none();
-                Reply::ok(if gone { "No other profile lists this route, so it is removed." } else { "" })
+                Reply::ok(if gone { unlisted_text(&s, &r.id) } else { String::new() })
             }),
         },
     }
@@ -364,6 +419,78 @@ mod tests {
         assert_eq!(FAILED, check("nl", Switch::On).code);
         assert_eq!(None, w.setup().route(Some("nl")).unwrap().check_internet);
         assert_eq!(NOT_FOUND, check("gone", Switch::Off).code);
+    }
+
+    /// A route goes through another one first, or straight to its server again: shown by the command and in the list, asked
+    /// about over the provider's limit, and refused with the reason when it can't.
+    #[test]
+    fn a_route_goes_through_another_first() {
+        let mut s = base();
+        s.routes.push(Route::new("it", Location::country("nord", 106, "IT", "Italy")));
+        s.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) });
+        let w = nord(s);
+        let via = |route: &str, entry: Option<&str>, one_tunnel: bool| {
+            ask(&w, Cmd::Route(RouteCmd::Via { route: route.into(), entry: entry.map(str::to_string), one_tunnel }))
+        };
+        let entry = |id: &str| w.setup().route(Some(id)).unwrap().via.clone();
+        assert_eq!("Straight to the server", via("us", None, false).text);
+        let r = via("United States", Some("Italy"), false);
+        assert_eq!((OK, json!("it")), (r.code, r.data["entry"].clone()), "{}", r.text);
+        let r = via("us", None, false);
+        assert_eq!(
+            ("Italy", json!("it"), json!(false)),
+            (r.text.as_str(), r.data["entry"].clone(), r.data["one_tunnel"].clone())
+        );
+        let list = ask(&w, Cmd::Route(RouteCmd::List));
+        assert!(list.text.contains("Nord · United States, through Italy"), "{}", list.text);
+        assert_eq!(
+            (json!("it"), json!(false)),
+            (list.data["routes"][1]["entry"].clone(), list.data["routes"][1]["one_tunnel"].clone())
+        );
+
+        for (route, to, one, code, why) in [
+            ("nl", "gone", false, NOT_FOUND, "No route gone"),
+            ("nl", "nl", false, FAILED, "straight to its server only"),
+            ("nl", "us", false, FAILED, "straight to its server only"),
+            ("nl", "ts", false, FAILED, "Tailscale exit"),
+            ("nl", "it", true, FAILED, "One-tunnel multi-hop needs"),
+            ("ts", "nl", false, FAILED, "WireGuard routes only"),
+            ("it", "nl", false, FAILED, "United States can go through a route that goes straight to its server only"),
+        ] {
+            let r = via(route, Some(to), one);
+            assert_eq!(code, r.code, "{route} through {to}: {}", r.text);
+            assert!(r.text.contains(why), "{route} through {to}: {}", r.text);
+            assert_ne!(Some(to.to_string()), entry(route));
+        }
+        assert_eq!(OK, via("us", Some("off"), false).code);
+        assert_eq!(None, entry("us"));
+
+        let mut s = base();
+        s.opts.insert("nord".into(), IndexMap::from([(LIMIT_OPT.to_string(), "1".to_string())]));
+        let w = nord(s);
+        let cmd = || Cmd::Route(RouteCmd::Via { route: "default".into(), entry: Some("us".into()), one_tunnel: false });
+        assert_eq!(ASK, ask(&w, cmd()).code, "a second NordVPN tunnel");
+        assert_eq!(None, w.setup().routes[0].via);
+        let r = answer(&w.ui, Request { cmd: cmd(), profile: None, over_limit: Some(OverLimit::Apply) });
+        assert_eq!((OK, Some("us")), (r.code, w.setup().routes[0].via.as_deref()), "{}", r.text);
+    }
+
+    /// For a profile not in use, a route shared with others is copied first: theirs goes where it went.
+    #[test]
+    fn a_via_of_a_saved_profile_is_its_own() {
+        let mut s = base();
+        s.profiles = vec![Profile::new("Home", "us"), Profile::new("Trip", "nl")];
+        let w = nord(Setup { profile: Some("Home".into()), default_route: "us".into(), added: vec!["nl".into()], ..s });
+        let cmd = Cmd::Route(RouteCmd::Via { route: "default".into(), entry: Some("us".into()), one_tunnel: false });
+        let r = answer(&w.ui, Request { cmd, profile: Some("Trip".into()), over_limit: None });
+        assert_eq!(OK, r.code, "{}", r.text);
+        let s = w.setup();
+        let trip = &s.profiles.iter().find(|p| p.name == "Trip").unwrap().default_route;
+        assert_ne!("nl", trip);
+        assert_eq!(
+            (Some("us"), None),
+            (s.route(Some(trip)).unwrap().via.as_deref(), s.route(Some("nl")).unwrap().via.as_deref())
+        );
     }
 
     /// The command line adds, points, names and removes routes on the window's own model: the window sees each
@@ -474,14 +601,15 @@ mod tests {
         assert_eq!("ts", w.setup().default_route);
     }
 
-    /// Taken out of the last profile that lists it, a route goes, and the answer says so.
+    /// Taken out of the last profile that lists it, a route goes, and the answer says so, with what goes through it first.
     #[test]
     fn a_route_leaving_its_last_profile_goes() {
-        let s = base()
+        let mut s = base()
             .save_as("Home")
             .add("Trip", true)
             .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["us".into()], ..p })
             .editing(None, |p| Profile { added: vec![], ..p });
+        s.routes[0].via = Some("us".into());
         let w = nord(s);
         let drop = Request {
             cmd: Cmd::Route(RouteCmd::Drop { route: "us".into() }),
@@ -489,7 +617,9 @@ mod tests {
             over_limit: None,
         };
         let r = answer(&w.ui, drop);
-        assert_eq!((OK, "No other profile lists this route, so it is removed."), (r.code, r.text.as_str()));
+        let said = "No other profile lists this route, so it is removed. Netherlands goes through it first: its apps have \
+                    no internet until you choose another way in Via.";
+        assert_eq!((OK, said), (r.code, r.text.as_str()));
         assert_eq!(1, w.setup().routes.len());
     }
 
