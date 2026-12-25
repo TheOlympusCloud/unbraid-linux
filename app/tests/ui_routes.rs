@@ -676,7 +676,9 @@ fn a_switch_held_back() {
         let page = RoutesPage::get(&shot);
         page.set_not_switched(text(why));
         page.set_home(HomeRow { sub: text("Home tunnel paused · Direct on My house"), ..page.get_home() });
-        render(&shot, w, h, &shots_dir().join(file));
+        let px = render(&shot, w, h, &shots_dir().join(file));
+        let surface = if light { [0xff; 3] } else { SURFACE };
+        assert_eq!(surface, at(&px, w, 400, 284), "{file}: the notice, on the ground under the band");
     }
 }
 
@@ -695,7 +697,9 @@ fn profiles_by_network() {
         render(&networks_shot(&s, &network, light, wide), w, h, &dir.join(format!("{name}.png")));
     }
     let missing = Status { missing: true, net: None };
-    render(&networks_shot(&s, &missing, false, true), 1280, 1000, &dir.join("profiles-networks-missing.png"));
+    let px = render(&networks_shot(&s, &missing, false, true), 1280, 1000, &dir.join("profiles-networks-missing.png"));
+    let red = |y| (273..996).any(|x| near(at(&px, 1280, x, y), BAD));
+    assert!((534..543).any(red), "the line saying that NetworkManager is missing");
     for light in [false, true] {
         let shot = networks_shot(&s, &network, light, true);
         let page = ProfilesPage::get(&shot);

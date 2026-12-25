@@ -820,10 +820,11 @@ fn trusted_wifi() {
     let shot = world.shot(false, true);
     render(&shot, 1280, 800, &to("dark"));
     let page = SettingsPage::get(&shot);
-    page.set_dialog("distrust:My house".into());
-    render(&shot, 1280, 800, &to("remove"));
-    page.set_dialog("wifi".into());
-    render(&shot, 1280, 800, &to("type"));
+    for (dialog, name) in [("distrust:My house", "remove"), ("wifi", "type")] {
+        page.set_dialog(dialog.into());
+        let px = render(&shot, 1280, 800, &to(name));
+        assert_eq!(SURFACE, at(&px, 1280, 640, 320), "{name}: the dialog, on the ground between two groups");
+    }
     drop(shot);
     let local = World { stack: vec!["local".into()], ..world };
     render(&local.shot(false, true), 1280, 800, &shots_dir().join("settings-local-paused.png"));
