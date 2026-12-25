@@ -2,6 +2,7 @@
 //! app would run must be what the engine accepts. Run after `cargo test --lib`, which keeps those configs under
 //! `target/compiled*`; skipped while the engine isn't built (`UNBRAID_ENGINE_BIN`).
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -9,6 +10,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tonic::transport::Channel;
@@ -19,10 +21,11 @@ use unbraid::engine_api::daemon::managed_service_client::ManagedServiceClient;
 use unbraid::engine_api::daemon::started_service_client::StartedServiceClient;
 use unbraid::engine_api::desktop::StartServiceRequest;
 use unbraid::engine_api::desktop::desktop_service_client::DesktopServiceClient;
+use unbraid::link_picker::ported;
 use unbraid::linux_pass;
 use unbraid::model::{
-    BLOCK, DIRECT, DnsRule, Filter, FortiProfile, Link, Location, OWN, Prefs, Route, Server, Setup, SsProfile,
-    TailnetDns, TsDnsRoute, TsDnsServer, WgPeer,
+    BLOCK, DIRECT, DnsRule, Filter, FortiProfile, Link, Location, OWN, Prefs, Route, Server, Setup, SsHop, SsProfile,
+    TailnetDns, TsDnsRoute, TsDnsServer, Vmess, WgPeer,
 };
 
 /// A WireGuard key, for tunnels never brought up.
@@ -235,28 +238,37 @@ impl Exits {
 
     /// The Linux config for `default` and the programs in `apps`, as the app compiles it.
     fn config(&self, default: &str, apps: &[(&PathBuf, &str)]) -> Value {
-        self.compiled(Setup { default_route: default.into(), ..self.setup(apps) })
+        compiled(Setup { default_route: default.into(), ..self.setup(apps) })
     }
 
     fn setup(&self, apps: &[(&PathBuf, &str)]) -> Setup {
         let apps = apps.iter().map(|(p, r)| (p.to_string_lossy().into_owned(), r.to_string())).collect();
         Setup { routes: self.routes.clone(), default_route: "a".into(), apps, ..Setup::default() }
     }
+}
 
-    fn compiled(&self, setup: Setup) -> Value {
-        let link = |r: &Route| {
-            let server =
-                Server { name: r.name(), host: "127.0.0.1".into(), ip: "127.0.0.1".into(), ..Server::default() };
-            match (&r.ss, &r.forti) {
-                (Some(profile), _) => Link::Ss { server, profile: profile.clone() },
-                (_, profile) => Link::Forti { server, profile: profile.clone().unwrap() },
-            }
-        };
-        let links = setup.active_routes().iter().map(|r| (r.id.clone(), link(r))).collect();
-        let input = Input::new(setup, links, "app.unbraid", true, "tailscale", "cache.db");
-        let apps = |k: &str| Matchers { paths: vec![k.into()], ..Matchers::default() };
-        serde_json::from_str(&linux_pass::config(&compile(&input).unwrap(), apps, None, user())).unwrap()
-    }
+/// The Linux config for `setup`, whose routes go through own servers, as the app compiles it.
+fn compiled(setup: Setup) -> Value {
+    let link = |r: &Route| {
+        let server = Server { name: r.name(), host: "127.0.0.1".into(), ip: "127.0.0.1".into(), ..Server::default() };
+        match (&r.wg, &r.ss, &r.forti) {
+            (Some(peer), ..) => Link::Wg {
+                server,
+                peer: peer.clone(),
+                ports: vec![],
+                entries: vec![],
+                port_entry: Default::default(),
+                ways: Default::default(),
+            },
+            (_, Some(profile), _) => Link::Ss { server, profile: profile.clone() },
+            (.., profile) => Link::Forti { server, profile: profile.clone().unwrap() },
+        }
+    };
+    let links = setup.active_routes().iter().map(|r| (r.id.clone(), link(r))).collect();
+    let links = ported(&setup, &links, &Default::default());
+    let input = Input::new(setup, links, "app.unbraid", true, "tailscale", "cache.db");
+    let apps = |k: &str| Matchers { paths: vec![k.into()], ..Matchers::default() };
+    serde_json::from_str(&linux_pass::config(&compile(&input).unwrap(), apps, None, user())).unwrap()
 }
 
 /// Every exit's DNS server in `config` one that answers here ([`resolver`]).
@@ -518,7 +530,7 @@ async fn websites_and_blocks_hold_in_the_real_engine() {
     setup.added = vec!["fg".into()];
     let sites = [("site.example", "b"), ("corp.example", BLOCK), ("both.example", "a")];
     setup.sites = sites.map(|(name, id)| (name.to_string(), id.to_string())).into();
-    let mut config = exits.compiled(setup);
+    let mut config = compiled(setup);
     // Exit B under the FortiGate's name, and every exit's DNS server one that answers here.
     config["endpoints"] = json!([]);
     let outbounds = config["outbounds"].as_array_mut().unwrap();
@@ -580,7 +592,7 @@ async fn the_engine_runs_five_thousand_websites() {
     let route = |n: usize| if n.is_multiple_of(2) { BLOCK } else { "b" };
     setup.sites = (0..5_000).map(|n| (format!("site{n}.example"), route(n).to_string())).collect();
     let since = Instant::now();
-    let mut config = exits.compiled(setup);
+    let mut config = compiled(setup);
     let compiled = since.elapsed();
     answered_here(&mut config);
     config["inbounds"] = json!([{"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}]);
@@ -635,7 +647,7 @@ async fn local_names_hold_in_the_real_engine() {
     ];
     setup.prefs.filter =
         Filter { id: Some(OWN.into()), value: "192.168.1.53, 9.9.9.9".into(), routes: true, ..Filter::default() };
-    let mut config = exits.compiled(setup);
+    let mut config = compiled(setup);
     // The stand-ins: the home tunnel, a Tailscale that is down, and per server one that answers here.
     let mut down = exits.home.clone();
     (down["tag"], down["server_port"]) = (json!("home-ts"), json!(closed));
@@ -714,4 +726,205 @@ async fn local_names_hold_in_the_real_engine() {
     }
     assert_eq!("127.0.0.2", get("example.org"), "any other name takes the default route");
     assert_eq!((vec!["127.0.0.4".to_string()], 0), (by_first.lock().unwrap().clone(), count(&by_second)), "home first");
+}
+
+/// A WireGuard key pair: the private key, then the public one.
+fn keys(seed: u8) -> (String, String) {
+    let secret = x25519_dalek::StaticSecret::from([seed; 32]);
+    let public = x25519_dalek::PublicKey::from(&secret);
+    (BASE64_STANDARD.encode(secret.to_bytes()), BASE64_STANDARD.encode(public.as_bytes()))
+}
+
+/// Stands before a UDP server of this computer, for one client and on every address: it counts what the client sends,
+/// and drops both ways while it is `off`.
+struct Relay {
+    port: u16,
+    sent: Arc<AtomicUsize>,
+    off: Arc<AtomicBool>,
+}
+
+impl Relay {
+    fn new(to: u16) -> Relay {
+        let front = Arc::new(UdpSocket::bind("0.0.0.0:0").unwrap());
+        let back = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        back.connect(("127.0.0.1", to)).unwrap();
+        let relay = Relay { port: front.local_addr().unwrap().port(), sent: Arc::default(), off: Arc::default() };
+        let client = Arc::new(Mutex::new(None));
+        let (f, b, c, sent, off) = (front.clone(), back.clone(), client.clone(), relay.sent.clone(), relay.off.clone());
+        std::thread::spawn(move || {
+            let mut p = [0; 2048];
+            while let Ok((n, from)) = f.recv_from(&mut p) {
+                sent.fetch_add(1, Ordering::SeqCst);
+                *c.lock().unwrap() = Some(from);
+                if !off.load(Ordering::SeqCst) {
+                    let _ = b.send(&p[..n]);
+                }
+            }
+        });
+        let off = relay.off.clone();
+        std::thread::spawn(move || {
+            let mut p = [0; 2048];
+            loop {
+                // Refused while nothing listens there yet: asked again.
+                let Ok(n) = back.recv(&mut p) else { continue };
+                let to = *client.lock().unwrap();
+                if let Some(to) = to.filter(|_| !off.load(Ordering::SeqCst)) {
+                    let _ = front.send_to(&p[..n], to);
+                }
+            }
+        });
+        relay
+    }
+
+    fn turn(&self, off: bool) {
+        self.off.store(off, Ordering::SeqCst);
+    }
+
+    fn sent(&self) -> usize {
+        self.sent.load(Ordering::SeqCst)
+    }
+}
+
+/// Two WireGuard servers, run by an engine of their own, with a route to each: what goes through the first (route "a")
+/// leaves from 127.0.0.2, through the second ("b") from 127.0.0.3, and any website behind them is this computer. They
+/// also take a disguised tunnel: the first as V2Ray on `v2ray`, the second as Shadowsocks on `hop`.
+struct Servers {
+    routes: Vec<Route>,
+    ports: [u16; 2],
+    v2ray: u16,
+    hop: u16,
+    _engine: Daemon,
+}
+
+const V2RAY_ID: &str = "27848739-7e62-4138-9fd3-098a63964b6b";
+const HOP_METHOD: &str = "aes-256-gcm";
+
+impl Servers {
+    async fn start(bin: &Path, dir: &Path, name: &str) -> Servers {
+        let (ports, v2ray, hop) = ([port(), port()], port(), port());
+        let (private, public) = keys(1);
+        let (one, two) = (keys(2), keys(3));
+        let server = |tag: &str, key: &str, port: u16, ip: &str| {
+            json!({"type": "wireguard", "tag": tag, "system": false, "address": [format!("{ip}.1/32")], "private_key": key,
+                   "listen_port": port, "peers": [{"public_key": public, "allowed_ips": [format!("{ip}.2/32")]}]})
+        };
+        let engine = daemon(bin, dir, name);
+        let config = json!({
+            "log": {"level": "warn"},
+            "endpoints": [server("one", &one.0, ports[0], "10.5.0"), server("two", &two.0, ports[1], "10.6.0")],
+            "inbounds": [{"type": "vmess", "tag": "v2ray", "listen": "127.0.0.1", "listen_port": v2ray, "users": [{"uuid": V2RAY_ID, "alterId": 0}],
+                          "transport": {"type": "http", "method": "GET", "path": "/", "host": ["www.inet-telecom.com"]}},
+                         {"type": "shadowsocks", "tag": "hop", "listen": "127.0.0.1", "listen_port": hop, "network": "udp", "method": HOP_METHOD, "password": "hop"}],
+            "outbounds": [{"type": "direct", "tag": "out"}, {"type": "direct", "tag": "from2", "inet4_bind_address": "127.0.0.2"},
+                          {"type": "direct", "tag": "from3", "inet4_bind_address": "127.0.0.3"}],
+            "route": {"rules": [{"inbound": ["one"], "network": "tcp", "outbound": "from2", "override_address": "127.0.0.1"},
+                                {"inbound": ["two"], "network": "tcp", "outbound": "from3", "override_address": "127.0.0.1"},
+                                {"inbound": ["v2ray"], "outbound": "out", "override_address": "127.0.0.1", "override_port": ports[0]},
+                                {"inbound": ["hop"], "outbound": "out", "override_address": "127.0.0.1", "override_port": ports[1]}],
+                      "final": "out"},
+        });
+        start(&engine, config.to_string()).await;
+        let route = |id: &str, key: &str, ip: &str, at: &str| {
+            let all = vec!["0.0.0.0/0".to_string()];
+            let peer = WgPeer::new(id, &private, vec![format!("{ip}.2/32")], key, at, all);
+            Route { wg: Some(peer), ..Route::new(id, Location::default()) }
+        };
+        let routes =
+            vec![route("a", &one.1, "10.5.0", "203.0.113.1:51820"), route("b", &two.1, "10.6.0", "203.0.113.2:51820")];
+        Servers { routes, ports, v2ray, hop, _engine: engine }
+    }
+
+    fn setup(&self, default: &str) -> Setup {
+        Setup { routes: self.routes.clone(), default_route: default.into(), ..Setup::default() }
+    }
+}
+
+/// `config` with an inbound a program of this computer can ask on `proxy`, in place of the TUN. Its servers are on this
+/// computer too, which a socket bound to the network's interface doesn't reach.
+fn asked_on(config: &mut Value, proxy: u16) {
+    config["route"]["auto_detect_interface"] = json!(false);
+    config["inbounds"] = json!([{"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}]);
+}
+
+/// A route that goes through another one first: its tunnel's packets reach its server only out of the first tunnel. While
+/// the first carries nothing the second sends nothing by any other way, though its server could be reached without it.
+#[tokio::test]
+async fn a_second_tunnel_runs_only_inside_the_first() {
+    let Some(bin) = engine().filter(|_| Path::new("/usr/bin/curl").exists()) else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+        return;
+    };
+    // This computer's address on its network, which the engine reaches with or without the first tunnel. Nothing is sent.
+    let own = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9").and_then(|()| s.local_addr()));
+    let Ok(own) = own.map(|a| a.ip().to_string()) else {
+        eprintln!("skipped: needs a network");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (echo, proxy) = (echo(), port());
+    let servers = Servers::start(&bin, tmp.path(), "servers-via").await;
+    let mut setup = servers.setup("b");
+    setup.routes[1].via = Some("a".into());
+    let mut config = compiled(setup);
+    asked_on(&mut config, proxy);
+    let [first, second] = servers.ports.map(Relay::new);
+    for e in config["endpoints"].as_array_mut().unwrap() {
+        let (at, port) = if e["tag"] == "r-a" { ("127.0.0.1", first.port) } else { (own.as_str(), second.port) };
+        (e["peers"][0]["address"], e["peers"][0]["port"]) = (json!(at), json!(port));
+    }
+    first.turn(true);
+    let app = daemon(&bin, tmp.path(), "via");
+    start(&app, config.to_string()).await;
+    let get = || seen_at(Path::new("/usr/bin/curl"), proxy, "203.0.113.80", echo);
+
+    assert_eq!("", get(), "the first tunnel isn't up");
+    assert!(first.sent() > 0, "it was tried");
+    assert_eq!(0, second.sent(), "the second sent nothing past it");
+    first.turn(false);
+    let answer = (0..4).map(|_| get()).find(|a| !a.is_empty());
+    assert_eq!(Some("127.0.0.3"), answer.as_deref(), "out of the second server");
+    assert!(second.sent() > 0);
+
+    first.turn(true);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = second.sent();
+    assert_eq!("", get(), "it stops with the first");
+    assert_eq!(before, second.sent());
+}
+
+/// A disguised tunnel's packets reach its server through its V2Ray or Shadowsocks hop: the server itself answers at no
+/// address the engine could reach.
+#[tokio::test]
+async fn disguised_tunnels_run_over_their_hop() {
+    let Some(bin) = engine().filter(|_| Path::new("/usr/bin/curl").exists()) else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let echo = echo();
+    let mut servers = Servers::start(&bin, tmp.path(), "servers-disguise").await;
+    let wg = |r: &mut Route, f: &dyn Fn(&mut WgPeer)| f(r.wg.as_mut().unwrap());
+    wg(&mut servers.routes[0], &|p| {
+        p.vmess = Some(Vmess { server: "198.51.100.1".into(), port: 80, uuid: V2RAY_ID.into() });
+    });
+    wg(&mut servers.routes[1], &|p| {
+        p.ss = Some(SsHop {
+            server: "198.51.100.2".into(),
+            port: 8388,
+            method: HOP_METHOD.into(),
+            password: "hop".into(),
+        });
+    });
+    for (route, hop, port_of, from) in
+        [("a", "v2-r-a", servers.v2ray, "127.0.0.2"), ("b", "ss-r-b", servers.hop, "127.0.0.3")]
+    {
+        let proxy = port();
+        let mut config = compiled(servers.setup(route));
+        asked_on(&mut config, proxy);
+        let o = config["outbounds"].as_array_mut().unwrap().iter_mut().find(|o| o["tag"] == hop).unwrap();
+        (o["server"], o["server_port"]) = (json!("127.0.0.1"), json!(port_of));
+        let app = daemon(&bin, tmp.path(), &format!("disguise-{route}"));
+        start(&app, config.to_string()).await;
+        assert_eq!(from, seen_at(Path::new("/usr/bin/curl"), proxy, "203.0.113.80", echo), "{hop}");
+    }
 }
