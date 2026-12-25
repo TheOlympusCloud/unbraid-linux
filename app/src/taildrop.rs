@@ -1,6 +1,7 @@
 //! Taildrop: files sent between this computer and the user's other devices on their tailnet, through the engine's
 //! Tailscale node. A file a device sends waits in the engine's own folder, which only root can read; while the
-//! connection runs, the app moves each one to the user's Downloads folder as it arrives, and the engine forgets it.
+//! connection runs, the app moves each one to the user's Downloads folder as it arrives, and the engine forgets it. One
+//! that Downloads can't take waits there for a day.
 
 use crate::compiler::TS_TAG;
 use crate::engine::Engine;
@@ -9,10 +10,13 @@ use crate::engine_api::daemon::{
     TaildropSendClientMessage, TaildropSendStart, taildrop_send_client_message::Message as Out,
     taildrop_send_server_message::Message as In,
 };
-use crate::{desktop, log, paths, redact};
+use crate::prefs::SharedPreferences;
+use crate::{desktop, log, paths, redact, ts_devices};
 use regex::Regex;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -27,9 +31,18 @@ const TAG: &str = "Taildrop";
 /// A chunk of a file sent: the engine's own size, which keeps each one inside a single gRPC frame.
 const CHUNK: usize = 16 * 1024 - 64;
 
+/// Free space a received file leaves in Downloads, as the engine does in its own folder.
+const FLOOR: u64 = 1 << 30;
+
+/// How long a file that Downloads can't take waits, and how long until it is tried again (ms).
+const HOLD: i64 = 24 * 3600 * 1000;
+const RETRY: i64 = 10 * 60 * 1000;
+
 /// A send, as Settings shows it: to which device, how far it got, and how it ended.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sending {
+    /// The device's Tailscale ID, and its name.
+    pub peer: String,
     pub to: String,
     pub files: usize,
     /// Bytes the device has, of `total`.
@@ -71,7 +84,7 @@ pub fn send(engine: &'static Engine, to: String, name: String, files: Vec<PathBu
     if files.is_empty() || task.as_ref().is_some_and(|t| !t.is_finished()) {
         return;
     }
-    sending().send_replace(Some(Sending { to: name, files: files.len(), ..Sending::default() }));
+    sending().send_replace(Some(Sending { peer: to.clone(), to: name, files: files.len(), ..Sending::default() }));
     *task = Some(crate::app::runtime().spawn(async move {
         let r = send_files(engine, &to, files).await;
         sending().send_modify(|s| {
@@ -107,6 +120,7 @@ async fn send_files(engine: &Engine, to: &str, paths: Vec<PathBuf>) -> Result<()
         };
         files.push(TaildropOutgoingFile { name: name.into(), size: size as i64 });
     }
+    unique(&mut files);
     let sizes: Vec<u64> = files.iter().map(|f| f.size as u64).collect();
     sending().send_modify(|s| {
         if let Some(s) = s {
@@ -132,6 +146,17 @@ async fn send_files(engine: &Engine, to: &str, paths: Vec<PathBuf>) -> Result<()
             // A file that couldn't be read ends what the app sends: that is the reason, not what the engine made of it.
             Err(e) => return Err(failed.lock().unwrap().take().unwrap_or_else(|| told(&e))),
         }
+    }
+}
+
+/// Files of one send with the same name, whatever its case, are numbered: "a.txt", "a (2).txt". The device might keep
+/// only the last one.
+fn unique(files: &mut [TaildropOutgoingFile]) {
+    let mut taken = HashSet::new();
+    for f in files {
+        let mut names = std::iter::once(f.name.clone()).chain((2..).map(|n| numbered(&f.name, n)));
+        let name = names.find(|n| taken.insert(n.to_lowercase())).expect("a free number");
+        f.name = name;
     }
 }
 
@@ -236,8 +261,19 @@ fn numbered(name: &str, n: u32) -> String {
     format!("{}{number}{}", &name[..end], &name[at..])
 }
 
+/// The name a received file gets here: the sender's, without the control and direction characters that make one read as
+/// another ("exe.txt" for "txt.exe"). Joiners stay, which real names have.
+fn shown_name(name: &str) -> String {
+    static HIDDEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]--[\x{200C}\x{200D}]]").unwrap());
+    match HIDDEN.replace_all(name, "").trim() {
+        "" | "." | ".." => "file".into(),
+        n => n.into(),
+    }
+}
+
 /// Why a received file isn't in Downloads: the engine broke off (it restarted with a reload, say), which its next
-/// update tries again, or this computer can't take it, which the user is told.
+/// update tries again, or this computer can't take it now, which the user is told.
 #[derive(Debug, PartialEq)]
 pub enum Unsaved {
     Engine(String),
@@ -275,7 +311,20 @@ where
     let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(here)?;
     let temp = Temp(path);
     write(chunks, tokio::fs::File::from_std(f)).await?;
-    place(&temp.0, dir, name)
+    place(&temp.0, dir, &shown_name(name))
+}
+
+/// Free space for this user where `dir` is, or will be; none when the system doesn't say.
+fn free(dir: &Path) -> Option<u64> {
+    let there = dir.ancestors().find(|d| d.exists())?;
+    let path = CString::new(there.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a zeroed statvfs is a valid one, and the call only reads the path and writes the struct, which both
+    // outlive it.
+    let (known, fs) = unsafe {
+        let mut fs: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(path.as_ptr(), &mut fs) == 0, fs)
+    };
+    known.then(|| fs.f_bavail.saturating_mul(fs.f_frsize))
 }
 
 async fn write<S>(mut chunks: S, mut f: tokio::fs::File) -> Result<(), Unsaved>
@@ -312,55 +361,139 @@ fn place(temp: &Path, dir: &Path, name: &str) -> Result<PathBuf, Unsaved> {
     Err(Unsaved::Here("Downloads has too many files of that name".into()))
 }
 
+/// The engine's side of the files received; the tests have one of their own.
+trait Inbox: Sync {
+    type Chunks: Stream<Item = Result<DownloadTaildropFileChunk, Status>> + Unpin + Send;
+    fn file(&self, name: &str) -> impl Future<Output = Result<Self::Chunks, Status>> + Send;
+    fn delete(&self, name: &str) -> impl Future<Output = Result<(), Status>> + Send;
+}
+
+impl Inbox for Engine {
+    type Chunks = tonic::Streaming<DownloadTaildropFileChunk>;
+    async fn file(&self, name: &str) -> Result<Self::Chunks, Status> {
+        self.taildrop_file(TS_TAG, name).await
+    }
+    async fn delete(&self, name: &str) -> Result<(), Status> {
+        self.delete_taildrop_file(TS_TAG, name).await
+    }
+}
+
 /// While the connection runs (beside its Tailscale status): every file the tailnet sends is saved in Downloads, then
-/// deleted from the engine, and the desktop is told. One this computer can't take stays in the engine, and isn't tried
-/// again until the next connection.
+/// deleted from the engine, and the desktop is told. One that Downloads can't take waits, tried again every [`RETRY`].
 pub async fn watch_inbox(engine: &'static Engine) {
-    let mut failed = HashSet::new();
+    let waiting = SharedPreferences::named("taildrop").ok();
+    let mut later = HashMap::new();
     loop {
         match engine.taildrop_inbox(TS_TAG).await {
-            Ok(mut updates) => loop {
-                match updates.message().await {
-                    Ok(Some(inbox)) => receive(engine, &inbox.files, &mut failed).await,
-                    Ok(None) => break,
-                    Err(e) => {
-                        log::w(TAG, &format!("inbox: {}", redact::log(&e)));
-                        break;
+            Ok(mut updates) => {
+                let mut files = vec![];
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(60), updates.message()).await {
+                        Ok(Ok(Some(inbox))) => {
+                            files = inbox.files;
+                            forget_gone(&files, waiting);
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            log::w(TAG, &format!("inbox: {}", redact::log(&e)));
+                            break;
+                        }
+                        Err(_) => {} // nothing new; one that waits may be due
+                    }
+                    for f in &files {
+                        let now = chrono::Utc::now().timestamp_millis();
+                        if let Some((title, text)) =
+                            receive(engine, f, &downloads(), free, waiting, &mut later, now).await
+                        {
+                            notify(title, &text);
+                        }
                     }
                 }
-            },
+            }
             Err(e) => log::w(TAG, &format!("inbox: {}", redact::log(&e))),
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-async fn receive(engine: &Engine, files: &[TaildropFile], failed: &mut HashSet<String>) {
-    for f in files {
-        if failed.contains(&f.name) {
-            continue;
-        }
-        let from = if f.sender_name.is_empty() { String::new() } else { format!(" from {}", f.sender_name) };
-        let saved = match engine.taildrop_file(TS_TAG, &f.name).await {
-            Ok(chunks) => save(chunks, &downloads(), &f.name).await,
+/// What a waiting file is noted by: its name and when it arrived, so a later file of that name has a day of its own.
+fn arrival(f: &TaildropFile) -> String {
+    format!("{}/{}", f.modified_at, f.name)
+}
+
+/// Drops the notes of files that wait no more. An engine that stops lists none, which says nothing of those that do.
+fn forget_gone(files: &[TaildropFile], waiting: Option<&SharedPreferences>) {
+    if let Some(w) = waiting.filter(|_| !files.is_empty()) {
+        w.retain(|k| files.iter().any(|f| arrival(f) == k));
+    }
+}
+
+/// Moves `f` from the engine's folder to `dir`, or lets it wait there: what the desktop is told, if anything. `waiting`
+/// has when each file that waits was first refused, also by the app's last run; `later` when a file is due again.
+async fn receive(
+    engine: &impl Inbox,
+    f: &TaildropFile,
+    dir: &Path,
+    free: fn(&Path) -> Option<u64>,
+    waiting: Option<&SharedPreferences>,
+    later: &mut HashMap<String, i64>,
+    now: i64,
+) -> Option<(&'static str, String)> {
+    let key = arrival(f);
+    if later.get(&key).is_some_and(|due| now < *due) {
+        return None;
+    }
+    let from = match ts_devices::label(&f.sender_name) {
+        s if s.is_empty() => s,
+        s => format!(" from {s}"),
+    };
+    let got = if free(dir).is_some_and(|free| free < FLOOR.saturating_add(f.size.max(0) as u64)) {
+        Err(Unsaved::Here("Downloads has no room for it".into()))
+    } else {
+        match engine.file(&f.name).await {
+            Ok(chunks) => save(chunks, dir, &f.name).await,
             Err(e) => Err(Unsaved::Engine(told(&e))),
-        };
-        match saved {
-            Ok(path) => {
-                // Not deleted: it would be saved again with the next update.
-                if let Err(e) = engine.delete_taildrop_file(TS_TAG, &f.name).await {
-                    log::w(TAG, &format!("delete: {}", redact::log(&e)));
-                    failed.insert(f.name.clone());
-                }
-                let shown = path.file_name().unwrap_or_default().to_string_lossy();
-                notify("File received", &format!("{shown}{from} is in Downloads"));
+        }
+    };
+    let why = match got {
+        Ok(path) => {
+            if let Err(e) = engine.delete(&f.name).await {
+                log::w(TAG, &format!("delete: {}", redact::log(&e)));
+                later.insert(key, i64::MAX); // or it would be saved again with the next update
             }
-            Err(Unsaved::Engine(e)) => log::w(TAG, &format!("save, tried again with the next update: {e}")),
-            Err(Unsaved::Here(e)) => {
-                log::w(TAG, &format!("save: {e}"));
-                failed.insert(f.name.clone());
-                notify("A file couldn't be saved", &format!("{}{from}: {e}", f.name));
-            }
+            let shown = path.file_name().unwrap_or_default().to_string_lossy();
+            return Some(("File received", format!("{shown}{from} is in Downloads")));
+        }
+        Err(Unsaved::Engine(e)) => {
+            log::w(TAG, &format!("save, tried again with the next update: {e}"));
+            return None;
+        }
+        Err(Unsaved::Here(e)) => e,
+    };
+    log::w(TAG, &format!("save: {why}"));
+    let shown = shown_name(&f.name);
+    // Nowhere to note its day: it stays in the engine, and is tried again with the next connection.
+    let Some(waiting) = waiting else {
+        later.insert(key, i64::MAX);
+        return Some(("A file couldn't be saved", format!("{shown}{from}: {why}")));
+    };
+    later.insert(key.clone(), now + RETRY);
+    let since = waiting.get_long(&key, 0);
+    if since == 0 {
+        waiting.edit(|e| e.put_long(&key, now));
+        return Some((
+            "A file is waiting",
+            format!("{shown}{from}: {why}. It is tried again for 24 hours, then deleted"),
+        ));
+    }
+    if now - since <= HOLD {
+        return None;
+    }
+    match engine.delete(&f.name).await {
+        Ok(()) => Some(("A file was deleted", format!("{shown}{from} couldn't be saved for 24 hours: {why}"))),
+        Err(e) => {
+            log::w(TAG, &format!("delete: {}", redact::log(&e)));
+            None
         }
     }
 }
@@ -402,6 +535,171 @@ mod tests {
         assert_eq!(format!("{} (1).txt", "x".repeat(247)), numbered(&format!("{}.txt", "x".repeat(251)), 1));
         assert_eq!(format!("{} (12).txt", "ñ".repeat(123)), numbered(&format!("{}.txt", "ñ".repeat(125)), 12));
         assert!(numbered(&".a".repeat(127), 999).len() <= 255);
+    }
+
+    /// Files of one name in one send get different ones, their extension kept, however long it is.
+    #[test]
+    fn names_of_one_send_differ() {
+        let sent = |names: &[&str]| {
+            let mut files: Vec<_> =
+                names.iter().map(|n| TaildropOutgoingFile { name: n.to_string(), size: 0 }).collect();
+            unique(&mut files);
+            files.into_iter().map(|f| f.name).collect::<Vec<_>>()
+        };
+        assert_eq!(vec!["a.txt", "A (2).TXT", "a (3).txt", "B"], sent(&["a.txt", "A.TXT", "a.txt", "B"]));
+        assert_eq!(vec!["x", "x (2)", "x (2) (2)"], sent(&["x", "x", "x (2)"]));
+        let long = format!("{}.txt", "y".repeat(251));
+        let got = sent(&[&long, &long, &long]);
+        assert_eq!(3, got.iter().collect::<HashSet<_>>().len());
+        assert!(got.iter().all(|n| n.len() <= 255 && n.ends_with(".txt") && valid_name(n)));
+    }
+
+    /// A received name loses what makes it read as another, and nothing else.
+    #[test]
+    fn received_names_are_plain() {
+        for (raw, want) in [
+            ("report v2.pdf", "report v2.pdf"),
+            (".bashrc", ".bashrc"),
+            ("a\u{202E}txt.exe", "atxt.exe"),
+            ("a\nb\u{FEFF}", "ab"),
+            ("trail.txt ", "trail.txt"),
+            ("back\\slash.txt", "back\\slash.txt"),
+            ("می\u{200C}خواهم.pdf", "می\u{200C}خواهم.pdf"),
+            ("👩\u{200D}🚀.png", "👩\u{200D}🚀.png"),
+            (" \t", "file"),
+            (".\u{200E}.", "file"),
+        ] {
+            assert_eq!(want, shown_name(raw), "{raw:?}");
+        }
+    }
+
+    /// The engine's folder: each file's name and content.
+    #[derive(Default)]
+    struct Folder {
+        files: Mutex<HashMap<String, Vec<u8>>>,
+        keeps: bool,
+    }
+
+    impl Inbox for Folder {
+        type Chunks = tokio_stream::Iter<std::vec::IntoIter<Result<DownloadTaildropFileChunk, Status>>>;
+        async fn file(&self, name: &str) -> Result<Self::Chunks, Status> {
+            let files = self.files.lock().unwrap();
+            let data = files.get(name).ok_or_else(|| Status::not_found("gone"))?;
+            Ok(tokio_stream::iter(vec![chunk(data.len() as i64, data)]))
+        }
+        async fn delete(&self, name: &str) -> Result<(), Status> {
+            if self.keeps {
+                return Err(Status::internal("in use"));
+            }
+            self.files.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    /// Downloads and the note of what waits, as one run of the app after another finds them.
+    struct Here {
+        tmp: tempfile::TempDir,
+        engine: Folder,
+        later: HashMap<String, i64>,
+    }
+
+    impl Here {
+        fn new(files: &[(&str, &str)]) -> Here {
+            let files = files.iter().map(|(n, c)| (n.to_string(), c.as_bytes().to_vec())).collect();
+            let engine = Folder { files: Mutex::new(files), keeps: false };
+            Here { tmp: tempfile::tempdir().unwrap(), engine, later: HashMap::new() }
+        }
+        fn dir(&self) -> PathBuf {
+            self.tmp.path().join("Downloads")
+        }
+        fn waiting(&self) -> SharedPreferences {
+            SharedPreferences::new(self.tmp.path().join("waiting"))
+        }
+        async fn offer(&mut self, name: &str, free: fn(&Path) -> Option<u64>, now: i64) -> Option<String> {
+            self.offer_file(&arrived(name, 1), free, now).await
+        }
+        async fn offer_file(&mut self, f: &TaildropFile, free: fn(&Path) -> Option<u64>, now: i64) -> Option<String> {
+            let (dir, waiting) = (self.dir(), self.waiting());
+            let r = receive(&self.engine, f, &dir, free, Some(&waiting), &mut self.later, now).await;
+            r.map(|(title, text)| format!("{title}: {text}"))
+        }
+        fn kept(&self, name: &str) -> bool {
+            self.engine.files.lock().unwrap().contains_key(name)
+        }
+    }
+
+    fn arrived(name: &str, modified_at: i64) -> TaildropFile {
+        TaildropFile { name: name.into(), size: 5, sender_name: "pix\u{202E}el".into(), modified_at }
+    }
+
+    const FULL: fn(&Path) -> Option<u64> = |_| Some(FLOOR + 4);
+    const ROOM: fn(&Path) -> Option<u64> = |_| Some(FLOOR + 5);
+
+    /// A file that would take Downloads' last gigabyte waits in the engine, said once, and moves when there is room: also
+    /// after a day, if there is by then. After a day without, it goes, which is said; a restart gives it no new day.
+    #[tokio::test]
+    async fn a_file_waits_a_day_for_room() {
+        let mut h = Here::new(&[("big", "12345"), ("late", "12345"), ("lost", "12345")]);
+        let day = 1_000_000;
+        for f in ["big", "late", "lost"] {
+            let said = h.offer(f, FULL, day).await;
+            let want = "from pixel: Downloads has no room for it. It is tried again for 24 hours, then deleted";
+            assert_eq!(Some(format!("A file is waiting: {f} {want}")), said);
+        }
+        assert_eq!(None, h.offer("big", ROOM, day + RETRY - 1).await, "not due yet");
+        let moved = |f: &str| Some(format!("File received: {f} from pixel is in Downloads"));
+        assert_eq!(moved("big"), h.offer("big", ROOM, day + RETRY).await);
+        assert_eq!((false, vec!["big".to_string()]), (h.kept("big"), files(&h.dir())));
+        assert_eq!(None, h.offer("lost", FULL, day + HOLD).await);
+        h.later.clear(); // the app starts again
+        assert!(h.kept("lost"));
+        assert_eq!(moved("late"), h.offer("late", ROOM, day + HOLD + 1).await);
+        let gone = "A file was deleted: lost from pixel couldn't be saved for 24 hours: Downloads has no room for it";
+        assert_eq!(Some(gone.to_string()), h.offer("lost", FULL, day + HOLD + 1).await);
+        assert!(!h.kept("lost"));
+        // A system that doesn't say how much is free is no reason to wait.
+        let mut h = Here::new(&[("f", "12345")]);
+        assert_eq!(moved("f"), h.offer("f", |_| None, day).await);
+    }
+
+    /// The day is that of one arrival: an engine that restarts, listing nothing meanwhile, starts no new one, and a later
+    /// file of the same name isn't deleted, or left alone, on the first one's account.
+    #[tokio::test]
+    async fn a_waiting_day_is_one_files_own() {
+        let mut h = Here::new(&[("a", "12345")]);
+        let (first, second, other) = (arrived("a", 1), arrived("a", 2), arrived("b", 1));
+        assert!(h.offer_file(&first, FULL, 5).await.is_some());
+        let noted = |h: &Here| [&first, &second].map(|f| h.waiting().get_long(&arrival(f), 0));
+        forget_gone(&[], Some(&h.waiting()));
+        forget_gone(&[first.clone(), other.clone()], Some(&h.waiting()));
+        assert_eq!([5, 0], noted(&h));
+        let said = h.offer_file(&second, FULL, 6 + HOLD).await;
+        assert!(said.is_some_and(|s| s.starts_with("A file is waiting: a ")) && h.kept("a"));
+        assert_eq!([5, 6 + HOLD], noted(&h));
+        forget_gone(&[second.clone(), other], Some(&h.waiting()));
+        assert_eq!([0, 6 + HOLD], noted(&h));
+    }
+
+    /// Anything else that keeps a file out of Downloads is waited out too; an engine that breaks off is no such thing. One
+    /// the engine can't delete is saved once.
+    #[tokio::test]
+    async fn a_file_that_cant_be_saved_waits_too() {
+        let mut h = Here::new(&[("a", "12345")]);
+        std::fs::write(h.dir(), b"").unwrap(); // no folder can be there
+        assert!(h.offer("a", ROOM, 1).await.unwrap().starts_with("A file is waiting: a from pixel: "));
+        std::fs::remove_file(h.dir()).unwrap();
+        h.engine.keeps = true;
+        assert!(h.offer("a", ROOM, 1 + RETRY).await.unwrap().starts_with("File received"));
+        assert_eq!(None, h.offer("a", ROOM, 1 + 2 * RETRY).await);
+        assert_eq!((true, vec!["a".to_string()]), (h.kept("a"), files(&h.dir())));
+        assert_eq!((None, None), (h.offer("gone", ROOM, 1).await, h.later.get("1/gone")));
+    }
+
+    #[test]
+    fn free_space_is_that_of_the_nearest_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(free(&tmp.path().join("not/there/yet")).is_some_and(|b| b > 0));
+        assert_eq!(None, free(Path::new("")));
     }
 
     /// Downloads as user-dirs.dirs names it: under the home folder or absolute; anything else is no answer.

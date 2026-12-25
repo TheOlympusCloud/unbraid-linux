@@ -66,6 +66,14 @@ impl SharedPreferences {
         }
     }
 
+    /// Drops every value whose key `f` doesn't keep; without one, nothing is written.
+    pub fn retain(&self, f: impl Fn(&str) -> bool) {
+        let gone = self.p().keys().any(|k| !f(k));
+        if gone {
+            self.edit(|e| e.0.retain(|k, _| f(k)));
+        }
+    }
+
     fn p(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
         self.p.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -307,5 +315,8 @@ mod tests {
             (again.get_int("width", 0), again.get_boolean("maximized", false), again.get_long("at", 0))
         );
         assert!(!dir.path().join("desktop.properties.tmp").exists());
+        again.retain(|k| k != "at");
+        assert_eq!((false, true), (again.contains("at"), again.contains("width")));
+        assert!(!fs::read_to_string(dir.path().join("desktop.properties")).unwrap().contains("at="));
     }
 }
