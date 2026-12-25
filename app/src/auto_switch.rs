@@ -56,9 +56,7 @@ pub fn with_rule(s: &Setup, key: &str, profile: Option<&str>) -> Result<Setup, S
     }
     match wifi {
         Some(name) if !wifi_name(name) => return Err(WIFI_NAME.into()),
-        Some(name) if !s.on_wifi.contains_key(name) && s.on_wifi.len() >= MAX_WIFI_RULES => {
-            return Err(format!("{} keeps up to {MAX_WIFI_RULES} Wi-Fi names.", crate::APP));
-        }
+        Some(name) if !s.on_wifi.contains_key(name) && s.on_wifi.len() >= MAX_WIFI_RULES => return Err(wifi_full()),
         Some(name) => s.on_wifi.insert(name.into(), p.into()),
         None => s.on_net.insert(key.into(), p.into()),
     };
@@ -72,6 +70,11 @@ pub fn choices(s: &Setup) -> Vec<String> {
 
 /// What a Wi-Fi's name can be, said of one that can't.
 pub const WIFI_NAME: &str = "A Wi-Fi name is 1 to 32 bytes, with no control characters.";
+
+/// Said of a list of Wi-Fi names that takes no more.
+pub fn wifi_full() -> String {
+    format!("{} keeps up to {MAX_WIFI_RULES} Wi-Fi names.", crate::APP)
+}
 
 /// A network by the key of the rule that applies on it: a secured Wi-Fi's own when it has one, else its kind's. An open
 /// Wi-Fi takes the rule for any Wi-Fi whatever it is called: a copied name must not pick that profile.

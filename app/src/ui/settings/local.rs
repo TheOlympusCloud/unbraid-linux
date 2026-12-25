@@ -1,6 +1,7 @@
 //! Local & home access: the local network, the home tunnel, and the home subnets and domains through Tailscale.
 
 use super::*;
+use crate::auto_switch::{WIFI_NAME, wifi_full};
 use crate::compiler::{canonical, destinations, is_private};
 use crate::model::{MAX_WIFI_RULES, WIFI};
 use crate::ui::profiles::NEEDS_NM;
@@ -204,7 +205,7 @@ pub(super) fn trusted_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     groups.push(if h.trusted_wifi.len() < MAX_WIFI_RULES {
         group("", vec![add, row("Type a name", "").act(Act::Dialog, "wifi").end(End::Chevron)])
     } else {
-        caption(format!("{APP} keeps up to {MAX_WIFI_RULES} Wi-Fi names."))
+        caption(wifi_full())
     });
     let typed = Dialog {
         inputs: vec![input("Wi-Fi name", "", "")],
@@ -259,16 +260,19 @@ pub fn set_pause_on_wifi(s: &Setup, on: bool) -> Setup {
     s
 }
 
-/// Trusts the Wi-Fi called `name`; none when it can't be one's name or the list is full.
-pub fn trust_wifi(s: &Setup, name: &str) -> Option<Setup> {
+/// Trusts the Wi-Fi called `name`. What is wrong when it can't be.
+pub fn trust_wifi(s: &Setup, name: &str) -> Result<Setup, String> {
     let mut s = s.clone();
     if !s.home.trusted_wifi.iter().any(|t| t == name) {
-        if !wifi_name(name) || s.home.trusted_wifi.len() >= MAX_WIFI_RULES {
-            return None;
+        if !wifi_name(name) {
+            return Err(WIFI_NAME.into());
+        }
+        if s.home.trusted_wifi.len() >= MAX_WIFI_RULES {
+            return Err(wifi_full());
         }
         s.home.trusted_wifi.push(name.into());
     }
-    Some(s)
+    Ok(s)
 }
 
 pub fn distrust_wifi(s: &Setup, name: &str) -> Setup {
@@ -430,11 +434,11 @@ mod tests {
         assert_eq!(vec!["My house", "Office", "Cafe"], s.home.trusted_wifi);
         assert_eq!(s, trust_wifi(&s, "Cafe").unwrap(), "once");
         assert_eq!(vec!["Office", "Cafe"], distrust_wifi(&s, "My house").home.trusted_wifi);
-        assert_eq!(None, trust_wifi(&s, "Bad\tname"));
+        assert_eq!(Err(WIFI_NAME.into()), trust_wifi(&s, "Bad\tname"));
         let names: Vec<String> = (0..MAX_WIFI_RULES).map(|n| format!("n{n}")).collect();
         w = paused(&names.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(None, trust_wifi(&w.setup, "Cafe"));
-        assert!(trust_wifi(&w.setup, "n3").is_some());
+        assert_eq!(Err("unbraid keeps up to 64 Wi-Fi names.".into()), trust_wifi(&w.setup, "Cafe"));
+        assert!(trust_wifi(&w.setup, "n3").is_ok(), "one it has");
         assert_eq!("unbraid keeps up to 64 Wi-Fi names.", w.view().groups.last().unwrap().caption);
         assert!(!set_pause_on_wifi(&remove_home_wg(&w.setup), true).home.pause_on_wifi, "nothing to pause");
     }

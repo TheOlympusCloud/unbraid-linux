@@ -82,17 +82,15 @@ fn trusted(ui: &Arc<Ui>, c: &TrustedCmd) -> Reply {
                 (None, Some(n)) if !n.secure => return Reply::fail(FAILED, "This Wi-Fi isn't secure enough"),
                 (None, Some(n)) => n.name.unwrap_or_default(),
             };
-            let mut kept = false;
+            let mut said = Ok(());
             ui.store().edit(|s| {
-                let new = logic::trust_wifi(s, &name);
-                kept = new.is_some();
-                new.unwrap_or_else(|| s.clone())
+                logic::trust_wifi(s, &name).unwrap_or_else(|why| {
+                    said = Err(why);
+                    s.clone()
+                })
             });
-            if !kept {
-                return Reply::fail(
-                    FAILED,
-                    format!("{} {} networks at most.", crate::auto_switch::WIFI_NAME, crate::model::MAX_WIFI_RULES),
-                );
+            if let Err(why) = said {
+                return Reply::fail(FAILED, why);
             }
             Reply::ok(if home.pause_on_wifi {
                 ""
@@ -114,6 +112,7 @@ fn trusted(ui: &Arc<Ui>, c: &TrustedCmd) -> Reply {
 mod tests {
     use super::*;
     use crate::cli::serve::tests::{ask, nord};
+    use crate::model::{MAX_WIFI_RULES, Setup, WIFI};
     use crate::networks::{Net, Status};
     use crate::ui::tests::base;
 
@@ -149,8 +148,16 @@ mod tests {
         on(Some("My house"), true);
         assert_eq!((OK, String::new()), run("add"));
         assert_eq!((OK, String::new()), run("add"), "already there");
-        assert_eq!(FAILED, run(&format!("add|{}", "x".repeat(33))).0);
+        assert_eq!((FAILED, crate::auto_switch::WIFI_NAME.into()), run(&format!("add|{}", "x".repeat(33))));
         assert_eq!(vec!["Office", "My house"], w.setup().home.trusted_wifi);
+        let trust = |all: Vec<String>| {
+            w.ui.store()
+                .edit(|s| Setup { home: crate::model::Home { trusted_wifi: all, ..s.home.clone() }, ..s.clone() });
+        };
+        let two = w.setup().home.trusted_wifi;
+        trust((0..MAX_WIFI_RULES).map(|n| format!("n{n}")).collect());
+        assert_eq!((FAILED, "unbraid keeps up to 64 Wi-Fi names.".into()), run("add|One more"));
+        trust(two);
         assert_eq!(NOT_FOUND, run("remove|Cafe").0);
         assert_eq!((OK, String::new()), run("remove|Office"));
         assert!(run("list").1.ends_with("\nMy house"), "{}", run("list").1);

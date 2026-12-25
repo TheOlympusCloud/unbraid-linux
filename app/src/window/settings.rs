@@ -226,7 +226,7 @@ pub(super) fn wire(w: &AppWindow) {
         page(|g| g.wg_error = None);
     });
     p.on_set_pause_on_wifi(|on| edit(|s| logic::set_pause_on_wifi(s, on)));
-    p.on_trust_wifi(|name| edit(|s| logic::trust_wifi(s, &name).unwrap_or_else(|| s.clone())));
+    p.on_trust_wifi(|name| edit(|s| logic::trust_wifi(s, &name).unwrap_or_else(|_| s.clone())));
     p.on_distrust_wifi(|name| edit(|s| logic::distrust_wifi(s, &name)));
     p.on_set_direct_ping(|on| edit(|s| logic::set_direct_ping(s, on)));
     p.on_choose_default(|name| {
