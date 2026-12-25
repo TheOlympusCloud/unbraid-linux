@@ -1484,7 +1484,20 @@ impl Session {
         if r.regular {
             c.slow = 1;
         }
+        // Tunnels whose first route fails too: no other server or port helps them while that one is down, so their own
+        // failures say nothing. They start afresh once it is back.
+        let fails = |t: &String| down.contains(t) || (!r.checked.contains(t) && c.streaks.contains_key(t));
+        let first_fails = |id: &String| {
+            let first = s.route(Some(id)).filter(|r| !r.via_native).and_then(|r| r.via.as_ref());
+            first.is_some_and(|v| r.by_tag.iter().any(|(t, ids)| ids.contains(v) && fails(t)))
+        };
+        let waiting: IndexSet<&String> =
+            down.iter().filter(|t| r.by_tag.get(*t).is_some_and(|ids| ids.iter().any(first_fails))).collect();
         for t in &r.checked {
+            if waiting.contains(t) {
+                c.streaks.remove(t);
+                continue;
+            }
             let ok = !down.contains(t);
             let s = health::next(&c.streaks.get(t).copied().unwrap_or_default(), ok, r.now);
             if s.fails == 0 {
@@ -1505,18 +1518,12 @@ impl Session {
         }
         // The next connect, even a manual one, avoids them.
         *self.live.failing.write().unwrap() = failing(c);
-        // Routes whose first one fails too: no other server or port helps them while that one is down.
-        let first_fails = |id: &&String| {
-            let first = s.route(Some(id)).filter(|r| !r.via_native).and_then(|r| r.via.as_ref());
-            first.is_some_and(|v| r.by_tag.iter().any(|(t, ids)| ids.contains(v) && c.streaks.contains_key(t)))
-        };
-        let waiting: IndexSet<String> = r.by_tag.values().flatten().filter(first_fails).cloned().collect();
         let dead_tags: Vec<&String> =
             r.checked.iter().filter(|t| c.streaks.get(*t).is_some_and(|s| health::dead(s, r.now, c.hold(t)))).collect();
         for t in &dead_tags {
             // Only what a move restarts every tunnel for spends the move budget.
-            let mut ids = r.by_tag.get(*t).into_iter().flatten().filter(|id| !waiting.contains(*id));
-            let acts = ids.any(|id| s.route(Some(id)).is_some_and(health::movable) || self.steps(&s, id));
+            let ids = r.by_tag.get(*t).into_iter().flatten();
+            let acts = ids.into_iter().any(|id| s.route(Some(id)).is_some_and(health::movable) || self.steps(&s, id));
             let (moves, hold) = health::handle(c.moves.get(*t).copied(), r.now, acts);
             if let Some(m) = moves {
                 c.moves.insert((*t).clone(), m);
@@ -1549,8 +1556,7 @@ impl Session {
             (v.dropping, v.stalled, v.not_answering) = (dropping, stalled, not_answering);
             !same
         });
-        let mut dead = provided(dead);
-        dead.retain(|id| !waiting.contains(id));
+        let dead = provided(dead);
         if dead.is_empty() {
             return None;
         }
@@ -3234,7 +3240,8 @@ mod tests {
     }
 
     /// A provider's route isn't moved, nor its moves spent, while the route it goes through first fails, a FortiGate whose
-    /// own internet check is off too: nothing is said of that one. Once the first answers, the second moves.
+    /// own internet check is off too: nothing is said of that one. Once the first answers, the second gets the time any
+    /// other has before it moves.
     #[tokio::test]
     async fn a_route_isnt_moved_for_its_first_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -3258,8 +3265,21 @@ mod tests {
         assert!(s.judge(&mut c, &r).is_none());
         assert!(c.moves.is_empty());
         assert!(s.live.state().not_answering.is_empty() && s.live.state().stalled.is_empty());
+        let counted =
+            |c: &Checks| (c.streaks.get("r-nl").map_or(0, |s| s.fails), c.history.get("r-nl").map_or(0, Vec::len));
+        assert_eq!(((0, 0), true), (counted(&c), s.live.failing.read().unwrap().is_empty()), "nor its server blamed");
+        // Checked on its own between two rounds, it still waits: the first hasn't answered since.
+        let nl = || IndexSet::from(["r-nl".to_string()]);
+        let r = Round { now: now + health::QUICK, regular: false, checked: nl(), down: Some(nl()), ..r };
+        assert!(s.judge(&mut c, &r).is_none());
+        assert_eq!((0, 0), counted(&c));
+        // The first is back before the second.
+        let checked = r.by_tag.keys().cloned().collect();
+        let r = Round { now: now + health::COOLDOWN, regular: true, checked, ..r };
+        assert!(s.judge(&mut c, &r).is_none());
+        assert_eq!((1, 1), counted(&c));
 
-        let r = round(&s, &mut c, now + health::COOLDOWN, &["r-office"], true);
+        let r = round(&s, &mut c, now + 2 * health::COOLDOWN, &["r-office"], true);
         let m = s.judge(&mut c, &r).unwrap();
         assert_eq!((vec!["office"], true), (m.keep.keys().map(String::as_str).collect(), m.any_movable));
         assert_eq!(1, c.moves["r-nl"].count);
