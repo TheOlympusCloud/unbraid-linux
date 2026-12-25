@@ -12,7 +12,8 @@ use common::{headless, render, shoot, shots_dir};
 use indexmap::IndexMap;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, ModelRc, Rgb8Pixel, SharedString, VecModel};
-use unbraid::model::{DIRECT, Location, Profile, Route, Setup, WgPeer};
+use unbraid::model::{CABLE, DIRECT, Location, Profile, Route, Setup, WIFI, WgPeer};
+use unbraid::networks::{Net, Status};
 use unbraid::ui::{limit_sheet, profiles as plogic, routes as logic};
 use unbraid::vpn::{self, VpnState};
 
@@ -25,7 +26,7 @@ slint::slint! {
     import { Motion } from "../ui/motion.slint";
     export { RoutesPage, ProfilesPage, LimitSheetPage, Ink, Motion }
     export { Act, Question, RouteAction, Sheet, ExitLine, AppMark, RouteCard, ExitRow, HomeRow, Phase } from "../ui/routes.slint";
-    export { ProfileRow, ProfileSheetView, UseBarView } from "../ui/profiles.slint";
+    export { ProfileRow, ProfileSheetView, UseBarView, NetRow, TypedWifi, Moves, NetStep } from "../ui/profiles.slint";
 
     // The window as it will be: the sidebar, then the page; the limit sheet over both.
     export component Shot inherits Window {
@@ -221,8 +222,8 @@ fn show_sheet(shot: &Shot, s: &Setup, editing: &str, empty: bool, name: &str) {
 }
 
 /// The Profiles page's view, and the sidebar's chips; `viewing` is the one Routes shows.
-fn show_profiles(shot: &Shot, s: &Setup, viewing: Option<&str>) {
-    let v = plogic::view(s);
+fn show_profiles(shot: &Shot, s: &Setup, viewing: Option<&str>, network: &Status) {
+    let v = plogic::view(s, network);
     let page = ProfilesPage::get(shot);
     page.set_sub(text(&v.sub));
     page.set_at_limit(v.at_limit);
@@ -247,6 +248,19 @@ fn show_profiles(shot: &Shot, s: &Setup, viewing: Option<&str>) {
             .map(|r| ProfileChip { name: text(&r.name), in_use: r.in_use, shown: Some(r.name.as_str()) == viewing })
             .collect(),
     ));
+    let nets = |r: &plogic::NetRow| NetRow {
+        key: text(&r.key),
+        title: text(&r.title),
+        sub: text(&r.sub),
+        profile: text(&r.profile),
+        named: r.named,
+        ask: text(&r.ask),
+    };
+    page.set_nets_missing(text(&v.nets.missing));
+    page.set_nets(list(v.nets.rows.iter().map(nets).collect()));
+    page.set_add_wifi(text(&v.nets.add));
+    page.set_add_wifi_sub(text(&v.nets.add_sub));
+    page.set_choices(list(v.nets.choices.iter().map(|c| text(c)).collect()));
 }
 
 /// The set-up app of the approved screenshots: three Nord countries and a WireGuard server no profile uses, apps on
@@ -321,6 +335,8 @@ fn routes_view(s: &Setup, viewing: Option<&str>, apps: &[logic::App], vpn: &VpnS
         asked: None,
         switching: None,
         refused: None,
+        not_switched: None,
+        paused_on: None,
         apps,
         exits: &exits,
         asking: false,
@@ -337,7 +353,7 @@ fn routes_shot(s: &Setup, viewing: Option<&str>, apps: &[logic::App], light: boo
     Ink::get(&shot).set_light(light);
     shot.set_wide(wide);
     show_routes(&shot, &routes_view(s, viewing, apps, &VpnState::default()));
-    show_profiles(&shot, s, viewing);
+    show_profiles(&shot, s, viewing, &Status::default());
     shot
 }
 
@@ -615,6 +631,136 @@ fn profiles() {
     assert_eq!(SURFACE, at(&px, 1280, 330, 790), "the sheet");
 }
 
+/// Two profiles by network, on a Wi-Fi that can be added.
+fn by_network() -> (Setup, Status) {
+    let mut s = set_up().save_as("Desk").add("Trip", true);
+    s = s.editing(Some("Trip"), |p| Profile { default_route: "us".into(), ..p });
+    s.on_net.insert(CABLE.into(), "Desk".into());
+    s.on_wifi.insert("My house".into(), "Desk".into());
+    let net = Net { kind: Some(WIFI), name: Some("Office 5G".into()), secure: true, ..Net::default() };
+    (s, Status { missing: false, net: Some(net) })
+}
+
+fn networks_shot(s: &Setup, network: &Status, light: bool, wide: bool) -> Shot {
+    let shot = routes_shot(s, None, &listed(), light, wide);
+    show_profiles(&shot, s, None, network);
+    let page = ProfilesPage::get(&shot);
+    page.on_typed_wifi(|name| {
+        let (key, error) = plogic::typed_wifi(&name);
+        TypedWifi { key: text(&key), error: text(&error) }
+    });
+    let at = s.clone();
+    page.on_moves(move |key, to| {
+        let (title, words) = plogic::moves(&at, &key, &to).unwrap_or_default();
+        Moves { title: text(&title), text: text(&words) }
+    });
+    page.set_managing(true);
+    shot
+}
+
+/// Routes with a switch by network that didn't happen, and the home tunnel paused on a trusted Wi-Fi.
+#[test]
+fn a_switch_held_back() {
+    headless();
+    let mut s = set_up().save_as("Desk");
+    let wg = WgPeer::new("Home", KEY, vec![], KEY, "home.example:51820", vec!["192.168.178.0/24".into()]);
+    s.home.wg = Some(wg);
+    let why = "Not switched to Trip: there is no room to keep your current setup as a profile. Delete a profile, or \
+               choose a profile yourself.";
+    for (light, wide, w, h, file) in [
+        (false, true, 1280, 800, "routes-not-switched.png"),
+        (true, true, 1280, 800, "routes-not-switched-light.png"),
+        (false, false, 880, 600, "routes-not-switched-smallest.png"),
+    ] {
+        let shot = routes_shot(&s, None, &listed(), light, wide);
+        let page = RoutesPage::get(&shot);
+        page.set_not_switched(text(why));
+        page.set_home(HomeRow { sub: text("Home tunnel paused · Direct on My house"), ..page.get_home() });
+        render(&shot, w, h, &shots_dir().join(file));
+    }
+}
+
+/// "Switch by itself" on the Profiles page: its networks in both themes and the smallest window, and without
+/// NetworkManager; then each of its dialogs.
+#[test]
+fn profiles_by_network() {
+    headless();
+    let dir = shots_dir();
+    let (s, network) = by_network();
+    for (name, light, wide, w, h) in [
+        ("profiles-networks", false, true, 1280, 1000),
+        ("profiles-networks-light", true, true, 1280, 1000),
+        ("profiles-networks-smallest", false, false, 880, 600),
+    ] {
+        render(&networks_shot(&s, &network, light, wide), w, h, &dir.join(format!("{name}.png")));
+    }
+    let missing = Status { missing: true, net: None };
+    render(&networks_shot(&s, &missing, false, true), 1280, 1000, &dir.join("profiles-networks-missing.png"));
+    for light in [false, true] {
+        let shot = networks_shot(&s, &network, light, true);
+        let page = ProfilesPage::get(&shot);
+        let to = |name: &str| dir.join(format!("profiles-networks-{name}{}.png", if light { "-light" } else { "" }));
+        page.set_step(NetStep::About);
+        render(&shot, 1280, 800, &to("about"));
+        page.set_step(NetStep::Type);
+        render(&shot, 1280, 800, &to("type"));
+        page.invoke_pick(text("wifi"), text("On any other Wi-Fi, switch to"), text(""), false);
+        render(&shot, 1280, 800, &to("pick"));
+    }
+    let shot = networks_shot(&s, &network, false, false);
+    ProfilesPage::get(&shot).invoke_pick(text("wifi"), text("On any other Wi-Fi, switch to"), text(""), false);
+    render(&shot, 880, 600, &dir.join("profiles-networks-pick-smallest.png"));
+}
+
+/// "Switch by itself" with the pointer and the keyboard: what each click saves, and what is asked before a Wi-Fi another
+/// profile has moves.
+#[test]
+fn a_network_takes_a_profile() {
+    headless();
+    let (s, network) = by_network();
+    let shot = networks_shot(&s, &network, false, true);
+    let page = ProfilesPage::get(&shot);
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let to = saved.clone();
+    page.on_set_rule(move |key, profile| {
+        to.borrow_mut().push(format!("{key} > {profile}"));
+        text(if key == "wifi:My house" && !profile.is_empty() { "No room" } else { "" })
+    });
+    let click = |x, y| {
+        shoot(&shot, 1280, 1000, Duration::from_secs(1));
+        click(&shot, x, y, PointerEventButton::Left);
+        std::mem::take(&mut *saved.borrow_mut())
+    };
+    const TRIP: (f32, f32) = (640.0, 942.0);
+    let none: Vec<String> = vec![];
+    assert_eq!(none, click(600.0, 695.0), "Cable");
+    assert_eq!((NetStep::Pick, "On a cable, switch to"), (page.get_step(), page.get_net_ask().as_str()));
+    assert_eq!(vec!["ethernet > Trip"], click(TRIP.0, TRIP.1));
+    assert_eq!(NetStep::None, page.get_step());
+    click(600.0, 629.0);
+    assert_eq!(vec!["wifi > "], click(640.0, 678.0), "Don't switch");
+    assert_eq!(vec!["wifi:My house > "], click(1224.0, 559.0), "the cross on My house");
+    click(600.0, 773.0);
+    assert_eq!(vec!["wifi:Office 5G > Trip"], click(TRIP.0, TRIP.1), "the Wi-Fi in use, which had none");
+
+    click(600.0, 839.0);
+    assert_eq!(NetStep::Type, page.get_step());
+    click(861.0, 585.0);
+    assert_eq!(NetStep::Type, page.get_step(), "no name yet");
+    click(640.0, 455.0);
+    for c in "My house".chars() {
+        shot.window().dispatch_event(WindowEvent::KeyPressed { text: c.to_string().into() });
+        shot.window().dispatch_event(WindowEvent::KeyReleased { text: c.to_string().into() });
+    }
+    click(861.0, 585.0);
+    assert_eq!((NetStep::Pick, "wifi:My house"), (page.get_step(), page.get_net().as_str()));
+    assert_eq!(none, click(TRIP.0, TRIP.1), "it is Desk's: asked first");
+    assert_eq!(NetStep::Move, page.get_step());
+    render(&shot, 1280, 1000, &shots_dir().join("profiles-networks-move.png"));
+    assert_eq!(vec!["wifi:My house > Trip"], click(840.0, 548.0));
+    assert_eq!((NetStep::None, "No room"), (page.get_step(), page.get_net_error().as_str()), "why it wasn't saved");
+}
+
 /// Connected and recording statistics: the clock, the speeds, the routes in their colours, the default route's server
 /// and load, and each exit's address, being checked, or an IPv6 one on a line of its own.
 #[test]
@@ -668,6 +814,8 @@ fn routes_connected() {
         asked: None,
         switching: None,
         refused: None,
+        not_switched: None,
+        paused_on: None,
         apps: &apps,
         exits: &exits,
         asking: true,

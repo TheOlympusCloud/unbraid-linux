@@ -1,8 +1,9 @@
 //! Routes, the profiles page inside it, and the connection-limit sheet over any page.
 
 use super::{
-    APPS, Act, AppMark, AppWindow, ExitLine, ExitRow, HomeRow, LimitSheetPage, ProfileRow, ProfileSheetView,
-    ProfilesPage, Question, RouteAction, RouteCard, RoutesPage, Sheet, UseBarView, Win, list, phase, sync, text, with,
+    APPS, Act, AppMark, AppWindow, ExitLine, ExitRow, HomeRow, LimitSheetPage, Moves, NetRow, ProfileRow,
+    ProfileSheetView, ProfilesPage, Question, RouteAction, RouteCard, RoutesPage, Sheet, TypedWifi, UseBarView, Win,
+    list, phase, sync, text, with,
 };
 use crate::model::{PREVIOUS, Setup, eq_ignore_case};
 use crate::ui::{limit_sheet, profiles as plogic, routes as logic};
@@ -197,6 +198,18 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_retry_switch(|name| {
         with(|win| win.ui.choose_profile(&name));
     });
+    // Checked again: the computer may have left that network since the page was drawn.
+    page.on_switch_after_all(|| {
+        with(|win| {
+            let s = win.ui.setup().borrow().clone();
+            if let Some(n) = vpn::live().auto.card(&s) {
+                win.ui.choose_profile(&n.profile);
+            }
+        });
+    });
+    page.on_dismiss_not_switched(|| {
+        vpn::live().auto.not_switched.send_replace(None);
+    });
     page.on_use_profile(|name| {
         with(|win| win.ui.choose_profile(&name));
     });
@@ -243,6 +256,19 @@ pub(super) fn wire(w: &AppWindow) {
     });
     profiles.on_move_profile(|name, by| {
         with(|win| win.ui.move_profile(&name, by));
+    });
+    profiles.on_set_rule(|key, profile| {
+        let to = Some(profile.as_str()).filter(|p| !p.is_empty());
+        with(|win| win.ui.set_rule(&key, to).err()).flatten().unwrap_or_default().into()
+    });
+    profiles.on_typed_wifi(|name| {
+        let (key, error) = plogic::typed_wifi(&name);
+        TypedWifi { key: text(&key), error: text(&error) }
+    });
+    profiles.on_moves(|key, to| {
+        let asked = with(|win| plogic::moves(&win.ui.setup().borrow(), &key, &to)).flatten();
+        let (title, body) = asked.unwrap_or_default();
+        Moves { title: text(&title), text: text(&body) }
     });
 
     let limit = LimitSheetPage::get(w);
@@ -318,6 +344,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let exits = ui.exits.borrow().clone();
     let asking = win.routes.borrow().asking;
     let tailnet = crate::app::store().ts_suffix();
+    let held = vpn::live().auto.card(setup);
+    let paused_on = vpn::live().home_paused.borrow().clone();
     let v = logic::view(&logic::Inputs {
         setup,
         viewing: viewing.as_deref(),
@@ -325,6 +353,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         asked: *vpn::live().asked.borrow(),
         switching: switching.as_deref(),
         refused: refused.as_ref().map(|r| (r.to.as_str(), r.kept.as_deref())),
+        not_switched: held.as_ref().map(|n| n.why.as_str()),
+        paused_on: paused_on.as_deref(),
         apps: &apps,
         exits: &exits,
         asking,
@@ -365,6 +395,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_up_unit(text(&v.up_unit));
     page.set_refused(text(&v.refused));
     page.set_retry(text(&v.retry));
+    page.set_not_switched(text(&v.not_switched));
     page.set_use_bar(v.use_bar.as_ref().map(use_bar).unwrap_or_default());
     page.set_not_set(v.not_set);
     page.set_default_missing(v.default_missing);
@@ -409,7 +440,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     }
     g.last = Some(v);
 
-    let pv = plogic::view(setup);
+    let pv = plogic::view(setup, &vpn::live().network.borrow());
     if g.profiles.as_ref() != Some(&pv) {
         let p = ProfilesPage::get(&win.w);
         p.set_sub(text(&pv.sub));
@@ -429,8 +460,30 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
                 })
                 .collect(),
         ));
+        show_nets(&p, &pv.nets);
         g.profiles = Some(pv);
     }
+}
+
+/// "Switch by itself" on the profiles page.
+pub fn show_nets(p: &ProfilesPage, v: &plogic::NetsView) {
+    p.set_nets_missing(text(&v.missing));
+    p.set_nets(list(
+        v.rows
+            .iter()
+            .map(|r| NetRow {
+                key: text(&r.key),
+                title: text(&r.title),
+                sub: text(&r.sub),
+                profile: text(&r.profile),
+                named: r.named,
+                ask: text(&r.ask),
+            })
+            .collect(),
+    ));
+    p.set_add_wifi(text(&v.add));
+    p.set_add_wifi_sub(text(&v.add_sub));
+    p.set_choices(list(v.choices.iter().map(|c| text(c)).collect()));
 }
 
 /// Each exit is asked once its tunnels are up after a connect or a restart (a new server restarts them), then again for
