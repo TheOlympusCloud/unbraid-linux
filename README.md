@@ -482,8 +482,8 @@ We add no advertising or analytics of our own, and there is no unbraid account. 
 `~/.local/share/unbraid`, which only you can open, sealed with a key kept in your desktop keyring (or, without one, in a
 file only you can read), and are only sent to the service they belong to. The engine never writes the running
 configuration to disk. A Tailscale node's keys stay in the engine's own folder, which only root can read, as with
-Tailscale's own Linux daemon; so does a file your devices send, until unbraid has saved it in your Downloads folder or
-deleted it, a day after it couldn't.
+Tailscale's own Linux daemon; so does a file your devices send, until unbraid has saved it in your Downloads folder, or
+deleted it after trying for a day.
 The list of installed apps is read on your computer so you can assign routes, and it never
 leaves it. [PRIVACY.md](PRIVACY.md) lists every service the app connects to, and why.
 
