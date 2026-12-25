@@ -11,7 +11,8 @@ depends=('glibc' 'gcc-libs' 'fontconfig' 'freetype2' 'ttf-font' 'libxkbcommon' '
 optdepends=('polkit: to take over the connection another user started'
             'libsecret: to keep the store key in the desktop keyring'
             'libnotify: for desktop notifications'
-            'gst-plugins-good: for the first-start introduction film')
+            'gst-plugins-good: for the first-start introduction film'
+            'networkmanager: to switch profiles by network and pause the home tunnel on trusted Wi-Fi')
 install=unbraid.install
 # Both programs are already stripped.
 options=('!strip' '!debug')
