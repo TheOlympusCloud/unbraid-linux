@@ -920,7 +920,9 @@ impl Worker {
         let mut ids = HashMap::<String, String>::new(); // the recorded id of each exit, worked out once per batch (a replay lists hundreds)
         let mut open = |e: &Ev, ids: &mut HashMap<String, String>| {
             let tag = e.tag.as_deref();
-            let site = if e.own { None } else { site_of(&e.host, tag, setup, tags) };
+            // What went home shares its tunnel with a Tailscale exit, but belongs to no website on that exit.
+            let home = tag == Some(TS_TAG) && home_rule(&e.rule, setup);
+            let site = if e.own || home { None } else { site_of(&e.host, tag, setup, tags) };
             let app = match site {
                 _ if e.own => SELF.to_string(),
                 Some((name, _)) => format!("{SITE}{name}"),
@@ -936,7 +938,7 @@ impl Worker {
                 if e.own { speed_test::exit_on(tag, engine_no) } else { speed_test::node_exit_on(tag, engine_no) };
             // The running setup's assignment, not one still being edited.
             let own = site.map_or_else(|| setup.route_of(&app), |(_, id)| id.to_string());
-            let exit = exit_of(tag, &own, tags, home_rule(&e.rule, setup), tested);
+            let exit = exit_of(tag, &own, tags, home, tested);
             let id = ids.entry(exit.clone()).or_insert_with(|| note(&exit, setup)).clone();
             Conn { app, exit: id, server: servers.get(&exit).map(|s| s.name.clone()), up: 0, down: 0 }
         };
@@ -1672,6 +1674,22 @@ mod tests {
         let seen: HashSet<(&str, &str)> = w.daily.keys().map(|(_, app, exit)| (app.as_str(), exit.as_str())).collect();
         let (r8, r9) = (id_of(&setup.routes[0]), id_of(&setup.routes[1]));
         assert_eq!(HashSet::from([("site:example.com", r9.as_str()), ("/opt/none/such", r8.as_str())]), seen);
+
+        // A name of the home network's under the website, whose Tailscale exit shares the home network's tunnel.
+        let home =
+            crate::model::Home { tailscale: true, domains: vec!["git.example.com".into()], ..setup.home.clone() };
+        let mut w = Worker::new(None);
+        w.c.engine = (Setup { home, ..setup.clone() }, on(&[("r9", TS_TAG)]), IndexMap::new());
+        let by = |rule: &str, e: Ev| Ev { rule: format!("domain_suffix={rule}"), ..e };
+        w.apply(
+            vec![
+                by("git.example.com", ev("a", "git.example.com", TS_TAG)),
+                by("example.com", ev("b", "www.example.com", TS_TAG)),
+            ],
+            false,
+        );
+        let seen: HashSet<(&str, &str)> = w.daily.keys().map(|(_, app, exit)| (app.as_str(), exit.as_str())).collect();
+        assert_eq!(HashSet::from([("/opt/none/such", HOME), ("site:example.com", r9.as_str())]), seen);
     }
 
     /// Traffic of a known user but no known program is one row, apart from traffic nothing is known of.
