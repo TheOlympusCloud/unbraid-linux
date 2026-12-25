@@ -15,6 +15,7 @@ use crate::limits::Counts;
 use crate::link_picker::{self, Picked};
 use crate::model::{Link, Location, Route, Server, Setup, TailnetDns};
 use crate::net::NetMonitor;
+use crate::networks;
 use crate::providers::{self, AUTO, PORT_OPT};
 use crate::store::Store;
 use crate::ts_devices::{self, TsDirectory};
@@ -146,6 +147,8 @@ pub struct Live {
     pub summary: watch::Sender<String>,
     /// The Tailscale sign-in under way: the way last chosen, by key or in the browser, until the node runs.
     pub ts_try: watch::Sender<Option<SignIn>>,
+    /// The network the computer is on ([`crate::networks`]).
+    pub network: watch::Sender<networks::Status>,
 }
 
 static LIVE: LazyLock<Live> = LazyLock::new(Live::default);
@@ -2409,6 +2412,7 @@ mod tests {
     use crate::model::{DIRECT, DnsRule, FortiProfile, Home, Location, Prefs, Profile, SsProfile, WgPeer};
     use serde_json::json;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
     fn base() -> Setup {
         Setup {
@@ -2881,7 +2885,7 @@ mod tests {
     #[tokio::test]
     async fn what_ran_starts_again_without_a_removed_rule() {
         let dir = tempfile::tempdir().unwrap();
-        let started = Arc::new(std::sync::Mutex::new(String::new()));
+        let started = Arc::new(Mutex::new(String::new()));
         let mut engine = Engine::new(&dir.path().join("engine.sock"), &dir.path().join("unbraid-engine"), dir.path());
         let sent = started.clone();
         engine.adapt = Some(Box::new(move |config| {
@@ -4009,7 +4013,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("engine");
         let Some((_service, bin)) = daemon(&dir) else { return };
-        let (proxy, started) = (free_port(), Arc::new(std::sync::Mutex::new(String::new())));
+        let (proxy, started) = (free_port(), Arc::new(Mutex::new(String::new())));
         let (mut engine, sent) = (Engine::new(&dir.join("engine.sock"), &bin, &dir), started.clone());
         engine.adapt = Some(Box::new(move |config| {
             let mut c: serde_json::Value = serde_json::from_str(config).unwrap();
