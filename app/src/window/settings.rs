@@ -1,20 +1,21 @@
 //! Settings in two panes, its dialogs, and the prompts that import a server of the user's own.
 
 use super::{
-    AppWindow, ImportPrompt, ImporterPage, SettingsAct, SettingsDialog, SettingsEnd, SettingsGlyph, SettingsGroup,
-    SettingsInput, SettingsLicence, SettingsPage, SettingsRow, SettingsSubject, SettingsTone, SettingsTyped, Win, list,
-    post, text, with,
+    AppWindow, ImportPrompt, ImporterPage, SettingsAct, SettingsAddress, SettingsDevice, SettingsDialog, SettingsEnd,
+    SettingsGlyph, SettingsGroup, SettingsInput, SettingsLicence, SettingsPage, SettingsRow, SettingsSubject,
+    SettingsTone, SettingsTyped, Win, list, post, text, with,
 };
 use crate::autostart::Autostart;
 use crate::desktop_settings::{self as ds, Theme};
 use crate::limits::LIMIT_OPT;
 use crate::model::Setup;
 use crate::providers::{self, Device, Opt};
+use crate::ts_devices::TsDevice;
 use crate::ui::importer::{self, PromptView};
 use crate::ui::settings::{self as logic, Act, End, Glyph};
 use crate::ui::status::Tone;
 use crate::vpn::VpnState;
-use crate::{app, desktop, keyring, paths, stats, taildrop, vpn};
+use crate::{app, desktop, keyring, paths, stats, taildrop, ts_ping, vpn};
 use indexmap::IndexMap;
 use slint::Global;
 use std::collections::HashSet;
@@ -44,6 +45,9 @@ pub struct Glue {
     /// Every 5 s while a provider's new key is being set up.
     tick: Option<slint::Timer>,
     prompt: Option<PromptView>,
+    /// The Devices page: what's typed in its search, and the device whose sheet is open, as it was listed then.
+    query: String,
+    device_open: Option<TsDevice>,
 }
 
 macro_rules! same {
@@ -55,7 +59,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -117,6 +121,24 @@ fn dialog(d: &logic::Dialog) -> SettingsDialog {
     }
 }
 
+fn device(d: &logic::DeviceSheet) -> SettingsDevice {
+    SettingsDevice {
+        id: text(&d.id),
+        name: text(&d.name),
+        about: text(&d.about),
+        addresses: list(d.addresses.iter().map(|(l, v)| SettingsAddress { label: text(l), value: text(v) }).collect()),
+        send: text(&d.send),
+        sends: d.sends,
+        cancels: d.cancels,
+        sending: text(&d.sending),
+        ping: text(&d.ping),
+        pings: d.pings,
+        stops: d.stops,
+        replies: list(d.replies.iter().map(|r| text(r)).collect()),
+        note: text(&d.note),
+    }
+}
+
 /// The page's own state changed: Settings shows it at once.
 fn page(f: impl FnOnce(&mut Glue)) {
     with(|win| {
@@ -163,7 +185,13 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_valid(|key, typed| logic::valid(&key, &typed));
     p.on_clean(|key, typed| logic::clean(&key, &typed).into());
     p.on_pick(|s| page(|g| g.stack = vec![s.into()]));
-    p.on_open(|to| page(|g| g.stack.push(to.into())));
+    p.on_open(|to| {
+        with(|win| SettingsPage::get(&win.w).set_device_query("".into()));
+        page(|g| {
+            g.query.clear();
+            g.stack.push(to.into());
+        });
+    });
     p.on_go_back(|| {
         page(|g| {
             g.stack.pop();
@@ -298,6 +326,25 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_cancel_send(taildrop::cancel);
+    p.on_set_receiving(|on| edit(|s| logic::set_receiving(s, on)));
+    p.on_search_devices(|t| page(|g| g.query = t.into()));
+    p.on_open_device(|id| {
+        let listed = vpn::live().state().ts_devices.and_then(|d| d.device(&id).cloned());
+        page(|g| g.device_open = listed);
+    });
+    p.on_close_device(|| {
+        ts_ping::stop();
+        page(|g| g.device_open = None);
+    });
+    p.on_ping_device(|| {
+        with(|win| {
+            if let Some(d) = &win.settings.borrow().device_open {
+                ts_ping::start(crate::engine::get(), d.id.clone(), d.ip().into());
+            }
+        });
+    });
+    p.on_stop_ping(ts_ping::stop);
+    p.on_copy(|t| desktop::copy(&t));
     p.on_set_subnets(|t| {
         app::store().edit(|s| logic::set_subnets(s, &t).unwrap_or_else(|| s.clone()));
     });
@@ -419,6 +466,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let tags = crate::vpn::live().tags();
     let notice = ui.notice.borrow().clone();
     let sending = taildrop::sending().borrow().clone();
+    let ping = ts_ping::pinging().borrow().clone();
     let key_file = paths::data().ok().filter(|d| keyring::in_file(d)).map(paths::shown);
     let waits = logic::ts_key_waits(*vpn::live().ts_try.borrow(), vpn);
     if !waits {
@@ -447,6 +495,9 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         ts_waiting: win.s.borrow().ts_link.is_some(),
         ts_key_slow,
         sending: sending.as_ref(),
+        query: &g.query,
+        device_open: g.device_open.as_ref(),
+        ping: ping.as_ref(),
         login: g.login.unwrap_or_default(),
         theme: *ds::theme().borrow(),
         close_to_tray: *ds::close_to_tray().borrow(),
@@ -490,6 +541,9 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         }
         if old.is_none_or(|o| o.dialogs != v.dialogs) {
             p.set_dialogs(list(v.dialogs.iter().map(dialog).collect()));
+        }
+        if old.is_none_or(|o| o.device != v.device) {
+            p.set_device(v.device.as_ref().map(device).unwrap_or_default());
         }
         g.last = Some(v);
     }

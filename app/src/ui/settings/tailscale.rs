@@ -1,5 +1,6 @@
-//! Tailscale: reaching the tailnet, signing in and out, its server, its exit nodes and sending files.
+//! Tailscale: reaching the tailnet, signing in and out, its server, its exit nodes, and sending and receiving files.
 
+use super::devices::devices_row;
 use super::*;
 use crate::compiler::official_ts;
 use crate::ts_login::{self, SignIn};
@@ -138,6 +139,17 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         },
         ..group("", rows)
     }];
+    if s.tailscale() {
+        groups.push(caption("Pick an exit node for a route in Routes. Reaching your home network through Tailscale is under Local & home access."));
+        let on = !h.ts_receive_off;
+        let sub = if on {
+            "Files your devices send here arrive in Downloads"
+        } else {
+            "Off · your devices can't send files here"
+        };
+        let receive = row("Receive files", sub).act(Act::Receive, "").icon(Glyph::File).switch(on);
+        groups.push(group("", vec![devices_row(i), receive]));
+    }
     if s.tailscale() && !i.vpn.ts_exit_nodes.is_empty() {
         let mut nodes = i.vpn.ts_exit_nodes.clone();
         nodes.sort_by_key(|n| !n.online);
@@ -165,7 +177,6 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         ));
     }
     if s.tailscale() {
-        groups.push(caption("Pick an exit node for a route in Routes. Reaching your home network through Tailscale is under Local & home access."));
         groups.push(group("", vec![super::local_names::local_names_row(i)]));
         // A Headscale server can name any domain: its devices' names answer apps only once the user allows that suffix.
         let suffix = i.vpn.ts_suffix.as_ref().filter(|_| h.tailscale && !official_ts(h)).map(|d| {
@@ -264,20 +275,22 @@ fn files_group(i: &Inputs) -> Group {
         rows.push(row("No device takes files yet", "Your other devices show here once they're on the tailnet"));
     }
     if let Some(s) = i.sending {
-        let files = if s.files == 1 { "1 file".to_string() } else { format!("{} files", s.files) };
-        let (sent, total) = (bytes_text(s.sent as i64), bytes_text(s.total as i64));
-        rows.push(match &s.error {
-            Some(e) => row(format!("Couldn't send to {}", s.to), e).danger(),
-            None if s.done => row(format!("Sent {files} to {}", s.to), total),
-            None => row(format!("Sending {files} to {}", s.to), format!("{sent} of {total}")),
-        });
+        rows.push(sending_row(s));
         if busy {
             rows.push(row("Cancel sending", "").act(Act::CancelSend, "").danger());
         }
     }
-    Group {
-        caption: "Files your devices send to this computer are saved in Downloads.".into(),
-        ..group("Send files", rows)
+    group("Send files", rows)
+}
+
+/// How the last send goes, or ended.
+pub(super) fn sending_row(s: &Sending) -> Row {
+    let files = if s.files == 1 { "1 file".to_string() } else { format!("{} files", s.files) };
+    let (sent, total) = (bytes_text(s.sent as i64), bytes_text(s.total as i64));
+    match &s.error {
+        Some(e) => row(format!("Couldn't send to {}", s.to), e).danger(),
+        None if s.done => row(format!("Sent {files} to {}", s.to), total),
+        None => row(format!("Sending {files} to {}", s.to), format!("{sent} of {total}")),
     }
 }
 
@@ -285,6 +298,13 @@ fn files_group(i: &Inputs) -> Group {
 pub fn set_tailscale(s: &Setup, on: bool) -> Setup {
     let mut s = s.clone();
     s.home.tailscale = on;
+    s
+}
+
+/// Taking files from the tailnet's devices, on or off.
+pub fn set_receiving(s: &Setup, on: bool) -> Setup {
+    let mut s = s.clone();
+    s.home.ts_receive_off = !on;
     s
 }
 
@@ -516,7 +536,6 @@ mod tests {
             (files.rows[0].act, files.rows[0].arg.as_str(), files.rows[0].sub.as_str())
         );
         assert_eq!((Act::None, "Offline"), (files.rows[1].act, files.rows[1].sub.as_str()));
-        assert_eq!("Files your devices send to this computer are saved in Downloads.", files.caption);
 
         w.sending =
             Some(Sending { to: "phone".into(), files: 2, sent: 42_400_000, total: 118_000_000, ..Sending::default() });

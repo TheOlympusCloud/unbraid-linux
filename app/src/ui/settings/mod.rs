@@ -4,6 +4,7 @@
 mod about;
 mod behaviour;
 mod desktop;
+mod devices;
 mod dns;
 mod local;
 mod local_names;
@@ -14,6 +15,7 @@ mod tailscale;
 
 pub use about::{PRIVACY, reflow};
 pub use behaviour::set_direct_ping;
+pub use devices::DeviceSheet;
 pub use dns::{filter_summary, save_filter, set_filter, set_filter_direct, set_filter_direct_apps, set_filter_routes};
 pub use local::{PICK_HOME_CONFIG, home_subnets, remove_home_wg, set_lan, set_subnets};
 pub use local_names::{
@@ -21,12 +23,14 @@ pub use local_names::{
 };
 pub use provider::provider_opts;
 pub use tailscale::{
-    AwaitedLink, KEY_SLOW, allow_suffix, set_tailscale, tailscale_sub, ts_key_waits, ts_server_name, ts_signed_in,
+    AwaitedLink, KEY_SLOW, allow_suffix, set_receiving, set_tailscale, tailscale_sub, ts_key_waits, ts_server_name,
+    ts_signed_in,
 };
 
 use about::{about_page, legal_page, notices};
 use behaviour::behaviour_page;
 use desktop::desktop_page;
+use devices::{device_sheet, devices_page};
 use dns::dns_page;
 use local::local_page;
 use local_names::local_names_page;
@@ -40,7 +44,9 @@ use crate::manual::clean_name;
 use crate::model::{CarriesDefault, Filter, Home, OWN, Route, Setup, own_dns, take_graphemes};
 use crate::providers::{Device, Opt, Provider};
 use crate::taildrop::Sending;
+use crate::ts_devices::TsDevice;
 use crate::ts_login::{self, SignIn};
+use crate::ts_ping::Ping;
 use crate::ui::importer::NAME;
 use crate::ui::status::Tone;
 use crate::vpn::{Phase, VpnState};
@@ -113,6 +119,10 @@ pub enum Act {
     /// Sends files to tailnet device `arg` (its Tailscale ID): the file chooser opens.
     SendFiles,
     CancelSend,
+    /// Files from the tailnet's devices are taken.
+    Receive,
+    /// Opens the sheet of tailnet device `arg` (its Tailscale ID).
+    Device,
     Subnets,
     DeleteStats,
     /// Provider `arg`'s own limit, as typed.
@@ -402,6 +412,11 @@ pub struct Inputs<'a> {
     pub ts_key_slow: bool,
     /// The last send of files to a tailnet device ([`crate::taildrop::sending`]).
     pub sending: Option<&'a Sending>,
+    /// What's typed in the Devices page's search, the device whose sheet is open, as it was last listed, and the last ping
+    /// ([`crate::ts_ping::pinging`]).
+    pub query: &'a str,
+    pub device_open: Option<&'a TsDevice>,
+    pub ping: Option<&'a Ping>,
     /// Starting at login ([`crate::autostart::Autostart`]): whether, connecting too, and minimised to the tray.
     pub login: (bool, bool, bool),
     pub theme: Theme,
@@ -437,6 +452,8 @@ pub struct SettingsView {
     /// Licences, on their page.
     pub licences: Vec<Licence>,
     pub dialogs: Vec<Dialog>,
+    /// The Devices page's sheet, while one is open.
+    pub device: Option<DeviceSheet>,
 }
 
 /// `stack` as it can show: a provider page whose account is gone falls back to the page under it.
@@ -477,12 +494,14 @@ pub fn view(i: &Inputs) -> SettingsView {
         ),
         // Over it, the page it was opened from: Protection or Tailscale.
         "names" => (named(stack.iter().rev().nth(1).map_or("dns", String::as_str)), "Local names".into()),
+        "devices" => (named("tailscale"), "Devices".into()),
         p => ("Settings".into(), named(p)),
     };
     let (groups, dialogs) = match page.as_str() {
         "providers" => providers_page(i),
         p if p.starts_with("provider:") => provider_page(i, &p[9..]),
         "tailscale" => tailscale_page(i),
+        "devices" => devices_page(i),
         "local" => local_page(i),
         "behaviour" => behaviour_page(i),
         "dns" => dns_page(i),
@@ -516,6 +535,7 @@ pub fn view(i: &Inputs) -> SettingsView {
         title,
         groups,
         dialogs,
+        device: device_sheet(i),
     }
 }
 
@@ -564,6 +584,9 @@ pub(super) mod tests {
         pub(super) login: (bool, bool, bool),
         pub(super) size: u64,
         pub(super) sending: Option<Sending>,
+        pub(super) query: String,
+        pub(super) device_open: Option<TsDevice>,
+        pub(super) ping: Option<Ping>,
         pub(super) ts_node: Option<SignIn>,
         pub(super) ts_waiting: bool,
         pub(super) ts_key_slow: bool,
@@ -608,6 +631,9 @@ pub(super) mod tests {
                 login: (false, true, true),
                 size: 0,
                 sending: None,
+                query: String::new(),
+                device_open: None,
+                ping: None,
                 ts_node: None,
                 ts_waiting: false,
                 ts_key_slow: false,
@@ -641,6 +667,9 @@ pub(super) mod tests {
                 ts_waiting: self.ts_waiting,
                 ts_key_slow: self.ts_key_slow,
                 sending: self.sending.as_ref(),
+                query: &self.query,
+                device_open: self.device_open.as_ref(),
+                ping: self.ping.as_ref(),
                 login: self.login,
                 theme: Theme::System,
                 close_to_tray: true,

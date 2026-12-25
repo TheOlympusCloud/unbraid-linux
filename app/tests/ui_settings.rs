@@ -1,6 +1,6 @@
 //! Renders Settings headless beside the sidebar, as the window shows it, with the data of the approved screenshots:
 //! Providers & servers and Desktop in both themes and at the smallest window; then a provider's page, Local & home
-//! access with its Advanced settings open, Tailscale's devices to send files to, About, Legal, the licences, a sheet, a
+//! access with its Advanced settings open, Tailscale's devices, one's sheet and sending files, About, Legal, the licences, a sheet, a
 //! prompt and an import prompt. Shots go to `target/screenshots/settings-*.png`.
 
 mod common;
@@ -18,7 +18,9 @@ use unbraid::desktop_settings::Theme;
 use unbraid::model::{DnsRule, Location, OwnServer, Route, Setup, TailnetDns, TsDnsRoute, TsDnsServer, WgPeer};
 use unbraid::providers::{self, Opt};
 use unbraid::taildrop::Sending;
+use unbraid::ts_devices::{TsDevice, TsDirectory, TsOwner};
 use unbraid::ts_login::SignIn;
+use unbraid::ts_ping::{Ping, Reply};
 use unbraid::ui::importer::{self as ilogic, Draft};
 use unbraid::ui::settings::{self as logic, Act, End, Glyph};
 use unbraid::ui::status::Tone;
@@ -30,7 +32,7 @@ slint::slint! {
     import { ImportDialogs, ImporterPage } from "../ui/importer.slint";
     import { Ink } from "../ui/theme.slint";
     export { SettingsPage, ImporterPage, Ink }
-    export { SettingsAct, SettingsEnd, SettingsGlyph, SettingsTone, SettingsRow, SettingsGroup, SettingsSubject, SettingsLicence, SettingsInput, SettingsTyped, SettingsDialog } from "../ui/settings.slint";
+    export { SettingsAct, SettingsEnd, SettingsGlyph, SettingsTone, SettingsRow, SettingsGroup, SettingsSubject, SettingsLicence, SettingsInput, SettingsTyped, SettingsDialog, SettingsAddress, SettingsDevice } from "../ui/settings.slint";
     export { ImportPrompt } from "../ui/importer.slint";
 
     // The window as it will be: the sidebar, then Settings; its dialogs and the import prompts over both.
@@ -71,7 +73,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, DeleteStats, Limit, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -133,6 +135,24 @@ fn dialog(d: &logic::Dialog) -> SettingsDialog {
     }
 }
 
+fn device(d: &logic::DeviceSheet) -> SettingsDevice {
+    SettingsDevice {
+        id: text(&d.id),
+        name: text(&d.name),
+        about: text(&d.about),
+        addresses: list(d.addresses.iter().map(|(l, v)| SettingsAddress { label: text(l), value: text(v) }).collect()),
+        send: text(&d.send),
+        sends: d.sends,
+        cancels: d.cancels,
+        sending: text(&d.sending),
+        ping: text(&d.ping),
+        pings: d.pings,
+        stops: d.stops,
+        replies: list(d.replies.iter().map(|r| text(r)).collect()),
+        note: text(&d.note),
+    }
+}
+
 /// Settings' view on its Page global, as the window will set it; its checks are the page's own.
 fn show(shot: &Shot, v: &logic::SettingsView) {
     let p = SettingsPage::get(shot);
@@ -160,6 +180,7 @@ fn show(shot: &Shot, v: &logic::SettingsView) {
         v.licences.iter().map(|l| SettingsLicence { title: text(&l.title), text: text(&l.text) }).collect(),
     ));
     p.set_dialogs(list(v.dialogs.iter().map(dialog).collect()));
+    p.set_device(v.device.as_ref().map(device).unwrap_or_default());
     p.on_valid(|key, typed| logic::valid(&key, &typed));
     p.on_clean(|key, typed| logic::clean(&key, &typed).into());
 }
@@ -174,6 +195,9 @@ struct World {
     login: (bool, bool, bool),
     theme: Theme,
     sending: Option<Sending>,
+    query: String,
+    device_open: Option<TsDevice>,
+    ping: Option<Ping>,
     ts_node: Option<SignIn>,
 }
 
@@ -218,6 +242,9 @@ impl World {
             login: (false, true, true),
             theme: Theme::System,
             sending: None,
+            query: String::new(),
+            device_open: None,
+            ping: None,
             ts_node: None,
         }
     }
@@ -252,6 +279,9 @@ impl World {
             ts_waiting: false,
             ts_key_slow: false,
             sending: self.sending.as_ref(),
+            query: &self.query,
+            device_open: self.device_open.as_ref(),
+            ping: self.ping.as_ref(),
             login: self.login,
             theme: self.theme,
             close_to_tray: true,
@@ -577,6 +607,105 @@ fn send_files() {
     p.invoke_run(row(&files.rows[1]), "".into());
     p.invoke_run(row(&files.rows[2]), "".into());
     assert_eq!(vec!["nLaptop"], *asked.borrow(), "the offline nas takes no files");
+}
+
+/// The Devices page as it is used: a search typed, which keeps the focus as the list under it changes, a device's sheet
+/// opened, an address copied, files sent, a ping stopped and started, and the sheet closed.
+#[test]
+fn devices_and_their_sheet() {
+    headless();
+    let dir = shots_dir();
+    let mut world = World::new().at(&["tailscale", "devices"]);
+    world.setup.home.tailscale = true;
+    world.vpn.phase = unbraid::vpn::Phase::On;
+    world.vpn.ts_state = Some("Running".into());
+    world.vpn.ts_files = true;
+    let device = |name: &str, n: u8, online: bool| TsDevice {
+        id: format!("n{name}"),
+        name: name.into(),
+        dns: format!("{name}.tail1234.ts.net"),
+        ipv4: format!("100.101.1.{n}"),
+        ipv6: format!("fd7a:115c:a1e0::{n}"),
+        os: "linux".into(),
+        online,
+        takes_files: true,
+        ..TsDevice::default()
+    };
+    let shared = TsDevice { shared_from: Some("ana@example.com".into()), ..device("printer", 9, true) };
+    let mine = vec![device("pixel-8", 2, true), TsDevice { exit_option: true, ..device("nas", 3, false) }];
+    world.vpn.ts_devices = Some(std::sync::Arc::new(TsDirectory {
+        me: Some(TsDevice { me: true, ..device("laptop", 1, true) }),
+        owners: vec![
+            TsOwner { label: "me@example.com".into(), devices: mine },
+            TsOwner { label: "ana@example.com".into(), devices: vec![shared] },
+        ],
+    }));
+    let shot = world.shot(false, true);
+    let world = Rc::new(RefCell::new(world));
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let p = SettingsPage::get(&shot);
+    let heard = |what: &'static str| {
+        let calls = calls.clone();
+        move || calls.borrow_mut().push(what.into())
+    };
+    let (s, w) = (shot.as_weak(), world.clone());
+    p.on_search_devices(move |t| {
+        w.borrow_mut().query = t.into();
+        show(&s.unwrap(), &w.borrow().view());
+    });
+    let (s, w) = (shot.as_weak(), world.clone());
+    p.on_open_device(move |id| {
+        let listed = w.borrow().vpn.ts_devices.as_ref().unwrap().device(&id).cloned();
+        w.borrow_mut().device_open = listed;
+        show(&s.unwrap(), &w.borrow().view());
+    });
+    let c = calls.clone();
+    p.on_copy(move |t| c.borrow_mut().push(format!("copy {t}")));
+    p.on_ping_device(heard("ping"));
+    p.on_stop_ping(heard("stop"));
+    p.on_close_device(heard("close"));
+    let c = calls.clone();
+    p.on_send_files(move |id| c.borrow_mut().push(format!("send {id}")));
+    let said = || std::mem::take(&mut *calls.borrow_mut());
+
+    render(&shot, 1280, 800, &dir.join("settings-devices.png"));
+    click(&shot, 900.0, 116.0);
+    for c in ["p", "r", "i"] {
+        shot.window().dispatch_event(WindowEvent::KeyPressed { text: c.into() });
+        shot.window().dispatch_event(WindowEvent::KeyReleased { text: c.into() });
+        shoot(&shot, 1280, 800, Duration::from_millis(100));
+    }
+    assert_eq!("pri", world.borrow().query, "the field keeps the focus");
+    let px = render(&shot, 1280, 800, &dir.join("settings-devices-search.png"));
+    assert_eq!(SURFACE, at(&px, 1280, 900, 230), "the one found");
+    click(&shot, 900.0, 230.0);
+    assert_eq!("device", p.get_dialog().as_str());
+    let px = render(&shot, 1280, 800, &dir.join("settings-device.png"));
+    assert_eq!(SURFACE, at(&px, 1280, 640, 790), "its sheet");
+
+    let ping = |p: Ping| {
+        world.borrow_mut().ping = Some(Ping { peer: "nprinter".into(), ..p });
+        show(&shot, &world.borrow().view());
+    };
+    p.invoke_run(SettingsRow { act: SettingsAct::Device, arg: "nprinter".into(), ..Default::default() }, "".into());
+    let of = |ms, path: &str| Ok(Reply { ms, path: Some(path.into()) });
+    ping(Ping {
+        replies: vec![of(48.2, "relay AMS"), of(11.7, "direct"), Err("i/o timeout".into())],
+        ..Ping::default()
+    });
+    render(&shot, 1280, 800, &dir.join("settings-device-ping.png"));
+    for (x, y) in [(911.0, 472.0), (889.0, 686.0), (580.0, 686.0)] {
+        click(&shot, x, y);
+    }
+    assert_eq!(vec!["copy 100.101.1.9", "send nprinter", "stop"], said());
+    ping(Ping { done: true, timed_out: true, ..Ping::default() });
+    // The smallest window has room for all of it, light too.
+    Ink::get(&shot).set_light(true);
+    render(&shot, 900, 600, &dir.join("settings-device-small-light.png"));
+    click(&shot, 390.0, 519.0);
+    assert_eq!(vec!["ping"], said());
+    key(&shot, slint::platform::Key::Escape);
+    assert_eq!((vec!["close".to_string()], ""), (said(), p.get_dialog().as_str()));
 }
 
 /// About, Legal and Licences.
