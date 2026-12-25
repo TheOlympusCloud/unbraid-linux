@@ -847,7 +847,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             more,
             wide: exit.ip && exit.text.contains(':'),
             exit,
-            warning: route.filter(|_| lit).map(|r| warning(vpn, r)).unwrap_or_default(),
+            warning: route.and_then(|r| s.via_problem(r).or_else(|| lit.then(|| warning(vpn, r)))).unwrap_or_default(),
             menu,
             sheet,
         }
@@ -1742,30 +1742,32 @@ mod tests {
         assert_eq!("Tailscale exit", place(&r, Some(&live)));
     }
 
-    /// Up to three apps by name, more as a count; the first five as icons, then +N.
-    /// A route that goes through another one first has that one's code beside its place, and says when it is gone or can't
-    /// be used.
+    /// A route that goes through another one first has that one's code beside its place, and says when it is gone or why it
+    /// can't be used, connected or not.
     #[test]
     fn a_via_route_shows_its_entry() {
         let mut w = Fixture::new(set_up());
         let shown = |w: &Fixture| {
             let v = w.view(None);
             let c = v.exceptions.iter().find(|c| c.id == "us").unwrap().clone();
-            (c.place, c.entry, c.entry_bad, c.entry_said)
+            assert_eq!(c.entry_bad, !c.warning.is_empty(), "{}", c.warning);
+            (c.place, c.entry, c.warning, c.entry_said)
         };
         let place = "Nord · Fastest".to_string();
-        assert_eq!((place.clone(), String::new(), false, String::new()), shown(&w));
+        assert_eq!((place.clone(), String::new(), String::new(), String::new()), shown(&w));
         let set =
             |w: &mut Fixture, f: &dyn Fn(&mut Route)| f(w.setup.routes.iter_mut().find(|r| r.id == "us").unwrap());
         set(&mut w, &|r| r.via = Some("nl".into()));
-        assert_eq!((place.clone(), "NL".into(), false, ", via Netherlands".into()), shown(&w));
+        assert_eq!((place.clone(), "NL".into(), String::new(), ", via Netherlands".into()), shown(&w));
         let exits = w.view(None).exits;
         assert_eq!(["US"], exits.iter().filter(|e| e.via).map(|e| e.code.as_str()).collect::<Vec<_>>()[..]);
         // Nord has no multi-hop of its own.
         set(&mut w, &|r| r.via_native = true);
-        assert_eq!((place, "NL".into(), true, ", via Netherlands, one tunnel".into()), shown(&w));
+        let why = "One-tunnel multi-hop needs two routes of the same provider that offers it".to_string();
+        assert_eq!((place, "NL".into(), why, ", via Netherlands, one tunnel".into()), shown(&w));
         set(&mut w, &|r| r.via = Some("gone".into()));
-        assert_eq!(("Entry route removed".into(), "?".into(), true, String::new()), shown(&w));
+        let why = "United States goes through a route that no longer exists. Choose another in its Via".to_string();
+        assert_eq!(("Entry route removed".into(), "?".into(), why, String::new()), shown(&w));
         assert_eq!("Entry route removed", w.view(None).exits.iter().find(|e| e.via).unwrap().place);
     }
 
@@ -1823,6 +1825,7 @@ mod tests {
         assert_eq!(["n1"], offered(&all, &straight)[..], "never a Tailscale exit");
     }
 
+    /// Up to three apps by name, more as a count; the first five as icons, then +N.
     #[test]
     fn app_names_and_icons() {
         let labels: IndexMap<&str, &str> = [("a.b.Signal", "Signal")].into_iter().collect();
