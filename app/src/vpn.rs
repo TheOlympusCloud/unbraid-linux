@@ -152,6 +152,9 @@ pub struct Live {
     pub network: watch::Sender<networks::Status>,
     /// The switch of profiles by network.
     pub auto: Auto,
+    /// The trusted Wi-Fi the home tunnel is paused on, once the engine did so ([`home_pause`]); none while home goes
+    /// through the tunnel.
+    pub home_paused: watch::Sender<Option<String>>,
 }
 
 static LIVE: LazyLock<Live> = LazyLock::new(Live::default);
@@ -2415,6 +2418,78 @@ pub mod profiles {
     }
 }
 
+/// Pause on trusted Wi-Fi ([`crate::model::Home::pause_on_wifi`]): the home tunnel's switch
+/// ([`compiler::HOME_SWITCH`]) follows the network. On a task of its own, as the connection's can be busy for seconds.
+pub mod home_pause {
+    use super::{Live, Phase, TAG, live, log, redact};
+    use crate::compiler::{HOME_SWITCH, HOME_WG, home_lan};
+    use crate::engine;
+    use crate::net::NetMonitor;
+    use crate::networks::trusted;
+    use crate::store::Store;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// Follows the network for as long as the app runs. Call it inside the async runtime.
+    pub(crate) fn watch(store: Arc<Store>) {
+        let turn = async |to: String| engine::get().select_outbound(HOME_SWITCH, &to).await;
+        let net = NetMonitor::default();
+        let route = move || net.read().and_then(|r| r.split(' ').next().map(str::to_string));
+        tokio::spawn(async move { follow(&store, live(), route, turn).await });
+    }
+
+    /// Turns the switch with `turn`, to the tunnel or onto the local network ([`home_lan`]), whenever the network now is
+    /// trusted or no longer is, and in each engine that starts: that one is on the tunnel, but the last call may have been
+    /// meant for the one before. `route`: the default route's interface, looked at every few seconds too, as another
+    /// program's VPN can replace that route without NetworkManager saying so.
+    pub(super) async fn follow(
+        store: &Store,
+        live: &Live,
+        route: impl Fn() -> Option<String>,
+        turn: impl AsyncFn(String) -> Result<(), tonic::Status>,
+    ) {
+        let (mut state, mut setup, mut net) = (live.state.subscribe(), store.setup(), live.network.subscribe());
+        let paused = &live.home_paused;
+        // What the engine of that number was told last: straight on the network, or not.
+        let mut told: Option<(i32, bool)> = None;
+        let mut failing = false;
+        loop {
+            let (on, engine) = {
+                let v = state.borrow_and_update();
+                (v.phase == Phase::On, v.engine)
+            };
+            let home = setup.borrow_and_update().home.clone();
+            let status = net.borrow_and_update().clone();
+            let running = live.running();
+            let has = on && running.as_ref().is_some_and(|s| s.home.pause_on_wifi && s.home.wg.is_some());
+            let wifi = trusted(&home, running.as_ref(), status.net.as_ref(), route().as_deref()).filter(|_| has);
+            let want = (engine, wifi.is_some());
+            if has && told != Some(want) {
+                let to = if want.1 { home_lan(live.probe().as_ref()) } else { HOME_WG.into() };
+                let said = turn(to).await;
+                if let Err(e) = &said
+                    && !failing
+                {
+                    log::w(TAG, &format!("home tunnel not switched: {}", redact::log(e)));
+                }
+                failing = said.is_err();
+                told = said.is_ok().then_some(want);
+            } else if !has {
+                (told, failing) = (None, false);
+            }
+            let shown = wifi.filter(|_| told == Some(want));
+            paused.send_if_modified(|p| std::mem::replace(p, shown.clone()) != shown);
+            let wait = Duration::from_secs(if failing { 1 } else { 3 });
+            tokio::select! {
+                r = state.changed() => if r.is_err() { return },
+                r = setup.changed() => if r.is_err() { return },
+                r = net.changed() => if r.is_err() { return },
+                _ = tokio::time::sleep(wait), if has => {}
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4072,5 +4147,147 @@ mod tests {
     /// [`until`], from code that isn't async.
     fn waited(live: &Live, f: impl FnMut(&VpnState) -> bool) -> VpnState {
         tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(until(live, "gone", f)))
+    }
+
+    // ---- Pause on trusted Wi-Fi ----
+
+    /// The home tunnel's switch on an engine that runs `running`, with a stand-in for the engine.
+    struct Pausing {
+        live: &'static Live,
+        store: Arc<Store>,
+        told: Arc<Mutex<Vec<bool>>>,
+        refuses: Arc<AtomicBool>,
+        route: Arc<Mutex<&'static str>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Pausing {
+        fn new(running: Setup) -> Pausing {
+            let dir = tempfile::tempdir().unwrap();
+            let p = Pausing {
+                live: Box::leak(Box::default()),
+                store: Store::new(dir.path(), Box::new(|_| Ok([5; 32]))),
+                told: Arc::default(),
+                refuses: Arc::default(),
+                route: Arc::new(Mutex::new("wlan0")),
+                _dir: dir,
+            };
+            // The networks trusted go with a new home tunnel, so it is there first.
+            p.store.update(|_| running.clone());
+            p.store.update(|_| running.clone());
+            *p.live.running.write().unwrap() = Some(running);
+            p.live.state.send_modify(|v| v.phase = Phase::On);
+            p.starts(1);
+            let (live, store, told, refuses, route) =
+                (p.live, p.store.clone(), p.told.clone(), p.refuses.clone(), p.route.clone());
+            let now = live.state.subscribe();
+            tokio::spawn(async move {
+                let turn = move |to: String| {
+                    let direct = to != compiler::HOME_WG;
+                    told.lock().unwrap().push(direct);
+                    let known = !direct || to == format!("lan-4000{}", now.borrow().engine);
+                    let no = refuses.load(Ordering::Relaxed) || !known;
+                    std::future::ready(if no { Err(tonic::Status::unavailable("no engine")) } else { Ok(()) })
+                };
+                home_pause::follow(&store, live, move || Some(route.lock().unwrap().to_string()), turn).await
+            });
+            p
+        }
+
+        /// Engine `n` runs, with a probe port of its own.
+        fn starts(&self, n: i32) {
+            self.live.set_probe(Some((40_000 + n as u16, "pw".into())));
+            self.live.state.send_modify(|v| v.engine = n);
+        }
+
+        fn joins(&self, name: &str, secure: bool) {
+            let (kind, interface) = (Some(crate::model::WIFI), "wlan0".into());
+            let net = networks::Net { id: name.into(), kind, name: Some(name.into()), secure, interface };
+            self.live.network.send_replace(networks::Status { missing: false, net: Some(net) });
+        }
+
+        /// What the engine is told within `secs`, true for straight on the network, and where the pause is said to be then.
+        async fn within(&self, secs: u64) -> (Vec<bool>, Option<String>) {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            (std::mem::take(&mut *self.told.lock().unwrap()), self.live.home_paused.borrow().clone())
+        }
+    }
+
+    fn with_pause() -> Setup {
+        let wg = Some(crate::compiler::tests::home_peer());
+        let trusted_wifi = vec!["My house".into()];
+        Setup { home: Home { wg, pause_on_wifi: true, trusted_wifi, ..Home::default() }, ..base() }
+    }
+
+    /// Straight on the network on a trusted Wi-Fi only, told once; an open network of that name changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn the_home_tunnel_pauses_on_trusted_wifi() {
+        let on = |told: &[bool]| (told.to_vec(), Some("My house".to_string()));
+        let off = |told: &[bool]| (told.to_vec(), None);
+        let p = Pausing::new(with_pause());
+        assert_eq!(off(&[false]), p.within(10).await, "a new engine is told where it stands");
+        p.joins("My house", false);
+        assert_eq!(off(&[]), p.within(10).await);
+        p.joins("My house", true);
+        assert_eq!(on(&[true]), p.within(1).await);
+        assert_eq!(on(&[]), p.within(60).await);
+        p.joins("Cafe", true);
+        assert_eq!(off(&[false]), p.within(1).await);
+        // An engine that starts there is on the tunnel until it is told again.
+        p.joins("My house", true);
+        p.within(1).await;
+        p.starts(2);
+        assert_eq!(on(&[true]), p.within(1).await);
+        // Another program's VPN takes the default route: home isn't next door for what goes out there.
+        *p.route.lock().unwrap() = "tun0";
+        assert_eq!(off(&[false]), p.within(4).await);
+        *p.route.lock().unwrap() = "wlan0";
+        assert_eq!(on(&[true]), p.within(4).await);
+        // No longer trusted, and trusted again.
+        p.store.update(|s| Setup { home: Home { trusted_wifi: vec![], ..s.home.clone() }, ..s.clone() });
+        assert_eq!(off(&[false]), p.within(1).await);
+        p.store.update(|_| with_pause());
+        assert_eq!(on(&[true]), p.within(1).await);
+        // Disconnected: nothing to tell and nothing paused.
+        p.live.state.send_modify(|v| v.phase = Phase::Paused);
+        assert_eq!(off(&[]), p.within(10).await);
+    }
+
+    /// An engine that can't be told: the pause isn't claimed before it is one, and either way it is told again until it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_is_said_once_it_is_one() {
+        let p = Pausing::new(with_pause());
+        p.within(1).await;
+        p.refuses.store(true, Ordering::Relaxed);
+        p.joins("My house", true);
+        let (told, paused) = p.within(5).await;
+        assert!(told.len() >= 4 && told.iter().all(|d| *d) && paused.is_none(), "{told:?} {paused:?}");
+        p.refuses.store(false, Ordering::Relaxed);
+        assert_eq!(Some("My house".into()), p.within(2).await.1);
+        p.refuses.store(true, Ordering::Relaxed);
+        p.joins("Cafe", true);
+        let (told, paused) = p.within(5).await;
+        assert!(told.len() >= 4 && told.iter().all(|d| !*d) && paused.is_none(), "{told:?} {paused:?}");
+        p.refuses.store(false, Ordering::Relaxed);
+        assert_eq!((vec![false], None), p.within(2).await);
+        assert_eq!((vec![], None), p.within(20).await);
+    }
+
+    /// The engine still runs a setup without the pause, or with another home tunnel: no switch to turn there, or not this
+    /// one's.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_running_tunnel_pauses() {
+        let mut without = with_pause();
+        without.home.pause_on_wifi = false;
+        let p = Pausing::new(without);
+        p.store.update(|_| with_pause());
+        p.joins("My house", true);
+        assert_eq!((vec![], None), p.within(10).await);
+        let mut other = with_pause();
+        other.home.wg.as_mut().unwrap().public_key = "another".into();
+        let p = Pausing::new(other);
+        p.store.update(|_| with_pause());
+        p.joins("My house", true);
+        assert_eq!((vec![false], None), p.within(10).await);
     }
 }
