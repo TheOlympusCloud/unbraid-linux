@@ -8,8 +8,8 @@ use crate::engine_api::daemon::{
     ConnectionEvents, DeleteTaildropFileRequest, DownloadTaildropFileChunk, DownloadTaildropFileRequest, ServiceStatus,
     SetTailscaleExitNodeRequest, Status as EngineStatus, StunTestProgress, StunTestRequest,
     SubscribeConnectionsRequest, SubscribeStatusRequest, SubscribeTaildropInboxRequest, TaildropInbox,
-    TaildropSendClientMessage, TaildropSendServerMessage, TailscaleLogoutRequest, TailscaleStatusUpdate,
-    service_status,
+    TaildropSendClientMessage, TaildropSendServerMessage, TailscaleLogoutRequest, TailscalePingRequest,
+    TailscalePingResponse, TailscaleStatusUpdate, service_status,
 };
 use crate::engine_api::desktop::application_service_client::ApplicationServiceClient;
 use crate::engine_api::desktop::desktop_service_client::DesktopServiceClient;
@@ -226,6 +226,12 @@ impl Engine {
             .start_stun_test(StunTestRequest { server: server.into(), outbound_tag: tag.into() })
             .await
             .map(|r| r.into_inner())
+    }
+
+    /// Pings the tailnet device at `ip` through Tailscale, again and again until the answer is dropped.
+    pub async fn start_tailscale_ping(&self, tag: &str, ip: &str) -> Result<Streaming<TailscalePingResponse>, Status> {
+        let r = TailscalePingRequest { endpoint_tag: tag.into(), peer_ip: ip.into() };
+        self.started().start_tailscale_ping(r).await.map(|r| r.into_inner())
     }
 
     /// Sends what `messages` carries (the start, then each file's chunks and its end) to a tailnet device; the engine
