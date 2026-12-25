@@ -4,7 +4,7 @@ use super::place::{Target, place, same};
 use super::serve::{as_shown, change, table};
 use super::*;
 use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Setup};
-use crate::ui::routes::{missing_apps_text, remove_text};
+use crate::ui::routes::{missing_apps_text, remove_text, unlisted_text};
 use crate::ui::{Ui, picker, settings as logic};
 use crate::vpn::MISSING_SITES;
 use indexmap::IndexMap;
@@ -381,7 +381,7 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             Ok(r) => change(ui, req, || {
                 ui.drop_route(&r.id);
                 let gone = ui.store().current().route(Some(&r.id)).is_none();
-                Reply::ok(if gone { "No other profile lists this route, so it is removed." } else { "" })
+                Reply::ok(if gone { unlisted_text(&s, &r.id) } else { String::new() })
             }),
         },
     }
@@ -601,14 +601,15 @@ mod tests {
         assert_eq!("ts", w.setup().default_route);
     }
 
-    /// Taken out of the last profile that lists it, a route goes, and the answer says so.
+    /// Taken out of the last profile that lists it, a route goes, and the answer says so, with what goes through it first.
     #[test]
     fn a_route_leaving_its_last_profile_goes() {
-        let s = base()
+        let mut s = base()
             .save_as("Home")
             .add("Trip", true)
             .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["us".into()], ..p })
             .editing(None, |p| Profile { added: vec![], ..p });
+        s.routes[0].via = Some("us".into());
         let w = nord(s);
         let drop = Request {
             cmd: Cmd::Route(RouteCmd::Drop { route: "us".into() }),
@@ -616,7 +617,9 @@ mod tests {
             over_limit: None,
         };
         let r = answer(&w.ui, drop);
-        assert_eq!((OK, "No other profile lists this route, so it is removed."), (r.code, r.text.as_str()));
+        let said = "No other profile lists this route, so it is removed. Netherlands goes through it first: its apps have \
+                    no internet until you choose another way in Via.";
+        assert_eq!((OK, said), (r.code, r.text.as_str()));
         assert_eq!(1, w.setup().routes.len());
     }
 
