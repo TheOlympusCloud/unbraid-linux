@@ -342,7 +342,7 @@ unbraid provider set ivpn disguise v2ray                  # off again: off
 ### IVPN's keys and devices
 
 IVPN's tunnels also use a quantum-safe key, agreed when you sign in, so traffic recorded today stays safe from future
-quantum computers. unbraid doesn't finish a sign-in that IVPN gives no such key. If you signed in with an older version,
+quantum computers. If IVPN doesn't send one, unbraid doesn't finish the sign-in. If you signed in with an older version,
 the key comes with the next new key, when unbraid connects; IVPN's page in Settings says whether you have it. The computer
 gets a new key once a week when unbraid connects, or as often as you choose under *New key*. A change that couldn't be
 finished is tried again, and the route says so meanwhile.
