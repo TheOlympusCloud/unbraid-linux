@@ -88,9 +88,10 @@ stopped is moved to another server of its location, and with the port on Automat
 help, the next tries wait 2, 5, 15 and 30 minutes, and then the route says *Doesn't work on this network* until it
 answers again. Another location or another network gives it new tries. One of your own servers is never moved: it says
 *Not answering*. *Check internet access* in the route's sheet turns this off for a server that only reaches a private
-network. It is off from the start where the settings don't say which it is: a FortiGate gateway, or an OpenVPN file
-without a `redirect-gateway` line (many servers send that line only once connected). A Shadowsocks server with a plugin
-carries TCP only, so calls and other UDP traffic don't work through it.
+network; it is still checked while a provider's route goes through it (*Via*), as that one isn't moved while the first
+is down. The switch is off from the start where the settings don't say which it is: a FortiGate gateway, or an OpenVPN
+file without a `redirect-gateway` line (many servers send that line only once connected). A Shadowsocks server with a
+plugin carries TCP only, so calls and other UDP traffic don't work through it.
 
 If a changed setup doesn't start and neither does the one before it, apps on a route stay offline, those on Direct keep
 working, and unbraid keeps trying to connect again: after a while, or at once when you change something or the network

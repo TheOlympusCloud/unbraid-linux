@@ -1416,13 +1416,18 @@ impl Session {
     }
 
     /// The engine start and whether the health checks asked for it, and the tunnels to check: tag → its routes, and tag →
-    /// its providers' servers. Pinned and Dedicated IP routes are checked too (to notice a removed device), but never moved.
+    /// its providers' servers. Pinned and Dedicated IP routes are checked too (to notice a removed device), but never moved,
+    /// and so is any route a provider's goes through first, as that one isn't moved while this one is down.
     fn checked_tags(&self) -> (i32, bool, ByTag, ByTag) {
         let (mut by_tag, mut servers) = (ByTag::new(), ByTag::new());
         if let Some(s) = self.live.running() {
             let tags = self.live.tags();
+            let two = s.active_routes().into_iter().filter(|r| !r.imported() && !r.via_native);
+            let firsts: IndexSet<&String> = two.filter_map(|r| r.via.as_ref()).collect();
             for (id, l) in &self.links {
-                let Some(r) = s.route(Some(id)).filter(|r| health::eligible(r)) else { continue };
+                let Some(r) = s.route(Some(id)).filter(|r| health::eligible(r) || firsts.contains(id)) else {
+                    continue;
+                };
                 let Some(t) = tags.get(id).filter(|t| *t != TS_TAG) else { continue };
                 by_tag.entry(t.clone()).or_default().push(id.clone());
                 if !r.imported() {
@@ -1500,12 +1505,18 @@ impl Session {
         }
         // The next connect, even a manual one, avoids them.
         *self.live.failing.write().unwrap() = failing(c);
+        // Routes whose first one fails too: no other server or port helps them while that one is down.
+        let first_fails = |id: &&String| {
+            let first = s.route(Some(id)).filter(|r| !r.via_native).and_then(|r| r.via.as_ref());
+            first.is_some_and(|v| r.by_tag.iter().any(|(t, ids)| ids.contains(v) && c.streaks.contains_key(t)))
+        };
+        let waiting: IndexSet<String> = r.by_tag.values().flatten().filter(first_fails).cloned().collect();
         let dead_tags: Vec<&String> =
             r.checked.iter().filter(|t| c.streaks.get(*t).is_some_and(|s| health::dead(s, r.now, c.hold(t)))).collect();
         for t in &dead_tags {
             // Only what a move restarts every tunnel for spends the move budget.
-            let ids = r.by_tag.get(*t).into_iter().flatten();
-            let acts = ids.into_iter().any(|id| s.route(Some(id)).is_some_and(health::movable) || self.steps(&s, id));
+            let mut ids = r.by_tag.get(*t).into_iter().flatten().filter(|id| !waiting.contains(*id));
+            let acts = ids.any(|id| s.route(Some(id)).is_some_and(health::movable) || self.steps(&s, id));
             let (moves, hold) = health::handle(c.moves.get(*t).copied(), r.now, acts);
             if let Some(m) = moves {
                 c.moves.insert((*t).clone(), m);
@@ -1538,7 +1549,8 @@ impl Session {
             (v.dropping, v.stalled, v.not_answering) = (dropping, stalled, not_answering);
             !same
         });
-        let dead = provided(dead);
+        let mut dead = provided(dead);
+        dead.retain(|id| !waiting.contains(id));
         if dead.is_empty() {
             return None;
         }
@@ -3214,6 +3226,38 @@ mod tests {
             assert_eq!((false, !pinned), said(&mut s, &mut c, &["r-us"], false));
             assert_eq!(usize::from(!pinned), c.moves.get("r-nl").map_or(0, |m| m.count));
         }
+    }
+
+    /// A provider's route isn't moved, nor its moves spent, while the route it goes through first fails, a FortiGate whose
+    /// own internet check is off too: nothing is said of that one. Once the first answers, the second moves.
+    #[tokio::test]
+    async fn a_route_isnt_moved_for_its_first_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let office = Route { forti: Some(FortiProfile::default()), ..Route::new("office", Location::default()) };
+        let mut setup = Setup { routes: vec![base().routes[0].clone(), office], ..base() };
+        setup.apps.clear();
+        let forti = Link::Forti { server: Server::default(), profile: FortiProfile::default() };
+        s.links = IndexMap::from([("nl".to_string(), disguisable("194.0.0.1")), ("office".to_string(), forti)]);
+        *s.live.tags.write().unwrap() =
+            IndexMap::from([("nl".to_string(), "r-nl".to_string()), ("office".to_string(), "r-office".to_string())]);
+        connected(&mut s, &setup);
+        assert_eq!(vec!["r-nl"], s.checked_tags().2.keys().collect::<Vec<_>>(), "its check is off");
+        setup.routes[0].via = Some("office".into());
+        connected(&mut s, &setup);
+
+        let (mut c, now) = (Checks { slow: 1, ..Checks::default() }, 10_000_000);
+        let r = round(&s, &mut c, now, &[], true);
+        assert_eq!(2, r.checked.len());
+        c.streaks.remove("r-office"); // it failed for the first time only now
+        assert!(s.judge(&mut c, &r).is_none());
+        assert!(c.moves.is_empty());
+        assert!(s.live.state().not_answering.is_empty() && s.live.state().stalled.is_empty());
+
+        let r = round(&s, &mut c, now + health::COOLDOWN, &["r-office"], true);
+        let m = s.judge(&mut c, &r).unwrap();
+        assert_eq!((vec!["office"], true), (m.keep.keys().map(String::as_str).collect(), m.any_movable));
+        assert_eq!(1, c.moves["r-nl"].count);
     }
 
     /// A route given up on is no longer said to be as soon as it is pointed elsewhere, before any check. Neither route has
