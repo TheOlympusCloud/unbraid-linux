@@ -1033,6 +1033,7 @@ fn server(g: &Gateway, h: &Host) -> Server {
         public_key: h.public_key.clone(),
         load: h.load.round() as i32,
         city: g.city.clone(),
+        country: g.country_code.clone(),
         ..Server::default()
     }
 }
@@ -1897,6 +1898,23 @@ mod tests {
         // Two routes in one country: blocked, as IVPN's multi-hop needs two.
         let same = [nl.clone(), Route { loc: nl.loc.clone(), ..se.clone() }];
         assert!(setup(&same, &[]).via_problem(&same[1]).is_some());
+        // Fastest anywhere names no country: its server does. Two servers in one country are still refused.
+        let anywhere = Location::of("ivpn");
+        let home = link(Some(&list), &anywhere, &acct()).unwrap().server().country.clone();
+        let abroad = by_code("ivpn", if home == "SE" { "NL" } else { "SE" });
+        let beside = Location { pinned: Some(listed(&list, &by_code("ivpn", &home), 2).remove(1)), ..anywhere.clone() };
+        for (first, second, runs) in [
+            (&anywhere, &abroad, true),
+            (&abroad, &anywhere, true),
+            (&beside, &anywhere, false),
+            (&anywhere, &beside, false),
+        ] {
+            let both = [Route { loc: first.clone(), ..nl.clone() }, Route { loc: second.clone(), ..se.clone() }];
+            assert_eq!(None, setup(&both, &[]).via_problem(&both[1]));
+            let p = picked(&both, &[], &[("nl", &made(&both[0])), ("se", &made(&both[1]))], &a);
+            assert_eq!(runs, p.links.get("se").is_some_and(|l| l.hop_entry().is_some()), "{first:?} {second:?}");
+            assert_eq!(!runs, p.blocked.get("se").is_some_and(|e| e.to_string().contains("two countries")));
+        }
         // IVPN's servers send a tunnel on only while its port is known.
         let deaf = Link::Wg {
             server: exit.server().clone(),
