@@ -279,6 +279,14 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Deletes the stopped VPN's Tailscale node. One the engine can't delete, `logged_out` already, is on no tailnet's list
+/// any more: noted, or the next sign-out would say that it still is.
+async fn forget_node(store: &Store, logged_out: bool) {
+    if ctl::forget_tailscale(store).await.is_err() && logged_out && store.ts_node.borrow().is_some() {
+        store.set_ts_node(Some(SignIn::Asks));
+    }
+}
+
 /// `f` on the runtime's blocking threads: the store, files, the clipboard and the network.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     match tokio::task::spawn_blocking(f).await {
@@ -918,9 +926,7 @@ impl Ui {
                 let store = ui.store.clone();
                 // The new server is saved before the lock opens: a connect waiting for it starts with the new node, never the old one.
                 let switched = ui.while_stopped("switch servers", async move {
-                    if ctl::forget_tailscale(&store).await.is_err() && node.is_some() {
-                        store.set_ts_node(Some(SignIn::Asks)); // the old server's: no sign-in to the new one
-                    }
+                    forget_node(&store, true).await; // kept, it is the old server's: no sign-in to the new one
                     blocking(save).await
                 });
                 let Some(saved) = switched.await else { return Err(not_stopped("switch servers")) };
@@ -981,7 +987,7 @@ impl Ui {
                     })
                 })
                 .await;
-                let _ = ctl::forget_tailscale(&store).await;
+                forget_node(&store, logged_out).await;
                 blocking(move || store.set_ts_suffix(None)).await;
             });
             if off.await.is_none() {
@@ -1005,7 +1011,7 @@ impl Ui {
             let out = async move {
                 // Else the next connection would still be signed in to the tailnet.
                 if node.is_some() {
-                    let _ = ctl::forget_tailscale(&store).await;
+                    forget_node(&store, logged_out).await;
                 }
                 blocking(move || list.sign_out_all(now_ms())).await
             };
@@ -2728,6 +2734,33 @@ pub(crate) mod tests {
         w.rt.block_on(w.ui.sign_out_all()).unwrap();
         ctl::NO_ENGINE.store(false, Ordering::SeqCst);
         assert_eq!(Some(SignIn::Unknown), *w.ui.store.ts_node.borrow());
+    }
+
+    /// Logged out, but its node couldn't be deleted: the next sign-out, which can't log it out again, has nothing to
+    /// say. One that wasn't logged out stays noted, and named.
+    #[test]
+    fn a_node_that_stays_after_its_log_out_is_not_named() {
+        let _turn = signing_out();
+        for everything in [true, false] {
+            for (works, noted, said) in [(true, SignIn::Asks, None), (false, SignIn::Listed, Some(TAILSCALE_LEFT))] {
+                let (w, _) = on_tailscale();
+                w.ui.store.set_ts_node(Some(SignIn::Listed)); // as the log-out's own status leaves it
+                ctl::KEEPS_NODE.store(true, Ordering::SeqCst);
+                ctl::LOGS_OUT.store(works, Ordering::SeqCst);
+                let out = || match everything {
+                    true => w.rt.block_on(w.ui.sign_out_all()).unwrap(),
+                    false => drop(leave(&w)),
+                };
+                out();
+                assert_eq!(Some(noted), *w.ui.store.ts_node.borrow(), "everything: {everything}");
+                w.ui.notice.send_replace(None);
+                ctl::KEEPS_NODE.store(false, Ordering::SeqCst);
+                ctl::LOGS_OUT.store(false, Ordering::SeqCst); // Tailscale is off: nothing to log out with
+                out();
+                ctl::LOGS_OUT.store(true, Ordering::SeqCst);
+                assert_eq!((None, said), (*w.ui.store.ts_node.borrow(), w.ui.notice.borrow().as_deref()));
+            }
+        }
     }
 
     /// A node that only asked to sign in is in no tailnet: it goes without a word, and so does the key it was trying.
