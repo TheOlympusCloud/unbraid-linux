@@ -30,6 +30,9 @@ pub fn engine() -> String {
     env("UNBRAID_ENGINE_SOCKET").unwrap_or_else(|| "/run/unbraid-engine/engine.sock".into())
 }
 
+/// The engine's own folder, as its service has it. Only root can open it, but anyone can see which disk it is on.
+pub const ENGINE_DIR: &str = "/var/lib/unbraid-engine";
+
 /// The first start's introduction film ([`crate::intro`]).
 pub fn intro() -> PathBuf {
     env("UNBRAID_INTRO").map_or_else(|| "/usr/share/unbraid/intro.webm".into(), PathBuf::from)

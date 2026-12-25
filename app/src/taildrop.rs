@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -33,6 +34,9 @@ const CHUNK: usize = 16 * 1024 - 64;
 
 /// Free space a received file leaves in Downloads, as the engine does in its own folder.
 const FLOOR: u64 = 1 << 30;
+
+/// Free space left while a file is copied on the disk that has the engine's copy too, which goes right after.
+const MARGIN: u64 = 256 << 20;
 
 /// How long a file that Downloads can't take waits, and how long until it is tried again (ms).
 const HOLD: i64 = 24 * 3600 * 1000;
@@ -314,6 +318,25 @@ where
     place(&temp.0, dir, &saved_name(name))
 }
 
+/// Whether Downloads can take `size` bytes more. It can when the system doesn't say what is free.
+fn has_room(dir: &Path, size: u64) -> bool {
+    free(dir).is_none_or(|free| free >= needed(size, one_disk(dir, Path::new(paths::ENGINE_DIR))))
+}
+
+/// What must be free for a copy of `size` bytes. On the disk that has the engine's copy (`shared`) it takes nothing more
+/// once that one goes, and the engine left the floor free there.
+fn needed(size: u64, shared: bool) -> u64 {
+    if shared { FLOOR.max(size.saturating_add(MARGIN)) } else { FLOOR.saturating_add(size) }
+}
+
+/// Whether `dir` is, or will be, on the disk of the folder `other`: the same device, or exactly as much free, since
+/// btrfs gives each subvolume a device of its own.
+fn one_disk(dir: &Path, other: &Path) -> bool {
+    let device = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    let there = dir.ancestors().find(|d| d.exists());
+    device(other).is_some_and(|d| there.and_then(device) == Some(d) || free(dir) == free(other))
+}
+
 /// Free space for this user where `dir` is, or will be; none when the system doesn't say.
 fn free(dir: &Path) -> Option<u64> {
     let there = dir.ancestors().find(|d| d.exists())?;
@@ -403,7 +426,7 @@ pub async fn watch_inbox(engine: &'static Engine) {
                     for f in &files {
                         let now = chrono::Utc::now().timestamp_millis();
                         if let Some((title, text)) =
-                            receive(engine, f, &downloads(), free, waiting, &mut later, now).await
+                            receive(engine, f, &downloads(), has_room, waiting, &mut later, now).await
                         {
                             notify(title, &text);
                         }
@@ -434,7 +457,7 @@ async fn receive(
     engine: &impl Inbox,
     f: &TaildropFile,
     dir: &Path,
-    free: fn(&Path) -> Option<u64>,
+    has_room: fn(&Path, u64) -> bool,
     waiting: Option<&SharedPreferences>,
     later: &mut HashMap<String, i64>,
     now: i64,
@@ -447,7 +470,7 @@ async fn receive(
         s if s.is_empty() => s,
         s => format!(" from {s}"),
     };
-    let got = if free(dir).is_some_and(|free| free < FLOOR.saturating_add(f.size.max(0) as u64)) {
+    let got = if !has_room(dir, f.size.max(0) as u64) {
         Err(Unsaved::Here("Downloads has no room for it".into()))
     } else {
         match engine.file(&f.name).await {
@@ -615,12 +638,12 @@ mod tests {
         fn waiting(&self) -> SharedPreferences {
             SharedPreferences::new(self.tmp.path().join("waiting"))
         }
-        async fn offer(&mut self, name: &str, free: fn(&Path) -> Option<u64>, now: i64) -> Option<String> {
-            self.offer_file(&arrived(name, 1), free, now).await
+        async fn offer(&mut self, name: &str, has_room: fn(&Path, u64) -> bool, now: i64) -> Option<String> {
+            self.offer_file(&arrived(name, 1), has_room, now).await
         }
-        async fn offer_file(&mut self, f: &TaildropFile, free: fn(&Path) -> Option<u64>, now: i64) -> Option<String> {
+        async fn offer_file(&mut self, f: &TaildropFile, has_room: fn(&Path, u64) -> bool, now: i64) -> Option<String> {
             let (dir, waiting) = (self.dir(), self.waiting());
-            let r = receive(&self.engine, f, &dir, free, Some(&waiting), &mut self.later, now).await;
+            let r = receive(&self.engine, f, &dir, has_room, Some(&waiting), &mut self.later, now).await;
             r.map(|(title, text)| format!("{title}: {text}"))
         }
         fn kept(&self, name: &str) -> bool {
@@ -632,8 +655,8 @@ mod tests {
         TaildropFile { name: name.into(), size: 5, sender_name: "pix\u{202E}el".into(), modified_at }
     }
 
-    const FULL: fn(&Path) -> Option<u64> = |_| Some(FLOOR + 4);
-    const ROOM: fn(&Path) -> Option<u64> = |_| Some(FLOOR + 5);
+    const FULL: fn(&Path, u64) -> bool = |_, size| size <= 4;
+    const ROOM: fn(&Path, u64) -> bool = |_, size| size <= 5;
 
     /// A file that would take Downloads' last gigabyte waits in the engine, said once, and moves when there is room: also
     /// after a day, if there is by then. After a day without, it goes, which is said; a restart gives it no new day.
@@ -657,9 +680,30 @@ mod tests {
         let gone = "A file was deleted: lost from pixel couldn't be saved for 24 hours: Downloads has no room for it";
         assert_eq!(Some(gone.to_string()), h.offer("lost", FULL, day + HOLD + 1).await);
         assert!(!h.kept("lost"));
+    }
+
+    /// A file on the disk that has the engine's copy already only passes through: what the engine took there, this takes
+    /// too, if the copy fits at all.
+    #[test]
+    fn one_disk_needs_no_room_twice() {
+        let (mb, gb) = (1 << 20, 1 << 30);
+        assert_eq!([gb + 5, gb], [needed(5, false), needed(5, true)]);
+        // 6 GB free when it came, 3.4 left: enough for a copy of 2.6 there, and too little to keep it for good elsewhere.
+        let (size, left) = (2600 * mb, 3400 * mb);
+        assert!((needed(size, true)..needed(size, false)).contains(&left));
+        assert!(needed(3200 * mb, true) > left);
+        assert_eq!([u64::MAX; 2], [needed(u64::MAX, true), needed(u64::MAX, false)]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (downloads, engine) = (tmp.path().join("not/there/yet"), tmp.path().join("engine"));
+        assert!(!one_disk(&downloads, &engine), "no engine folder to compare with");
+        std::fs::create_dir(&engine).unwrap();
+        std::fs::set_permissions(&engine, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        assert!(one_disk(&downloads, &engine), "whoever may open it");
+        assert!(!one_disk(&downloads, Path::new("/proc")));
+        assert!(one_disk(Path::new("/sys"), Path::new("/proc")), "two devices with as much free, as btrfs subvolumes");
         // A system that doesn't say how much is free is no reason to wait.
-        let mut h = Here::new(&[("f", "12345")]);
-        assert_eq!(moved("f"), h.offer("f", |_| None, day).await);
+        assert!(has_room(Path::new(""), u64::MAX));
     }
 
     /// The day is that of one arrival: an engine that restarts, listing nothing meanwhile, starts no new one, and a later

@@ -279,7 +279,8 @@ Receive files, on the same page, is on unless you turn it off. Off, every file i
 moment is stopped. A file is refused too if it would leave less than 1 GB free on the disk the engine keeps it on, and at
 most 32 arrive at once, 8 from one device. One that can't be saved because the disk your Downloads folder is on would be
 left with less than 1 GB, or for any other reason, waits in the engine and a notification says so. unbraid tries again
-every ten minutes while it is connected, and deletes the file if it still can't be saved after 24 hours.
+every ten minutes while it is connected, and deletes the file if it still can't be saved after 24 hours. On a computer
+with one disk, a file needs room for itself twice while it moves to Downloads.
 
 ### Domains and networks through a route
 
