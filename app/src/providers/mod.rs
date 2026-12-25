@@ -90,9 +90,9 @@ pub fn mtu(value: Option<&str>) -> i32 {
     value.and_then(|v| v.parse::<i32>().ok()).filter(|m| (MTU_MIN..=MTU_MAX).contains(m)).unwrap_or(MTU_MIN)
 }
 
-/// Whether `typed` is one of `p`'s [`Provider::typed_ports`].
+/// Whether `typed` is one of `p`'s [`Provider::typed_ports`], written plainly: it is saved and shown as typed.
 pub fn takes_port(p: &dyn Provider, typed: &str) -> bool {
-    typed.parse().is_ok_and(|n: i32| p.typed_ports().iter().any(|r| r.contains(&n)))
+    typed.parse().is_ok_and(|n: i32| n.to_string() == typed && p.typed_ports().iter().any(|r| r.contains(&n)))
 }
 
 /// `p`'s [`Provider::typed_ports`] in words: "5500–19999 or 30000–65000"; "" for none.

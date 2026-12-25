@@ -1822,7 +1822,7 @@ mod tests {
         for ok in ["5500", "12345", "19999", "30000", "65000"] {
             assert!(takes_port(&Ivpn, ok), "{ok}");
         }
-        for no in ["", "53", "5499", "20000", "29999", "65001", "abc", "-1"] {
+        for no in ["", "53", "5499", "20000", "29999", "65001", "abc", "-1", "+12345", "012345"] {
             assert!(!takes_port(&Ivpn, no), "{no}");
         }
         let nl = Route::new("nl", by_code("ivpn", "NL"));
