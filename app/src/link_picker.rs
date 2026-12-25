@@ -4,8 +4,10 @@ use crate::addr;
 use crate::compiler::{CLASH, clashes};
 use crate::dns_rules::Rules;
 use crate::error::{Error, Result};
-use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, WgPeer};
-use crate::providers::{AUTO_PROTOCOL, ENTRY_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord};
+use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, Ways, WgPeer};
+use crate::providers::{
+    AUTO_PROTOCOL, ENTRY_OPT, JUNK_COUNT, JUNK_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord,
+};
 use crate::sites::applied;
 use crate::store::same_account;
 use indexmap::{IndexMap, IndexSet};
@@ -65,14 +67,15 @@ pub fn automatic(r: &Route) -> bool {
     !r.imported() && r.loc.protocol.as_deref() == Some(AUTO_PROTOCOL)
 }
 
-/// Whether `r` goes over to OpenVPN TCP when WireGuard fails: on Automatic, with an account that can use it.
+/// Whether `r` goes over to OpenVPN TCP when WireGuard fails: on Automatic, with an account that can use it, and not
+/// through another route, which only WireGuard can.
 pub fn falls_back<'p>(
     r: &Route,
     accounts: &IndexMap<String, String>,
     providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
 ) -> bool {
     let p = providers(&r.loc.provider).zip(accounts.get(&r.loc.provider));
-    automatic(r) && p.is_some_and(|(p, acc)| p.falls_back(acc))
+    automatic(r) && r.via.is_none() && p.is_some_and(|(p, acc)| p.falls_back(acc))
 }
 
 /// Where `r` goes, with Automatic as the protocol it uses now: OpenVPN TCP (`tcp`) or WireGuard (none).
@@ -187,6 +190,11 @@ pub fn pick<'p>(
             blocked.insert(r.id.clone(), e.clone());
             continue;
         }
+        // Before its provider is asked anything: PIA's set-up would contact the server directly.
+        if let Some(why) = setup.via_problem_with(r, providers) {
+            blocked.insert(r.id.clone(), Error::Via(why));
+            continue;
+        }
         let link = if let Some(w) = &r.wg {
             Ok(Link::Wg {
                 server: Server {
@@ -229,7 +237,7 @@ pub fn pick<'p>(
             // An account that can't use OpenVPN TCP is on WireGuard, whatever was noted with the one before.
             let tcp = step.contains_key(&tcp_key(r)) && falls_back(r, accounts, providers);
             let same = |l: &&Link| {
-                unchanged && trusted(l, r, accounts, providers) && addr::usable_link(l) && of_protocol(r, l, tcp)
+                unchanged && trusted(l, r, accounts, providers) && addr::usable_link(l) && fits(setup, r, l, tcp)
             };
             match keep.get(&r.id).filter(same) {
                 Some(l) => Ok(l.clone()),
@@ -238,7 +246,9 @@ pub fn pick<'p>(
                     Err(Error::Auth { message: format!("Sign in to {name} for {}", r.name()), url: None })
                 }
                 None if offline => Err(Error::Fail(WAITING.into())),
-                None => fresh(r, accounts, last, &used, tcp, providers).and_then(usable),
+                None => fresh(setup, r, accounts, last, &used, tcp, providers)
+                    .and_then(usable)
+                    .and_then(|l| disguised(setup, r, l, tcp, last, accounts, providers)),
             }
         };
         match link {
@@ -265,6 +275,22 @@ pub fn pick<'p>(
         {
             blocked.insert(r.id.clone(), e.clone());
             out.shift_remove(&r.id);
+        }
+    }
+    // The provider's own multi-hop: the tunnel goes to its server's forwarding port at the first server. That one needs no
+    // tunnel of its own: its server is asked for when nothing uses it. Anything missing blocks the route.
+    let mut straight: IndexMap<String, Link> = IndexMap::new(); // as picked, for the fallback cache: a multi-hop is never reused
+    for r in setup.active_routes().into_iter().filter(|r| r.via_native) {
+        let Some(l) = out.get(&r.id).cloned() else { continue };
+        match multi_hop(setup, r, &l, &out, accounts, refused, offline, providers) {
+            Ok(hop) => {
+                out.insert(r.id.clone(), hop);
+                straight.insert(r.id.clone(), l);
+            }
+            Err(e) => {
+                out.shift_remove(&r.id);
+                blocked.insert(r.id.clone(), e);
+            }
         }
     }
     // A provider that refused its account refuses it for every route: none of them keeps a tunnel on it.
@@ -296,11 +322,38 @@ pub fn pick<'p>(
             blocked.insert(id, Error::Fail(CLASH.into()));
         }
     }
+    // Once every first route is settled: one whose first route isn't connected is blocked, never sent straight to its
+    // server instead.
+    for r in setup.active_routes().into_iter().filter(|r| r.via.is_some()) {
+        let Some(l) = out.get(&r.id) else { continue };
+        let first = setup.route(r.via.as_deref());
+        // Not tried together yet: blocked rather than sent without the disguise or the Via.
+        let disguised =
+            [Some(r), first].into_iter().flatten().find(|r| !r.imported() && setup.disguise(&r.loc.provider).is_some());
+        let why = if !matches!(l, Link::Wg { .. }) {
+            "Via works for WireGuard routes only".to_string()
+        } else if let Some(d) = disguised {
+            let page = providers(&d.loc.provider).map_or(d.loc.provider.as_str(), |p| p.name());
+            format!(
+                "{}: Disguise doesn't work with Via yet. Turn Disguise off on the {page} page, or remove the Via",
+                r.name()
+            )
+        } else if let Some(e) = first.filter(|e| !r.via_native && !out.contains_key(&e.id)) {
+            format!("{} waits for {}, the route it goes through", r.name(), e.name())
+        } else {
+            continue;
+        };
+        out.shift_remove(&r.id);
+        blocked.insert(r.id.clone(), Error::Via(why));
+    }
     let remember = setup
         .active_routes()
         .into_iter()
         .filter(|r| !r.imported())
-        .filter_map(|r| Some((cache_key(r), out.get(&r.id)?.clone())))
+        .filter_map(|r| {
+            let l = out.get(&r.id)?;
+            Some((cache_key(r), straight.get(&r.id).unwrap_or(l).clone()))
+        })
         .collect();
     Picked { links: out, remember, blocked }
 }
@@ -309,14 +362,17 @@ pub fn pick<'p>(
 /// port, or with Automatic the `step`-th of the server's ports: a step per server ([`step_of`]), so routes on one server
 /// move on together when they stop answering, and the provider's other servers keep their ports. A port the server takes
 /// on one entry only goes to that entry; a tunnel that doesn't know the entry skips the port. Imported configs keep
-/// their own MTU, at most [`MTU_MIN`].
+/// their own MTU, at most [`MTU_MIN`]. A tunnel through another route's has room for less ([`VIA_MTU`]); one in a disguise
+/// goes where that takes it, and one forwarded by its provider to the port it is forwarded from, whatever the page says.
 pub fn ported(setup: &Setup, links: &IndexMap<String, Link>, step: &Steps) -> IndexMap<String, Link> {
     let provider = |id: &str| setup.route(Some(id)).filter(|r| !r.imported()).map(|r| r.loc.provider.clone());
     // One list per provider, every tunnel's ports in route order, so a tunnel saved without one (offline) still takes the
     // same port as its provider's others, and no route's order hides a port another tunnel knows.
     let mut lists: IndexMap<Option<String>, Ports> = IndexMap::new();
     for (id, l) in links {
-        if let Link::Wg { ports, port_entry, .. } = l {
+        if let Link::Wg { ports, port_entry, .. } = l
+            && l.hop_entry().is_none()
+        {
             let list = lists.entry(provider(id)).or_default();
             list.all.extend(ports);
             list.entry.extend(port_entry);
@@ -325,11 +381,21 @@ pub fn ported(setup: &Setup, links: &IndexMap<String, Link>, step: &Steps) -> In
     links
         .iter()
         .map(|(id, l)| {
-            let n = setup.route(Some(id)).map_or(0, |r| step_of(step, r, l, alone(setup, links, id)));
-            (id.clone(), ported_one(setup, provider(id).as_deref(), l, &lists, n))
+            let r = setup.route(Some(id));
+            let n = r.map_or(0, |r| step_of(step, r, l, alone(setup, links, id)));
+            let mut l = ported_one(setup, provider(id).as_deref(), l, &lists, n);
+            if let Link::Wg { peer, .. } = &mut l
+                && r.is_some_and(|r| r.via.is_some() && !r.via_native)
+            {
+                peer.mtu = peer.mtu.min(VIA_MTU);
+            }
+            (id.clone(), l)
         })
         .collect()
 }
+
+/// The MTU of a tunnel inside another one: 1280 less WireGuard's own 80.
+pub const VIA_MTU: i32 = 1200;
 
 /// A provider's ports: all its servers take, and those they take on one entry only ([`Link::Wg`]).
 #[derive(Default)]
@@ -351,6 +417,24 @@ fn ported_one(setup: &Setup, p: Option<&str>, l: &Link, lists: &IndexMap<Option<
     let Some(p) = p else { return with(WgPeer { mtu: peer.mtu.min(MTU_MIN), ..peer.clone() }) };
     let (own_host, own_port) =
         peer.endpoint.rsplit_once(':').unwrap_or((peer.endpoint.as_str(), peer.endpoint.as_str()));
+    let junk = if setup.opt(p, JUNK_OPT).as_deref() == Some("on") { JUNK_COUNT } else { 0 };
+    let plain = WgPeer { mtu: mtu(setup.opt(p, MTU_OPT).as_deref()), junk, ..peer.clone() };
+    if l.hop_entry().is_some() {
+        return with(plain);
+    }
+    // Inside a disguise the port setting and junk packets have no meaning.
+    match setup.disguise(p).as_deref() {
+        Some(mode @ "shadowsocks") if l.offers(mode) => {
+            return with(WgPeer { ss: ways.ss.clone(), mtu: MTU_MIN, ..peer.clone() });
+        }
+        Some("v2ray") => {
+            if let Some(d) = &ways.disguise {
+                let endpoint = format!("{own_host}:{}", d.wg_port);
+                return with(WgPeer { endpoint, vmess: Some(d.vmess.clone()), mtu: MTU_MIN, ..peer.clone() });
+            }
+        }
+        _ => {}
+    }
     let at = |n: i32| entries.get(usize::try_from(n).ok()?.checked_sub(1)?);
     let list = lists.get(&Some(p.to_string()));
     let picked = setup
@@ -372,7 +456,166 @@ fn ported_one(setup: &Setup, p: Option<&str>, l: &Link, lists: &IndexMap<Option<
         host.map_or(own_host, String::as_str),
         port.map_or_else(|| own_port.to_string(), |n| n.to_string())
     );
-    with(WgPeer { endpoint, mtu: mtu(setup.opt(p, MTU_OPT).as_deref()), ..peer.clone() })
+    with(WgPeer { endpoint, ..plain })
+}
+
+/// `l`, route `r`'s straight tunnel, by its provider's own multi-hop: to its server's forwarding port at the server of
+/// the route it goes through first.
+#[allow(clippy::too_many_arguments)]
+fn multi_hop<'p>(
+    setup: &Setup,
+    r: &Route,
+    l: &Link,
+    links: &IndexMap<String, Link>,
+    accounts: &IndexMap<String, String>,
+    refused: &IndexMap<String, Error>,
+    offline: bool,
+    providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
+) -> Result<Link> {
+    let name = r.name();
+    let e = setup.route(r.via.as_deref()).ok_or_else(|| Error::State(format!("{name}: no route to go through")))?;
+    let Link::Wg { server, peer, ports, entries, port_entry, ways } = l else {
+        return Err(Error::Via(format!("{name}: multi-hop works for WireGuard routes only")));
+    };
+    let Some(port) = ways.hop_port else {
+        return Err(Error::Via(format!(
+            "{name}: {} doesn't say how to reach it by multi-hop right now. Try again later, or use two tunnels",
+            server.name
+        )));
+    };
+    let gone = |server: &str| Error::EntryGone {
+        message: format!(
+            "{name}: its entry {0} is on a server that's no longer offered. Choose another for {0}",
+            e.name()
+        ),
+        server: server.into(),
+    };
+    // Found gone once, it stays gone: also while the list can't be read and the saved pin would stand in.
+    if let Some(Error::NoLongerOffered(s)) = refused.get(&e.id) {
+        return Err(gone(s));
+    }
+    let first = match links.get(&e.id) {
+        Some(Link::Wg { server, .. }) => server.clone(),
+        _ if offline => return Err(Error::Fail(WAITING.into())),
+        _ => {
+            let p = providers(&e.loc.provider).zip(accounts.get(&e.loc.provider));
+            let (p, acc) = p.ok_or_else(|| Error::State(format!("Unknown provider {}", e.loc.provider)))?;
+            let l = p.connect(&e.loc, acc).and_then(usable).map_err(|x| match x {
+                Error::NoLongerOffered(s) => gone(&s),
+                x => x,
+            })?;
+            l.server().clone()
+        }
+    };
+    if first.ip == server.ip {
+        return Err(Error::Via(format!("{name} and its entry are on the same server")));
+    }
+    let country = |s: &Server, r: &Route| match s.country.is_empty() {
+        true => r.loc.country_code.clone().unwrap_or_default(),
+        false => s.country.clone(),
+    };
+    let (a, b) = (country(&first, e), country(server, r));
+    if a.is_empty() || b.is_empty() || a.eq_ignore_ascii_case(&b) {
+        return Err(Error::Via(format!(
+            "{name} and its entry must be in two different countries. Pick servers in two countries"
+        )));
+    }
+    Ok(Link::Wg {
+        server: server.clone(),
+        peer: WgPeer { endpoint: format!("{}:{port}", first.ip), ..peer.clone() },
+        ports: ports.clone(),
+        entries: entries.clone(),
+        port_entry: port_entry.clone(),
+        ways: Ways { hop_entry: Some(first.ip), ..ways.clone() },
+    })
+}
+
+/// Whether `new` sends the default, an app or a website to route `id` that `old` sent elsewhere.
+pub fn moved_onto(old: &Setup, new: &Setup, id: &str) -> bool {
+    (new.default_route == id && old.default_route != id)
+        || new.sites.iter().any(|(k, v)| v == id && old.sites.get(k) != Some(v))
+        || old.apps.keys().chain(new.apps.keys()).any(|k| new.route_of(k) == id && old.route_of(k) != id)
+}
+
+/// Whether `new` moves the default or an app onto route `id`, whose provider's page asks for a disguise: it is blocked
+/// before the provider is asked, never left on its old route meanwhile.
+pub fn moved_onto_disguised(old: &Setup, new: &Setup, id: &str) -> bool {
+    new.route(Some(id)).is_some_and(|r| !r.imported() && new.disguise(&r.loc.provider).is_some())
+        && moved_onto(old, new, id)
+}
+
+/// Whether `new` asks for a disguise on a route in use that `old` didn't: no plain tunnel keeps running for the wait a
+/// change otherwise gets.
+pub fn tightens_disguise(old: Option<&Setup>, new: &Setup) -> bool {
+    let Some(old) = old else { return false };
+    new.active_routes().into_iter().any(|r| {
+        let p = &r.loc.provider;
+        !r.imported() && new.disguise(p).is_some() && old.disguise(p).is_none()
+    })
+}
+
+/// The routes whose tunnel in `links` shows more than `saved` allows, and those that go through one of them: it runs as
+/// plain WireGuard though a disguise is asked for, or doesn't go through the route chosen as its Via. `links` is what is
+/// about to be kept or started again, `ran` the setup it was compiled with: a link that offers the disguise still ran
+/// plain if `ran` had it off.
+pub fn exposed_routes(saved: &Setup, ran: Option<&Setup>, links: &IndexMap<String, Link>) -> IndexSet<String> {
+    let route = |id: &String| ran.and_then(|s| s.route(Some(id))).or_else(|| saved.route(Some(id)));
+    let past_via = |id: &String| {
+        let ran = ran.and_then(|s| s.route(Some(id)));
+        let wanted = saved.route(Some(id)).filter(|r| r.via.is_some());
+        wanted.is_some_and(|r| ran.is_none_or(|was| (&was.via, was.via_native) != (&r.via, r.via_native)))
+    };
+    let plain = |id: &String, l: &Link| {
+        let Some(p) = route(id).filter(|r| !r.imported()).map(|r| &r.loc.provider) else { return false };
+        let Some(mode) = saved.disguise(p).filter(|_| matches!(l, Link::Wg { .. })) else { return false };
+        !l.offers(&mode) || ran.and_then(|s| s.disguise(p)) != Some(mode)
+    };
+    let broken = links.iter().filter(|(id, l)| plain(id, l) || past_via(id)).map(|(id, _)| id.clone());
+    let broken: IndexSet<String> = broken.collect();
+    let first = |id: &String| route(id).and_then(|r| r.via.clone());
+    let through = links.keys().filter(|id| first(id).is_some_and(|v| broken.contains(&v)));
+    broken.iter().chain(through).cloned().collect()
+}
+
+/// Whether `l`, kept or saved, can stand in for route `r` as it is now: on the protocol it uses, in the disguise its
+/// provider's page asks for, and not a multi-hop one, which is made again each time for its first route.
+fn fits(setup: &Setup, r: &Route, l: &Link, tcp: bool) -> bool {
+    of_protocol(r, l, tcp) && in_disguise(setup, r, l) && l.hop_entry().is_none()
+}
+
+/// With a disguise on its provider's page, a WireGuard tunnel must come with it: never a plain one instead.
+fn in_disguise(setup: &Setup, r: &Route, l: &Link) -> bool {
+    !matches!(l, Link::Wg { .. }) || setup.disguise(&r.loc.provider).is_none_or(|mode| l.offers(&mode))
+}
+
+/// `l`, just made for route `r`, if it comes in the disguise its provider's page asks for. A pinned server comes without
+/// while the provider's list can't be read: its last tunnel in one stands in.
+fn disguised<'p>(
+    setup: &Setup,
+    r: &Route,
+    l: Link,
+    tcp: bool,
+    last: &IndexMap<String, Link>,
+    accounts: &IndexMap<String, String>,
+    providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
+) -> Result<Link> {
+    if in_disguise(setup, r, &l) {
+        return Ok(l);
+    }
+    let stands_in = |c: &&Link| fits(setup, r, c, tcp) && trusted(c, r, accounts, providers) && addr::usable_link(c);
+    if r.loc.pinned.is_some()
+        && let Some(c) = saved(r, last).filter(stands_in)
+    {
+        return Ok(c.clone());
+    }
+    let p = &r.loc.provider;
+    let mode = if setup.disguise(p).as_deref() == Some("shadowsocks") { "Shadowsocks" } else { "V2Ray" };
+    Err(Error::Fail(format!(
+        "{}: {} can't be reached through {mode} right now. Pick another server, or turn Disguise off on the {} page",
+        r.name(),
+        l.server().name,
+        providers(p).map_or(p.as_str(), |p| p.name())
+    )))
 }
 
 /// True if an app that went Direct under `old` goes to one of `routes` under `new` (explicitly or by default), if a
@@ -415,6 +658,7 @@ fn usable(l: Link) -> Result<Link> {
 }
 
 fn fresh<'p>(
+    setup: &Setup,
     r: &Route,
     accounts: &IndexMap<String, String>,
     last: &IndexMap<String, Link>,
@@ -444,7 +688,7 @@ fn fresh<'p>(
         Err(e @ (Error::Auth { .. } | Error::NoLongerOffered(_) | Error::BadAddress(_) | Error::Unsupported(_))) => {
             return Err(e);
         }
-        Err(e) => match cached.filter(|c| trusted(c, r, accounts, providers) && of_protocol(r, c, tcp)) {
+        Err(e) => match cached.filter(|c| trusted(c, r, accounts, providers) && fits(setup, r, c, tcp)) {
             Some(c) => c.clone(),
             None => {
                 return Err(match pinned {
@@ -504,7 +748,7 @@ fn again(
 mod tests {
     use super::*;
     use crate::compiler::tests::{opts, pairs, strs};
-    use crate::model::{Country, DnsRule, Prefs};
+    use crate::model::{Country, Disguise, DnsRule, Prefs, SsHop, Vmess};
     use crate::providers::{Field, encode, key_provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -564,12 +808,25 @@ mod tests {
         trusted: bool,
         listed: bool,
         id: &'static str,
+        /// Its servers forward tunnels to each other.
+        hops: bool,
+        /// [`Provider::connect`] contacts the server itself.
+        contacts: bool,
         connect: Option<Connect>,
     }
 
     impl Fake {
         fn new(best: Vec<Server>) -> Fake {
-            Fake { best, online: true, trusted: true, listed: true, id: "fake", connect: None }
+            Fake {
+                best,
+                online: true,
+                trusted: true,
+                listed: true,
+                id: "fake",
+                hops: false,
+                contacts: false,
+                connect: None,
+            }
         }
     }
 
@@ -616,6 +873,12 @@ mod tests {
         }
         fn falls_back(&self, account: &str) -> bool {
             account != "pasted"
+        }
+        fn native_hop(&self) -> bool {
+            self.hops
+        }
+        fn via_unsafe(&self) -> bool {
+            self.contacts
         }
     }
 
@@ -1582,5 +1845,360 @@ mod tests {
             assert_eq!(1280, mtu(&Setup { opts: opts("fake", "mtu", bad), ..s.clone() })["1"]);
         }
         assert_eq!(Some("auto".to_string()), s.opt("anything", "mtu"));
+    }
+
+    fn v2ray() -> Disguise {
+        let vmess =
+            Vmess { server: "203.0.113.1".into(), port: 443, uuid: "00000000-0000-0000-0000-000000000000".into() };
+        Disguise { vmess, wg_port: 2049 }
+    }
+
+    fn hop() -> SsHop {
+        SsHop { server: "198.51.100.7".into(), port: 8388, method: "aes-256-gcm".into(), password: "a-password".into() }
+    }
+
+    /// A tunnel to `s` that can also be reached by `ways`.
+    fn by(s: &Server, ways: Ways) -> Link {
+        let mut l = link(s);
+        if let Link::Wg { ways: w, .. } = &mut l {
+            *w = ways;
+        }
+        l
+    }
+
+    fn by_ss(s: &Server) -> Link {
+        by(s, Ways { ss: Some(hop()), ..Ways::default() })
+    }
+
+    fn by_v2ray(s: &Server) -> Link {
+        by(s, Ways { disguise: Some(v2ray()), ..Ways::default() })
+    }
+
+    /// `s` with the disguise `mode` on the fake provider's page.
+    fn on(s: &Setup, mode: &str) -> Setup {
+        Setup { opts: opts("fake", "disguise", mode), ..s.clone() }
+    }
+
+    fn peer(l: &Link) -> &WgPeer {
+        let Link::Wg { peer, .. } = l else { panic!("not WireGuard") };
+        peer
+    }
+
+    fn via(r: Route, first: &str) -> Route {
+        Route { via: Some(first.into()), ..r }
+    }
+
+    /// Why route `id` is blocked.
+    fn why(p: &Picked, id: &str) -> String {
+        assert!(!p.links.contains_key(id), "{id} has a tunnel");
+        p.blocked[id].to_string()
+    }
+
+    /// The same, for its Via: its provider isn't at fault.
+    fn why_via(p: &Picked, id: &str) -> String {
+        assert!(matches!(p.blocked[id], Error::Via(_)), "{:?}", p.blocked[id]);
+        why(p, id)
+    }
+
+    /// Moving an app, a website or the default onto a route is seen, by name and by the default; a disguise makes it count
+    /// for a provider that asks for one.
+    #[test]
+    fn moving_onto_a_route_is_seen() {
+        let routes = vec![Route::new("a", loc("NL")), via(Route::new("v", loc("DE")), "a")];
+        let s = Setup { apps: pairs(&[("x", "a")]), default_route: "a".into(), routes, ..Setup::default() };
+        let to_v = Setup { apps: pairs(&[("x", "v")]), ..s.clone() };
+        assert!(moved_onto(&s, &to_v, "v"));
+        assert!(moved_onto(&s, &Setup { default_route: "v".into(), ..s.clone() }, "v"));
+        assert!(moved_onto(&s, &Setup { apps: pairs(&[("x", "a"), ("y", "v")]), ..s.clone() }, "v"), "off the default");
+        assert!(moved_onto(&s, &Setup { sites: pairs(&[("example.com", "v")]), ..s.clone() }, "v"));
+        assert!(!moved_onto(&s, &s, "v"));
+        assert!(!moved_onto(&to_v, &Setup { apps: pairs(&[("x", "v"), ("y", "a")]), ..s.clone() }, "v"));
+        assert!(!moved_onto_disguised(&s, &to_v, "v"), "no disguise asked for");
+        assert!(moved_onto_disguised(&s, &on(&to_v, "v2ray"), "v"));
+        assert!(!moved_onto_disguised(&s, &on(&s, "v2ray"), "v"));
+    }
+
+    /// With a disguise on the page a tunnel goes through it, on the port behind it and without junk packets; the page's port
+    /// and MTU don't apply.
+    #[test]
+    fn a_disguise_decides_the_port_and_leaves_out_junk() {
+        let s = setup(vec![Route::new("1", loc("NL"))]);
+        let page = |mode: &str| Setup {
+            opts: IndexMap::from([(
+                "fake".to_string(),
+                pairs(&[("disguise", mode), ("junk", "on"), ("port", "443"), ("mtu", "1400")]),
+            )]),
+            ..s.clone()
+        };
+        let both = by(&a(), Ways { ss: Some(hop()), disguise: Some(v2ray()), ..Ways::default() });
+        let at = |mode: &str| {
+            peer(&ported(&page(mode), &IndexMap::from([("1".to_string(), both.clone())]), &none())["1"]).clone()
+        };
+        let p = at("shadowsocks");
+        assert_eq!(("203.0.113.1:51820", 1280, 0), (p.endpoint.as_str(), p.mtu, p.junk));
+        assert_eq!((Some(hop()), None), (p.ss, p.vmess));
+        let p = at("v2ray");
+        assert_eq!(("203.0.113.1:2049", 1280, 0), (p.endpoint.as_str(), p.mtu, p.junk));
+        assert_eq!((None, Some(v2ray().vmess)), (p.ss, p.vmess));
+        let p = at("off");
+        assert_eq!(("203.0.113.1:443", 1400, 5), (p.endpoint.as_str(), p.mtu, p.junk));
+        assert_eq!((None, None), (p.ss, p.vmess));
+    }
+
+    /// With a disguise on, no plain tunnel stands in, nor one in another disguise, new, kept or saved; a hop that can't be
+    /// used refuses only its own route.
+    #[test]
+    fn a_disguised_route_never_runs_plain() {
+        let r = Route::new("1", loc("NL"));
+        let s = setup(vec![r.clone(), Route::new("2", loc("DE"))]);
+        let answering = |f: fn(&Server) -> Link| Fake {
+            connect: Some(Box::new(move |l| {
+                Ok(match l.country_code.as_deref() {
+                    Some("NL") => f(l.pinned.as_ref().unwrap_or(&a())),
+                    _ => by(&b(), Ways { ss: Some(hop()), disguise: Some(v2ray()), ..Ways::default() }),
+                })
+            })),
+            ..Fake::new(vec![a(), b()])
+        };
+        let bad_hop =
+            |s: &Server| by(s, Ways { ss: Some(SsHop { method: "rc4-md5".into(), ..hop() }), ..Ways::default() });
+        let bad_port = |s: &Server| {
+            let mut l = by_ss(s);
+            if let Link::Wg { peer, .. } = &mut l {
+                peer.endpoint = format!("{}:x", s.ip);
+            }
+            l
+        };
+        let cases = [
+            ("shadowsocks", link as fn(&Server) -> Link, "Shadowsocks"),
+            ("shadowsocks", by_v2ray, "Shadowsocks"),
+            ("shadowsocks", bad_hop, "Shadowsocks"),
+            ("shadowsocks", bad_port, "Shadowsocks"),
+            ("v2ray", link, "V2Ray"),
+            ("v2ray", by_ss, "V2Ray"),
+        ];
+        for (mode, tunnel, said) in cases {
+            let s = on(&s, mode);
+            let out = pick_from(&s, &answering(tunnel), &none(), &[]);
+            assert!(why(&out, "1").contains(&format!("a can't be reached through {said} right now")), "{mode}");
+            assert!(out.links.contains_key("2"), "{mode}: the other route still runs");
+            // Nor is it kept from before, or taken from the cache.
+            let keep = IndexMap::from([("1".to_string(), tunnel(&a()))]);
+            let offline =
+                pick(&s, &keep, Some(&s), &acc(), &acc(), &none(), &IndexSet::new(), &none(), true, &none(), &|_| None);
+            assert!(!offline.links.contains_key("1"), "{mode}");
+            let down = Fake { online: false, ..Fake::new(vec![a()]) };
+            let last = IndexMap::from([(cache_key(&r), tunnel(&a()))]);
+            assert!(!pick_from(&s, &down, &last, &[]).links.contains_key("1"), "{mode}");
+        }
+        for (mode, tunnel) in [("shadowsocks", by_ss as fn(&Server) -> Link), ("v2ray", by_v2ray)] {
+            assert_eq!("a", name(&pick_from(&on(&s, mode), &answering(tunnel), &none(), &[]), "1"));
+        }
+    }
+
+    /// A pinned server comes without its hop while the provider's list can't be read: its last tunnel in the disguise
+    /// stands in.
+    #[test]
+    fn a_pinned_disguised_route_takes_its_last_disguised_tunnel() {
+        let r = Route::new("1", pinned("NL", &a()));
+        for (mode, tunnel) in [("shadowsocks", by_ss as fn(&Server) -> Link), ("v2ray", by_v2ray)] {
+            let s = on(&setup(vec![r.clone()]), mode);
+            let last = IndexMap::from([(cache_key(&r), tunnel(&a()))]);
+            let p = Fake::new(vec![a()]);
+            assert_eq!(tunnel(&a()), pick_from(&s, &p, &last, &[]).links["1"], "{mode}");
+            assert!(why(&pick_from(&s, &p, &none(), &[]), "1").contains("can't be reached through"), "{mode}");
+            assert!(pick_from(&s, &Fake { trusted: false, ..Fake::new(vec![a()]) }, &last, &[]).links.is_empty());
+        }
+    }
+
+    /// Which tunnels ran plain or straight though the saved setup asks for a disguise or a Via now, and what goes through
+    /// them: a link that offers the disguise ran plain too when it was off.
+    #[test]
+    fn exposed_tunnels_are_told_from_the_others() {
+        let set = |v: &[&str]| -> IndexSet<String> { v.iter().map(|s| s.to_string()).collect() };
+        let own = Route { wg: Some(peer(&link(&b())).clone()), ..via(Route::new("own", Location::default()), "1") };
+        let off = setup(vec![Route::new("1", loc("NL")), own]);
+        let now = on(&off, "v2ray");
+        let links = |l: Link| IndexMap::from([("1".to_string(), l), ("own".to_string(), link(&b()))]);
+        assert_eq!(set(&["1", "own"]), exposed_routes(&now, Some(&off), &links(by_v2ray(&a()))));
+        assert_eq!(set(&["1", "own"]), exposed_routes(&now, Some(&now), &links(link(&a()))));
+        assert_eq!(set(&["1", "own"]), exposed_routes(&now, None, &links(by_v2ray(&a()))));
+        assert_eq!(set(&["1", "own"]), exposed_routes(&now, Some(&on(&off, "shadowsocks")), &links(by_v2ray(&a()))));
+        assert_eq!(set(&[]), exposed_routes(&now, Some(&now), &links(by_v2ray(&a()))));
+        assert_eq!(set(&[]), exposed_routes(&off, Some(&now), &links(link(&a()))), "no longer asked for");
+        assert_eq!(set(&[]), exposed_routes(&now, Some(&off), &none()), "no tunnel, none of them plain");
+        // Nor straight to its server, or through another route, once a Via is chosen; without one again, any way will do.
+        let to = |first: Option<&str>, native: bool| {
+            let mut s = off.clone();
+            (s.routes[1].via, s.routes[1].via_native) = (first.map(String::from), native);
+            s
+        };
+        let through = to(Some("1"), false);
+        let tunnels = links(link(&a()));
+        for was in [to(None, false), to(Some("2"), false), to(Some("1"), true)] {
+            assert_eq!(set(&["own"]), exposed_routes(&through, Some(&was), &tunnels));
+        }
+        assert_eq!(set(&[]), exposed_routes(&through, Some(&through), &tunnels));
+        assert_eq!(set(&[]), exposed_routes(&to(None, false), Some(&through), &tunnels));
+        assert!(tightens_disguise(Some(&off), &now));
+        assert!(!tightens_disguise(None, &now) && !tightens_disguise(Some(&now), &now));
+        assert!(!tightens_disguise(Some(&now), &off));
+        let elsewhere = Setup { opts: opts("other", "disguise", "v2ray"), ..off.clone() };
+        assert!(!tightens_disguise(Some(&off), &elsewhere), "no route of that provider in use");
+    }
+
+    /// A route waits for the one it goes through, and is never sent straight to its server without it; a Via that can't be
+    /// used stops it before its provider is asked.
+    #[test]
+    fn a_via_waits_for_its_first_route() {
+        let own = Route { wg: Some(peer(&link(&b())).clone()), ..Route::new("own", Location::default()) };
+        let s = Setup {
+            routes: vec![Route::new("1", loc("NL")), via(own, "1")],
+            default_route: "own".into(),
+            ..Setup::default()
+        };
+        let up = pick_from(&s, &Fake::new(vec![a()]), &none(), &[]);
+        assert_eq!(vec!["1", "own"], up.links.keys().collect::<Vec<_>>());
+        let down = pick_from(&s, &Fake { online: false, ..Fake::new(vec![a()]) }, &none(), &[]);
+        assert!(why_via(&down, "own").contains("waits for"), "{down:?}");
+        let gone = Setup { routes: s.routes[1..].to_vec(), ..s };
+        assert!(why_via(&pick_from(&gone, &Fake::new(vec![a()]), &none(), &[]), "own").contains("no longer exists"));
+
+        let p = Fake { contacts: true, connect: Some(Box::new(|_| panic!("asked"))), ..Fake::new(vec![]) };
+        let s = Setup {
+            routes: vec![
+                Route { wg: Some(peer(&link(&b())).clone()), ..Route::new("1", loc("NL")) },
+                via(Route::new("2", loc("DE")), "1"),
+            ],
+            default_route: "2".into(),
+            ..Setup::default()
+        };
+        assert!(why_via(&pick_from(&s, &p, &none(), &[]), "2").contains("contacts its server directly"));
+    }
+
+    /// A tunnel through another route is smaller, an imported one too; and on the Automatic protocol it stays WireGuard.
+    #[test]
+    fn a_via_makes_room_and_stays_on_wire_guard() {
+        let own = Route { wg: Some(peer(&link(&b())).clone()), ..Route::new("own", Location::default()) };
+        let s = setup(vec![Route::new("1", loc("NL")), via(own, "1"), via(Route::new("2", loc("DE")), "1")]);
+        let s = Setup { opts: opts("fake", "mtu", "1400"), ..s };
+        let links = ["1", "own", "2"].map(|id| (id.to_string(), link(&a()))).into();
+        let mtu: Vec<i32> = ported(&s, &links, &none()).values().map(|l| peer(l).mtu).collect();
+        assert_eq!(vec![1400, 1200, 1200], mtu);
+        let auto = Route::new("2", Location { protocol: Some(AUTO_PROTOCOL.into()), ..loc("DE") });
+        let p = Fake::new(vec![a()]);
+        let falls = |r: &Route| falls_back(r, &acc(), &|_| Some(&p as &dyn Provider));
+        assert!(falls(&auto) && !falls(&via(auto, "1")));
+    }
+
+    /// A disguise on the provider's page of either route refuses the Via: never sent without the one or the other.
+    #[test]
+    fn a_disguise_on_either_side_refuses_the_via() {
+        let answering = |id: &'static str, s: fn() -> Server| Fake {
+            id,
+            connect: Some(Box::new(move |_| Ok(by_ss(&s())))),
+            ..Fake::new(vec![s()])
+        };
+        let (one, two) = (answering("one", a), answering("two", b));
+        let at = |p: &str, code: &str| Location { provider: p.into(), ..loc(code) };
+        let routes = vec![via(Route::new("exit", at("one", "NL")), "entry"), Route::new("entry", at("two", "DE"))];
+        let s = Setup { routes, default_route: "exit".into(), ..Setup::default() };
+        let run = |s: &Setup| {
+            let accounts = pairs(&[("one", "acc"), ("two", "acc")]);
+            pick(s, &none(), None, &none(), &accounts, &none(), &IndexSet::new(), &none(), false, &none(), &|id| {
+                Some(if id == "one" { &one as &dyn Provider } else { &two })
+            })
+        };
+        assert!(run(&s).blocked.is_empty());
+        for p in ["one", "two"] {
+            let r = run(&Setup { opts: opts(p, "disguise", "shadowsocks"), ..s.clone() });
+            assert!(why_via(&r, "exit").contains("Disguise doesn't work with Via yet"), "{p}");
+            assert!(r.links.contains_key("entry"), "{p}");
+        }
+    }
+
+    /// The provider's own multi-hop: one tunnel to the exit's forwarding port at the first server, moved by no setting,
+    /// made again each time and never remembered. What it needs and doesn't have blocks it, never sends it straight.
+    #[test]
+    fn a_multi_hop_goes_to_the_first_server() {
+        let se = || Server { country: "SE".into(), public_key: "its own".into(), ..b() };
+        let forwards = |s: &Server| by(s, Ways { hop_port: Some(4000), ..Ways::default() });
+        let p = Fake {
+            hops: true,
+            connect: Some(Box::new(move |l| {
+                Ok(if l.country_code.as_deref() == Some("SE") { forwards(&se()) } else { link(&a()) })
+            })),
+            ..Fake::new(vec![a(), b()])
+        };
+        let hop = Route { via_native: true, ..via(Route::new("se", loc("SE")), "nl") };
+        let s = Setup {
+            routes: vec![Route::new("nl", loc("NL")), hop.clone()],
+            default_route: "se".into(),
+            ..Setup::default()
+        };
+        let r = pick_from(&s, &p, &none(), &[]);
+        assert_eq!(vec!["se"], r.links.keys().collect::<Vec<_>>(), "the first one has no tunnel of its own");
+        let l = &r.links["se"];
+        assert_eq!(("203.0.113.1:4000", Some("203.0.113.1")), (peer(l).endpoint.as_str(), l.hop_entry()));
+        assert_eq!((se().public_key, se().name), (peer(l).public_key.clone(), l.server().name.clone()));
+        assert_eq!(None, r.remember[&cache_key(&hop)].hop_entry(), "saved as the straight one");
+        let set = Setup {
+            opts: IndexMap::from([("fake".to_string(), pairs(&[("port", "443"), ("mtu", "1400"), ("junk", "on")]))]),
+            ..s.clone()
+        };
+        let installed = peer(&ported(&set, &r.links, &none())["se"]).clone();
+        assert_eq!(("203.0.113.1:4000", 1400, 5), (installed.endpoint.as_str(), installed.mtu, installed.junk));
+
+        // Not kept: a changed or removed Via never lingers. Offline, it waits rather than go straight.
+        let offline = |s: &Setup, keep: &IndexMap<String, Link>, refused: &IndexMap<String, Error>| {
+            pick(s, keep, Some(s), &acc(), &acc(), &none(), &IndexSet::new(), refused, true, &none(), &|_| {
+                Some(&p as &dyn Provider)
+            })
+        };
+        assert!(waiting(&offline(&s, &r.links, &none()).blocked["se"]));
+        let straight = IndexMap::from([("se".to_string(), forwards(&se())), ("nl".to_string(), link(&a()))]);
+        assert!(waiting(&offline(&s, &straight, &none()).blocked["se"]), "its first server isn't known");
+        let used = Setup { apps: pairs(&[("x", "nl")]), ..s.clone() };
+        assert_eq!(Some("203.0.113.1"), offline(&used, &straight, &none()).links["se"].hop_entry());
+
+        // The first server no longer offered: also when the saved pin would stand in.
+        let gone = IndexMap::from([("nl".to_string(), Error::NoLongerOffered("nl #1".into()))]);
+        let r = offline(&s, &straight, &gone);
+        assert!(matches!(&r.blocked["se"], Error::EntryGone { server, .. } if server == "nl #1"));
+        assert!(why(&r, "se").contains("on a server that's no longer offered"));
+
+        let refused = |f: Connect| {
+            why_via(
+                &pick_from(&s, &Fake { hops: true, connect: Some(f), ..Fake::new(vec![a(), b()]) }, &none(), &[]),
+                "se",
+            )
+        };
+        assert!(refused(Box::new(|_| Ok(link(&a())))).contains("doesn't say how to reach it by multi-hop"));
+        assert!(refused(Box::new(move |_| Ok(forwards(&a())))).contains("are on the same server"));
+        let same_country = refused(Box::new(move |l| {
+            let nl = |s: Server| Server { country: "NL".into(), ..s };
+            Ok(if l.country_code.as_deref() == Some("SE") { forwards(&nl(b())) } else { link(&nl(a())) })
+        }));
+        assert!(same_country.contains("must be in two different countries"), "{same_country}");
+        assert!(
+            why_via(&pick_from(&s, &Fake::new(vec![a()]), &none(), &[]), "se")
+                .contains("two routes of the same provider"),
+            "a provider without multi-hop"
+        );
+    }
+
+    /// The other ways to a server are saved with its tunnel, and a tunnel without any is saved as before.
+    #[test]
+    fn the_ways_to_a_server_are_saved() {
+        let all = Ways {
+            disguise: Some(v2ray()),
+            ss: Some(hop()),
+            hop_port: Some(4000),
+            hop_entry: Some("203.0.113.9".into()),
+        };
+        let l = by(&a(), all);
+        assert_eq!(l, serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap());
+        let one = serde_json::to_string(&by_ss(&a())).unwrap();
+        assert!(one.contains(r#""ways":{"ss":{"#) && !one.contains("disguise") && !one.contains("hop"), "{one}");
     }
 }
