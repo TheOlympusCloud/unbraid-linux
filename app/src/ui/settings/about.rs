@@ -289,15 +289,25 @@ mod tests {
         assert_eq!(vec!["Check for updates"], titles(&off));
         assert_eq!((Act::Updates, End::Toggle, false), (off.rows[0].act, off.rows[0].end, off.rows[0].checked));
         assert!(off.caption.contains("GitHub sees your own IP address"));
-        let on = |latest: Option<&str>| {
-            let g = page(UpdateState::known(latest));
+        let row = |u: UpdateState| {
+            let g = page(u);
             assert_eq!(vec!["Updates", "Check for updates"], titles(&g));
             assert!(g.rows[1].checked);
             (g.rows[0].sub.clone(), g.rows[0].arg.clone())
         };
+        let on = |latest| row(UpdateState::known(latest));
+        // A check that got no answer: what is newest is no longer known, unless a newer version already was.
+        let failing = |latest| {
+            let mut u = UpdateState::known(Some(latest));
+            u.failed = true;
+            row(u)
+        };
         assert_eq!((format!("Version {}", updates::INSTALLED), String::new()), on(None));
         assert_eq!(("You have the latest version".into(), String::new()), on(Some(updates::INSTALLED)));
-        assert_eq!(("Version 999.0.0-1 is out".into(), updates::DOWNLOAD.into()), on(Some("999.0.0-1")));
+        assert_eq!((format!("Version {}", updates::INSTALLED), String::new()), failing(updates::INSTALLED));
+        for newer in [on(Some("999.0.0-1")), failing("999.0.0-1")] {
+            assert_eq!(("Version 999.0.0-1 is out".into(), updates::DOWNLOAD.into()), newer);
+        }
         assert!(updates::DOWNLOAD.starts_with(SOURCE));
     }
 

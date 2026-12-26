@@ -58,7 +58,7 @@ pub struct UpdateState {
     pub asked: bool,
     last_attempt_ms: i64,
     /// Whether the last attempt got no valid answer: one is saved as such until its answer is written ([`due`]).
-    failed: bool,
+    pub(crate) failed: bool,
     /// The newest release GitHub has told of.
     pub latest: Release,
     /// The release whose card was dismissed, and the newest one a notification was shown for.
@@ -81,9 +81,9 @@ impl UpdateState {
         self.newer().filter(|&r| r > self.dismissed)
     }
 
-    /// Whether GitHub named a release yet.
+    /// Whether GitHub named the newest release when last asked: what it said before a check that failed may be old.
     pub fn answered(&self) -> bool {
-        self.latest != Release::default()
+        self.latest != Release::default() && !self.failed
     }
 
     /// Checks on or off, as the user said when asked or in Settings.

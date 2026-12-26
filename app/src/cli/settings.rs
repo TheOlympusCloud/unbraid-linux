@@ -128,6 +128,7 @@ mod tests {
         assert_eq!(OK, ask(&w, Cmd::Settings(SettingsCmd::DirectPing { switch: Switch::Off })).code);
         assert!(!w.setup().prefs.direct_ping);
     }
+
     /// Checking for updates is off until switched on, and either answer counts as having been asked.
     #[test]
     fn updates() {

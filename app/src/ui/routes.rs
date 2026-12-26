@@ -397,7 +397,7 @@ fn update_card(u: &UpdateState) -> (String, String) {
         Some(r) => (format!("Version {r} is out. {}", updates::NEWS), "Download".into()),
         None if !u.asked => (
             format!(
-                "{APP} can check for new versions: about once a day, it would ask GitHub for the newest version number, over your normal connection."
+                "{APP} can check for new versions. About once a day it asks GitHub for the newest version number, over your normal connection, so GitHub sees your own IP address."
             ),
             "Turn on".into(),
         ),
@@ -1218,10 +1218,8 @@ mod tests {
             (v.update, v.update_action)
         };
         let (text, action) = card(&f);
-        assert!(
-            text.contains("about once a day") && text.contains("GitHub") && text.contains("normal connection"),
-            "{text}"
-        );
+        assert!(text.contains("bout once a day") && text.contains("normal connection"), "{text}");
+        assert!(text.contains("GitHub sees your own IP address"), "{text}");
         assert_eq!("Turn on", action);
         for on in [true, false] {
             f.updates.answer(on);
