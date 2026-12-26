@@ -21,6 +21,10 @@ connects to, and why.
   and never sent anywhere.
 - Statistics, when you turn them on, and speed test results are kept only on your computer. They hold how much data
   each app moved, and each website you gave a route of its own; nothing else of where you browse.
+- *Copy a report* (Settings, About & support) and `unbraid report` only give you a text to paste where you choose;
+  unbraid sends it nowhere. It names the versions of unbraid and your system, your desktop, the providers and countries
+  of your routes, a few settings and counts. It holds no keys, accounts, addresses, app names, websites or names you
+  typed.
 
 ## What it connects to
 
@@ -84,10 +88,16 @@ connects to, and why.
   (`locate.measurementlab.net`) and the M-Lab server it names, through the exit being tested. M-Lab publishes every
   result with the address it came from, which is that exit's: see
   [M-Lab's privacy policy](https://www.measurementlab.net/privacy/).
+- **Checks for a new version**, only after you turn them on: the welcome asks, or Routes does once, and *Check for
+  updates* (Settings, About & support) or `unbraid settings updates off` turns them off again. unbraid then asks GitHub
+  (`api.github.com`) for this project's latest release about once a day, or an hour later when GitHub gave no answer. The
+  request names only unbraid and its version. It uses your normal connection, not the VPN, so GitHub sees your own IP
+  address. Nothing is downloaded or installed.
 
 Each of these services handles what it receives under its own privacy policy.
 
-Links in the app, such as a provider's account page, open in your web browser. unbraid doesn't check for updates or
-download anything else: the introduction film, the fonts and the icons come in the package.
+Links in the app, such as a provider's account page, open in your web browser. *Need a VPN account?* opens a page of
+unbraid.app, the Android app's website, whose links to providers may earn Quiet Crafts a commission; unbraid adds nothing
+to the address. unbraid downloads nothing else: the introduction film, the fonts and the icons come in the package.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).

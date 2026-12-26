@@ -25,6 +25,7 @@ use unbraid::ts_ping::{Ping, Reply};
 use unbraid::ui::importer::{self as ilogic, Draft};
 use unbraid::ui::settings::{self as logic, Act, End, Glyph};
 use unbraid::ui::status::Tone;
+use unbraid::updates::UpdateState;
 use unbraid::vpn::{TsNode, VpnState};
 
 slint::slint! {
@@ -74,7 +75,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -203,6 +204,7 @@ struct World {
     ts_node: Option<SignIn>,
     network: Status,
     paused_on: Option<String>,
+    copied: Option<bool>,
 }
 
 impl World {
@@ -252,6 +254,7 @@ impl World {
             ts_node: None,
             network: Status::default(),
             paused_on: None,
+            copied: None,
         }
     }
 
@@ -292,6 +295,8 @@ impl World {
             theme: self.theme,
             close_to_tray: true,
             remember_window: true,
+            updates: &UpdateState::default(),
+            copied: self.copied,
             stats_size: 0,
             key_file: None,
             wg_error: None,
@@ -771,6 +776,23 @@ fn about_legal_and_licences() {
         let px = render(&shot, 1280, 800, &dir.join(file));
         assert_eq!(SURFACE, at(&px, 1280, 1000, 140), "{file}: the first group");
     }
+    // Its switch and Copy a report, clicked; then the end of the page in the smallest window, the report copied.
+    let shot = World::new().at(&["about"]).shot(false, true);
+    let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+    let (u, c) = (asked.clone(), asked.clone());
+    SettingsPage::get(&shot).on_set_updates(move |on| u.borrow_mut().push(format!("updates {on}")));
+    SettingsPage::get(&shot).on_copy_report(move || c.borrow_mut().push("report".into()));
+    shoot(&shot, 1280, 800, Duration::from_secs(1));
+    click(&shot, 900.0, 342.0);
+    click(&shot, 900.0, 757.0);
+    assert_eq!(["updates true", "report"], asked.borrow()[..]);
+    drop(shot);
+    let shot = World { copied: Some(true), ..World::new() }.at(&["about"]).shot(true, false);
+    shoot(&shot, 880, 600, Duration::from_secs(1));
+    let position = LogicalPosition::new(600.0, 400.0);
+    shot.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -5000.0 });
+    render(&shot, 880, 600, &dir.join("settings-about-end-small.png"));
+    drop(shot);
     let shot = World::new().at(&["legal", "notices"]).shot(false, true);
     let started = std::time::Instant::now();
     let px = render(&shot, 1280, 800, &dir.join("settings-licences.png"));

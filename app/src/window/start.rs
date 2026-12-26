@@ -3,8 +3,8 @@
 use super::{
     APPS, AppWindow, ProfileChip, ROUTES, SETTINGS, Strand, TourPage, WelcomePage, WelcomeStep, Win, list, text, with,
 };
-use crate::desktop;
 use crate::ui::{settings, tour, welcome};
+use crate::{app, desktop};
 use slint::Global;
 
 #[derive(Default)]
@@ -20,10 +20,12 @@ pub struct Glue {
 
 pub(super) fn wire(w: &AppWindow) {
     let p = WelcomePage::get(w);
-    p.on_done(|| {
+    p.on_done(|updates| {
         with(|win| {
             let fresh = win.s.borrow().fresh.unwrap_or(true);
             tour::welcome_seen(fresh);
+            // Only now does a yes count: nothing is asked of GitHub before the welcome is done.
+            app::store().updates.edit(|u| u.answer(updates));
             win.refresh();
         });
     });
@@ -79,6 +81,8 @@ pub(super) fn show_welcome(win: &Win) {
     g.welcome = true;
     let v = welcome::view();
     let p = WelcomePage::get(&win.w);
+    let updates = app::store().updates.state();
+    p.set_updates(if updates.asked { updates.enabled.into() } else { -1 });
     p.set_steps(list(
         v.steps
             .iter()

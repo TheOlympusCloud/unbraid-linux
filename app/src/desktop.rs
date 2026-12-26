@@ -247,9 +247,9 @@ pub fn clip_text() -> Option<String> {
     clipboard(|c| c.get_text())
 }
 
-/// Puts `text` on the clipboard.
-pub fn copy(text: &str) {
-    clipboard(|c| c.set_text(text));
+/// Puts `text` on the clipboard; false when there is none to put it on.
+pub fn copy(text: &str) -> bool {
+    clipboard(|c| c.set_text(text)).is_some()
 }
 
 /// Empties the clipboard (a secret must not stay there for the next app to read).

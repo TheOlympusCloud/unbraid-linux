@@ -467,6 +467,8 @@ mod tests {
             wg_error: None,
             network: &w.network,
             paused_on: None,
+            updates: &UpdateState::default(),
+            copied: None,
             now: 0,
         });
         let rows = &v.groups[0].rows;

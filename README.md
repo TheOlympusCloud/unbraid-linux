@@ -142,6 +142,9 @@ other apps reach it through their own exit, like any other server. Turn off your
 takes all traffic with two half routes (OpenVPN's `redirect-gateway def1`, openfortivpn's `--half-internet-routes`):
 those routes come before unbraid's, so no app would reach its exit.
 
+unbraid can tell you when a new version is out: turn on *Check for updates* in Settings, About & support. It never
+installs one by itself: download the new package and install it over the old one. Your settings stay.
+
 Upgrading the package restarts the engine, which ends the connection. unbraid, if it is open, connects again a few
 seconds later; until then apps use your normal connection.
 
@@ -149,8 +152,8 @@ seconds later; until then apps use your normal connection.
 
 Open unbraid from your launcher. The first start plays a 16-second introduction, which a click or Esc skips. It plays
 through GStreamer's good plug-ins, which the package recommends (`gst-plugins-good` on Arch); without them, the window
-simply opens. Then a short welcome leads to signing in. After that, give apps their exits on the Apps page, and
-connect on Routes.
+simply opens. Then a short welcome, which asks whether to check for new versions, leads to signing in. After that, give
+apps their exits on the Apps page, and connect on Routes.
 
 The window is laid out for a computer. The sidebar keeps the connection and its power button in view, with the pages:
 Routes, Apps, Stats and Settings; in a narrow window it folds to icons. Apps is a table to search and sort, with the
@@ -232,6 +235,8 @@ unbraid profile network wifi Home --name "My house"       # one Wi-Fi's own prof
 unbraid home trusted-wifi add                             # trust the Wi-Fi you're on
 unbraid home trusted-wifi on                              # reach home directly on the Wi-Fi you trust
 unbraid settings direct-ping on                           # ping over your normal connection
+unbraid settings updates on                               # tell you when a new version is out; off until you say so
+unbraid report                                            # a text for a bug report: no names, keys or addresses
 unbraid tailscale server --url https://headscale.example.com --auth-key-file ~/.ts-key
 unbraid tailscale devices                                 # everything on your tailnet, by the name the console gives it
 unbraid tailscale ping my-phone                           # directly or through a relay, and how long it takes
@@ -592,6 +597,10 @@ user ID, which they can't change.
 On a computer with several users, the connection belongs to the user who started it. While it runs, every user's
 programs follow that user's routes, and that user's statistics list their connections too. Another user takes it over
 with an administrator's password.
+
+For a bug report, *Copy a report* (Settings, About & support) or `unbraid report` gives a text with your versions, the
+providers and countries your routes use, a few settings and counts. It holds no keys, accounts, addresses, app names or
+names you typed, and unbraid sends it nowhere: paste it where you want it.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 

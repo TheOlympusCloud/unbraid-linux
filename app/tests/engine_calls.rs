@@ -138,7 +138,7 @@ async fn ivpns_keys_come_from_the_engine() {
     let (public, psk, refused) = asked.await.unwrap();
     let size = |s: &str| BASE64_STANDARD.decode(s).unwrap().len();
     assert_eq!((1568, 32), (size(&public), size(&psk)));
-    assert_eq!("Couldn't make a quantum-safe key: bad Kyber-1024 ciphertext", refused);
+    assert_eq!("Couldn't make a quantum-safe key (bad Kyber-1024 ciphertext)", refused);
 }
 
 /// Signing in needs no engine service, only the worker: there is none on this socket.

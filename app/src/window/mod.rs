@@ -497,6 +497,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(live.auto.not_switched.subscribe());
     follow(app::store().unsaved.subscribe());
     follow(app::store().unreadable.subscribe());
+    follow(app::store().updates.subscribe());
     follow(ui.signed_in.subscribe());
     follow(ui.apps.subscribe());
     follow(ui.disclosed.subscribe());

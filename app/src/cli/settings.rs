@@ -1,4 +1,4 @@
-//! `unbraid settings`: the local network, starting at login, the tray, the window and the theme.
+//! `unbraid settings`: the local network, starting at login, the tray, the window, the theme and checking for updates.
 
 use super::serve::{on_off, table};
 use super::*;
@@ -37,6 +37,8 @@ pub enum SettingsCmd {
     RememberWindow { switch: Switch },
     /// The window's theme
     Theme { theme: Theme },
+    /// Ask GitHub about once a day whether a newer unbraid is out, and tell you when one is
+    Updates { switch: Switch },
 }
 
 pub(super) fn settings(ui: &Arc<Ui>, c: &SettingsCmd) -> Reply {
@@ -56,6 +58,7 @@ pub(super) fn settings(ui: &Arc<Ui>, c: &SettingsCmd) -> Reply {
                 ds::Theme::Light => "light",
             };
             let (close, remember) = (*ds::close_to_tray().borrow(), *ds::remember_window().borrow());
+            let updates = ui.store().updates.state().enabled;
             let rows = vec![
                 vec!["lan".into(), on_off(s.prefs.lan).into()],
                 vec!["direct-ping".into(), on_off(s.prefs.direct_ping).into()],
@@ -65,11 +68,12 @@ pub(super) fn settings(ui: &Arc<Ui>, c: &SettingsCmd) -> Reply {
                 vec!["close-to-tray".into(), on_off(close).into()],
                 vec!["remember-window".into(), on_off(remember).into()],
                 vec!["theme".into(), theme.into()],
+                vec!["updates".into(), on_off(updates).into()],
                 vec!["statistics".into(), on_off(s.prefs.stats).into()],
             ];
             Reply::ok(table(&["SETTING", "VALUE"], &rows)).with(json!({
                 "lan": s.prefs.lan, "direct_ping": s.prefs.direct_ping, "start_at_login": a.enabled(), "connect_at_login": a.connects(), "start_minimised": a.minimised(),
-                "close_to_tray": close, "remember_window": remember, "theme": theme, "statistics": s.prefs.stats,
+                "close_to_tray": close, "remember_window": remember, "theme": theme, "updates": updates, "statistics": s.prefs.stats,
             }))
         }
         SettingsCmd::Lan { switch } => {
@@ -100,6 +104,10 @@ pub(super) fn settings(ui: &Arc<Ui>, c: &SettingsCmd) -> Reply {
             crate::window::poke();
             Reply::ok("")
         }
+        SettingsCmd::Updates { switch } => {
+            ui.store().updates.edit(|u| u.answer(switch.on()));
+            Reply::ok("")
+        }
     }
 }
 
@@ -119,5 +127,18 @@ mod tests {
         assert_eq!(json!(true), ask(&w, Cmd::Settings(SettingsCmd::Show)).data["direct_ping"]);
         assert_eq!(OK, ask(&w, Cmd::Settings(SettingsCmd::DirectPing { switch: Switch::Off })).code);
         assert!(!w.setup().prefs.direct_ping);
+    }
+
+    /// Checking for updates is off until switched on, and either answer counts as having been asked.
+    #[test]
+    fn updates() {
+        let w = nord(base());
+        let state = || w.ui.store().updates.state();
+        let show = || ask(&w, Cmd::Settings(SettingsCmd::Show)).data["updates"].clone();
+        assert_eq!((json!(false), false), (show(), state().asked));
+        assert_eq!(OK, ask(&w, Cmd::Settings(SettingsCmd::Updates { switch: Switch::On })).code);
+        assert_eq!((json!(true), true), (show(), state().asked));
+        assert_eq!(OK, ask(&w, Cmd::Settings(SettingsCmd::Updates { switch: Switch::Off })).code);
+        assert_eq!((json!(false), true), (show(), state().asked));
     }
 }

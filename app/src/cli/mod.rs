@@ -14,6 +14,7 @@ mod place;
 mod profile;
 mod provider;
 mod recovery;
+mod report;
 mod route;
 pub mod serve;
 mod server;
@@ -223,7 +224,7 @@ pub enum Cmd {
     /// Protection: unbraid's DNS filter, where it applies, and local names
     #[command(subcommand)]
     Dns(DnsCmd),
-    /// The local network, starting at login, the tray, the window and the theme
+    /// The local network, starting at login, the tray, the window, the theme and checking for updates
     #[command(subcommand)]
     Settings(SettingsCmd),
     /// Statistics, recorded only on this computer
@@ -234,6 +235,8 @@ pub enum Cmd {
     /// What unbraid asks you to agree to before it starts, and reads your apps
     #[command(subcommand)]
     Consent(ConsentCmd),
+    /// Print a report to paste into a bug report: no keys, accounts, addresses or app names
+    Report,
     /// Sign out of every provider and Tailscale, and forget your own servers' routes: back to the first run
     SignOutAll {
         /// Yes, sign out of everything

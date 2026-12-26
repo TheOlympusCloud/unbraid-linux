@@ -53,6 +53,7 @@ use crate::ts_login::{self, SignIn};
 use crate::ts_ping::Ping;
 use crate::ui::importer::NAME;
 use crate::ui::status::Tone;
+use crate::updates::{self, UpdateState};
 use crate::vpn::{Phase, VpnState};
 use crate::{APP, VERSION_NAME};
 use indexmap::IndexMap;
@@ -149,6 +150,10 @@ pub enum Act {
     RemoveNames,
     /// The tailnet's own DNS rules answer their names.
     TailnetRules,
+    /// Checks for a newer version, about once a day.
+    Updates,
+    /// Copies the report for a bug report.
+    Report,
 }
 
 /// What ends a row.
@@ -439,6 +444,9 @@ pub struct Inputs<'a> {
     pub theme: Theme,
     pub close_to_tray: bool,
     pub remember_window: bool,
+    pub updates: &'a UpdateState,
+    /// Whether the report reached the clipboard, once Copy a report was clicked on this page.
+    pub copied: Option<bool>,
     /// The statistics file's size in bytes ([`crate::stats::size`]).
     pub stats_size: u64,
     /// Where the key that seals the setup sits in a file, home as "~" ([`crate::keyring::in_file`]); none in a keyring.
@@ -619,6 +627,8 @@ pub(super) mod tests {
         pub(super) ts_key_slow: bool,
         pub(super) network: Status,
         pub(super) paused_on: Option<String>,
+        pub(super) updates: UpdateState,
+        pub(super) copied: Option<bool>,
     }
 
     impl World {
@@ -668,6 +678,8 @@ pub(super) mod tests {
                 ts_key_slow: false,
                 network: Status::default(),
                 paused_on: None,
+                updates: UpdateState::default(),
+                copied: None,
             }
         }
 
@@ -705,6 +717,8 @@ pub(super) mod tests {
                 theme: Theme::System,
                 close_to_tray: true,
                 remember_window: true,
+                updates: &self.updates,
+                copied: self.copied,
                 stats_size: self.size,
                 key_file: None,
                 wg_error: None,

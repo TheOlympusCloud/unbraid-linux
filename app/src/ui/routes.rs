@@ -12,6 +12,7 @@ use crate::ui::profiles::{UseBarView, use_bar};
 use crate::ui::stats::rate;
 use crate::ui::websites::count as sites_count;
 use crate::ui::{drop_removes, route_refused};
+use crate::updates::{self, UpdateState};
 use crate::vpn::{self, Ask, MISSING_APPS, Phase, TsNode, VpnState, vpn_on};
 use indexmap::{IndexMap, IndexSet};
 use std::collections::HashSet;
@@ -65,6 +66,7 @@ pub struct Inputs<'a> {
     pub tailnet: Option<&'a str>,
     /// Live speeds; read while statistics are recorded.
     pub live: Option<&'a stats::Live>,
+    pub updates: &'a UpdateState,
     /// Now, in epoch ms: the connection's clock and a pause's ring.
     pub now: i64,
 }
@@ -263,6 +265,9 @@ pub struct RoutesView {
     pub missing_apps: String,
     /// Websites on a route that no longer exists, said once with Remove; "" when none.
     pub missing_sites: String,
+    /// A newer unbraid is out, or whether to check for one, asked once; "" when neither. Its button is `update_action`.
+    pub update: String,
+    pub update_action: String,
     pub default_route: RouteCard,
     pub exceptions: Vec<RouteCard>,
     /// No exception yet, for an app or a website: the note that every app takes the default route.
@@ -386,6 +391,20 @@ pub fn missing_apps_text(n: usize) -> String {
         (format!("{n} apps use a route that no longer exists, so they're"), "them")
     };
     format!("{who} offline. Choose a route for {them}.")
+}
+
+/// The card about newer versions and its button: one that is out, until it is dismissed, or the question whether to check.
+fn update_card(u: &UpdateState) -> (String, String) {
+    match u.card() {
+        Some(r) => (format!("Version {r} is out. {}", updates::NEWS), "Download".into()),
+        None if !u.asked => (
+            format!(
+                "{APP} can check for new versions. About once a day it asks GitHub for the newest version number, over your normal connection, so GitHub sees your own IP address."
+            ),
+            "Turn on".into(),
+        ),
+        None => Default::default(),
+    }
 }
 
 /// `n` websites whose route no longer exists: blocked until they get another.
@@ -989,6 +1008,7 @@ pub fn view(i: &Inputs) -> RoutesView {
     // What the page says itself, with a way to fix it, isn't said again as the connection's error.
     let missing_apps = shown.apps_on_missing().len();
     let missing_sites = shown.sites_on_missing().len();
+    let (update, update_action) = update_card(i.updates);
     let error = vpn.error.as_ref().map(|e| {
         let e = if missing_apps > 0 { e.replace(MISSING_APPS, "") } else { e.clone() };
         if shown.default_missing() { e.replace(MISSING_DEFAULT, "") } else { e }.trim().to_string()
@@ -1077,6 +1097,8 @@ pub fn view(i: &Inputs) -> RoutesView {
         default_missing: !shown.default_route.is_empty() && shown.default_missing(),
         missing_apps: if missing_apps > 0 { missing_apps_text(missing_apps) } else { String::new() },
         missing_sites: if missing_sites > 0 { missing_sites_text(missing_sites) } else { String::new() },
+        update,
+        update_action,
         default_route,
         exceptions,
         all_default: shown.apps.values().all(|r| *r == shown.default_route)
@@ -1177,6 +1199,7 @@ mod tests {
         paused_on: Option<&'static str>,
         key_pending: bool,
         running: Option<Setup>,
+        updates: UpdateState,
     }
 
     impl Fixture {
@@ -1191,6 +1214,7 @@ mod tests {
                 paused_on: None,
                 key_pending: false,
                 running: None,
+                updates: UpdateState::default(),
             }
         }
         fn view(&self, viewing: Option<&str>) -> RoutesView {
@@ -1211,9 +1235,36 @@ mod tests {
                 key_pending: self.key_pending,
                 tailnet: None,
                 live: None,
+                updates: &self.updates,
                 now: 0,
             })
         }
+    }
+
+    /// Whether to check for new versions is asked until it is answered; then only a newer version shows, until dismissed.
+    #[test]
+    fn a_card_for_new_versions() {
+        let mut f = Fixture::new(set_up());
+        let card = |f: &Fixture| {
+            let v = f.view(None);
+            (v.update, v.update_action)
+        };
+        let (text, action) = card(&f);
+        assert!(text.contains("About once a day") && text.contains("normal connection"), "{text}");
+        assert!(text.contains("GitHub sees your own IP address"), "{text}");
+        assert_eq!("Turn on", action);
+        for on in [true, false] {
+            f.updates.answer(on);
+            assert_eq!((String::new(), String::new()), card(&f));
+        }
+        f.updates = UpdateState::known(Some("999.0.0-1"));
+        assert_eq!(
+            "Version 999.0.0-1 is out. Download it from GitHub and install it over this one. Your settings stay.",
+            card(&f).0
+        );
+        assert_eq!("Download", card(&f).1);
+        f.updates.dismiss();
+        assert_eq!((String::new(), String::new()), card(&f));
     }
 
     /// The approved screenshot: Netherlands for every other app, the United States and Italy for two apps each, Direct for
@@ -1472,6 +1523,7 @@ mod tests {
             key_pending: false,
             tailnet: None,
             live: None,
+            updates: &UpdateState::default(),
             now: 3_723_000 + 1_000,
         });
         assert_eq!(
@@ -1859,6 +1911,7 @@ mod tests {
                 key_pending: false,
                 tailnet: None,
                 live: None,
+                updates: &UpdateState::default(),
                 now: 0,
             })
         };
