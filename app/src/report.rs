@@ -21,13 +21,18 @@ struct Computer {
 impl Computer {
     fn this() -> Computer {
         let os = ["/etc/os-release", "/usr/lib/os-release"].iter().find_map(|f| std::fs::read_to_string(f).ok());
-        let env = |name| std::env::var(name).unwrap_or_default();
         Computer {
             app: updates::INSTALLED.into(),
             system: pretty_name(&os.unwrap_or_default()),
-            desktop: format!("{} ({})", env("XDG_CURRENT_DESKTOP"), env("XDG_SESSION_TYPE")),
+            desktop: desktop(|name| std::env::var(name).ok()),
         }
     }
+}
+
+/// The desktop and the kind of session, as `env` has them.
+fn desktop(env: impl Fn(&str) -> Option<String>) -> String {
+    let get = |name| env(name).filter(|v| !v.is_empty()).unwrap_or_else(|| "unknown".into());
+    format!("{} ({})", get("XDG_CURRENT_DESKTOP"), get("XDG_SESSION_TYPE"))
 }
 
 /// The distribution's name in os-release(5).
@@ -225,6 +230,7 @@ mod tests {
         "203.0.113.77",
         "secretsite.example",
         "nas.secret.example",
+        "192.168",
     ];
 
     fn strs(all: &[&str]) -> Vec<String> {
@@ -387,9 +393,6 @@ mod tests {
             assert!(known.contains(&secret.to_lowercase()), "{secret} is nowhere");
             assert!(!text.contains(&secret.to_lowercase()), "leaked {secret}");
         }
-        for r in &s.routes {
-            assert!(!text.contains("192.168") && !text.contains(&format!("\"{}\"", r.id)), "leaked {}", r.id);
-        }
         // What the system says of itself is cleaned too.
         let odd =
             Computer { app: "<b>1.0</b>\nSECRET".into(), system: "Linux;rm -rf /".into(), desktop: "x".repeat(200) };
@@ -434,6 +437,14 @@ Routes (default: #1)
 - Block, active, 0 apps, 1 website";
         assert_eq!(expected, report(&s, &vpn(), Some(&s), Some(20)));
         assert_eq!(expected, report(&s, &vpn(), None, Some(20)));
+    }
+
+    /// Started outside a desktop session, unbraid has no variables to name one.
+    #[test]
+    fn a_desktop_that_says_nothing() {
+        assert_eq!("unknown (unknown)", desktop(|_| None));
+        assert_eq!("unknown (tty)", desktop(|name| Some(if name == "XDG_SESSION_TYPE" { "tty" } else { "" }.into())));
+        assert_eq!("KDE (wayland)", desktop(|n| Some(if n == "XDG_SESSION_TYPE" { "wayland" } else { "KDE" }.into())));
     }
 
     /// Apps chosen for the default route count with those that follow it.

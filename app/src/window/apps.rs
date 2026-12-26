@@ -167,7 +167,9 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_new_route(|key| {
         with(|win| win.open_picker(&format!("app:{key}")));
     });
-    page.on_copy_path(|path| desktop::copy(&path));
+    page.on_copy_path(|path| {
+        desktop::copy(&path);
+    });
     page.on_filter_lookups(|key| {
         with(|win| win.ui.set_prefs(|p| logic::filter_lookups(p, &key)));
     });

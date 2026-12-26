@@ -48,8 +48,8 @@ pub struct Glue {
     /// The Devices page: what's typed in its search, and the device whose sheet is open, as it was listed then.
     query: String,
     device_open: Option<TsDevice>,
-    /// The report was copied since the page shown was opened.
-    copied: bool,
+    /// Whether the report reached the clipboard, once Copy a report was clicked on the page shown.
+    copied: Option<bool>,
 }
 
 macro_rules! same {
@@ -280,8 +280,8 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_set_updates(|on| app::store().updates.edit(|u| u.answer(on)));
     p.on_copy_report(|| {
-        with(|win| desktop::copy(&crate::report::text(&win.ui)));
-        page(|g| g.copied = true);
+        let copied = with(|win| desktop::copy(&crate::report::text(&win.ui)));
+        page(|g| g.copied = copied);
     });
     p.on_adding(|| page(|g| g.import_error = None));
     p.on_add_provider(|| {
@@ -355,7 +355,9 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_stop_ping(ts_ping::stop);
-    p.on_copy(|t| desktop::copy(&t));
+    p.on_copy(|t| {
+        desktop::copy(&t);
+    });
     p.on_set_subnets(|t| {
         app::store().edit(|s| logic::set_subnets(s, &t).unwrap_or_else(|| s.clone()));
     });
@@ -459,7 +461,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         g.login = Some((a.enabled(), a.connects(), a.minimised()));
         g.stats_size = stats::size();
         g.login_for = Some(stack.clone());
-        g.copied = false;
+        g.copied = None;
     }
     read_provider(&mut g, stack.last().map(String::as_str), &accounts);
     let setting_up = providers::setting_up(now);

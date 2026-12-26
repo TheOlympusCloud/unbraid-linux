@@ -445,8 +445,8 @@ pub struct Inputs<'a> {
     pub close_to_tray: bool,
     pub remember_window: bool,
     pub updates: &'a UpdateState,
-    /// The report was copied since this page was opened.
-    pub copied: bool,
+    /// Whether the report reached the clipboard, once Copy a report was clicked on this page.
+    pub copied: Option<bool>,
     /// The statistics file's size in bytes ([`crate::stats::size`]).
     pub stats_size: u64,
     /// Where the key that seals the setup sits in a file, home as "~" ([`crate::keyring::in_file`]); none in a keyring.
@@ -628,7 +628,7 @@ pub(super) mod tests {
         pub(super) network: Status,
         pub(super) paused_on: Option<String>,
         pub(super) updates: UpdateState,
-        pub(super) copied: bool,
+        pub(super) copied: Option<bool>,
     }
 
     impl World {
@@ -679,7 +679,7 @@ pub(super) mod tests {
                 network: Status::default(),
                 paused_on: None,
                 updates: UpdateState::default(),
-                copied: false,
+                copied: None,
             }
         }
 

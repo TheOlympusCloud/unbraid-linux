@@ -204,7 +204,7 @@ struct World {
     ts_node: Option<SignIn>,
     network: Status,
     paused_on: Option<String>,
-    copied: bool,
+    copied: Option<bool>,
 }
 
 impl World {
@@ -254,7 +254,7 @@ impl World {
             ts_node: None,
             network: Status::default(),
             paused_on: None,
-            copied: false,
+            copied: None,
         }
     }
 
@@ -787,7 +787,7 @@ fn about_legal_and_licences() {
     click(&shot, 900.0, 757.0);
     assert_eq!(["updates true", "report"], asked.borrow()[..]);
     drop(shot);
-    let shot = World { copied: true, ..World::new() }.at(&["about"]).shot(true, false);
+    let shot = World { copied: Some(true), ..World::new() }.at(&["about"]).shot(true, false);
     shoot(&shot, 880, 600, Duration::from_secs(1));
     let position = LogicalPosition::new(600.0, 400.0);
     shot.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -5000.0 });

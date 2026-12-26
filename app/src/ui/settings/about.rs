@@ -124,7 +124,11 @@ pub(super) fn about_page(i: &Inputs) -> Vec<Group> {
                     row("Free and open source", "Made by one person. A donation helps keep it going.").act(Act::Url, "https://unbraid.app/donate/").end(End::External),
                     row(
                         "Copy a report",
-                        if i.copied { "Copied. Paste it into your bug report." } else { "For bug reports. No keys, accounts, addresses or app names." },
+                        match i.copied {
+                            None => "For bug reports. No keys, accounts, addresses or app names.",
+                            Some(true) => "Copied. Paste it into your bug report.",
+                            Some(false) => "Couldn't copy it. Run unbraid report in a terminal instead.",
+                        },
                     )
                     .act(Act::Report, ""),
                 ],
@@ -314,9 +318,11 @@ mod tests {
     #[test]
     fn copying_a_report_says_so() {
         let row = |copied| World { copied, ..World::new() }.at(&["about"]).view().groups[3].rows[1].clone();
-        assert_eq!(("Copy a report", Act::Report), (row(false).title.as_str(), row(false).act));
-        assert!(row(false).sub.contains("No keys, accounts, addresses or app names"));
-        assert!(row(true).sub.starts_with("Copied."));
+        assert_eq!(("Copy a report", Act::Report), (row(None).title.as_str(), row(None).act));
+        assert!(row(None).sub.contains("No keys, accounts, addresses or app names"));
+        assert!(row(Some(true)).sub.starts_with("Copied."));
+        // Without a clipboard there is nothing to paste: the command prints the same report.
+        assert_eq!("Couldn't copy it. Run unbraid report in a terminal instead.", row(Some(false)).sub);
     }
 
     /// Single line breaks inside a paragraph become a space; blank lines and list items keep theirs.
