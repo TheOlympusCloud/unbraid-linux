@@ -746,6 +746,11 @@ fn a_new_version() {
         let px = render(&shot, w, h, &shots_dir().join(file));
         let surface = if light { [0xff; 3] } else { SURFACE };
         assert_eq!(surface, at(&px, w, 400, 284), "{file}: the card, on the ground under the band");
+        // Between its text and its button nothing is drawn but the card's edge.
+        let (left, gap) = if wide { (343, 680) } else { (167, 372) };
+        let edge = (284..h).find(|&y| at(&px, w, gap, y) != surface).expect("the card's lower edge");
+        let clear = (edge - 8..edge).all(|y| (left..gap).all(|x| at(&px, w, x, y) == surface));
+        assert!(clear, "{file}: the text ends above the card's lower edge ({edge})");
     }
 }
 

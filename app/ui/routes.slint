@@ -641,7 +641,9 @@ component RouteRow {
 
 // A card on Routes or Websites that asks for one thing: its action does it, the close button puts it away. One that
 // [stays] has no close button: it goes once it is settled.
-export component Notice inherits HorizontalLayout {
+// Vertical at the root: a horizontal one that is an `if` row itself, with the `if` of its close button inside, is
+// measured too wide, and a long text runs over its lower edge.
+export component Notice inherits VerticalLayout {
     in property <bool> stays;
     in property <string> icon;
     in property <color> tint;
