@@ -7,7 +7,7 @@ Exec=unbraid
 Icon=unbraid
 Terminal=false
 Categories=Network;Security;
-Keywords=VPN;WireGuard;OpenVPN;Shadowsocks;Tailscale;split tunneling;
+Keywords=VPN;WireGuard;OpenVPN;Shadowsocks;SOCKS5;Tailscale;split tunneling;
 StartupWMClass=unbraid
 Actions=Connect;Pause;Disconnect;
 

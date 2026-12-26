@@ -22,7 +22,8 @@ AirVPN (with an API key: WireGuard, OpenVPN, or whichever gets through) or Expre
 and Surfshark you add your WireGuard key once, and for Windscribe (or AirVPN without an API key) you paste one WireGuard
 config from their website. After that you choose from the servers your plan includes. You can also import your own
 WireGuard or OpenVPN config, paste a Shadowsocks key, add a FortiGate SSL VPN gateway (the work VPN FortiClient and
-openfortivpn connect to), or join a Tailscale tailnet (a self-hosted Headscale works as well).
+openfortivpn connect to), use a SOCKS5 proxy that runs on your computer (`ssh -D`, a proxy client), or join a Tailscale
+tailnet (a self-hosted Headscale works as well).
 
 Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan. A WireGuard route can
 also go through another route first (*Via*), even one from another provider.
@@ -32,6 +33,7 @@ also go through another route first (*Via*), even one from another provider.
 ```
 apps -> TUN -> unbraid-engine -> rules: DNS, your domains, networks and websites, home, LAN, the app's route, default
                                  |- one WireGuard, OpenVPN, Shadowsocks or FortiGate exit per location
+                                 |- a SOCKS5 proxy on this computer
                                  |- Tailscale node (home)
                                  '- direct
 ```
@@ -221,6 +223,8 @@ unbraid locations mullvad --country se                   # countries, cities and
 unbraid route add --provider mullvad --country se --city Gothenburg
 unbraid server import ~/work.conf --name Work            # WireGuard, OpenVPN or openfortivpn config
 unbraid server fortigate --gateway vpn.example.com:443 --username me --password-file ~/.forti
+unbraid server add-proxy --port 1080 --name Tunnel        # a SOCKS5 proxy on this computer; --username, --udp
+unbraid server set-proxy Tunnel --program ssh             # the program that runs it, kept on Direct
 unbraid route add --own Work
 unbraid route destinations Work --set "corp.example.com 10.20.0.0/16" --vpn-dns on
 unbraid app set firefox Sweden                            # a route by id or name, default, direct or block
@@ -315,6 +319,31 @@ For Tailscale, Settings, Local & home access, Advanced, Home subnets and domains
 the subnets: their lookups go to your tailnet's DNS (MagicDNS, and the nameserver the Tailscale admin console sets for
 that domain) and their connections through Tailscale, while Reach your tailnet is on.
 
+### A proxy on this computer
+
+A SOCKS5 proxy that one of your programs runs on this computer can be a route, or the default route: `ssh -D 1080 host`,
+or a proxy client. Start it, then choose Settings, Providers & servers, Add connection, SOCKS5 proxy, and type its port,
+and its login if it asks for one. unbraid only ever connects to it at 127.0.0.1.
+
+Any user's program can listen on a port of 127.0.0.1, so unbraid checks whose it is: before anything goes to the proxy,
+and every few seconds from then on. If no program listens there, another user's does, or another program than the one
+you named, the proxy's route carries nothing and its card says why; your other routes stay connected, and the route works
+again a few seconds after the proxy is back. This is a check every few seconds, not at each connection: another user of
+the computer could take the port in between. A proxy that runs as a system service, under a user of its own (Tor as most
+distributions package it), counts as another user's and isn't used.
+
+unbraid names the program that listens on the port as you add the proxy, and keeps it on Direct in every profile, so its
+own traffic never goes back into the proxy. A script's program is its interpreter, which other scripts share, so it can't
+be named. A proxy whose program isn't named carries only the apps you put on its route: it can't be the default, or take
+websites, domains or networks. A helper program that the proxy starts, and that isn't part of the same app, follows its
+own route: put it on Direct too if you add it.
+
+Lookups go through the proxy over TCP. Calls, video and other UDP don't go through it until you allow that on the proxy's
+page, or with `--udp`: the proxy must support it (`ssh -D` doesn't), and another program on this computer could take over
+the proxy's UDP port, read that traffic or fake replies. Until then UDP is refused, and so is ping while the proxy is the
+default. Another port, login or program turns it off again. A proxy can't go through another route first (*Via*), nor
+another route through it.
+
 ### One route through another (Via)
 
 A WireGuard route can go through another route first: a NordVPN route inside a Mullvad one, say, or your own WireGuard
@@ -323,12 +352,12 @@ first sees only that you connect to the second. Right-click the route on Routes,
 route under *Via*; it is saved at once, apart from the location. The route's mark then has two slashes, and the first
 route's code stands beside its place.
 
-The first route goes straight to its server and may be of any kind but a Tailscale exit or a Shadowsocks server with a
-plugin. The second must be WireGuard: a provider's route that isn't on OpenVPN (Private Internet Access can't, as setting
-its tunnel up contacts its server directly), or a server of your own given by its IPv4 address. While the first route
-can't connect, the second one's apps have no internet: it never goes around it. If you remove the first route, the
-second says *Entry route removed* and stays blocked until you choose another or *Straight to the server*. Both count
-towards a provider's connection limit, and the second is slower, as its traffic takes both servers.
+The first route goes straight to its server and may be of any kind but a Tailscale exit, a SOCKS5 proxy or a Shadowsocks
+server with a plugin. The second must be WireGuard: a provider's route that isn't on OpenVPN (Private Internet Access
+can't, as setting its tunnel up contacts its server directly), or a server of your own given by its IPv4 address. While
+the first route can't connect, the second one's apps have no internet: it never goes around it. If you remove the first
+route, the second says *Entry route removed* and stays blocked until you choose another or *Straight to the server*.
+Both count towards a provider's connection limit, and the second is slower, as its traffic takes both servers.
 
 Between two IVPN routes in different countries, the choice marked *one tunnel* uses IVPN's own multi-hop: the first
 server passes the second route's tunnel on.

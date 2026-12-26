@@ -29,7 +29,8 @@ connects to, and why.
 ## What it connects to
 
 - **Your VPN servers:** the provider servers your routes use, or your own WireGuard, OpenVPN, Shadowsocks or FortiGate
-  servers. A FortiGate gets your login there, and gives the DNS servers that its route's apps then ask.
+  servers. A FortiGate gets your login there, and gives the DNS servers that its route's apps then ask. A SOCKS5 proxy on
+  your computer gets the traffic and lookups of what you route through it, and passes them on as its own program does.
   As with any VPN, they carry the traffic of the apps you route through them. When a route goes through another one
   first (*Via*), the first server sees your address and the second server's, and the second sees the first server's
   address instead of yours.
