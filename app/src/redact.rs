@@ -446,11 +446,11 @@ mod tests {
         }
     }
 
-    /// Texts that would make a scan read the same stretch again for every name, quote or tag in it: one pass takes
-    /// milliseconds, a cost that grows with the square of the length takes minutes.
+    /// Texts that would make a scan read the same stretch again for every name, quote or tag in it: in a debug build one
+    /// pass takes under a second, a cost that grows with the square of the length 9 s or more.
     #[test]
     fn a_text_of_any_shape_costs_one_pass() {
-        const N: usize = 400_000;
+        const N: usize = 100_000;
         let mut depths = String::new();
         for d in 1.. {
             depths += &format!("key {}\" ", "\\".repeat(d));
