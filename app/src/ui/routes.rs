@@ -12,7 +12,7 @@ use crate::ui::profiles::{UseBarView, use_bar};
 use crate::ui::stats::rate;
 use crate::ui::websites::count as sites_count;
 use crate::ui::{drop_removes, route_refused};
-use crate::vpn::{Ask, MISSING_APPS, Phase, TsNode, VpnState, vpn_on};
+use crate::vpn::{self, Ask, MISSING_APPS, Phase, TsNode, VpnState, vpn_on};
 use indexmap::{IndexMap, IndexSet};
 use std::collections::HashSet;
 
@@ -39,6 +39,8 @@ pub struct Inputs<'a> {
     /// The profile shown on Routes and Apps when it isn't the one in use; none = the one in use.
     pub viewing: Option<&'a str>,
     pub vpn: &'a VpnState,
+    /// The setup the engine runs, which `setup`'s newest changes may not have reached yet; none while it runs none.
+    pub running: Option<&'a Setup>,
     /// The newest start or stop the connection hasn't taken up yet ([`crate::vpn::Live::asked`]).
     pub asked: Option<Ask>,
     /// The profile being switched to, until the engine runs it.
@@ -406,7 +408,7 @@ pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNo
 }
 
 /// Why route `r` carries nothing now, on its card: its Tailscale exit device is offline, no server of its provider works on
-/// this network, or an own server's internet check fails. Empty when none.
+/// this network, or an own server's or a disguised Mullvad tunnel's check fails. Empty when none.
 fn warning(vpn: &VpnState, r: &Route) -> String {
     match offline_exit(vpn, Some(r)) {
         Some(n) => format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name),
@@ -417,9 +419,17 @@ fn warning(vpn: &VpnState, r: &Route) -> String {
                 .into()
         }
         None if r.ss.is_some() => "Not answering. Check the server and its access key.".into(),
+        None if !r.imported() => format!("{} tunnel isn't answering", r.source()),
         // A provider's downloaded file may simply have expired.
         None => "Not answering. If this file came from a provider, it may have expired: download a new one.".into(),
     }
+}
+
+/// Mullvad route `r` as the engine still runs it, while its new location isn't taken up yet: what is known of its exit
+/// belongs to the old one.
+fn moving<'a>(running: Option<&'a Setup>, r: &Route) -> Option<&'a Route> {
+    let ours = |r: &Route| !r.imported() && r.loc.provider == "mullvad";
+    running?.route(Some(&r.id)).filter(|was| ours(r) && ours(was) && was.loc != r.loc)
 }
 
 /// The note on IVPN route `r` while its key change is `pending`: the tunnel may still work with the old key. Nothing once
@@ -819,10 +829,15 @@ pub fn view(i: &Inputs) -> RoutesView {
         i.apps.iter().filter(|a| shown.route_of(a.follows(&shown).unwrap_or(&a.pkg)) == shown.default_route).collect();
     default_apps.sort_by_key(|a| a.system);
     let default_apps: Vec<&str> = default_apps.iter().map(|a| a.pkg.as_str()).collect();
+    let moving = |r: &Route| moving(i.running.filter(|_| lit), r);
+    // Refused, the location isn't being changed any more; the error says why.
+    let changing = |r: &Route| moving(r).is_some() && vpn.refused != vpn::setup_hash(s);
+    let place_now = |r: &Route| place_in(s, moving(r).unwrap_or(r), live);
+    let silent = |r: &Route| !r.imported() && vpn.not_answering.contains(&r.id);
     // A route's report holds only for the engine and server it was taken on. A route with a tunnel and no answer yet is
     // being checked, so its card keeps its size meanwhile; it couldn't be checked only once every attempt failed.
     let exit_of = |id: &str| -> ExitLine {
-        if !lit {
+        if !lit || shown.route(Some(id)).is_some_and(|r| silent(r) || moving(r).is_some()) {
             return ExitLine::default();
         }
         let report = i.exits.get(id).filter(|r| r.engine == vpn.engine && r.server.as_ref() == vpn.servers.get(id));
@@ -843,7 +858,11 @@ pub fn view(i: &Inputs) -> RoutesView {
         let (menu, sheet) = route_actions(s, &shown, draft, i.apps, id);
         let exit =
             if route.is_some() && offline_exit(vpn, route).is_none() { exit_of(id) } else { ExitLine::default() };
-        let warning = route.and_then(|r| s.via_problem(r).or_else(|| lit.then(|| warning(vpn, r)))).unwrap_or_default();
+        let warned = |r: &Route| match warning(vpn, r) {
+            w if w.is_empty() && changing(r) => "Changing location…".into(),
+            w => w,
+        };
+        let warning = route.and_then(|r| s.via_problem(r).or_else(|| lit.then(|| warned(r)))).unwrap_or_default();
         let note = route
             .filter(|r| lit && warning.is_empty() && s.active_routes().iter().any(|a| a.id == r.id))
             .map(|r| key_note(vpn, r, i.key_pending))
@@ -855,10 +874,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             code: route.map(Route::code).unwrap_or_default(),
             hue: route.map_or(0, |r| r.hue),
             name: route.map_or_else(|| if id == BLOCK { "Block" } else { "Direct" }.into(), Route::name),
-            place: route.map_or_else(
-                || if id == BLOCK { "No traffic" } else { "Skips the VPN" }.into(),
-                |r| place_in(s, r, live),
-            ),
+            place: route.map_or_else(|| if id == BLOCK { "No traffic" } else { "Skips the VPN" }.into(), place_now),
             entry: route.and_then(|r| via_code(s, r)).unwrap_or_default(),
             entry_bad: route.is_some_and(|r| s.via_problem(r).is_some()),
             entry_said: route.map(|r| via_said(s, r)).unwrap_or_default(),
@@ -890,7 +906,7 @@ pub fn view(i: &Inputs) -> RoutesView {
                 (!i.apps.is_empty()).then_some(default_apps.len()),
                 default_apps.iter().filter(|a| shown.apps.contains_key(**a)).count(),
             ),
-            place: route.map_or_else(|| "No VPN for these apps".into(), |r| place_in(s, r, live)),
+            place: route.map_or_else(|| "No VPN for these apps".into(), place_now),
             server,
             // Its line counts its apps already: no "+N" beside the icons to read against it.
             apps: marks(&default_apps, &labels).0,
@@ -913,7 +929,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             via: r.via.is_some(),
             hue: r.hue,
             name: r.name(),
-            place: place_in(s, r, live),
+            place: place_now(r),
             speed: i
                 .live
                 .filter(|_| speeds)
@@ -973,6 +989,13 @@ pub fn view(i: &Inputs) -> RoutesView {
         if shown.default_missing() { e.replace(MISSING_DEFAULT, "") } else { e }.trim().to_string()
     });
     let error = error.filter(|e| !e.is_empty());
+    let running_routes = || s.active_routes().into_iter().filter(|_| lit);
+    let mullvad = match running_routes().filter(|r| silent(r)).count() {
+        0 if running_routes().any(changing) => "Changing Mullvad location…",
+        0 => "",
+        1 => "A Mullvad route isn't answering",
+        _ => "Mullvad routes aren't answering",
+    };
     let sub = match () {
         _ if i.switching.is_some() => format!("To {} · apps reconnect for a moment", i.switching.unwrap_or_default()),
         _ if error.is_some() => error.clone().unwrap_or_default(),
@@ -980,6 +1003,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             format!("{} is setting up your key. Its routes can take a minute to work", setting_up.join(" and "))
         }
         _ => match vpn.phase {
+            Phase::On if !mullvad.is_empty() => mullvad.into(),
             Phase::On => "Every app leaves through its own exit. Click to pause or disconnect.".into(),
             Phase::Paused if vpn.lockdown => {
                 "Apps are offline (Block connections without VPN) · click to resume".into()
@@ -1147,6 +1171,7 @@ mod tests {
         not_switched: Option<&'static str>,
         paused_on: Option<&'static str>,
         key_pending: bool,
+        running: Option<Setup>,
     }
 
     impl Fixture {
@@ -1160,6 +1185,7 @@ mod tests {
                 not_switched: None,
                 paused_on: None,
                 key_pending: false,
+                running: None,
             }
         }
         fn view(&self, viewing: Option<&str>) -> RoutesView {
@@ -1167,6 +1193,7 @@ mod tests {
                 setup: &self.setup,
                 viewing,
                 vpn: &self.vpn,
+                running: self.running.as_ref(),
                 asked: None,
                 switching: None,
                 refused: None,
@@ -1427,6 +1454,7 @@ mod tests {
             setup: &f.setup,
             viewing: None,
             vpn: &f.vpn,
+            running: None,
             asked: None,
             switching: None,
             refused: None,
@@ -1660,6 +1688,79 @@ mod tests {
         assert!(warnings(f.view(None)).is_empty());
     }
 
+    /// A Mullvad tunnel in its disguise that stops answering hides its exit until it answers again, on its own card and in
+    /// the band.
+    #[test]
+    fn failure_hides_this_exit_until_a_healthy_round() {
+        let mut f = mullvad();
+        let shown = |f: &Fixture| {
+            let v = f.view(None);
+            let d = v.default_route;
+            assert_eq!(d.exit, v.exits[0].exit);
+            (d.exit.text, d.warning, v.sub)
+        };
+        let healthy = shown(&f);
+        assert_eq!(("192.0.2.20", ""), (healthy.0.as_str(), healthy.1.as_str()));
+        assert!(healthy.2.starts_with("Every app leaves"));
+        f.vpn.not_answering.insert("mv".into());
+        let silent = ("".into(), "Mullvad tunnel isn't answering".into(), "A Mullvad route isn't answering".into());
+        assert_eq!(silent, shown(&f));
+        f.setup.routes.push(Route::new("mv2", Location::of("mullvad")));
+        f.setup.apps.insert("steam".into(), "mv2".into());
+        f.vpn.not_answering.insert("mv2".into());
+        assert_eq!("Mullvad routes aren't answering", f.view(None).sub);
+        f.vpn.not_answering.clear();
+        assert_eq!(healthy, shown(&f));
+    }
+
+    /// From a new location chosen until the engine runs it, a Mullvad route says so, still names where it goes out now, and
+    /// shows no address of the old one. A refused change says nothing of it, and another provider's route neither.
+    #[test]
+    fn location_and_liveness_retire_an_old_exit() {
+        let mut f = mullvad();
+        let at = |f: &Fixture| {
+            let v = f.view(None);
+            (v.default_route.exit.text, v.default_route.warning, v.default_route.place, v.sub)
+        };
+        let before = at(&f);
+        f.setup.routes[0].hue = 2;
+        assert_eq!(before, at(&f), "not its location");
+        f.setup.routes[0].loc.city = Some("Zurich".into());
+        let changing = |place: &str| {
+            let words = ["", "Changing location…", place, "Changing Mullvad location…"];
+            <(String, String, String, String)>::from(words.map(String::from))
+        };
+        assert_eq!(changing(&before.2), at(&f));
+        f.vpn.refused = vpn::setup_hash(&f.setup);
+        let refused = at(&f);
+        assert_eq!(("", "", before.2.as_str()), (refused.0.as_str(), refused.1.as_str(), refused.2.as_str()));
+        assert_eq!(before.3, refused.3);
+        f.vpn.refused = 0;
+        f.running = Some(f.setup.clone());
+        let taken = at(&f);
+        assert_eq!(("192.0.2.20", "", "Mullvad · Zurich"), (taken.0.as_str(), taken.1.as_str(), taken.2.as_str()));
+        f.setup.routes[0].loc.provider = "nord".into();
+        f.running.as_mut().unwrap().routes[0].loc = Location { city: Some("Oslo".into()), ..Location::of("nord") };
+        assert_eq!("", at(&f).1);
+    }
+
+    /// Connected with one Mullvad route, its exit known.
+    fn mullvad() -> Fixture {
+        let server = Server { name: "relay".into(), city: "Stockholm".into(), ..Server::default() };
+        let setup = Setup {
+            routes: vec![Route::new("mv", Location::of("mullvad"))],
+            default_route: "mv".into(),
+            ..Setup::default()
+        };
+        let mut f = Fixture::new(setup.clone());
+        f.running = Some(setup);
+        f.vpn = VpnState { phase: Phase::On, engine: 2, ..VpnState::default() };
+        f.vpn.servers.insert("mv".into(), server.clone());
+        let report = ExitReport { ip: Some("192.0.2.20".into()), at: 100, engine: 2, server: Some(server) };
+        f.exits.insert("mv".into(), report);
+        f
+    }
+
     /// An unfinished IVPN key change is said, quietly, on the active IVPN routes that still have a tunnel.
     #[test]
     fn a_pending_ivpn_key_is_noted_on_its_routes() {
@@ -1736,6 +1837,7 @@ mod tests {
                 setup: &f.setup,
                 viewing: None,
                 vpn,
+                running: None,
                 asked: None,
                 switching,
                 refused,

@@ -347,10 +347,12 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let tailnet = crate::app::store().ts_suffix();
     let held = vpn::live().auto.card(setup);
     let paused_on = vpn::live().home_paused.borrow().clone();
+    let running = vpn::live().running();
     let v = logic::view(&logic::Inputs {
         setup,
         viewing: viewing.as_deref(),
         vpn,
+        running: running.as_ref(),
         asked: *vpn::live().asked.borrow(),
         switching: switching.as_deref(),
         refused: refused.as_ref().map(|r| (r.to.as_str(), r.kept.as_deref())),

@@ -331,6 +331,7 @@ fn routes_view(s: &Setup, viewing: Option<&str>, apps: &[logic::App], vpn: &VpnS
     let setting_up = HashSet::new();
     logic::view(&logic::Inputs {
         setup: s,
+        running: None,
         viewing,
         vpn,
         asked: None,
@@ -837,6 +838,7 @@ fn routes_connected() {
     let apps = listed();
     let v = logic::view(&logic::Inputs {
         setup: &s,
+        running: None,
         viewing: None,
         vpn: &vpn,
         asked: None,
