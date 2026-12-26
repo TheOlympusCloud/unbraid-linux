@@ -73,6 +73,7 @@ fn act(a: logic::Act) -> Act {
         logic::Act::MakeDirectDefault => Act::MakeDirectDefault,
         logic::Act::ChooseDefault => Act::ChooseDefault,
         logic::Act::AssignInApps => Act::AssignInApps,
+        logic::Act::ProxySettings => Act::ProxySettings,
         logic::Act::Remove => Act::Remove,
         logic::Act::Drop => Act::Drop,
         logic::Act::Pause => Act::Pause,

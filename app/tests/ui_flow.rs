@@ -20,7 +20,8 @@ use unbraid::limits::LIMIT_OPT;
 use unbraid::model::{BLOCK, City, Country, DIRECT, Location, Profile, Route, Setup, VERSION, WgPeer};
 use unbraid::store::Trouble;
 use unbraid::window::{
-    self, AppWindow, AppsPage, Ink, PickerPage, RecoveryPage, SettingsPage, SignInPage, StatsPage, WebsitesPage, Win,
+    self, AppWindow, AppsPage, ImporterPage, Ink, PickerPage, RecoveryPage, SettingsPage, SignInPage, StatsPage,
+    WebsitesPage, Win,
 };
 use unbraid::{app, paths, stats, tray, ui};
 
@@ -138,7 +139,7 @@ fn executable(p: &Path) {
 
 /// The flows share one app, as the approved ones did, in their order: each waits for the ones before it that this run
 /// started (one left out by a filter never starts, and isn't waited for).
-static TURNS: Mutex<([bool; 7], [bool; 7])> = Mutex::new(([false; 7], [false; 7]));
+static TURNS: Mutex<([bool; 8], [bool; 8])> = Mutex::new(([false; 8], [false; 8]));
 static TURNED: Condvar = Condvar::new();
 
 struct Turn(usize);
@@ -841,9 +842,84 @@ fn f_five_thousand_websites() {
 }
 
 /// Settings that can't be opened: their page stands in front of everything until they open, or are reset.
+/// A proxy on this computer, here this test's own: Settings says which program runs it before it is saved, and has a page
+/// for it. While its program isn't named the picker won't have it as the default, and says why; its route leads back to
+/// its page.
 #[test]
-fn g_settings_that_cant_be_opened() {
+fn g_a_proxy_on_this_computer() {
     let _turn = turn(6);
+    let win = open();
+    let w = &win.w;
+    let (page, prompt, picker) = (SettingsPage::get(w), ImporterPage::get(w), PickerPage::get(w));
+    let routes = unbraid::window::RoutesPage::get(w);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let typed = |port: &str| {
+        let none = SharedString::default;
+        prompt.invoke_edited("Tunnel".into(), none(), none(), port.into(), none(), none());
+    };
+    let saved = || app::store().current().servers.into_iter().find(|v| v.socks5.is_some());
+    let proxy = || saved().unwrap().socks5.unwrap();
+
+    w.invoke_page_clicked(3);
+    page.invoke_import_socks5("".into());
+    wait_until(&win, "the prompt", |_| prompt.get_prompt().kind == "socks5");
+    shot(&win, "15-proxy-prompt", 1280, 800);
+    typed(&port);
+    prompt.invoke_import();
+    wait_until(&win, "what runs it", |_| prompt.get_prompt().warning.contains("unbraid will keep it on Direct"));
+    assert!(saved().is_none(), "said before it is saved");
+    prompt.invoke_import();
+    wait_until(&win, "the proxy", |_| saved().is_some() && prompt.get_prompt().kind.is_empty());
+    let (id, program): (SharedString, _) = (saved().unwrap().id.into(), proxy().program.expect("its program"));
+    assert_eq!(Some(DIRECT), app::store().current().apps.get(&program).map(String::as_str));
+    let its_page = |w: &Win| SettingsPage::get(&w.w).get_title() == "Tunnel";
+    page.invoke_open(format!("proxy:{id}").into());
+    wait_until(&win, "its page", its_page);
+    shot(&win, "15-proxy", 1280, 800);
+    page.invoke_set_proxy_udp(id.clone(), true);
+    assert!(proxy().allow_udp);
+    page.invoke_forget_proxy_program(id.clone());
+    assert_eq!((None, false), (proxy().program, proxy().allow_udp));
+
+    let default = app::store().current().default_route;
+    win.open_picker("default");
+    picker.invoke_tab(true);
+    picker.invoke_use_server(id.clone());
+    assert!(w.get_picker() && app::store().current().default_route == default);
+    wait_until(&win, "why not", |_| picker.get_rows().iter().any(|r| r.title.contains("Name the program")));
+    shot(&win, "15-proxy-refused", 1280, 800);
+    win.open_picker("");
+    picker.invoke_use_server(id.clone());
+    let route = app::store().current().routes.last().unwrap().id.clone();
+    w.invoke_page_clicked(0);
+    wait_until(&win, "its route", |_| routes.get_exceptions().iter().any(|c| c.id == route.as_str()));
+    shot(&win, "15-proxy-route", 1280, 800);
+    routes.invoke_proxy_settings(route.clone().into());
+    assert_eq!(3, w.get_tab());
+    wait_until(&win, "its page", its_page);
+
+    // Changed in the same prompt, filled in: its program is seen again, and then it can be the default.
+    page.invoke_import_socks5(id.clone());
+    wait_until(&win, "the prompt again", |_| prompt.get_prompt().link == port.as_str());
+    typed(&port);
+    prompt.invoke_import();
+    prompt.invoke_import();
+    assert_eq!(Some(program), proxy().program);
+    win.open_picker("default");
+    picker.invoke_use_server(id.clone());
+    assert_eq!(route, app::store().current().default_route);
+    win.ui.notice.send_replace(None);
+    page.invoke_forget_proxy_program(id);
+    assert!(proxy().program.is_some());
+    assert!(win.ui.notice.borrow().as_ref().is_some_and(|n| n.contains("has to stay on Direct")));
+    win.ui.notice.send_replace(None);
+    win.ui.set_default(&default);
+}
+
+#[test]
+fn h_settings_that_cant_be_opened() {
+    let _turn = turn(7);
     let win = open();
     let page = RecoveryPage::get(&win.w);
     let store = app::store();

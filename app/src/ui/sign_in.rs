@@ -54,6 +54,8 @@ pub enum Other {
     Shadowsocks,
     /// A FortiGate SSL VPN gateway, typed in.
     Fortinet,
+    /// A proxy that a program on this computer runs.
+    Socks5,
     /// Tailscale alone: on the first run only.
     Tailscale,
 }
@@ -154,6 +156,7 @@ pub fn view(i: &Inputs) -> SignInView {
         other(Other::File, "Import a config file", "WireGuard .conf, OpenVPN .ovpn or an openfortivpn config"),
         other(Other::Shadowsocks, "Shadowsocks link", "Paste an ss:// access key"),
         other(Other::Fortinet, "FortiGate SSL VPN", "A work gateway, as in FortiClient"),
+        other(Other::Socks5, "SOCKS5 proxy", "From a program on this computer, such as ssh -D"),
     ];
     if !i.adding {
         others.push(other(Other::Tailscale, "Tailscale only", "No VPN provider, just your tailnet"));
@@ -293,7 +296,7 @@ mod tests {
             rows
         );
         assert_eq!(
-            vec![Other::File, Other::Shadowsocks, Other::Fortinet, Other::Tailscale],
+            vec![Other::File, Other::Shadowsocks, Other::Fortinet, Other::Socks5, Other::Tailscale],
             v.others.iter().map(|o| o.other).collect::<Vec<_>>()
         );
         assert_eq!("", v.form.id);
@@ -310,7 +313,7 @@ mod tests {
         let v = view(&w.inputs());
         assert_eq!(("Providers & servers", "Add provider", true), (v.overline.as_str(), v.title.as_str(), v.closable));
         assert_eq!("Mullvad", v.providers[0].name);
-        assert_eq!(3, v.others.len());
+        assert_eq!(4, v.others.len());
     }
 
     /// A form: its fields with their hints, ready once each is filled, sent as typed; not while one is under way.

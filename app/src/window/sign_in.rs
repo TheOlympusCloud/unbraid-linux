@@ -165,6 +165,9 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_fortinet(|| {
         with(|win| win.ui.import_draft.send_modify(crate::ui::importer::Draft::fortinet));
     });
+    p.on_socks5(|| {
+        with(|win| win.ui.import_draft.send_modify(|d| d.socks5(None)));
+    });
     p.on_tailscale_only(|| {
         with(|win| win.ui.use_tailscale_only());
     });
@@ -204,6 +207,7 @@ pub(super) fn show(win: &Win, adding: bool) {
         logic::Other::File => Other::File,
         logic::Other::Shadowsocks => Other::Shadowsocks,
         logic::Other::Fortinet => Other::Fortinet,
+        logic::Other::Socks5 => Other::Socks5,
         logic::Other::Tailscale => Other::Tailscale,
     };
     if old.is_none_or(|o| o.others != v.others) {

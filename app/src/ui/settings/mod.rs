@@ -38,7 +38,7 @@ use dns::dns_page;
 use local::{local_page, trusted_page};
 use local_names::local_names_page;
 use provider::provider_page;
-use providers::providers_page;
+use providers::{providers_page, proxy_page};
 use stats::stats_page;
 use tailscale::tailscale_page;
 
@@ -115,6 +115,12 @@ pub enum Act {
     Shadowsocks,
     /// Opens the FortiGate SSL VPN prompt.
     Fortinet,
+    /// Opens the prompt for a proxy on this computer: a new one, or saved server `arg`.
+    Socks5,
+    /// UDP goes through proxy `arg` too, or no longer.
+    ProxyUdp,
+    /// The program that runs proxy `arg` is no longer kept on Direct.
+    ProxyForget,
     /// Saves filter `arg` ("nextdns" or "own") with the typed value.
     SaveFilter,
     SignOutTailscale,
@@ -484,13 +490,15 @@ pub struct SettingsView {
     pub device: Option<DeviceSheet>,
 }
 
-/// `stack` as it can show: a provider page whose account is gone falls back to the page under it.
-pub fn shown(stack: &[String], accounts: &IndexMap<String, String>) -> Vec<String> {
+/// `stack` as it can show: the page of a provider whose account is gone, or of a proxy that is, falls back to the page
+/// under it.
+pub fn shown(stack: &[String], accounts: &IndexMap<String, String>, setup: &Setup) -> Vec<String> {
     let mut s = stack.to_vec();
-    if s.last()
-        .and_then(|p| p.strip_prefix("provider:"))
-        .is_some_and(|id| crate::providers::get(id).is_none() || !accounts.contains_key(id))
-    {
+    if s.last().is_some_and(|p| match (p.strip_prefix("provider:"), p.strip_prefix("proxy:")) {
+        (Some(id), _) => crate::providers::get(id).is_none() || !accounts.contains_key(id),
+        (_, Some(id)) => !setup.servers.iter().any(|v| v.id == id && v.socks5.is_some()),
+        _ => false,
+    }) {
         s.pop();
     }
     s
@@ -510,7 +518,7 @@ fn custom_dns(s: &Setup) -> bool {
 }
 
 pub fn view(i: &Inputs) -> SettingsView {
-    let stack = shown(i.stack, i.accounts);
+    let stack = shown(i.stack, i.accounts, i.setup);
     let page = stack.last().cloned().unwrap_or_else(|| "providers".into());
     let subject = stack.first().cloned().unwrap_or_else(|| "providers".into());
     let named = |key: &str| SUBJECTS.iter().find(|s| s.1 == key).map_or("", |s| s.2).to_string();
@@ -520,6 +528,10 @@ pub fn view(i: &Inputs) -> SettingsView {
             "Providers & servers".into(),
             crate::providers::get(&p[9..]).map_or_else(String::new, |pr| pr.name().into()),
         ),
+        p if p.starts_with("proxy:") => {
+            let v = i.setup.servers.iter().find(|v| v.id == p["proxy:".len()..]);
+            ("Providers & servers".into(), v.map(|v| v.name()).unwrap_or_default())
+        }
         // Over it, the page it was opened from: Protection or Tailscale.
         "names" => (named(stack.iter().rev().nth(1).map_or("dns", String::as_str)), "Local names".into()),
         "devices" => (named("tailscale"), "Devices".into()),
@@ -529,6 +541,7 @@ pub fn view(i: &Inputs) -> SettingsView {
     let (groups, dialogs) = match page.as_str() {
         "providers" => providers_page(i),
         p if p.starts_with("provider:") => provider_page(i, &p[9..]),
+        p if p.starts_with("proxy:") => proxy_page(i, &p["proxy:".len()..]),
         "tailscale" => tailscale_page(i),
         "devices" => devices_page(i),
         "local" => local_page(i),

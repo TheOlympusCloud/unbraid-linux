@@ -128,7 +128,7 @@ fn covers(name: &str) -> String {
 /// The list of the profile shown (`setup`, as `viewing` routes it), with the tailnet's domain as Tailscale `reported` it.
 pub fn view(setup: &Setup, viewing: Option<&str>, reported: Option<&str>, table: &Table) -> WebsitesView {
     let answered = Answered::new(setup, reported);
-    let offered = setup.offered(viewing);
+    let offered = offered(setup, viewing);
     let filter = narrowed(setup, &offered, table.filter.as_deref());
     let query = table.query.trim().to_lowercase();
     // Grouped as people look for them: the other routes A to Z, Direct, Block, then what is on the default.
@@ -214,6 +214,11 @@ pub fn view(setup: &Setup, viewing: Option<&str>, reported: Option<&str>, table:
     }
 }
 
+/// The routes a website can be given: not a proxy whose program isn't named ([`Setup::needs_program`]).
+fn offered<'a>(s: &'a Setup, viewing: Option<&str>) -> Vec<&'a Route> {
+    s.offered(viewing).into_iter().filter(|r| s.needs_program(&r.id).is_none()).collect()
+}
+
 /// The Add dialog: what is typed, and the route chosen (none until the user picks one).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Adding {
@@ -236,7 +241,7 @@ pub struct AddView {
 }
 
 pub fn add_view(s: &Setup, viewing: Option<&str>, reported: Option<&str>, a: &Adding) -> AddView {
-    let offered = s.offered(viewing);
+    let offered = offered(s, viewing);
     // At first a route that isn't the default: a website on the default's own route changes little.
     let to =
         a.to.clone().filter(|t| t == DIRECT || t == BLOCK || offered.iter().any(|r| r.id == *t)).unwrap_or_else(|| {
@@ -425,7 +430,7 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Home, Location, Prefs};
+    use crate::model::{Home, Location, Prefs, Socks5Profile};
     use crate::ui::tests::{until, world};
     use indexmap::IndexMap;
 
@@ -588,6 +593,19 @@ mod tests {
 
     fn typed(address: &str, to: Option<&str>) -> Adding {
         Adding { address: address.into(), to: to.map(String::from) }
+    }
+
+    #[test]
+    fn a_proxy_takes_websites_once_its_program_is_named() {
+        let mut s = some();
+        let mut p = Socks5Profile { name: "Tunnel".into(), port: 1080, ..Default::default() };
+        s.routes.push(Route { socks5: Some(p.clone()), ..Route::new("s5", Default::default()) });
+        s.added = vec!["s5".into()];
+        let offered = |s: &Setup| add_view(s, None, None, &Adding::default()).choices.iter().any(|c| c.id == "s5");
+        assert!(!offered(&s));
+        p.program = Some("/usr/bin/ssh".into());
+        s.routes.last_mut().unwrap().socks5 = Some(p);
+        assert!(offered(&s));
     }
 
     #[test]

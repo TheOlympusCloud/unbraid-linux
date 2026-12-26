@@ -2,8 +2,8 @@
 
 use super::{
     APPS, Act, AppMark, AppWindow, ExitLine, ExitRow, HomeRow, LimitSheetPage, Moves, NetRow, ProfileRow,
-    ProfileSheetView, ProfilesPage, Question, RouteAction, RouteCard, RoutesPage, Sheet, TypedWifi, UseBarView, Win,
-    list, phase, sync, text, with,
+    ProfileSheetView, ProfilesPage, Question, RouteAction, RouteCard, RoutesPage, SETTINGS, Sheet, TypedWifi,
+    UseBarView, Win, list, phase, sync, text, with,
 };
 use crate::model::{PREVIOUS, Setup, eq_ignore_case};
 use crate::ui::{limit_sheet, profiles as plogic, routes as logic};
@@ -40,6 +40,7 @@ fn act(a: logic::Act) -> Act {
         logic::Act::MakeDirectDefault => Act::MakeDirectDefault,
         logic::Act::ChooseDefault => Act::ChooseDefault,
         logic::Act::AssignInApps => Act::AssignInApps,
+        logic::Act::ProxySettings => Act::ProxySettings,
         logic::Act::Remove => Act::Remove,
         logic::Act::Drop => Act::Drop,
         logic::Act::Pause => Act::Pause,
@@ -172,6 +173,15 @@ pub(super) fn wire(w: &AppWindow) {
             super::websites::show_list(win, false);
             win.set_tab(APPS);
             win.refresh();
+        });
+    });
+    page.on_proxy_settings(|id| {
+        with(|win| {
+            if let Some(own) = crate::app::store().current().route(Some(&id)).and_then(|r| r.own.clone()) {
+                super::settings::proxy(win, &own);
+                win.set_tab(SETTINGS);
+                win.refresh();
+            }
         });
     });
     page.on_rename_route(|id, name| {

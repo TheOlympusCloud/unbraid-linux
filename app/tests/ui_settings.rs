@@ -15,7 +15,9 @@ use indexmap::IndexMap;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, ModelRc, Rgb8Pixel, SharedString, VecModel};
 use unbraid::desktop_settings::Theme;
-use unbraid::model::{DnsRule, Location, OwnServer, Route, Setup, TailnetDns, TsDnsRoute, TsDnsServer, WIFI, WgPeer};
+use unbraid::model::{
+    DnsRule, Location, OwnServer, Route, Setup, Socks5Profile, TailnetDns, TsDnsRoute, TsDnsServer, WIFI, WgPeer,
+};
 use unbraid::networks::{Net, Status};
 use unbraid::providers::{self, Opt};
 use unbraid::taildrop::Sending;
@@ -75,7 +77,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -491,6 +493,65 @@ fn ivpns_page() {
     assert_eq!(["ivpn port 30000"], saved.borrow()[..]);
 }
 
+/// The page of a proxy on this computer, while it doesn't run: its port opens the prompt, UDP asks before it is on and not
+/// before it is off, and its program is let go only from a question. Then the prompt, with what it says before it saves.
+#[test]
+fn a_proxys_page() {
+    headless();
+    let mut world = World::new().at(&["providers", "proxy:p"]);
+    let proxy =
+        Socks5Profile { name: "Tunnel".into(), port: 1080, program: Some("/usr/bin/ssh".into()), ..Default::default() };
+    let own = OwnServer { id: "p".into(), wg: None, socks5: Some(proxy.clone()), ..world.setup.servers[0].clone() };
+    world.setup.servers.push(own.clone());
+    let route = Route::new("t", Location::default());
+    world.setup.routes.push(Route { socks5: Some(proxy), own: Some("p".into()), ..route });
+    let why = "Its proxy isn't running: no program listens on port 1080.";
+    world.vpn.proxies.insert("t".into(), why.into());
+    let shot = world.shot(false, true);
+    let page = SettingsPage::get(&shot);
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let (a, b, c) = (calls.clone(), calls.clone(), calls.clone());
+    page.on_import_socks5(move |id| a.borrow_mut().push(format!("prompt {id}")));
+    page.on_set_proxy_udp(move |id, on| b.borrow_mut().push(format!("udp {id} {on}")));
+    page.on_forget_proxy_program(move |id| c.borrow_mut().push(format!("forget {id}")));
+    render(&shot, 1280, 800, &shots_dir().join("settings-proxy.png"));
+    let press = |world: &World, i: usize| page.invoke_run(row(&world.view().groups[0].rows[i]), "".into());
+    let confirm = |world: &World| {
+        let open = page.get_dialog();
+        let ask = world.view().dialogs.into_iter().find(|d| d.key == open.as_str()).expect("a question");
+        page.invoke_run(row(&ask.confirm), "".into());
+    };
+    press(&world, 0);
+    assert_eq!("program:p", page.get_dialog().as_str());
+    render(&shot, 1280, 800, &shots_dir().join("settings-proxy-program.png"));
+    confirm(&world);
+    press(&world, 1);
+    press(&world, 2);
+    assert_eq!("udp:p", page.get_dialog().as_str());
+    render(&shot, 1280, 800, &shots_dir().join("settings-proxy-udp.png"));
+    assert_eq!(["forget p", "prompt p"], calls.borrow()[..], "asked first");
+    confirm(&world);
+    world.setup.servers[1].socks5.as_mut().unwrap().allow_udp = true;
+    press(&world, 2);
+    assert_eq!(["udp p true", "udp p false"], calls.borrow()[2..]);
+    let hub = world.at(&[]).view();
+    show(&shot, &hub);
+    page.set_dialog("add".into());
+    render(&shot, 1280, 800, &shots_dir().join("settings-add-proxy.png"));
+    let add = hub.dialogs.into_iter().find(|d| d.key == "add").unwrap();
+    page.invoke_run(row(add.rows.iter().find(|r| r.act == Act::Socks5).unwrap()), "".into());
+    assert_eq!("prompt ", calls.borrow().last().unwrap());
+    drop(shot);
+
+    let shot = World::new().shot(false, true);
+    let mut d = Draft::default();
+    d.socks5(Some(&own));
+    d.warning = Some("ssh runs this proxy. unbraid will keep it on Direct, in every profile.".into());
+    ImporterPage::get(&shot).set_prompt(prompt(&ilogic::prompt(&d)));
+    let px = render(&shot, 1280, 800, &shots_dir().join("settings-import-proxy.png"));
+    assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the proxy's prompt");
+}
+
 /// Local & home access: Advanced settings opens in place, and closes again.
 #[test]
 fn advanced_settings_open() {
@@ -812,6 +873,25 @@ fn about_legal_and_licences() {
     assert_eq!(GROUND, at(&px, 1280, 1275, 300), "nothing runs past the page's edge");
 }
 
+fn prompt(p: &ilogic::PromptView) -> ImportPrompt {
+    ImportPrompt {
+        kind: text(&p.kind),
+        title: text(&p.title),
+        text: text(&p.text),
+        confirm: text(&p.confirm),
+        danger: p.danger,
+        ready: p.ready,
+        name: text(&p.name),
+        user: text(&p.user),
+        pass: text(&p.pass),
+        link: text(&p.link),
+        realm: text(&p.realm),
+        certs: text(&p.certs),
+        warning: text(&p.warning),
+        error: text(&p.error),
+    }
+}
+
 /// Add connection's sheet over the whole window, the server's rename prompt with what it keeps of a long name, and
 /// the Shadowsocks prompt warning of a weak cipher.
 #[test]
@@ -841,22 +921,6 @@ fn dialogs_and_import() {
     d.shadowsocks();
     d.edited("", "", "", "ss://YWVzLTI1Ni1jZmI6cHc@198.51.100.4:8388#Outline", "", "");
     assert_eq!(None, d.import());
-    let prompt = |p: &ilogic::PromptView| ImportPrompt {
-        kind: text(&p.kind),
-        title: text(&p.title),
-        text: text(&p.text),
-        confirm: text(&p.confirm),
-        danger: p.danger,
-        ready: p.ready,
-        name: text(&p.name),
-        user: text(&p.user),
-        pass: text(&p.pass),
-        link: text(&p.link),
-        realm: text(&p.realm),
-        certs: text(&p.certs),
-        warning: text(&p.warning),
-        error: text(&p.error),
-    };
     ImporterPage::get(&shot).set_prompt(prompt(&ilogic::prompt(&d)));
     let px = render(&shot, 1280, 800, &dir.join("settings-import.png"));
     assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the Shadowsocks prompt");

@@ -13,7 +13,7 @@ import { ImporterPage } from "importer.slint";
 export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
-    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
+    add-provider, import-file, shadowsocks, fortinet, socks5, proxy-udp, proxy-forget, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
     delete-stats, limit, port, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report
 }
 
@@ -203,6 +203,11 @@ export global SettingsPage {
     callback import-file(kind: string, prefix: string);
     callback import-shadowsocks();
     callback import-fortinet();
+    // A proxy on this computer: the prompt for a new one ("") or saved server [id]; whether UDP goes through it; its
+    // program no longer kept on Direct.
+    callback import-socks5(id: string);
+    callback set-proxy-udp(id: string, on: bool);
+    callback forget-proxy-program(id: string);
     callback sign-out-tailscale();
     callback set-tailscale-server(url: string);
     callback set-tailscale-key(key: string);
@@ -311,6 +316,12 @@ export global SettingsPage {
             self.import-shadowsocks();
         } else if r.act == SettingsAct.fortinet {
             self.import-fortinet();
+        } else if r.act == SettingsAct.socks5 {
+            self.import-socks5(r.arg);
+        } else if r.act == SettingsAct.proxy-udp {
+            self.set-proxy-udp(r.arg, !r.checked);
+        } else if r.act == SettingsAct.proxy-forget {
+            self.forget-proxy-program(r.arg);
         } else if r.act == SettingsAct.save-filter {
             self.save-filter(r.arg, a);
         } else if r.act == SettingsAct.sign-out-tailscale {

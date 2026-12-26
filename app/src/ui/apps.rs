@@ -542,6 +542,10 @@ pub fn view(
             }];
             d.choices.extend(choices(setup, &offered, explicit.map(String::as_str)));
             d.note = if current == BLOCK { BLOCK_NOTE.into() } else { String::new() };
+            if let Some(why) = setup.stays_direct(&a.pkg) {
+                d.choices.retain(|c| c.id == DIRECT);
+                d.note = why;
+            }
             d.also = apps
                 .iter()
                 .filter(|f| f.follows(setup) == Some(a.pkg.as_str()))
@@ -612,7 +616,7 @@ fn letter(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Filter, Location, Profile, WgPeer};
+    use crate::model::{Filter, Location, OwnServer, Profile, Socks5Profile, WgPeer};
 
     const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 
@@ -853,6 +857,19 @@ mod tests {
             firefox.also.iter().map(|a| (a.key.as_str(), a.label.as_str(), a.note.as_str())).collect::<Vec<_>>()
         );
         assert_eq!("25 MB through United States", firefox.today);
+    }
+
+    /// The program that runs a proxy stays on Direct: nothing else to choose, and why.
+    #[test]
+    fn the_program_of_a_proxy_stays_on_direct() {
+        let mut s = setup();
+        let p =
+            Socks5Profile { name: "Tunnel".into(), port: 1080, program: Some("firefox".into()), ..Default::default() };
+        s.servers = vec![OwnServer { id: "p".into(), wg: None, ovpn: None, ss: None, forti: None, socks5: Some(p) }];
+        s.apps.insert("firefox".into(), DIRECT.into());
+        let d = view(&apps(), &s, None, true, &today(), &selected("firefox"), program).detail;
+        assert_eq!(vec![(DIRECT, true)], d.choices.iter().map(|c| (c.id.as_str(), c.on)).collect::<Vec<_>>());
+        assert_eq!("It runs Tunnel, a proxy server, so it stays on Direct.", d.note);
     }
 
     /// A script, an interpreter or an AppImage only follows the default route: no choices, in the panel or the menu.

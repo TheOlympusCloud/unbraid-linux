@@ -200,6 +200,11 @@ pub(super) fn wire(w: &AppWindow) {
             let s = win.ui.setup().borrow().servers.iter().find(|s| s.id == id.as_str()).cloned();
             let target = win.picker.borrow().target.clone();
             if let Some(s) = s {
+                if let Some(why) = win.ui.shown().proxy_refused(&target, &s) {
+                    win.picker.borrow_mut().picks.ts_note = Some(why);
+                    win.refresh();
+                    return;
+                }
                 let route = win.ui.use_server(&target, &s);
                 if target == "default" {
                     win.ui.set_default(&route);

@@ -1,12 +1,12 @@
 // Importing a server of your own: the prompts that name a WireGuard file, take an OpenVPN file's login, take a
-// Shadowsocks link, or take a FortiGate gateway and its login. They stay open on a bad input and say why, keeping what
-// was typed.
+// Shadowsocks link, a FortiGate gateway and its login, or a proxy on this computer. They stay open on a bad input and say
+// why, keeping what was typed.
 
 import { Ink, Sub, Caption } from "theme.slint";
 import { Prompt, DialogField } from "inputs.slint";
 
-// The prompt open: [kind] "wg", "ovpn", "ss" or "forti", "" none; [name] what the name starts as, and the FortiGate
-// prompt's other fields as an openfortivpn config filled them in ([link] its gateway).
+// The prompt open: [kind] "wg", "ovpn", "ss", "forti" or "socks5", "" none; [name] what the name starts as, and the other
+// fields: a FortiGate gateway's ([link]) as an openfortivpn config filled them in, a saved proxy's ([link] its port).
 export struct ImportPrompt {
     kind: string,
     title: string,
@@ -31,7 +31,7 @@ export global ImporterPage {
     callback import();
     // Cancel, Esc or a click beside: the prompt closes, and what was typed is forgotten.
     callback cancel();
-    // A field was edited: everything typed so far (a FortiGate gateway in [link]).
+    // A field was edited: everything typed so far (a FortiGate gateway or a proxy's port in [link]).
     callback edited(name: string, user: string, pass: string, link: string, realm: string, certs: string);
 }
 
@@ -89,9 +89,17 @@ export component ImportDialogs inherits Rectangle {
                 root.edited();
             }
         }
+        if root.kind == "socks5": DialogField {
+            label: "Port";
+            placeholder: "1080";
+            value <=> root.link;
+            changed => {
+                root.edited();
+            }
+        }
         DialogField {
-            label: root.kind == "ss" || root.kind == "forti" ? "Name (optional)" : "Name";
-            placeholder: root.kind == "wg" ? "e.g. Home VPS" : root.kind == "ovpn" ? "e.g. Office" : root.kind == "forti" ? "e.g. Work" : "e.g. Outline";
+            label: root.kind == "ss" || root.kind == "forti" || root.kind == "socks5" ? "Name (optional)" : "Name";
+            placeholder: root.kind == "socks5" ? "e.g. Tunnel to work" : root.kind == "wg" ? "e.g. Home VPS" : root.kind == "ovpn" ? "e.g. Office" : root.kind == "forti" ? "e.g. Work" : "e.g. Outline";
             value <=> root.name;
             changed => {
                 root.edited();
@@ -101,15 +109,15 @@ export component ImportDialogs inherits Rectangle {
             text: "Leave the login empty if the config has its own.";
             wrap: word-wrap;
         }
-        if root.kind == "ovpn" || root.kind == "forti": DialogField {
-            label: "Username";
+        if root.kind == "ovpn" || root.kind == "forti" || root.kind == "socks5": DialogField {
+            label: root.kind == "socks5" ? "Username (optional)" : "Username";
             value <=> root.user;
             changed => {
                 root.edited();
             }
         }
-        if root.kind == "ovpn" || root.kind == "forti": DialogField {
-            label: "Password";
+        if root.kind == "ovpn" || root.kind == "forti" || root.kind == "socks5": DialogField {
+            label: root.kind == "socks5" ? "Password (optional)" : "Password";
             secret: true;
             value <=> root.pass;
             changed => {
@@ -137,7 +145,8 @@ export component ImportDialogs inherits Rectangle {
         }
         if ImporterPage.prompt.warning != "": Caption {
             text: ImporterPage.prompt.warning;
-            color: Ink.bad;
+            // What to know about a proxy is no danger.
+            color: ImporterPage.prompt.danger ? Ink.bad : Ink.text;
             wrap: word-wrap;
         }
         if ImporterPage.prompt.error != "": Caption {

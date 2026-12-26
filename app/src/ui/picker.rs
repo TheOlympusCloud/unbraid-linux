@@ -229,7 +229,7 @@ pub struct Picks {
     pub sheet: Sheet,
     /// The open country's servers show.
     pub servers_open: bool,
-    /// Why the Tailscale exit clicked couldn't be chosen ([`lock_note`]).
+    /// Why the Tailscale exit ([`lock_note`]) or the saved server ([`Setup::proxy_refused`]) clicked couldn't be chosen.
     pub ts_note: Option<String>,
 }
 
@@ -635,6 +635,7 @@ pub fn view(i: &Inputs) -> PickerView {
         if devices.is_empty() && own.is_empty() && typed.is_none() {
             rows.push(message("No matches", ""));
         }
+        rows.extend(p.ts_note.iter().map(|n| note(n.clone(), true)));
         if !devices.is_empty() || typed.is_some() {
             tailscale(&mut rows, &devices, true, typed);
         }
@@ -1538,6 +1539,10 @@ mod tests {
             ),
             (v.rows[0].title.as_str(), v.rows[0].on)
         );
+        // A saved server found by typing can be refused too.
+        p.query = "wireguard".into();
+        p.ts_note = Some("why not".into());
+        assert_eq!("why not", w.view("ts", &p).rows[0].title);
     }
 
     /// No provider signed in: Add a provider, or Direct for a default; servers of your own open My servers.

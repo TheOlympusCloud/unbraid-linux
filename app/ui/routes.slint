@@ -13,7 +13,7 @@ import { ProfilesPage, ProfilesScreen, ProfileSheet, NetDialogs, NetStep, UseBar
 export { Phase }
 
 // What an item of a route's menu or sheet, or of the power sheet, does.
-export enum Act { change-location, rename, destinations, make-default, make-direct-default, choose-default, assign-in-apps, remove, drop, pause, disconnect }
+export enum Act { change-location, rename, destinations, make-default, make-direct-default, choose-default, assign-in-apps, proxy-settings, remove, drop, pause, disconnect }
 
 // What a prompt asks before an action ("" for no question): its words, and what its yes does. [profile]: the saved
 // profile whose default is to be chosen, "" for the setup in use.
@@ -190,6 +190,8 @@ export global RoutesPage {
     // Route [id] (or "direct") as the default route.
     callback make-default(id: string);
     callback assign-in-apps();
+    // The settings of the proxy route [id] goes through.
+    callback proxy-settings(id: string);
     callback rename-route(id: string, name: string);
     // The domains and networks route [id] carries for every app, and whether its VPN's own DNS answers for the domains:
     // as saved, whether typed ones can be, and saving them.
@@ -370,7 +372,8 @@ component RouteMenu inherits ClickMenu {
                 : a.act == Act.destinations ? Icons.routes
                 : a.act == Act.make-default ? Icons.star
                 : a.act == Act.make-direct-default ? Icons.direct
-                : a.act == Act.assign-in-apps ? Icons.apps : Icons.close;
+                : a.act == Act.assign-in-apps ? Icons.apps
+                : a.act == Act.proxy-settings ? Icons.sliders : Icons.close;
             clicked => {
                 root.act(a);
             }
@@ -1206,6 +1209,8 @@ export component RoutesScreen inherits Rectangle {
             RoutesPage.choose-default-of(a.ask.profile);
         } else if a.act == Act.assign-in-apps {
             RoutesPage.assign-in-apps();
+        } else if a.act == Act.proxy-settings {
+            RoutesPage.proxy-settings(id);
         } else if a.act == Act.remove {
             root.question = RoutesPage.remove-route(id);
         } else if a.act == Act.drop {

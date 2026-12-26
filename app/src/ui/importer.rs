@@ -1,10 +1,12 @@
-//! Importing a WireGuard, OpenVPN, Shadowsocks or FortiGate server of your own, from a file, a pasted link or typed in:
-//! what's checked before a prompt asks for a name or a login, what each prompt says, and the server it saves.
+//! Importing a WireGuard, OpenVPN, Shadowsocks or FortiGate server of your own, or a SOCKS5 proxy on this computer, from
+//! a file, a pasted link or typed in: what's checked before a prompt asks for a name or a login, what each prompt says,
+//! and the server it saves.
 
 use crate::error::Error;
 use crate::fortinet;
 use crate::manual::{clean_name, ovpn_weakness, parse_ovpn, parse_ss, ss_weakness};
-use crate::model::OwnServer;
+use crate::model::{OwnServer, Socks5Profile};
+use crate::socks5::{self, Ports};
 use crate::{redact, wg_conf};
 use std::io::Read;
 use std::path::Path;
@@ -56,11 +58,14 @@ pub struct Draft {
     /// A FortiGate server being typed (or read from an openfortivpn config): its gateway, realm and trusted
     /// certificates as typed; the login is `user` and `pass`.
     pub forti: Option<Forti>,
+    /// A proxy on this computer being typed; its login is `user` and `pass`.
+    pub proxy: Option<Proxy>,
     /// What the user calls this server, prefilled from the file name.
     pub name: String,
     /// Why the open prompt's last import failed.
     pub error: Option<String>,
-    /// The weak encryption the user was warned about; Import again with the same warning imports anyway.
+    /// The weak encryption the user was warned about, or what they have to know about a proxy's program; Import again
+    /// with the same warning imports anyway.
     pub warning: Option<String>,
     /// What the file chooser was opened for ("wg", "ovpn" or "any"), and the name's prefix, so a file picked later is
     /// read the same way.
@@ -74,6 +79,13 @@ pub struct Forti {
     pub gateway: String,
     pub realm: String,
     pub certs: String,
+}
+
+/// The proxy prompt's own: its port as typed, and the saved proxy being changed (none: a new one).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Proxy {
+    pub port: String,
+    pub was: Option<OwnServer>,
 }
 
 impl Draft {
@@ -98,6 +110,15 @@ impl Draft {
     pub fn fortinet(&mut self) {
         self.clear();
         self.forti = Some(Forti::default());
+    }
+
+    /// The proxy prompt, empty or, for a saved one (`was`), with what it has.
+    pub fn socks5(&mut self, was: Option<&OwnServer>) {
+        self.clear();
+        let old = was.and_then(|v| v.socks5.clone()).unwrap_or_default();
+        (self.name, self.user, self.pass) = (old.name, old.username, old.password);
+        let port = was.map(|_| old.port.to_string()).unwrap_or_default();
+        self.proxy = Some(Proxy { port, was: was.cloned() });
     }
 
     /// A file was picked and read (`text`, none if it couldn't be), `file` its [`file_name`]. A broken config fails
@@ -161,6 +182,22 @@ impl Draft {
             let host = fortinet::gateway(&f.gateway).map(|(h, _)| h).unwrap_or_default();
             fortinet::typed(&self.named(&host), &f.gateway, &self.user, &self.pass, &f.realm, &f.certs)
                 .map(|p| Some(OwnServer { forti: Some(p), ..server(None, None, None) }))
+        } else if let Some(Proxy { port, was }) = self.proxy.clone() {
+            let old = was.as_ref().and_then(|v| v.socks5.clone()).unwrap_or_default();
+            let typed = Socks5Profile {
+                name: self.name.clone(),
+                port: port.trim().parse().unwrap_or(0),
+                username: self.user.trim().into(),
+                password: self.pass.clone(),
+                ..old
+            };
+            socks5::checked(typed).map(|p| {
+                let held = Ports::default().held(p.port);
+                let (program, says) = socks5::runner(held, p.port, p.program.as_deref());
+                let id = was.map(|v| v.id).unwrap_or_default();
+                let p = Socks5Profile { program, ..p };
+                self.accepted(says).then(|| OwnServer { id, socks5: Some(p), ..server(None, None, None) })
+            })
         } else {
             Ok(None)
         };
@@ -174,7 +211,7 @@ impl Draft {
     /// the clipboard may be the user's only copy.
     pub fn secrets(&self) -> Vec<String> {
         let ovpn = self.ovpn.iter().flat_map(|(text, _)| [text.clone(), self.pass.clone()]);
-        let forti = self.forti.iter().map(|_| self.pass.clone());
+        let forti = self.forti.iter().map(|_| ()).chain(self.proxy.iter().map(|_| ())).map(|_| self.pass.clone());
         let mut out: Vec<String> =
             self.wg.iter().cloned().chain(ovpn).chain(forti).chain(self.link.iter().cloned()).collect();
         out.retain(|s| !s.is_empty());
@@ -183,10 +220,13 @@ impl Draft {
     }
 
     /// A field of the open prompt was edited: its error goes, and a changed link drops the warning too. The FortiGate
-    /// prompt's gateway comes in `link`.
+    /// prompt's gateway and the proxy prompt's port come in `link`.
     pub fn edited(&mut self, name: &str, user: &str, pass: &str, link: &str, realm: &str, certs: &str) {
         if let Some(f) = &mut self.forti {
             *f = Forti { gateway: link.into(), realm: realm.into(), certs: certs.into() };
+        } else if let Some(p) = &mut self.proxy {
+            p.port = link.into();
+            self.warning = None;
         } else if self.link.as_deref().is_some_and(|l| l != link) {
             self.warning = None;
             self.link = Some(link.into());
@@ -196,8 +236,8 @@ impl Draft {
     }
 }
 
-/// The prompt open: `kind` "wg" (a name), "ovpn" (a name and a login), "ss" (a link and a name) or "forti" (a gateway,
-/// a name, a login, a realm and certificates), "" none.
+/// The prompt open: `kind` "wg" (a name), "ovpn" (a name and a login), "ss" (a link and a name), "forti" (a gateway,
+/// a name, a login, a realm and certificates) or "socks5" (a port, a name and a login), "" none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PromptView {
     pub kind: String,
@@ -208,14 +248,15 @@ pub struct PromptView {
     pub danger: bool,
     /// Import can be clicked.
     pub ready: bool,
-    /// The name it starts with, and the FortiGate prompt's other fields (`link` its gateway), filled in from a file.
+    /// The name it starts with, and the other fields of the FortiGate prompt (`link` its gateway), filled in from a file,
+    /// and of a saved proxy's (`link` its port).
     pub name: String,
     pub user: String,
     pub pass: String,
     pub link: String,
     pub realm: String,
     pub certs: String,
-    /// "Weak security: …", and why the last import failed; "" none.
+    /// "Weak security: …" or what to know about a proxy's program, and why the last import failed; "" none.
     pub warning: String,
     pub error: String,
 }
@@ -229,25 +270,44 @@ pub fn prompt(d: &Draft) -> PromptView {
         _ if d.forti.is_some() => {
             ("forti", "FortiGate SSL VPN", "The gateway FortiClient or openfortivpn connects to, and your login there.")
         }
+        _ if d.proxy.is_some() => (
+            "socks5",
+            "SOCKS5 proxy",
+            "A proxy that a program of yours runs on this computer, such as ssh -D. Start it first, so unbraid can see \
+             which program that is.",
+        ),
         _ => return PromptView::default(),
     };
     let forti = d.forti.clone().unwrap_or_default();
+    let proxy = d.proxy.as_ref();
     let warned = kind != "wg" && d.warning.is_some();
+    let filled = |s: &String| if ["forti", "socks5"].contains(&kind) { s.clone() } else { String::new() };
     PromptView {
         kind: kind.into(),
         title: title.into(),
         text: text.into(),
-        confirm: if warned { "Import anyway" } else { "Import" }.into(),
-        danger: warned,
+        confirm: match proxy {
+            Some(_) if !warned => "Continue",
+            Some(p) if p.was.is_some() => "Save",
+            Some(_) => "Add",
+            None if warned => "Import anyway",
+            None => "Import",
+        }
+        .into(),
+        danger: warned && proxy.is_none(),
         ready: d.link.as_deref().is_none_or(|l| !l.trim().is_empty())
+            && proxy.is_none_or(|p| !p.port.trim().is_empty())
             && d.forti.as_ref().is_none_or(|f| !f.gateway.trim().is_empty()),
         name: d.name.clone(),
-        user: if kind == "forti" { d.user.clone() } else { String::new() },
-        pass: if kind == "forti" { d.pass.clone() } else { String::new() },
-        link: forti.gateway,
+        user: filled(&d.user),
+        pass: filled(&d.pass),
+        link: proxy.map_or(forti.gateway, |p| p.port.clone()),
         realm: forti.realm,
         certs: forti.certs,
-        warning: d.warning.as_ref().filter(|_| kind != "wg").map(|w| format!("Weak security: {w}")).unwrap_or_default(),
+        warning: match d.warning.clone() {
+            Some(w) if warned && proxy.is_none() => format!("Weak security: {w}"),
+            w => w.filter(|_| warned).unwrap_or_default(),
+        },
         error: d.error.clone().unwrap_or_default(),
     }
 }
@@ -302,6 +362,57 @@ mod tests {
         d.file("any", None);
         let refused = d.picked(Some("host = vpn.example.com\nuser-cert = /etc/me.pem\n"), "config");
         assert!(refused.is_some_and(|e| e.contains("certificate")));
+    }
+
+    /// A proxy on this computer: the program that listens on its port is named, said once before it is saved, and again
+    /// when the port changes; a port that can't be, or half a login, stays in the prompt with why.
+    #[test]
+    fn proxy_on_this_computer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let mut d = Draft::default();
+        d.socks5(None);
+        let p = prompt(&d);
+        assert_eq!(("socks5", false, "Continue"), (p.kind.as_str(), p.ready, p.confirm.as_str()));
+        d.edited("", "", "", "10a80", "", "");
+        assert_eq!((None, Some("Choose a port from 1 to 65535.")), (d.import(), d.error.as_deref()));
+        d.edited("", "ana", "", &port, "", "");
+        assert!(
+            d.import().is_none() && d.error.as_deref().is_some_and(|e| e.contains("both a username and a password"))
+        );
+        d.edited("", "ana", "pw", &port, "", "");
+        assert_eq!((None, None), (d.import(), d.error.clone()));
+        let p = prompt(&d);
+        assert_eq!(("Add", false), (p.confirm.as_str(), p.danger));
+        assert!(p.warning.contains("runs this proxy. unbraid will keep it on Direct"), "{}", p.warning);
+        let v = d.import().expect("saved");
+        let made = v.socks5.clone().unwrap();
+        assert_eq!(
+            ("SOCKS5 proxy", port.as_str(), "ana"),
+            (made.name.as_str(), &*made.port.to_string(), &*made.username)
+        );
+        assert_eq!((Some(&me), false), (made.program.as_ref(), made.allow_udp));
+        assert_eq!(vec!["pw".to_string()], d.secrets());
+
+        // Changing it: filled in, and nothing to say while the same program runs it.
+        let v = OwnServer { id: "p".into(), socks5: Some(Socks5Profile { allow_udp: true, ..made }), ..v };
+        d.socks5(Some(&v));
+        let p = prompt(&d);
+        assert_eq!((port.as_str(), "ana", "pw"), (p.link.as_str(), p.user.as_str(), p.pass.as_str()));
+        d.edited("Tunnel", "", "", &port, "", "");
+        let to = d.import().expect("saved at once");
+        let p = to.socks5.unwrap();
+        assert_eq!(("p", "Tunnel", true, Some(&me)), (&*to.id, &*p.name, p.username.is_empty(), p.program.as_ref()));
+        // A port nobody listens on: the one named stays, and a new proxy is saved without, once that was said.
+        drop(listener);
+        assert_eq!(Some(me), d.import().unwrap().socks5.unwrap().program);
+        d.socks5(None);
+        d.edited("", "", "", &port, "", "");
+        assert!(d.import().is_none() && prompt(&d).warning.starts_with("No program listens on port"));
+        d.edited("Later", "", "", &port, "", "");
+        assert!(d.import().is_none(), "said again after an edit");
+        assert_eq!(None, d.import().unwrap().socks5.unwrap().program);
     }
 
     /// Files over 64 KB aren't read at all; a file's name, without its extension, names the server.

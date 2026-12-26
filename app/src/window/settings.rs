@@ -8,7 +8,7 @@ use super::{
 use crate::autostart::Autostart;
 use crate::desktop_settings::{self as ds, Theme};
 use crate::limits::LIMIT_OPT;
-use crate::model::Setup;
+use crate::model::{Setup, Socks5Profile};
 use crate::providers::{self, Device, Opt};
 use crate::ts_devices::TsDevice;
 use crate::ui::importer::{self, PromptView};
@@ -61,7 +61,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -153,6 +153,18 @@ fn page(f: impl FnOnce(&mut Glue)) {
 /// A change to the setup, as the view model saves it.
 fn edit(f: impl FnOnce(&Setup) -> Setup) {
     app::store().edit(f);
+}
+
+/// Saved proxy `id` changed by `f`: a refusal is said in the notice.
+fn change_proxy(id: &str, f: impl FnOnce(&mut Socks5Profile)) {
+    with(|win| {
+        let Some(v) = win.ui.setup().borrow().servers.iter().find(|v| v.id == id).cloned() else { return };
+        let Some(mut to) = v.socks5.clone() else { return };
+        f(&mut to);
+        if let Err(why) = win.ui.change_proxy(&v, to) {
+            win.ui.notice.send_replace(Some(why));
+        }
+    });
 }
 
 /// Starting at login changed: written, then read back as the page shows it.
@@ -296,6 +308,15 @@ pub(super) fn wire(w: &AppWindow) {
             win.ui.import_draft.send_modify(importer::Draft::fortinet);
         });
     });
+    p.on_import_socks5(|id| {
+        with(|win| {
+            win.settings.borrow_mut().import_error = None;
+            let was = win.ui.setup().borrow().servers.iter().find(|v| v.id == id.as_str()).cloned();
+            win.ui.import_draft.send_modify(|d| d.socks5(was.as_ref()));
+        });
+    });
+    p.on_set_proxy_udp(|id, on| change_proxy(&id, |p| p.allow_udp = on));
+    p.on_forget_proxy_program(|id| change_proxy(&id, |p| p.program = None));
     p.on_import_shadowsocks(|| {
         with(|win| {
             win.settings.borrow_mut().import_error = None;
@@ -397,11 +418,22 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| {
             let mut made = None;
             let mut secrets = vec![];
+            let mut was = None;
             win.ui.import_draft.send_modify(|d| {
                 made = d.import();
                 secrets = d.secrets();
+                was = d.proxy.as_ref().and_then(|p| p.was.clone());
             });
             let Some(server) = made else { return };
+            // A saved proxy changed: one that can't be stays in its prompt, with why.
+            if let (Some(was), Some(to)) = (&was, &server.socks5) {
+                let said = win.ui.change_proxy(was, to.clone()).err();
+                win.ui.import_draft.send_modify(|d| match said {
+                    None => d.clear(),
+                    why => d.error = why,
+                });
+                return;
+            }
             let saving = win.ui.import_server(None, server);
             app::runtime().spawn(async move {
                 if saving.await {
@@ -445,6 +477,11 @@ pub(super) fn left(win: &Win) {
     g.login_for = None;
 }
 
+/// Opens Settings on the page of saved proxy `id`.
+pub(super) fn proxy(win: &Win, id: &str) {
+    win.settings.borrow_mut().stack = vec!["providers".into(), format!("proxy:{id}")];
+}
+
 /// Opens Settings on its hub (Providers & servers), as the tour does.
 pub(super) fn hub(win: &Win) {
     win.settings.borrow_mut().stack.clear();
@@ -454,7 +491,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let ui = &win.ui;
     let accounts = ui.accounts().borrow().clone();
     let now = chrono::Utc::now().timestamp_millis();
-    let stack = logic::shown(&win.settings.borrow().stack, &accounts);
+    let stack = logic::shown(&win.settings.borrow().stack, &accounts, setup);
     let mut g = win.settings.borrow_mut();
     if g.login_for.as_ref() != Some(&stack) || g.login.is_none() {
         let a = Autostart::user();

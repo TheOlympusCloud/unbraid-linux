@@ -94,6 +94,8 @@ pub enum Act {
     /// Opens the picker for the default route of a profile ([`Question::profile`]).
     ChooseDefault,
     AssignInApps,
+    /// Opens the settings of the proxy the route goes through.
+    ProxySettings,
     Remove,
     Drop,
     Pause,
@@ -426,9 +428,13 @@ pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNo
     vpn.ts_exit_nodes.iter().find(|n| used && n.ip == *ip && !n.online)
 }
 
-/// Why route `r` carries nothing now, on its card: its Tailscale exit device is offline, no server of its provider works on
-/// this network, or an own server's or a disguised Mullvad tunnel's check fails. Empty when none.
+/// Why route `r` carries nothing now, on its card: nothing may go to its proxy, its Tailscale exit device is offline, no
+/// server of its provider works on this network, or an own server's or a disguised Mullvad tunnel's check fails. Empty
+/// when none.
 fn warning(vpn: &VpnState, r: &Route) -> String {
+    if let Some(why) = vpn.proxies.get(&r.id) {
+        return why.clone();
+    }
     match offline_exit(vpn, Some(r)) {
         Some(n) => format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name),
         None if vpn.stalled.contains(&r.id) => "Doesn't work on this network".into(),
@@ -438,6 +444,7 @@ fn warning(vpn: &VpnState, r: &Route) -> String {
                 .into()
         }
         None if r.ss.is_some() => "Not answering. Check the server and its access key.".into(),
+        None if r.socks5.is_some() => "Not answering. Check that its proxy has a connection, and its login.".into(),
         None if !r.imported() => format!("{} tunnel isn't answering", r.source()),
         // A provider's downloaded file may simply have expired.
         None => "Not answering. If this file came from a provider, it may have expired: download a new one.".into(),
@@ -496,6 +503,9 @@ pub fn place(r: &Route, live: Option<&VpnState>) -> String {
     }
     if r.forti.is_some() {
         return "FortiGate".into();
+    }
+    if let Some(p) = &r.socks5 {
+        return if p.allow_udp { "SOCKS5 proxy" } else { "SOCKS5 proxy · no UDP" }.into();
     }
     if r.ts_exit.is_some() {
         return "Tailscale exit".into();
@@ -688,7 +698,16 @@ fn also_in(s: &Setup, gone: &IndexSet<String>) -> Vec<String> {
 fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id: &str) -> (Vec<RouteAction>, Sheet) {
     let mut menu = vec![];
     let mut sheet = Sheet::default();
-    let make_default = new_default(shown, apps, Act::MakeDefault, "Make default", id);
+    // A proxy whose program isn't named carries only the apps on it: what would send it more says so instead.
+    let unnamed = shown.needs_program(id).map(|text| Question {
+        title: "Name its program first".into(),
+        text,
+        confirm: "Open settings".into(),
+        act: Act::ProxySettings,
+        ..Question::default()
+    });
+    let more = |a: RouteAction| RouteAction { ask: unnamed.clone().or(a.ask), ..a };
+    let make_default = more(new_default(shown, apps, Act::MakeDefault, "Make default", id));
     if id == DIRECT {
         sheet.title = "Direct".into();
         sheet.lead = "Apps and websites here skip the VPN. Assign them in Apps.".into();
@@ -716,6 +735,15 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
     if shown.route(Some(id)).and_then(|r| r.ss.as_ref()).is_some_and(|p| p.plugin.is_some()) {
         sheet.lead = "Calls and other UDP traffic don't go through this server.".into();
     }
+    if let Some(p) = shown.route(Some(id)).and_then(|r| r.socks5.as_ref()) {
+        sheet.lead = if p.allow_udp {
+            "What goes through it is offline while the proxy isn't running."
+        } else {
+            "What goes through it is offline while the proxy isn't running. Calls, video and other UDP don't work until you \
+             allow them in its settings."
+        }
+        .into();
+    }
     menu.push(action(Act::ChangeLocation, "Change location…"));
     sheet.actions.push(action(Act::ChangeLocation, "Change location"));
     if id == shown.default_route {
@@ -724,8 +752,8 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
         sheet.actions.push(direct);
     }
     // A profile not in use edits its own copy of a shared route ([`crate::ui::Ui::set_destinations`]).
-    menu.push(action(Act::Destinations, "Domains and networks…"));
-    sheet.actions.push(action(Act::Destinations, "Domains and networks"));
+    menu.push(more(action(Act::Destinations, "Domains and networks…")));
+    sheet.actions.push(more(action(Act::Destinations, "Domains and networks")));
     let on = |m: &IndexMap<String, String>| m.values().filter(|r| *r == id).count();
     let (chose, sites) = (on(&shown.apps), on(&shown.sites));
     // Under Remove: where what is on it goes then.
@@ -758,6 +786,10 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
     if s.route(Some(id)).is_some_and(Route::imported) {
         menu.push(action(Act::Rename, "Rename…"));
         sheet.actions.push(action(Act::Rename, "Rename"));
+    }
+    if s.route(Some(id)).is_some_and(|r| r.socks5.is_some() && r.own.is_some()) {
+        menu.push(action(Act::ProxySettings, "Proxy settings…"));
+        sheet.actions.push(action(Act::ProxySettings, "Proxy settings"));
     }
     if id != s.default_route {
         let also = also_in(s, &IndexSet::from([id.to_string()])).join(", ");
@@ -1115,7 +1147,7 @@ pub fn view(i: &Inputs) -> RoutesView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{FortiProfile, Home, Location, Profile, SsProfile, WgPeer};
+    use crate::model::{FortiProfile, Home, Location, Profile, Socks5Profile, SsProfile, WgPeer};
 
     const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 
@@ -1724,12 +1756,18 @@ mod tests {
         s.routes.push(Route { forti: Some(FortiProfile::default()), ..Route::new("fg", Location::default()) });
         s.apps.insert("outlook".into(), "fg".into());
         s.apps.insert("backup".into(), own.clone());
+        let proxy = Socks5Profile { name: "Tunnel".into(), port: 1080, ..Default::default() };
+        for id in ["s5", "s6"] {
+            s.routes.push(Route { socks5: Some(proxy.clone()), ..Route::new(id, Location::default()) });
+            s.apps.insert(format!("on-{id}"), id.into());
+        }
         let mut f = Fixture::new(s.clone());
         let ids = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<IndexSet<_>>();
         f.vpn = VpnState {
             phase: Phase::On,
             stalled: ids(&[&s.default_route]),
-            not_answering: ids(&[&own, "fg"]),
+            not_answering: ids(&[&own, "fg", "s6"]),
+            proxies: [("s5".to_string(), "Its proxy isn't running".to_string())].into(),
             ..Default::default()
         };
         let warnings = |v: RoutesView| -> IndexMap<String, String> {
@@ -1739,12 +1777,47 @@ mod tests {
         let w = warnings(f.view(None));
         assert_eq!("Doesn't work on this network", w[&s.default_route]);
         assert!(w[&own].contains("download a new one") && w["fg"].contains("Check the gateway"));
-        assert_eq!(3, w.len());
+        assert_eq!("Its proxy isn't running", w["s5"]);
+        assert!(w["s6"].contains("Check that its proxy has a connection"));
+        assert_eq!(5, w.len());
         let asked = asked_for(&s, &f.vpn).2;
         assert!([own.as_str(), "fg"].iter().all(|id| asked.iter().any(|a| a == id)), "own servers' exits still are");
+        assert!(!asked.iter().any(|a| a == "s5"), "nothing goes there");
         assert!(warnings(f.view(Some("Home"))).is_empty());
         f.vpn.phase = Phase::Connecting;
         assert!(warnings(f.view(None)).is_empty());
+    }
+
+    /// A proxy's route: what it is, its settings, and in place of what would send it more than the apps on it while its
+    /// program isn't named, why not and the way there.
+    #[test]
+    fn a_proxys_route() {
+        let mut s = set_up();
+        let mut p = Socks5Profile { name: "Tunnel".into(), port: 1080, ..Default::default() };
+        let of = |p: &Socks5Profile| Route {
+            socks5: Some(p.clone()),
+            own: Some("p".into()),
+            ..Route::new("s5", Location::default())
+        };
+        s.routes.push(of(&p));
+        s.apps.insert("mail".into(), "s5".into());
+        let card =
+            |s: &Setup| Fixture::new(s.clone()).view(None).exceptions.into_iter().find(|c| c.id == "s5").unwrap();
+        let asks = |c: &RouteCard, act: Act| c.menu.iter().find(|a| a.act == act).unwrap().ask.clone();
+        let c = card(&s);
+        assert_eq!("SOCKS5 proxy · no UDP", c.place);
+        assert!(c.sheet.lead.contains("Calls, video and other UDP don't work"), "{}", c.sheet.lead);
+        assert!(c.menu.iter().any(|a| a.act == Act::ProxySettings && a.ask.is_none()));
+        for act in [Act::MakeDefault, Act::Destinations] {
+            let q = asks(&c, act).unwrap();
+            assert_eq!(("Name its program first", Act::ProxySettings), (q.title.as_str(), q.act));
+        }
+        (p.program, p.allow_udp) = (Some("/usr/bin/ssh".into()), true);
+        *s.routes.last_mut().unwrap() = of(&p);
+        let c = card(&s);
+        assert_eq!("SOCKS5 proxy", c.place);
+        assert!(!c.sheet.lead.contains("Calls") && asks(&c, Act::Destinations).is_none());
+        assert!(asks(&c, Act::MakeDefault).is_none_or(|q| q.act == Act::MakeDefault));
     }
 
     /// A Mullvad tunnel in its disguise that stops answering hides its exit until it answers again, on its own card and in

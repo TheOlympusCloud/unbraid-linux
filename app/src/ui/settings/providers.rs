@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::limits;
+use crate::model::OwnServer;
 use crate::providers::{self, IMPORTS};
 use crate::ui::status::{OLD_LIST_MS, provider_status, published_on};
 
@@ -58,21 +59,21 @@ pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         .iter()
         .map(|sv| {
             let n = s.routes.iter().filter(|r| r.own.as_deref() == Some(&sv.id)).count();
-            row(
-                sv.name(),
-                format!(
-                    "{} · {}",
-                    sv.kind(),
-                    if n == 0 { "not used".into() } else { format!("used by {}", routes_word(n)) }
-                ),
-            )
-            .act(Act::Dialog, format!("server:{}", sv.id))
-            .end(End::Chevron)
+            let kind = match &sv.socks5 {
+                Some(p) => format!("{} · port {}", sv.kind(), p.port),
+                None => sv.kind().into(),
+            };
+            let used = if n == 0 { "not used".into() } else { format!("used by {}", routes_word(n)) };
+            let row = row(sv.name(), format!("{kind} · {used}")).end(End::Chevron);
+            match sv.socks5 {
+                Some(_) => row.act(Act::Open, format!("proxy:{}", sv.id)),
+                None => row.act(Act::Dialog, format!("server:{}", sv.id)),
+            }
         })
         .collect();
     let mine = Group {
         button: "Add connection".into(),
-        caption: "A provider sign-in, a WireGuard or OpenVPN file, a Shadowsocks link, or a FortiGate gateway. Tailscale exit nodes are under Tailscale.".into(),
+        caption: "A provider sign-in, a WireGuard or OpenVPN file, a Shadowsocks link, a FortiGate gateway, or a SOCKS5 proxy on this computer. Tailscale exit nodes are under Tailscale.".into(),
         ..group(if servers.is_empty() { "" } else { "My servers" }, servers)
     };
     (vec![group("VPN providers", rows), mine], providers_dialogs(i))
@@ -99,6 +100,9 @@ fn providers_dialogs(i: &Inputs) -> Vec<Dialog> {
                 row("FortiGate SSL VPN", "A work gateway, as in FortiClient or an openfortivpn config")
                     .act(Act::Fortinet, "")
                     .end(End::Chevron),
+                row("SOCKS5 proxy", "From a program on this computer, such as ssh -D")
+                    .act(Act::Socks5, "")
+                    .end(End::Chevron),
                 row("Provider without an app here?", format!("{}: download, then import", guides.join(", ")))
                     .act(Act::Dialog, "guides")
                     .end(End::Chevron),
@@ -120,32 +124,102 @@ fn providers_dialogs(i: &Inputs) -> Vec<Dialog> {
         stays: true,
         ..sheet(format!("guide:{}", g.id), g.name, format!("{}\n\n{}", g.r#where, g.note).trim_end(), vec![])
     }));
-    for sv in &s.servers {
-        let used = s.routes.iter().filter(|r| r.own.as_deref() == Some(&sv.id)).count();
-        let line = if used > 0 { format!(" · used by {}", routes_word(used)) } else { String::new() };
-        d.push(Dialog {
-            inputs: vec![input("Name", "e.g. Home VPS", sv.name())],
-            other: row("Remove server", "").act(Act::Dialog, format!("remove:{}", sv.id)).danger(),
-            ..prompt(
-                format!("server:{}", sv.id),
-                sv.name(),
-                format!("{}{line}", sv.kind()),
-                row("Save", "").act(Act::RenameServer, &sv.id),
-            )
-        });
-        let key = format!("remove:{}", sv.id);
-        if let Some(r) = crate::ui::server_refused(s, &sv.id) {
-            d.push(choose_first(key, &r));
-            continue;
-        }
-        d.push(prompt(
+    d.extend(s.servers.iter().flat_map(|sv| server_dialogs(s, sv)));
+    d
+}
+
+/// Saved server `sv`'s: its name with Remove server, and what removing it takes along.
+fn server_dialogs(s: &Setup, sv: &OwnServer) -> [Dialog; 2] {
+    let used = s.routes.iter().filter(|r| r.own.as_deref() == Some(&sv.id)).count();
+    let line = if used > 0 { format!(" · used by {}", routes_word(used)) } else { String::new() };
+    let named = Dialog {
+        inputs: vec![input("Name", "e.g. Home VPS", sv.name())],
+        other: row("Remove server", "").act(Act::Dialog, format!("remove:{}", sv.id)).danger(),
+        ..prompt(
+            format!("server:{}", sv.id),
+            sv.name(),
+            format!("{}{line}", sv.kind()),
+            row("Save", "").act(Act::RenameServer, &sv.id),
+        )
+    };
+    let key = format!("remove:{}", sv.id);
+    let removed = match crate::ui::server_refused(s, &sv.id) {
+        Some(r) => choose_first(key, &r),
+        None => prompt(
             key,
             format!("Remove {}?", sv.name()),
             crate::ui::server_text(s, &sv.id).unwrap_or_else(|| "It isn't used by any route.".into()),
             row("Remove", "").act(Act::RemoveServer, &sv.id).danger(),
+        ),
+    };
+    [named, removed]
+}
+
+/// Saved server `id`, a proxy on this computer: the program that runs it, where it listens, and whether UDP goes there.
+pub(super) fn proxy_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
+    let s = i.setup;
+    let Some((sv, p)) = s.servers.iter().find(|v| v.id == id).and_then(|v| Some((v, v.socks5.as_ref()?))) else {
+        return (vec![], vec![]);
+    };
+    let app = p.program.as_deref().map(crate::socks5::app_name);
+    let program = match &app {
+        Some(app) => row("Program", format!("{app} · stays on Direct")).act(Act::Dialog, format!("program:{id}")),
+        None => row("Program", "Not named: only the apps you choose can use this proxy").act(Act::Socks5, id),
+    };
+    let login = if p.username.is_empty() { "no login" } else { "with a login" };
+    let udp =
+        if p.allow_udp { "On · another program could interfere" } else { "Off · websites and messages still work" };
+    let udp = row("Calls and video (UDP)", udp).icon(Glyph::Phone).switch(p.allow_udp);
+    // Why nothing goes through it now, as its first route that runs says.
+    let why = s.routes.iter().filter(|r| r.own.as_deref() == Some(id)).find_map(|r| i.vpn.proxies.get(&r.id));
+    let groups = vec![
+        Group {
+            error: why.cloned().unwrap_or_default(),
+            caption:
+                "unbraid sends nothing to this port unless a program of yours listens there, the one named if one is. \
+                      It looks every few seconds."
+                    .into(),
+            ..group(
+                "",
+                vec![
+                    program.icon(Glyph::Layers).end(End::Chevron),
+                    row("Port and login", format!("127.0.0.1:{} · {login}", p.port))
+                        .act(Act::Socks5, id)
+                        .icon(Glyph::Lan)
+                        .end(End::Chevron),
+                    if p.allow_udp { udp.act(Act::ProxyUdp, id) } else { udp.act(Act::Dialog, format!("udp:{id}")) },
+                ],
+            )
+        },
+        group(
+            "",
+            vec![
+                row("Name", sv.name()).act(Act::Dialog, format!("server:{id}")).end(End::Chevron),
+                row("Remove server", "Its routes go too").act(Act::Dialog, format!("remove:{id}")).danger(),
+            ],
+        ),
+    ];
+    let mut dialogs = server_dialogs(s, sv).to_vec();
+    dialogs.push(prompt(
+        format!("udp:{id}"),
+        "Allow calls and video?",
+        "Another program on this computer could take over the proxy's UDP port, read that traffic or fake replies. \
+         unbraid can't check who holds it.\n\nThe proxy must support SOCKS5 UDP; ssh -D doesn't. Changing its program, \
+         port or login turns this off again.",
+        row("Allow", "").act(Act::ProxyUdp, id),
+    ));
+    if let Some(app) = app {
+        dialogs.push(prompt(
+            format!("program:{id}"),
+            format!("{app} stays on Direct"),
+            format!(
+                "It runs this proxy, so it is on Direct in every profile: on another route its own traffic could go back \
+                 into the proxy. Without that, only the apps you choose can use this proxy, and {app} can be given a route."
+            ),
+            row("Don't keep it on Direct", "").act(Act::ProxyForget, id),
         ));
     }
-    d
+    (groups, dialogs)
 }
 
 #[cfg(test)]
@@ -175,7 +249,57 @@ mod tests {
         let add = v.dialogs.iter().find(|d| d.key == "add").unwrap();
         assert_eq!("Mullvad, Private Internet Access, IVPN, Proton VPN and more", add.rows[0].sub);
         assert_eq!((Act::Fortinet, "FortiGate SSL VPN"), (add.rows[3].act, add.rows[3].title.as_str()));
-        assert_eq!("PureVPN, CyberGhost: download, then import", add.rows[4].sub);
+        assert_eq!(
+            (Act::Socks5, "SOCKS5 proxy", ""),
+            (add.rows[4].act, add.rows[4].title.as_str(), add.rows[4].arg.as_str())
+        );
+        assert_eq!("PureVPN, CyberGhost: download, then import", add.rows[5].sub);
+    }
+
+    /// A proxy on this computer has a page: its program and what naming it does, its port, UDP that is asked about before
+    /// it is on, why nothing goes through it now, and Remove. Once it is gone the hub shows again.
+    #[test]
+    fn a_proxys_page() {
+        use crate::model::Socks5Profile;
+        let mut w = World::new();
+        let p = Socks5Profile { name: "Tunnel".into(), port: 1080, ..Default::default() };
+        let v = OwnServer { id: "p".into(), wg: None, socks5: Some(p.clone()), ..w.setup.servers[0].clone() };
+        w.setup.servers.push(v);
+        let lab = w.setup.route(Some("lab")).unwrap().clone();
+        w.setup.routes.push(Route { id: "t".into(), wg: None, socks5: Some(p), own: Some("p".into()), ..lab });
+        let hub = w.view().groups[1].rows[1].clone();
+        assert_eq!(
+            ("Tunnel", "SOCKS5 · port 1080 · used by 1 route", Act::Open, "proxy:p"),
+            (hub.title.as_str(), hub.sub.as_str(), hub.act, hub.arg.as_str())
+        );
+        w.stack = vec!["providers".into(), "proxy:p".into()];
+        let v = w.view();
+        assert_eq!(("Tunnel", "Providers & servers", true), (v.title.as_str(), v.over.as_str(), v.back));
+        let rows = &v.groups[0].rows;
+        let acts: Vec<_> = rows.iter().map(|r| (r.act, r.arg.as_str())).collect();
+        assert_eq!(vec![(Act::Socks5, "p"), (Act::Socks5, "p"), (Act::Dialog, "udp:p")], acts);
+        assert_eq!("Not named: only the apps you choose can use this proxy", rows[0].sub);
+        assert_eq!(("127.0.0.1:1080 · no login", false), (rows[1].sub.as_str(), rows[2].checked));
+        let of = |v: &SettingsView, key: &str| v.dialogs.iter().find(|d| d.key == key).cloned();
+        let ask = of(&v, "udp:p").unwrap();
+        assert_eq!((Act::ProxyUdp, "p", false), (ask.confirm.act, ask.confirm.arg.as_str(), ask.confirm.checked));
+        assert!(of(&v, "server:p").is_some() && of(&v, "remove:p").is_some() && of(&v, "program:p").is_none());
+        assert_eq!("", v.groups[0].error);
+
+        let set = |w: &mut World, f: fn(&mut Socks5Profile)| f(w.setup.servers[1].socks5.as_mut().unwrap());
+        set(&mut w, |p| (p.program, p.allow_udp, p.username) = (Some("/usr/bin/ssh".into()), true, "u".into()));
+        w.vpn.proxies.insert("t".into(), "Its proxy isn't running".into());
+        let v = w.view();
+        let rows = &v.groups[0].rows;
+        assert_eq!(
+            ("ssh · stays on Direct", "127.0.0.1:1080 · with a login"),
+            (rows[0].sub.as_str(), rows[1].sub.as_str())
+        );
+        assert_eq!((Act::Dialog, Act::ProxyUdp, true), (rows[0].act, rows[2].act, rows[2].checked));
+        assert_eq!("Its proxy isn't running", v.groups[0].error);
+        assert_eq!(Act::ProxyForget, of(&v, "program:p").unwrap().confirm.act);
+        w.setup.servers.pop();
+        assert_eq!("providers", w.view().page);
     }
 
     /// A server that carries a default isn't removed: its dialog leads to choosing another default, in use or in the
