@@ -10,8 +10,11 @@ use crate::addr;
 use crate::dns_rules::{self, Rules, Running};
 use crate::error::{Error, Result};
 use crate::fortinet;
+use crate::linux_pass::ACTION;
 use crate::manual::{self, invalid, require};
-use crate::model::{BLOCK, DIRECT, Dns, DnsRule, Home, Link, Location, Route, Setup, SsHop, Vmess, WgPeer, by_name};
+use crate::model::{
+    BLOCK, DIRECT, Dns, DnsRule, Home, Link, Location, Route, Setup, Socks5Profile, SsHop, Vmess, WgPeer, by_name,
+};
 use crate::providers::{MTU_MAX, MTU_MIN};
 use crate::ts_login;
 use crate::wg_conf::valid_wg_key;
@@ -19,7 +22,7 @@ use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 pub const NORD_DNS: &str = "103.86.96.100";
@@ -218,8 +221,28 @@ pub fn compile(i: &Input) -> Result<String> {
     let is_ovpn = |id: &str| matches!(i.links.get(id), Some(Link::Ovpn { .. }));
     let is_forti = |id: &str| matches!(i.links.get(id), Some(Link::Forti { .. }));
     // A Shadowsocks plugin (obfs-local, v2ray-plugin) carries TCP only: the engine sends UDP straight to the server, past
-    // the plugin, where a server behind one often doesn't answer. Such routes look names up over TCP and carry no UDP.
-    let tcp_only = |id: &str| matches!(i.links.get(id), Some(Link::Ss { profile, .. }) if profile.plugin.is_some());
+    // the plugin, where a server behind one often doesn't answer. Such routes look names up over TCP and carry no UDP. A
+    // proxy on this computer looks them up over TCP too, with or without UDP: many carry none.
+    let socks5 = |id: &str| match i.links.get(id) {
+        Some(Link::Socks5 { profile, .. }) => Some(profile),
+        _ => None,
+    };
+    let tcp_only = |id: &str| match i.links.get(id) {
+        Some(Link::Ss { profile, .. }) => profile.plugin.is_some(),
+        _ => socks5(id).is_some(),
+    };
+    let no_udp = |id: &str| socks5(id).is_some_and(|p| !p.allow_udp);
+    let proxies: IndexSet<String> = active.iter().filter(|r| socks5(&r.id).is_some()).map(|r| tag(&r.id)).collect();
+    // The programs that run the proxies: what they send would come back if it went into one.
+    let programs: BTreeSet<&String> = active.iter().filter_map(|r| socks5(&r.id)?.program.as_ref()).collect();
+    // `rule`, which goes into tunnel `out`, without those programs when that is a proxy.
+    let spare = |rule: Value, out: &str| match rule {
+        Value::Object(r) if proxies.contains(out) && !programs.is_empty() => {
+            let (then, what): (Map<_, _>, Map<_, _>) = r.into_iter().partition(|(k, _)| ACTION.contains(&k.as_str()));
+            when(vec![Value::Object(what), json!({"package_name": programs, "invert": true})], Value::Object(then))
+        }
+        rule => rule,
+    };
     // OpenVPN routes use the DNS their server pushes, except NordVPN's own routes: those keep Nord's (Threat Protection)
     // resolvers through the tunnel.
     let pushed_dns = |r: &Route| is_ovpn(&r.id) && (r.imported() || r.loc.provider != "nord");
@@ -292,10 +315,13 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     per_app
         .retain(|id, _| (*id != s.default_route || (id == DIRECT && direct_filtered)) && (id != DIRECT || i.lockdown));
-    // A connection whose app isn't known may be one of an app kept on another VPN route, or on one that is refused. An
-    // app on Direct isn't put at risk by going out through the default.
+    // A connection whose app isn't known may be one of an app kept on another VPN route, or on one that is refused.
     // With an app on Block they are refused sooner.
-    let unnamed_refused = barred.is_empty() && per_app.keys().any(|id| id != DIRECT && id != FILTERED);
+    // An app on Direct isn't put at risk by going out through the default, unless that is a proxy: the connection may be
+    // the proxy's own.
+    let default_proxy = proxies.contains(&tag(&s.default_route));
+    let unnamed_refused =
+        barred.is_empty() && (default_proxy || per_app.keys().any(|id| id != DIRECT && id != FILTERED));
     per_app.values_mut().for_each(|p| p.sort());
     // Domains and networks the user sends through a route, or the tailnet, whichever app reaches them. A route without
     // a tunnel now refuses them rather than let another route carry them; the tailnet's domains apply only while it can
@@ -348,7 +374,7 @@ pub fn compile(i: &Input) -> Result<String> {
         most_specific(&carried, |c| &c.cidrs, |c| ipv4(c).map_or(0, |(_, l)| l as usize))
     {
         network.push(match out {
-            Some(t) => json!({"ip_cidr": cidrs, "outbound": t}),
+            Some(t) => spare(json!({"ip_cidr": cidrs, "outbound": t}), t),
             None => json!({"ip_cidr": cidrs, "action": "reject", "no_drop": true}),
         });
     }
@@ -468,6 +494,13 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     let named_lookups =
         |n: usize| held(names_of(&named[n], json!({}))).into_iter().chain(lookups(&named[n], &named_dns(n)));
+    // A rule's names are its own server's to answer: behind a proxy default, the proxy's program can't ask there.
+    let behind_proxy = |r: &Running| default_proxy && !programs.is_empty() && r.rule.via == dns_rules::VIA_EXIT;
+    let not_its_own = |r: &Running, then: Value| {
+        behind_proxy(r).then(|| when([names_of(r, json!({})), vec![json!({"package_name": programs})]].concat(), then))
+    };
+    let named_lookups =
+        |n: usize| not_its_own(&named[n], json!({"action": "reject"})).into_iter().chain(named_lookups(n));
     let (own, tailnets): (Vec<usize>, Vec<usize>) = (0..named.len()).partition(|n| !named[*n].tailnets);
     dns_rules.extend(own.into_iter().flat_map(named_lookups));
     if s.prefs.lan {
@@ -484,9 +517,9 @@ pub fn compile(i: &Input) -> Result<String> {
     // the DNS of the route that carries it, whichever app asks. HTTPS and SVCB answers can hold real addresses, which
     // would name no domain: those are empty, and the app asks for the address.
     for (domains, Carried { dns, out, .. }) in by_domain.iter().filter(|(_, c)| !c.blocked()) {
-        if out.is_some() {
+        if let Some(t) = out {
             dns_rules.push(json!({"domain_suffix": domains, "query_type": ["HTTPS", "SVCB"], "action": "predefined", "rcode": "NOERROR"}));
-            dns_rules.push(json!({"domain_suffix": domains, "server": dns}));
+            dns_rules.push(spare(json!({"domain_suffix": domains, "server": dns}), t));
         } else {
             dns_rules.push(json!({"domain_suffix": domains, "action": "reject"}));
         }
@@ -568,7 +601,7 @@ pub fn compile(i: &Input) -> Result<String> {
                 endpoints.push(Value::Object(if pushed { open_vpn(e) } else { e }));
             }
             Link::Forti { profile, .. } => endpoints.push(Value::Object(fortinet::endpoint(&t, profile)?)),
-            Link::Ss { .. } | Link::Ts { .. } => {}
+            Link::Ss { .. } | Link::Socks5 { .. } | Link::Ts { .. } => {}
         }
     }
     if let Some(w) = home_wg {
@@ -599,6 +632,9 @@ pub fn compile(i: &Input) -> Result<String> {
     }
 
     let mut outbounds = vec![json!({"type": "direct", "tag": "direct"})];
+    if !proxies.is_empty() {
+        outbounds.push(json!({"type": "block", "tag": CLOSED}));
+    }
     if home_wg.is_some() && s.home.pause_on_wifi {
         // The engine starts a switch where its cache says it was left, if that is still one of its sides: by its name of
         // this start only, the local network never is. What is open moves with the switch.
@@ -615,6 +651,7 @@ pub fn compile(i: &Input) -> Result<String> {
                 }
                 outbounds.push(Value::Object(o));
             }
+            Some(Link::Socks5 { profile, .. }) => outbounds.extend(proxy(&tag(&r.id), profile, i.probe.as_ref())),
             Some(Link::Wg { peer, .. }) => {
                 outbounds.extend(peer.vmess.as_ref().map(|v| vmess(&tag(&r.id), v)).transpose()?);
                 outbounds.extend(peer.ss.as_ref().map(|hop| ss_hop(&tag(&r.id), hop)).transpose()?);
@@ -691,6 +728,7 @@ pub fn compile(i: &Input) -> Result<String> {
         };
         let at_home = home_wg.filter(|_| pauses(&r.rule)).map(|w| (home_cidrs(w), home_out(&s.home)));
         let carries = carries.filter(|c| !c.contains("0.0.0.0/0"));
+        rules.extend(not_its_own(r, json!({"action": "reject", "no_drop": true})));
         rules.extend(connections(r, &named_dns(n), &named_out(r), carries, at_home));
     }
     // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
@@ -719,6 +757,8 @@ pub fn compile(i: &Input) -> Result<String> {
             o
         })
     };
+    // Refused at once, an app's UDP goes over to TCP; the engine would only drop it.
+    let udpless: IndexSet<String> = active.iter().filter(|r| no_udp(&r.id)).map(|r| tag(&r.id)).collect();
     // The user's domains and websites beat any app's route: looked up on their route's DNS, then out through it.
     for (domains, Carried { dns, out, site, .. }) in &by_domain {
         let Some(t) = out else {
@@ -730,12 +770,18 @@ pub fn compile(i: &Input) -> Result<String> {
                 rules.push(json!({"type": "logical", "mode": "and", "outbound": "direct", "rules": [{"domain_suffix": domains}, {(*k): v}]}));
             }
         }
-        rules.push(json!({"domain_suffix": domains, "action": "resolve", "server": dns}));
+        rules.push(spare(json!({"domain_suffix": domains, "action": "resolve", "server": dns}), t));
         // A website may turn out to be at home or on the local network; a route's own domain never leaves its route.
         if site.is_some() {
             rules.extend(network.iter().cloned());
         }
-        rules.push(json!({"domain_suffix": domains, "outbound": t}));
+        if udpless.contains(t) {
+            rules.push(spare(
+                json!({"domain_suffix": domains, "network": "udp", "action": "reject", "no_drop": true}),
+                t,
+            ));
+        }
+        rules.push(spare(json!({"domain_suffix": domains, "outbound": t}), t));
     }
     for (id, p) in &per_app {
         if refused(id) {
@@ -748,6 +794,9 @@ pub fn compile(i: &Input) -> Result<String> {
         }
         rules.push(json!({"package_name": p, "action": "resolve", "server": dns_for(id)}));
         rules.extend(network.iter().cloned());
+        if udpless.contains(&tag(id)) {
+            rules.push(json!({"package_name": p, "network": "udp", "action": "reject", "no_drop": true}));
+        }
         rules.push(json!({"package_name": p, "outbound": tag(id)}));
     }
     // Everything left follows the default: refused while it has no tunnel, after the LAN and home rules above.
@@ -774,8 +823,12 @@ pub fn compile(i: &Input) -> Result<String> {
         // default, an app kept on a VPN could ping out from the computer's own address. Refused, unless the user lets ping
         // out on the normal connection, after the LAN and home rules (names resolved), so pinging the router or a home box
         // still works.
-        if s.default_route == DIRECT && per_app.keys().any(|k| k != DIRECT) && !s.prefs.direct_ping {
+        // No proxy carries a ping, which could be its own program's.
+        if default_proxy || s.default_route == DIRECT && per_app.keys().any(|k| k != DIRECT) && !s.prefs.direct_ping {
             rules.push(json!({"network": "icmp", "action": "reject"}));
+        }
+        if udpless.contains(&tag(&s.default_route)) {
+            rules.push(json!({"network": "udp", "action": "reject", "no_drop": true}));
         }
     }
 
@@ -1036,6 +1089,31 @@ fn home_out(h: &Home) -> &'static str {
     if h.pause_on_wifi { HOME_SWITCH } else { HOME_WG }
 }
 
+/// The closed side of every proxy's switch: what goes there is refused.
+pub const CLOSED: &str = "closed";
+
+/// The open side of the switch `tag` of a proxy on this computer, in the engine started with this [`Input::probe`]: as
+/// [`home_lan`], another name at every start, or the engine would open it by itself, as it remembers what was chosen.
+pub fn proxy_open(tag: &str, probe: Option<&(u16, String)>) -> String {
+    format!("s5-{}-{tag}", probe.map_or(0, |(port, _)| *port))
+}
+
+/// Proxy `p` on this computer behind the switch `tag`, which starts closed: only [`crate::socks5`] opens it, while the
+/// port is this user's. What is open closes with it.
+fn proxy(tag: &str, p: &Socks5Profile, probe: Option<&(u16, String)>) -> [Value; 2] {
+    let open = proxy_open(tag, probe);
+    let mut o = json!({"type": "socks", "tag": open, "server": "127.0.0.1", "server_port": p.port, "version": "5"});
+    if !p.username.is_empty() {
+        o["username"] = json!(p.username);
+        o["password"] = json!(p.password);
+    }
+    if !p.allow_udp {
+        o["network"] = json!("tcp");
+    }
+    let switch = json!({"type": "selector", "tag": tag, "outbounds": [CLOSED, open], "default": CLOSED, "interrupt_exist_connections": true});
+    [switch, o]
+}
+
 /// Networks to send through the home tunnel: its private AllowedIPs; else the interface's own subnet.
 pub fn home_cidrs(p: &WgPeer) -> Vec<String> {
     let private = |l: &[String]| -> Vec<String> {
@@ -1271,11 +1349,17 @@ pub fn probe_dns(config: &str) -> Option<IndexMap<String, String>> {
         .collect()
 }
 
-/// Tunnel tags that carry TCP only, read back from a compiled `config`: health checks send no UDP through them.
+/// Tunnel tags that carry TCP only, read back from a compiled `config`: health checks send no UDP through them. The
+/// switch of a proxy that does is one of them.
 pub fn tcp_only(config: &str) -> IndexSet<String> {
     let c: Value = serde_json::from_str(config).unwrap_or_default();
-    let outbounds = c["outbounds"].as_array().into_iter().flatten();
-    outbounds.filter(|o| o["network"] == "tcp").filter_map(|o| Some(o["tag"].as_str()?.into())).collect()
+    let outbounds = || c["outbounds"].as_array().into_iter().flatten();
+    let tag = |o: &Value| o["tag"].as_str().map(String::from);
+    let tcp: IndexSet<String> = outbounds().filter(|o| o["network"] == "tcp").filter_map(tag).collect();
+    let leads = |o: &&Value| {
+        o["outbounds"].as_array().is_some_and(|m| m.iter().any(|t| t.as_str().is_some_and(|t| tcp.contains(t))))
+    };
+    outbounds().filter(leads).filter_map(tag).chain(tcp.iter().cloned()).collect()
 }
 
 /// Same key = same physical exit with the same credentials, whichever route asked for it.
@@ -1306,6 +1390,16 @@ pub(crate) fn link_key(l: &Link) -> String {
             sha(&p.password),
             p.realm.clone(),
             p.trusted_cert.join(","),
+        ]
+        .join("|"),
+        // Each of the routes on one proxy says whether it may be used ([`crate::socks5`]): with another program, another.
+        Link::Socks5 { profile: p, .. } => [
+            "socks5".into(),
+            p.port.to_string(),
+            p.username.clone(),
+            sha(&p.password),
+            p.allow_udp.to_string(),
+            p.program.clone().unwrap_or_default(),
         ]
         .join("|"),
         Link::Ts { .. } => "ts".into(),
@@ -1495,10 +1589,11 @@ PersistentKeepalive = 25
         s.active_routes()
             .iter()
             .map(|r| {
-                let l = match (&r.wg, &r.ts_exit, &r.forti) {
+                let l = match (&r.wg, &r.ts_exit, &r.forti, &r.socks5) {
                     (Some(w), ..) => wg_link(sv(&r.id), w.clone()),
-                    (_, Some(_), _) => Link::Ts { server: sv(&r.id) },
-                    (.., Some(f)) => Link::Forti { server: sv(&r.id), profile: f.clone() },
+                    (_, Some(_), ..) => Link::Ts { server: sv(&r.id) },
+                    (_, _, Some(f), _) => Link::Forti { server: sv(&r.id), profile: f.clone() },
+                    (.., Some(p)) => Link::Socks5 { server: sv(&r.id), profile: p.clone() },
                     _ => wg_link(sv(&r.id), nord::peer(&sv(&r.id), KEY)),
                 };
                 (r.id.clone(), l)
@@ -3624,6 +3719,274 @@ PersistentKeepalive = 25
 
     fn g_fg() -> Route {
         Route { forti: Some(forti()), hue: 6, ..Route::new("fg", Location::default()) }
+    }
+
+    pub(crate) fn socks5() -> Socks5Profile {
+        Socks5Profile {
+            name: "Tunnel".into(),
+            port: 1080,
+            username: "ana".into(),
+            password: "s5pw".into(),
+            program: Some("/usr/bin/ssh".into()),
+            ..Socks5Profile::default()
+        }
+    }
+
+    fn proxy(id: &str, p: Socks5Profile) -> Route {
+        Route { socks5: Some(p), ..Route::new(id, Location::default()) }
+    }
+
+    /// A proxy on this computer as the default, its program on Direct, beside a provider's route.
+    #[test]
+    fn golden_socks5() {
+        let mut s = g_setup(vec![proxy("s5", socks5()), g_nl()], "s5", &[("/usr/bin/ssh", DIRECT), ("firefox", "nl")]);
+        s.routes[0].destinations = strs(&["corp.example", "10.20.0.0/16"]);
+        s.added = strs(&["s5"]);
+        golden("socks5", g(s));
+    }
+
+    /// A proxy stands behind a switch that starts closed: its other side is the proxy at 127.0.0.1, under a name of this
+    /// engine start only, so the engine never opens it by itself from what it remembers. Two routes on one proxy share it.
+    #[test]
+    fn a_proxy_starts_behind_a_closed_switch() {
+        let s = plus(
+            example(),
+            vec![proxy("s", socks5()), proxy("t", socks5()), proxy("u", Socks5Profile { port: 1081, ..socks5() })],
+            &[("com.work", "s"), ("com.mail", "t"), ("com.chat", "u")],
+        );
+        let i = Input { probe: Some((40000, "pw".into())), ..input(&s) };
+        let c = json(&i);
+        let of = |tag: &str| single(c["outbounds"].as_array().unwrap(), |o| o["tag"] == tag).clone();
+        let open = proxy_open("r-s", i.probe.as_ref());
+        assert_eq!(
+            json!({"type": "selector", "tag": "r-s", "outbounds": [CLOSED, open], "default": CLOSED, "interrupt_exist_connections": true}),
+            of("r-s")
+        );
+        assert_eq!(
+            json!({"type": "socks", "tag": open, "server": "127.0.0.1", "server_port": 1080, "version": "5",
+                "username": "ana", "password": "s5pw", "network": "tcp"}),
+            of(&open)
+        );
+        assert_eq!(json!({"type": "block", "tag": CLOSED}), of(CLOSED));
+        assert_eq!(json!([CLOSED, proxy_open("r-u", i.probe.as_ref())]), of("r-u")["outbounds"]);
+        assert!(c["outbounds"].as_array().unwrap().iter().all(|o| o["tag"] != "r-t"));
+        assert_ne!(open, proxy_open("r-s", Some(&(40001, "pw".into()))));
+        for app in ["com.work", "com.mail"] {
+            assert!(rules(&c).iter().any(|r| has(&r["package_name"], app) && r["outbound"] == "r-s"));
+        }
+        // Without a login, none is offered; the other tunnels are as without a proxy.
+        let anonymous = Socks5Profile { username: String::new(), password: String::new(), ..socks5() };
+        let c = compiled(&plus(example(), vec![proxy("s", anonymous)], &[("com.work", "s")]));
+        let socks = single(c["outbounds"].as_array().unwrap(), |o| o["type"] == "socks");
+        assert!(socks.get("username").is_none() && socks.get("password").is_none());
+        assert_eq!(compiled(&example())["endpoints"], c["endpoints"]);
+    }
+
+    /// What tells two proxies apart, and never in the clear: the port, the login, whether UDP goes through, the program.
+    #[test]
+    fn a_proxys_key() {
+        let key = |p: Socks5Profile| link_key(&Link::Socks5 { server: sv("s"), profile: p });
+        assert_eq!(key(socks5()), key(Socks5Profile { name: "Other".into(), ..socks5() }));
+        assert!(!key(socks5()).contains("s5pw"));
+        for other in [
+            Socks5Profile { port: 1081, ..socks5() },
+            Socks5Profile { username: "eva".into(), ..socks5() },
+            Socks5Profile { password: "other".into(), ..socks5() },
+            Socks5Profile { allow_udp: true, ..socks5() },
+            Socks5Profile { program: None, ..socks5() },
+        ] {
+            assert_ne!(key(socks5()), key(other));
+        }
+    }
+
+    /// Names are looked up over TCP through the proxy, whether or not it takes UDP. Without UDP, an app's is refused at
+    /// once, so it goes over to TCP, but not on the local network.
+    #[test]
+    fn a_proxy_carries_udp_only_when_allowed() {
+        for allow_udp in [false, true] {
+            let p = proxy("s", Socks5Profile { allow_udp, ..socks5() });
+            let mut s = plus(example(), vec![p], &[("com.work", "s"), ("/usr/bin/ssh", DIRECT)]);
+            s.sites = pairs(&[("site.example", "s")]);
+            let raw = raw(&input(&s));
+            let c: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(
+                &json!({"type": "tcp", "tag": "dns-r-s", "server": "9.9.9.9", "detour": "r-s"}),
+                dns_server(&c, "dns-r-s")
+            );
+            let socks = single(c["outbounds"].as_array().unwrap(), |o| o["type"] == "socks");
+            assert_eq!(!allow_udp, socks["network"] == "tcp");
+            assert_eq!(!allow_udp, tcp_only(&raw).contains("r-s"), "the health checks send none");
+            let rules = rules(&c);
+            // The website's is two conditions in one: the proxy's program is spared.
+            let udp = |r: &Value| r["network"] == "udp" || r["rules"][0]["network"] == "udp";
+            let refused = |r: &&Value| udp(r) && r["action"] == "reject" && r["no_drop"] == true;
+            assert_eq!(if allow_udp { 0 } else { 2 }, rules.iter().filter(refused).count(), "the app and the website");
+            if !allow_udp {
+                let at = |f: &dyn Fn(&Value) -> bool| rules.iter().position(f).unwrap();
+                let no = at(&|r| has(&r["package_name"], "com.work") && r["network"] == "udp");
+                let out = at(&|r| has(&r["package_name"], "com.work") && r["outbound"] == "r-s");
+                let lan = rules[..no].iter().rposition(|r| r["outbound"] == TS_TAG && r.get("ip_cidr").is_some());
+                assert!(no + 1 == out && lan.is_some(), "the home network answers first");
+            }
+        }
+    }
+
+    /// Nothing that would go into a proxy takes the proxies' own programs, whatever the user sends through it: their
+    /// traffic goes where any other app's on Direct does, so it never comes back.
+    #[test]
+    fn a_proxys_program_never_goes_into_a_proxy() {
+        use crate::sites::tests::{Asked, Compiled};
+        let mut p = proxy("s", socks5());
+        p.destinations = strs(&["corp.example", "10.20.0.0/16"]);
+        let mut s = plus(example(), vec![p], &[("com.work", "s"), ("com.x", DIRECT), ("/usr/bin/ssh", DIRECT)]);
+        s.sites = pairs(&[("site.example", "s"), ("other.example", "us")]);
+        s.added = strs(&["s"]);
+        let rule =
+            |names: &str| DnsRule { names: names.into(), server: "10.0.0.53".into(), via: dns_rules::VIA_EXIT.into() };
+        s.prefs.dns_rules = vec![rule("intra.example")];
+        let (ssh, other) = ("/usr/bin/ssh", "com.x");
+        for default in ["nl", "s"] {
+            let c = Compiled::new(&Setup { default_route: default.into(), ..s.clone() });
+            let to = |app: &str, ip: &'static str| c.dial(Asked { app, name: None, kind: "tcp", ip }, "");
+            for name in ["corp.example", "gw.corp.example", "site.example"] {
+                assert_eq!(["direct", "r-s"], [ssh, other].map(|app| c.go(app, name)), "{name}");
+                assert_eq!(["local", "dns-r-s"], [ssh, other].map(|app| c.lookup(app, name, "TXT")), "{name}");
+            }
+            assert_eq!(["direct", "r-s"], [ssh, other].map(|app| to(app, "10.20.1.1")));
+            // A name that turns out to be in one of the proxy's networks.
+            assert_eq!("direct", c.go_to(ssh, "example.org", "10.20.1.1"));
+            // What goes elsewhere takes it as any app on Direct.
+            for name in ["other.example", "example.org"] {
+                assert_eq!(c.go(other, name), c.go(ssh, name));
+            }
+            assert_eq!([TS_TAG, TS_TAG], [ssh, other].map(|app| to(app, "192.168.178.9")), "the home network");
+            // Names asked of a server behind a proxy default are that server's alone: the program can't have them.
+            let refused = [c.lookup(ssh, "intra.example", "A"), c.go(ssh, "intra.example")];
+            assert_eq!(default == "s", refused == ["reject", "none"], "{refused:?}");
+            assert!(c.go(other, "intra.example").starts_with("r-"));
+            let kept = Asked { app: ssh, name: Some("intra.example"), kind: "tcp", ip: "198.18.0.5" };
+            assert_eq!(if default == "s" { "reject" } else { "r-nl" }, c.dial(kept, "10.0.0.9"), "a stand-in it kept");
+        }
+        // As the default's only exception it goes straight out, too.
+        let alone = Setup { default_route: DIRECT.into(), ..s };
+        assert_eq!(
+            ["direct", "r-s"],
+            ["/usr/bin/ssh", "com.x"].map(|app| Compiled::new(&alone).go(app, "site.example"))
+        );
+    }
+
+    /// Over a mix of settings: what an app on a proxy default sends to the internet or looks up goes through the proxy or
+    /// nowhere, and so does what no program is known for. The proxy's own program never goes into it.
+    #[test]
+    fn nothing_on_a_proxy_default_leaves_another_way() {
+        use crate::sites::tests::{Asked, Compiled};
+        let filters = [
+            Filter::default(),
+            Filter { id: Some("quad9".into()), routes: true, ..Filter::default() },
+            Filter {
+                id: Some("own".into()),
+                value: "tls://dns.example.org".into(),
+                routes: true,
+                direct: true,
+                ..Filter::default()
+            },
+        ];
+        let (mut through, mut refused) = (0, 0);
+        for bits in 0..1i32 << 8 {
+            let on = |i: i32| bits >> i & 1 == 1;
+            let add = |all: &mut IndexMap<String, String>, on: bool, list: &[(&str, &str)]| {
+                if on {
+                    all.extend(pairs(list));
+                }
+            };
+            let mut s = Setup {
+                routes: vec![
+                    proxy("s", Socks5Profile { allow_udp: on(0), ..socks5() }),
+                    nl(),
+                    ts_route("ts", "100.101.102.103", 4),
+                ],
+                default_route: "s".into(),
+                apps: pairs(&[("/usr/bin/ssh", DIRECT)]),
+                ..Setup::default()
+            };
+            add(&mut s.apps, on(1), &[("com.blocked", BLOCK)]);
+            add(&mut s.apps, on(2), &[("com.vpn", "nl")]);
+            add(&mut s.apps, on(3), &[("com.exit", "ts")]);
+            add(&mut s.sites, on(4), &[("direct.example", DIRECT), ("vpn.example", "nl")]);
+            s.home.tailscale = on(5);
+            s.home.wg = on(6).then(home_peer).map(|w| WgPeer { allowed_ips: strs(&["192.168.178.0/24"]), ..w });
+            s.prefs.lan = on(7);
+            for f in &filters {
+                s.prefs.filter = f.clone();
+                let c = Compiled::new(&s);
+                let what = format!("{bits:b} {f:?}");
+                for app in ["com.follower", "", "/usr/bin/ssh"] {
+                    for kind in ["tcp", "udp", "icmp"] {
+                        for name in [None, Some("example.org")] {
+                            let to = c.dial(Asked { app, name, kind, ip: "93.184.215.14" }, "93.184.215.14");
+                            let ok = match (app, to.as_str()) {
+                                ("/usr/bin/ssh", to) => to == "direct" || to == "reject" && kind == "icmp",
+                                ("", to) => to == "reject",
+                                (_, "r-s") => kind == "tcp" || kind == "udp" && on(0),
+                                (_, to) => to == "reject",
+                            };
+                            assert!(ok, "{what} {app} {kind} {name:?} -> {to}");
+                            (through, refused) =
+                                (through + i32::from(to == "r-s"), refused + i32::from(to == "reject"));
+                        }
+                    }
+                    for kind in ["A", "AAAA", "HTTPS", "TXT"] {
+                        let by = c.lookup(app, "example.org", kind);
+                        let fake = kind.starts_with('A');
+                        let own = app == "/usr/bin/ssh" && ["local", "dns-filter"].contains(&by.as_str());
+                        assert!(
+                            if fake { by == "fake" } else { by.ends_with("dns-r-s") || own },
+                            "{what} {app} {kind} -> {by}"
+                        );
+                    }
+                }
+                // Its resolver, and the one that looks a filter's own name up, are asked through the proxy, over TCP.
+                for d in servers(&c.0).iter().filter(|d| d["tag"].as_str().unwrap().ends_with("r-s")) {
+                    assert!(d["detour"] == "r-s" && d["type"] != "udp", "{what} {d}");
+                }
+            }
+        }
+        assert!(through > 1000 && refused > 1000, "{through} {refused}");
+    }
+
+    /// With a proxy as the default, what it can't carry or can't be told apart from its own program's traffic is refused:
+    /// UDP, a ping, a connection without an app. The local network stays in reach.
+    #[test]
+    fn a_proxy_default_refuses_what_it_cannot_carry() {
+        for allow_udp in [false, true] {
+            let p = proxy("s", Socks5Profile { allow_udp, ..socks5() });
+            let s = Setup { default_route: "s".into(), ..plus(Setup::default(), vec![p], &[("/usr/bin/ssh", DIRECT)]) };
+            let c = json(&Input { lockdown: true, ..input(&s) });
+            assert_eq!(
+                ("r-s", "dns-r-s"),
+                (c["route"]["final"].as_str().unwrap(), c["dns"]["final"].as_str().unwrap())
+            );
+            let rules = rules(&c);
+            let every = json!({"action": "resolve", "server": "dns-r-s"});
+            let last = rules.iter().position(|r| *r == every).unwrap();
+            let unnamed = |r: &Value| r["action"] == "reject" && r.to_string().contains("package_name_regex");
+            assert!(rules[..last].iter().any(unnamed));
+            let after = &rules[last..];
+            assert!(after.contains(&json!({"network": "icmp", "action": "reject"})));
+            assert_eq!(!allow_udp, after.contains(&json!({"network": "udp", "action": "reject", "no_drop": true})));
+            assert!(rules.iter().any(|r| has(&r["ip_cidr"], "192.168.0.0/16") && r["outbound"] == "direct"));
+        }
+    }
+
+    /// A proxy that can't be used is refused as any blocked route, with nothing of it in the config.
+    #[test]
+    fn a_blocked_proxy_leaves_nothing_behind() {
+        let s = plus(example(), vec![proxy("s", socks5())], &[("com.work", "s"), ("/usr/bin/ssh", DIRECT)]);
+        let c = with_blocked(&s, true, &["s"]);
+        assert!(!c.to_string().contains("s5pw") && !c.to_string().contains(CLOSED));
+        assert!(rules(&c).iter().any(|r| has(&r["package_name"], "com.work") && r["action"] == "reject"));
+        let c = with_blocked(&Setup { default_route: "s".into(), ..s }, true, &["s"]);
+        assert_eq!(Some(&json!({"action": "reject", "no_drop": true})), rules(&c).last());
     }
 
     #[test]

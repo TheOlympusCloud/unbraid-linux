@@ -472,7 +472,9 @@ fn provider_of(id: &str, ex: Option<&Ex>) -> String {
         _ if id == stats::HOME => "Home network".into(),
         None => "Other".into(),
         Some(_) if via.is_empty() => "Other".into(),
-        Some(_) if ["WireGuard", "OpenVPN", "Shadowsocks", "FortiGate"].contains(&via) => "Own servers".into(),
+        Some(_) if ["WireGuard", "OpenVPN", "Shadowsocks", "FortiGate", "SOCKS5"].contains(&via) => {
+            "Own servers".into()
+        }
         Some(_) => providers::all()
             .into_iter()
             .find(|p| providers::short(p.id()) == via)
@@ -2353,6 +2355,7 @@ mod tests {
         );
         assert_eq!("Own servers", provider_of("lab@1", Some(&ex("WireGuard"))));
         assert_eq!("Own servers", provider_of("office@1", Some(&ex("FortiGate"))));
+        assert_eq!("Own servers", provider_of("tunnel@1", Some(&ex("SOCKS5"))));
         assert_eq!("Home network", provider_of(stats::HOME, None));
         assert_eq!("Direct, no VPN", provider_of(DIRECT, None));
         assert_eq!("Other", provider_of("gone", None));

@@ -30,7 +30,14 @@ mod tests {
         };
         w.ui.store().edit(|s| {
             let mut s = s.clone();
-            s.servers.push(OwnServer { id: "s9".into(), wg: None, ovpn: None, ss: None, forti: Some(forti.clone()) });
+            s.servers.push(OwnServer {
+                id: "s9".into(),
+                wg: None,
+                ovpn: None,
+                ss: None,
+                forti: Some(forti.clone()),
+                socks5: None,
+            });
             s.routes.push(Route { forti: Some(forti.clone()), ..Route::new("office", Location::of("nord")) });
             s
         });

@@ -200,6 +200,10 @@ pub fn pick<'p>(
             blocked.insert(r.id.clone(), Error::Via(why));
             continue;
         }
+        if let Some(why) = setup.proxy_problem(r) {
+            blocked.insert(r.id.clone(), Error::Unsupported(why));
+            continue;
+        }
         let link = if let Some(w) = &r.wg {
             Ok(Link::Wg {
                 server: Server {
@@ -233,6 +237,11 @@ pub fn pick<'p>(
             Ok(Link::Forti {
                 server: Server { name: f.name.clone(), host: f.gateway.clone(), ..Server::default() },
                 profile: f.clone(),
+            })
+        } else if let Some(p) = &r.socks5 {
+            Ok(Link::Socks5 {
+                server: Server { name: p.name.clone(), host: format!("127.0.0.1:{}", p.port), ..Server::default() },
+                profile: p.clone(),
             })
         } else if let Some(node) = &r.ts_exit {
             Ok(Link::Ts { server: Server { name: r.name(), host: node.clone(), ..Server::default() } })
@@ -844,7 +853,7 @@ fn again(
 mod tests {
     use super::*;
     use crate::compiler::tests::{opts, pairs, strs};
-    use crate::model::{Country, Disguise, DnsRule, Prefs, SsHop, Vmess};
+    use crate::model::{Country, Disguise, DnsRule, Prefs, Socks5Profile, SsHop, Vmess};
     use crate::providers::{Field, encode, key_provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1606,6 +1615,25 @@ mod tests {
             .links
             .is_empty()
         );
+    }
+
+    /// A proxy on this computer carries more than the apps on it only once its program is named: until then a default is
+    /// blocked, and says why.
+    #[test]
+    fn a_proxy_as_the_default_needs_its_program() {
+        let p = Fake::new(vec![a()]);
+        let mut s = setup(vec![Route::new("1", loc("NL")), Route::new("s", Location::default())]);
+        let proxy = Socks5Profile { name: "Tunnel".into(), port: 1080, ..Default::default() };
+        s.routes[1].socks5 = Some(proxy.clone());
+        s.apps = pairs(&[("mail", "s")]);
+        let carried = |out: &Picked| matches!(&out.links["s"], Link::Socks5 { profile, .. } if profile.port == 1080);
+        assert!(carried(&pick_from(&s, &p, &none(), &[])));
+        s.default_route = "s".into();
+        let out = pick_from(&s, &p, &none(), &[]);
+        assert!(!out.links.contains_key("s"));
+        assert!(matches!(&out.blocked["s"], Error::Unsupported(why) if why.starts_with("Name the program that runs")));
+        s.routes[1].socks5 = Some(Socks5Profile { program: Some("/usr/bin/ssh".into()), ..proxy });
+        assert!(carried(&pick_from(&s, &p, &none(), &[])));
     }
 
     /// A pinned server the provider no longer lists is blocked, never brought back from the cache.

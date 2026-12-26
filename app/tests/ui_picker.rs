@@ -575,8 +575,14 @@ fn my_servers() {
     headless();
     let mut p = Picker::new("lab");
     p.setup.home.tailscale = true;
-    p.setup.servers =
-        vec![OwnServer { id: "s1".into(), wg: p.setup.routes[3].wg.clone(), ovpn: None, ss: None, forti: None }];
+    p.setup.servers = vec![OwnServer {
+        id: "s1".into(),
+        wg: p.setup.routes[3].wg.clone(),
+        ovpn: None,
+        ss: None,
+        forti: None,
+        socks5: None,
+    }];
     p.setup.routes[3].own = Some("s1".into());
     p.nodes = vec![
         TsNode { name: "nas".into(), ip: "100.101.1.2".into(), online: false, ..TsNode::default() },

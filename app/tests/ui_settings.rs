@@ -235,7 +235,14 @@ impl World {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
-            servers: vec![OwnServer { id: "s1".into(), wg: Some(lab), ovpn: None, ss: None, forti: None }],
+            servers: vec![OwnServer {
+                id: "s1".into(),
+                wg: Some(lab),
+                ovpn: None,
+                ss: None,
+                forti: None,
+                socks5: None,
+            }],
             ..Setup::default()
         };
         // As a computer without an autostart entry has it: off, its two choices showing what turning it on keeps.

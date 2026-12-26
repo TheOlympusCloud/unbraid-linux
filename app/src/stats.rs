@@ -532,6 +532,8 @@ pub fn id_of(r: &Route) -> String {
         vec!["ss".into(), ss.server.clone(), ss.port.to_string()]
     } else if let Some(f) = &r.forti {
         vec!["forti".into(), f.gateway.to_lowercase()]
+    } else if let Some(p) = &r.socks5 {
+        vec!["socks5".into(), p.port.to_string()]
     } else if let Some(ts) = &r.ts_exit {
         vec!["ts".into(), ts.clone()]
     } else {
@@ -1200,7 +1202,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DnsRule, Location, OvpnProfile, SsProfile, TailnetDns, TsDnsRoute, TsDnsServer, WgPeer};
+    use crate::model::{
+        DnsRule, Location, OvpnProfile, Socks5Profile, SsProfile, TailnetDns, TsDnsRoute, TsDnsServer, WgPeer,
+    };
 
     fn nl() -> Route {
         Route::new("r1", Location::country("nord", 153, "nl", "Netherlands"))
@@ -1312,8 +1316,15 @@ mod tests {
             id_of(&ss),
             id_of(&Route { ss: Some(SsProfile { password: "other".into(), ..shadow }), ..ss.clone() })
         );
-        assert_ne!(id_of(&ss), id_of(&Route { ts_exit: Some("100.64.0.1".into()), ..bare }));
-        for r in [&wg, &ov, &ss] {
+        assert_ne!(id_of(&ss), id_of(&Route { ts_exit: Some("100.64.0.1".into()), ..bare.clone() }));
+        let proxy = |port, password: &str| Route {
+            socks5: Some(Socks5Profile { port, password: password.into(), ..Default::default() }),
+            ..bare.clone()
+        };
+        let s5 = proxy(1080, "pw");
+        assert_eq!(id_of(&s5), id_of(&proxy(1080, "other")));
+        assert_ne!(id_of(&s5), id_of(&proxy(1081, "pw")));
+        for r in [&wg, &ov, &ss, &s5] {
             for secret in ["PRIVATE", "SECRET", "pw", "PUB"] {
                 assert!(!id_of(r).contains(secret));
             }
@@ -1647,6 +1658,9 @@ mod tests {
             let chain: Vec<String> = chain.split(' ').map(String::from).collect();
             assert_eq!(want, exit_of(first(&chain).as_deref(), "r1", &tags, false, None));
         }
+        // A proxy on this computer, through its own switch.
+        let open = [crate::compiler::proxy_open("r-r1", None), "r-r1".into()];
+        assert_eq!("r1", exit_of(first(&open).as_deref(), "", &tags, false, None));
         // The engine's tag says which tunnel: the rule only tells the home network from a Tailscale exit on one tag.
         assert_eq!("r1", exit(Some("r-r1"), "r1", true, None));
         assert_eq!(DIRECT, exit(None, "r1", true, None));

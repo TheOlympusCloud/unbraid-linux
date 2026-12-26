@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn route_eligibility_and_movement() {
         use crate::compiler::tests::{forti, strs};
-        use crate::model::{Location, OvpnProfile, Server, SsProfile, WgPeer};
+        use crate::model::{Location, OvpnProfile, Server, Socks5Profile, SsProfile, WgPeer};
         let of = |loc: Location| Route::new("r", loc);
         let verdict = |r: &Route| (eligible(r), movable(r));
         assert_eq!((true, true), verdict(&of(Location::of("nord"))));
@@ -661,6 +661,7 @@ mod tests {
             (ovpn("client\n# redirect-gateway\nremote h 1194"), false),
             (Route { ss: Some(ss), ..own.clone() }, true),
             (fortigate, false),
+            (Route { socks5: Some(Socks5Profile { port: 1080, ..Default::default() }), ..own.clone() }, true),
         ] {
             assert_eq!((checked, false), verdict(&r), "{}", r.source());
             for choice in [true, false] {

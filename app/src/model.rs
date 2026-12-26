@@ -328,8 +328,48 @@ pub struct FortiProfile {
     pub trusted_cert: Vec<String>,
 }
 
-/// One exit. Exactly one source: a provider `loc`, an imported `wg`/`ovpn`/`ss`/`forti` server, or `ts_exit`, a Tailscale
-/// exit node (name or 100.x address) reached through the built-in Tailscale client.
+/// A SOCKS5 proxy a program of this user runs on this computer, at 127.0.0.1 only: `ssh -D`, a proxy client
+/// ([`crate::socks5`]). `username` and `password` are both set or both empty.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct Socks5Profile {
+    pub name: String,
+    pub port: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    /// UDP goes through it too. Off until the user allows it: nothing here can tell whose the port is that a proxy
+    /// names for it.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub allow_udp: bool,
+    /// The program that runs it, as the key [`Setup::apps`] has for an app: kept on Direct ([`Setup::proxies_direct`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+}
+
+impl Socks5Profile {
+    /// Why it can only carry the apps on it while the program that runs it isn't known; none once it is.
+    pub fn unnamed(&self) -> Option<String> {
+        self.program.is_none().then(|| {
+            format!(
+                "Name the program that runs {} first. unbraid then keeps it on Direct, so its own traffic never goes \
+                 back into the proxy.",
+                self.name
+            )
+        })
+    }
+}
+
+// Without its login, which no log may have.
+impl std::fmt::Debug for Socks5Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Socks5Profile(127.0.0.1:{}, udp={})", self.port, self.allow_udp)
+    }
+}
+
+/// One exit. Exactly one source: a provider `loc`, an imported `wg`/`ovpn`/`ss`/`forti`/`socks5` server, or `ts_exit`, a
+/// Tailscale exit node (name or 100.x address) reached through the built-in Tailscale client.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct Route {
@@ -344,6 +384,8 @@ pub struct Route {
     pub ss: Option<SsProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forti: Option<FortiProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5: Option<Socks5Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_exit: Option<String>,
     /// Display name of the `ts_exit` node; `ts_exit` itself holds its tailnet IP so similarly named nodes can't be confused.
@@ -387,6 +429,7 @@ impl Route {
             ovpn: None,
             ss: None,
             forti: None,
+            socks5: None,
             ts_exit: None,
             ts_name: None,
             hue: 0,
@@ -415,7 +458,7 @@ impl Route {
                     let redirects = |l: &str| l.trim().to_lowercase().starts_with("redirect-gateway");
                     o.config.lines().any(redirects)
                 }
-                (None, None) => self.ss.is_some(),
+                (None, None) => self.ss.is_some() || self.socks5.is_some(),
             })
     }
 
@@ -431,6 +474,9 @@ impl Route {
         }
         if let Some(f) = &self.forti {
             return f.name.clone();
+        }
+        if let Some(p) = &self.socks5 {
+            return p.name.clone();
         }
         self.ts_name
             .clone()
@@ -448,6 +494,8 @@ impl Route {
             "SS".into()
         } else if self.forti.is_some() {
             "FG".into()
+        } else if self.socks5.is_some() {
+            "S5".into()
         } else if self.ts_exit.is_some() {
             "TS".into()
         } else {
@@ -457,7 +505,12 @@ impl Route {
 
     /// Not tied to a provider account.
     pub fn imported(&self) -> bool {
-        self.wg.is_some() || self.ovpn.is_some() || self.ss.is_some() || self.forti.is_some() || self.ts_exit.is_some()
+        self.wg.is_some()
+            || self.ovpn.is_some()
+            || self.ss.is_some()
+            || self.forti.is_some()
+            || self.socks5.is_some()
+            || self.ts_exit.is_some()
     }
 
     /// Who carries this route: the provider, or the kind of own server.
@@ -470,6 +523,8 @@ impl Route {
             "Shadowsocks".into()
         } else if self.forti.is_some() {
             "FortiGate".into()
+        } else if self.socks5.is_some() {
+            "SOCKS5".into()
         } else if self.ts_exit.is_some() {
             "Tailscale".into()
         } else {
@@ -633,6 +688,8 @@ pub struct OwnServer {
     pub ss: Option<SsProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forti: Option<FortiProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socks5: Option<Socks5Profile>,
 }
 
 impl OwnServer {
@@ -643,6 +700,7 @@ impl OwnServer {
             .or_else(|| self.ovpn.as_ref().map(|o| o.name.clone()))
             .or_else(|| self.ss.as_ref().map(|s| s.name.clone()))
             .or_else(|| self.forti.as_ref().map(|f| f.name.clone()))
+            .or_else(|| self.socks5.as_ref().map(|p| p.name.clone()))
             .unwrap_or_default()
     }
     pub fn kind(&self) -> &'static str {
@@ -652,6 +710,8 @@ impl OwnServer {
             "OpenVPN"
         } else if self.forti.is_some() {
             "FortiGate"
+        } else if self.socks5.is_some() {
+            "SOCKS5"
         } else {
             "Shadowsocks"
         }
@@ -663,6 +723,8 @@ impl OwnServer {
             "OVPN"
         } else if self.forti.is_some() {
             "FG"
+        } else if self.socks5.is_some() {
+            "S5"
         } else {
             "SS"
         }
@@ -1029,7 +1091,12 @@ impl Setup {
     pub fn server_route(&self, s: &OwnServer, name: Option<&str>) -> Option<String> {
         let hidden = self.hidden_routes(name);
         let through = |r: &&Route| {
-            r.own.as_ref() == Some(&s.id) && r.wg == s.wg && r.ovpn == s.ovpn && r.ss == s.ss && r.forti == s.forti
+            r.own.as_ref() == Some(&s.id)
+                && r.wg == s.wg
+                && r.ovpn == s.ovpn
+                && r.ss == s.ss
+                && r.forti == s.forti
+                && r.socks5 == s.socks5
         };
         let all: Vec<&Route> = self.routes.iter().filter(through).collect();
         all.iter().find(|r| !hidden.contains(&r.id)).or(all.first()).map(|r| r.id.clone())
@@ -1271,10 +1338,11 @@ impl Setup {
     }
 
     /// Route `r` (new or replacing the one of its id) given an imported source. With no provider signed in (`alone`) a
-    /// new install's placeholder goes and `r` is the default; anything set up before stays, its default too.
+    /// new install's placeholder goes and `r` is the default; anything set up before stays, its default too, and so does
+    /// everything when `r` is a proxy on this computer: only the user makes one the default.
     pub fn imported(&self, r: Route, alone: bool) -> Setup {
         let mut s = self.clone();
-        if alone && self.untouched() {
+        if alone && self.untouched() && r.socks5.is_none() {
             s.default_route = r.id.clone();
             s.routes = vec![r];
             s.pristine = false;
@@ -1349,6 +1417,7 @@ impl Setup {
             _ if r.via_native && e.loc.country_code.is_some() && e.loc.country_code == r.loc.country_code => {
                 Some(format!("{name} and its entry must be in different countries for {provider_name}'s multi-hop"))
             }
+            _ if e.socks5.is_some() => Some(format!("{name} can't go through a proxy server")),
             _ if e.ss.as_ref().is_some_and(|ss| ss.plugin.is_some()) => {
                 Some(format!("{name} can't go through a Shadowsocks server with a plugin"))
             }
@@ -1370,6 +1439,67 @@ impl Setup {
                 Some(format!("{name} needs a server address, not a name, to go through another route"))
             }
             _ => None,
+        }
+    }
+
+    /// The programs that run the saved proxies are on Direct, in the setup in use and in every profile: on another route
+    /// their own traffic could go back into the proxy. Applied to every change of the settings.
+    pub fn proxies_direct(mut self) -> Setup {
+        let programs: Vec<String> = self.servers.iter().filter_map(|v| v.socks5.as_ref()?.program.clone()).collect();
+        for apps in self.profiles.iter_mut().map(|p| &mut p.apps).chain([&mut self.apps]) {
+            apps.extend(programs.iter().map(|p| (p.clone(), DIRECT.to_string())));
+        }
+        self
+    }
+
+    /// The saved proxy that app `pkg` runs, by name: it stays on Direct.
+    pub fn runs_proxy(&self, pkg: &str) -> Option<String> {
+        let runs = |v: &&OwnServer| v.socks5.as_ref().is_some_and(|p| p.program.as_deref() == Some(pkg));
+        self.servers.iter().find(runs).map(OwnServer::name)
+    }
+
+    /// The proxy `was` changed to `to`, on its routes too; none when it isn't as it was any more. Its UDP stays allowed
+    /// only for the listener, program and login it was allowed for.
+    pub fn with_proxy(&self, was: &OwnServer, to: Socks5Profile) -> Option<Setup> {
+        let old = was.socks5.as_ref()?;
+        let same = Socks5Profile { name: old.name.clone(), allow_udp: old.allow_udp, ..to.clone() } == *old;
+        let to = Some(Socks5Profile { allow_udp: to.allow_udp && same, ..to });
+        let mut s = self.clone();
+        s.servers.iter_mut().find(|v| *v == was)?.socks5.clone_from(&to);
+        for r in s.routes.iter_mut().filter(|r| r.own.as_ref() == Some(&was.id) && r.socks5.is_some()) {
+            r.socks5.clone_from(&to);
+        }
+        Some(s)
+    }
+
+    /// Why app `pkg` stays on Direct: it runs a saved proxy.
+    pub fn stays_direct(&self, pkg: &str) -> Option<String> {
+        self.runs_proxy(pkg).map(|name| format!("It runs {name}, a proxy server, so it stays on Direct."))
+    }
+
+    /// Why route `id`, a proxy whose program isn't known, can only carry the apps on it; none for any other route.
+    pub fn needs_program(&self, id: &str) -> Option<String> {
+        self.route(Some(id))?.socks5.as_ref()?.unnamed()
+    }
+
+    /// Route `id` carries more than the apps on it: it is the default, or websites or destinations go through it.
+    fn whole(&self, id: &str) -> bool {
+        id == self.default_route
+            || self.sites.values().any(|v| v == id)
+            || self.with_destinations().iter().any(|d| d.id == id)
+    }
+
+    /// Why `r`, a proxy on this computer, can't run as it is set up.
+    pub fn proxy_problem(&self, r: &Route) -> Option<String> {
+        self.needs_program(&r.id).filter(|_| self.whole(&r.id))
+    }
+
+    /// Why saved server `v` can't be what `target` goes through: a route's id, "default", or "app:<key>" for an app.
+    pub fn proxy_refused(&self, target: &str, v: &OwnServer) -> Option<String> {
+        let p = v.socks5.as_ref()?;
+        match target.strip_prefix("app:") {
+            Some(pkg) => self.stays_direct(pkg),
+            None => p.unnamed().filter(|_| target == "default" || self.whole(target)),
         }
     }
 
@@ -1515,6 +1645,9 @@ pub enum Link {
     /// A FortiGate SSL VPN gateway, through the engine's own client.
     #[serde(rename = "app.unbraid.data.FortiLink")]
     Forti { server: Server, profile: FortiProfile },
+    /// A SOCKS5 proxy on this computer.
+    #[serde(rename = "app.unbraid.data.Socks5Link")]
+    Socks5 { server: Server, profile: Socks5Profile },
     /// Goes out through the built-in Tailscale client's exit node.
     #[serde(rename = "app.unbraid.data.TsLink")]
     Ts { server: Server },
@@ -1556,6 +1689,7 @@ impl Link {
             | Link::Ovpn { server, .. }
             | Link::Ss { server, .. }
             | Link::Forti { server, .. }
+            | Link::Socks5 { server, .. }
             | Link::Ts { server } => server,
         }
     }
@@ -1945,7 +2079,148 @@ mod tests {
     }
 
     fn own_server(id: &str) -> OwnServer {
-        OwnServer { id: id.into(), wg: None, ovpn: None, ss: None, forti: None }
+        OwnServer { id: id.into(), wg: None, ovpn: None, ss: None, forti: None, socks5: None }
+    }
+
+    fn proxy() -> Socks5Profile {
+        Socks5Profile {
+            name: "Tunnel".into(),
+            port: 1080,
+            username: "user".into(),
+            password: "pass".into(),
+            allow_udp: true,
+            program: Some("/usr/bin/ssh".into()),
+        }
+    }
+
+    /// [`base`] with the saved proxy `p` and a route through it.
+    fn with_proxy(p: Socks5Profile) -> Setup {
+        let mut s = base();
+        s.servers.push(OwnServer { socks5: Some(p.clone()), ..own_server("p") });
+        s.routes.push(Route { socks5: Some(p), own: Some("p".into()), ..Route::new("s", Location::default()) });
+        s
+    }
+
+    /// A proxy on this computer is one of the user's own servers, checked for internet access unless switched off. Its
+    /// login never shows in a log, and a file without one reads as before.
+    #[test]
+    fn a_proxy_is_an_own_server() {
+        let s = with_proxy(proxy());
+        let r = s.route(Some("s")).unwrap();
+        assert_eq!(("Tunnel".to_string(), "S5".to_string(), "SOCKS5".to_string()), (r.name(), r.code(), r.source()));
+        assert!(r.imported() && r.own_server() && r.checks_internet());
+        assert!(!Route { check_internet: Some(false), ..r.clone() }.checks_internet());
+        let v = &s.servers[0];
+        assert_eq!(("Tunnel", "SOCKS5", "S5"), (v.name().as_str(), v.kind(), v.code()));
+        assert_eq!(Some("s".into()), s.server_route(v, None));
+        let moved = OwnServer { socks5: Some(Socks5Profile { port: 1081, ..proxy() }), ..v.clone() };
+        assert_eq!(None, s.server_route(&moved, None), "a copy no longer like it");
+        let said = format!("{:?}", proxy());
+        assert!(said.contains("1080") && !said.contains("user") && !said.contains("pass"), "{said}");
+
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(s, serde_json::from_str(&json).unwrap());
+        let plain: Socks5Profile = serde_json::from_str(r#"{"name":"T","port":9050}"#).unwrap();
+        assert_eq!(Socks5Profile { name: "T".into(), port: 9050, ..Socks5Profile::default() }, plain);
+        assert!(!plain.allow_udp, "off until the user allows it");
+        assert_eq!(r#"{"name":"T","port":9050}"#, serde_json::to_string(&plain).unwrap());
+        assert!(!serde_json::to_string(&base()).unwrap().contains("socks5"), "older versions read it as before");
+    }
+
+    /// Adding a proxy on a new install leaves the default alone: only the user makes one the default.
+    #[test]
+    fn a_proxy_added_never_takes_the_default() {
+        let new = Setup::fresh();
+        let r = Route { socks5: Some(proxy()), ..Route::new("s", Location::default()) };
+        let with = new.imported(r.clone(), true);
+        assert_eq!(new.default_route, with.default_route);
+        assert_eq!(Some(&r), with.route(Some("s")));
+        assert_eq!(new.routes[0], with.routes[0], "the placeholder stays for a sign-in");
+    }
+
+    /// The program that runs a proxy is on Direct in the setup in use and in every profile, new ones included, whatever
+    /// was chosen for it: on any other route its own traffic could go back into the proxy.
+    #[test]
+    fn a_proxys_program_stays_on_direct() {
+        let s = Setup { apps: apps(&[("/usr/bin/ssh", "nl"), ("mail", "us")]), ..with_proxy(proxy()) }
+            .save_as("Home")
+            .add("Trip", true);
+        let s = s.proxies_direct();
+        let on = |a: &IndexMap<String, String>| a.get("/usr/bin/ssh").cloned();
+        assert_eq!(Some(DIRECT.to_string()), on(&s.apps));
+        assert_eq!(vec![Some(DIRECT.to_string()); 2], s.profiles.iter().map(|p| on(&p.apps)).collect::<Vec<_>>());
+        assert_eq!("us", s.route_of("mail"));
+        assert_eq!(s, s.clone().proxies_direct());
+        assert_eq!(Some("Tunnel".into()), s.runs_proxy("/usr/bin/ssh"));
+        assert_eq!(None, s.runs_proxy("mail"));
+        let unnamed = with_proxy(Socks5Profile { program: None, ..proxy() });
+        assert_eq!(unnamed, unnamed.clone().proxies_direct());
+        assert_eq!(base(), base().proxies_direct());
+    }
+
+    /// A changed proxy reaches every route through it, only while it is still as it was read. Its UDP stays allowed for
+    /// the same listener, program and login only.
+    #[test]
+    fn a_changed_proxy_reaches_its_routes() {
+        let s = with_proxy(proxy());
+        let was = s.servers[0].clone();
+        let of =
+            |s: &Setup| [s.servers[0].socks5.clone().unwrap(), s.route(Some("s")).unwrap().socks5.clone().unwrap()];
+        let off = s.with_proxy(&was, Socks5Profile { allow_udp: false, ..proxy() }).unwrap();
+        assert_eq!([false, false], of(&off).map(|p| p.allow_udp));
+        assert_eq!(None, off.with_proxy(&was, proxy()), "changed since it was read");
+        let on = off.with_proxy(&off.servers[0], proxy()).unwrap();
+        assert_eq!([proxy(), proxy()], of(&on));
+        let renamed = Socks5Profile { name: "Other".into(), ..proxy() };
+        assert_eq!([renamed.clone(), renamed.clone()], of(&s.with_proxy(&was, renamed).unwrap()));
+        for changed in [
+            Socks5Profile { port: 1081, ..proxy() },
+            Socks5Profile { program: None, ..proxy() },
+            Socks5Profile { username: "other".into(), ..proxy() },
+            Socks5Profile { password: "other".into(), ..proxy() },
+        ] {
+            let off = Socks5Profile { allow_udp: false, ..changed.clone() };
+            assert_eq!([off.clone(), off], of(&s.with_proxy(&was, changed).unwrap()));
+        }
+        assert_eq!(None, base().with_proxy(&was, proxy()), "removed");
+        assert_eq!(None, base().with_proxy(&own_server("x"), proxy()), "no proxy");
+    }
+
+    /// Without its program named, a proxy carries only the apps on it: as the default, or with websites, domains or
+    /// networks, that program's own traffic would go back into the proxy.
+    #[test]
+    fn a_proxy_without_its_program_carries_apps_only() {
+        let s = with_proxy(Socks5Profile { program: None, ..proxy() });
+        let on = |s: &Setup| s.proxy_problem(s.route(Some("s")).unwrap());
+        let why = "Name the program that runs Tunnel first. unbraid then keeps it on Direct, so its own traffic never \
+                   goes back into the proxy.";
+        assert_eq!(None, on(&Setup { apps: apps(&[("mail", "s")]), ..s.clone() }));
+        assert_eq!(Some(why.into()), on(&Setup { default_route: "s".into(), ..s.clone() }));
+        assert_eq!(Some(why.into()), on(&Setup { sites: apps(&[("example.com", "s")]), ..s.clone() }));
+        let mut carries = s.clone();
+        carries.routes[3].destinations = strs(&["corp.example"]);
+        assert_eq!(None, on(&carries), "not listed by the profile in use");
+        assert_eq!(Some(why.into()), on(&Setup { added: strs(&["s"]), ..carries }));
+        let named = with_proxy(proxy());
+        assert_eq!(None, on(&Setup { default_route: "s".into(), ..named.clone() }));
+        assert_eq!(None, on(&Setup { sites: apps(&[("example.com", "s")]), ..named }));
+        assert_eq!(None, base().proxy_problem(&base().routes[0]), "no proxy");
+        // What choosing it would say, before it is chosen.
+        assert_eq!(Some(why.into()), s.needs_program("s"));
+        assert_eq!(None, with_proxy(proxy()).needs_program("s"));
+        assert_eq!([None, None], [s.needs_program("nl"), s.needs_program(DIRECT)]);
+        // What choosing the saved server for a route, or for an app, would say.
+        let v = s.servers.last().unwrap();
+        assert_eq!(Some(why.into()), s.proxy_refused("default", v));
+        assert_eq!(Some(why.into()), s.proxy_refused("nl", v), "the default");
+        assert_eq!([None, None, None], ["", "us", "app:mail"].map(|to| s.proxy_refused(to, v)));
+        let named = with_proxy(proxy());
+        let v = named.servers.last().unwrap();
+        assert_eq!([None, None], ["default", "app:mail"].map(|to| named.proxy_refused(to, v)));
+        let stays = "It runs Tunnel, a proxy server, so it stays on Direct.";
+        assert_eq!(Some(stays.into()), named.proxy_refused("app:/usr/bin/ssh", v));
+        assert_eq!([Some(stays.into()), None], ["/usr/bin/ssh", "mail"].map(|a| named.stays_direct(a)));
+        assert_eq!(None, named.proxy_refused("default", &own_server("w")), "no proxy");
     }
 
     /// A refused switch goes back to what the engine still runs, even if that profile was renamed or a route removed meanwhile.
@@ -2583,6 +2858,10 @@ mod tests {
         assert_eq!(None, said(at("192.0.2.1:51820"), ok()));
         assert_eq!(None, said(nord("x"), Route { forti: forti(), ..ok() }), "a FortiGate first");
         assert_eq!(None, said(nord("x"), Route { ss: Some(ss(None)), ..ok() }));
+        assert_eq!(
+            Some("x can't go through a proxy server".into()),
+            said(nord("x"), Route { socks5: Some(proxy()), ..ok() })
+        );
         let gone = Route { via: Some("no".into()), ..nord("x") };
         assert_eq!(
             Some("x goes through a route that no longer exists. Choose another in its Via".into()),
@@ -2606,6 +2885,7 @@ mod tests {
             Route { ss: Some(ss(None)), ..nord("x") },
             Route { ts_exit: exit(), ..nord("x") },
             Route { ovpn: ovpn(), ..nord("x") },
+            Route { socks5: Some(proxy()), ..nord("x") },
             openvpn,
         ] {
             assert_eq!(Some("Via works for WireGuard routes only".into()), said(second, ok()));

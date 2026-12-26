@@ -23,7 +23,7 @@ use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 
 /// Keys that say what a rule does rather than what it matches.
-const ACTION: [&str; 16] = [
+pub const ACTION: [&str; 16] = [
     "action",
     "outbound",
     "server",

@@ -29,7 +29,7 @@ use crate::exit_check::{self, ExitReport};
 use crate::manual::clean_name;
 use crate::model::{
     CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, PREVIOUS,
-    Prefs, Profile, Route, Setup, SsProfile, WgPeer,
+    Prefs, Profile, Route, Setup, Socks5Profile, SsProfile, WgPeer,
 };
 use crate::prefs::SharedPreferences;
 use crate::providers::{self, Field, PROTECT, Provider, nord};
@@ -419,6 +419,7 @@ fn name_all(
     ovpn: &mut Option<OvpnProfile>,
     ss: &mut Option<SsProfile>,
     forti: &mut Option<FortiProfile>,
+    socks5: &mut Option<Socks5Profile>,
 ) {
     if let Some(w) = wg {
         w.name = n.into();
@@ -431,6 +432,9 @@ fn name_all(
     }
     if let Some(f) = forti {
         f.name = n.into();
+    }
+    if let Some(p) = socks5 {
+        p.name = n.into();
     }
 }
 
@@ -1441,6 +1445,7 @@ impl Ui {
                             ovpn: None,
                             ss: None,
                             forti: None,
+                            socks5: None,
                             ts_exit: None,
                             ts_name: None,
                             own: None,
@@ -1565,8 +1570,7 @@ impl Ui {
 
     /// Before saved servers existed, an imported config lived only in its route: save each one once and link it.
     fn save_imported_servers(&self) {
-        let unsaved =
-            |r: &Route| (r.wg.is_some() || r.ovpn.is_some() || r.ss.is_some() || r.forti.is_some()) && r.own.is_none();
+        let unsaved = |r: &Route| r.imported() && r.ts_exit.is_none() && r.own.is_none();
         if !self.store.current().routes.iter().any(unsaved) {
             return;
         }
@@ -1577,11 +1581,9 @@ impl Ui {
                 if !unsaved(r) {
                     continue;
                 }
-                let id = match n
-                    .servers
-                    .iter()
-                    .find(|v| v.wg == r.wg && v.ovpn == r.ovpn && v.ss == r.ss && v.forti == r.forti)
-                {
+                let id = match n.servers.iter().find(|v| {
+                    v.wg == r.wg && v.ovpn == r.ovpn && v.ss == r.ss && v.forti == r.forti && v.socks5 == r.socks5
+                }) {
                     Some(v) => v.id.clone(),
                     None => {
                         let v = OwnServer {
@@ -1590,6 +1592,7 @@ impl Ui {
                             ovpn: r.ovpn.clone(),
                             ss: r.ss.clone(),
                             forti: r.forti.clone(),
+                            socks5: r.socks5.clone(),
                         };
                         let id = v.id.clone();
                         n.servers.push(v);
@@ -1649,6 +1652,7 @@ impl Ui {
                 ovpn: s.ovpn.clone(),
                 ss: s.ss.clone(),
                 forti: s.forti.clone(),
+                socks5: s.socks5.clone(),
                 own: Some(s.id.clone()),
                 ..r
             });
@@ -1670,10 +1674,10 @@ impl Ui {
         self.store.edit(|s| {
             let mut s = s.clone();
             for v in s.servers.iter_mut().filter(|v| v.id == id) {
-                name_all(&n, &mut v.wg, &mut v.ovpn, &mut v.ss, &mut v.forti);
+                name_all(&n, &mut v.wg, &mut v.ovpn, &mut v.ss, &mut v.forti, &mut v.socks5);
             }
             for r in s.routes.iter_mut().filter(|r| r.own.as_deref() == Some(id)) {
-                name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss, &mut r.forti);
+                name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss, &mut r.forti, &mut r.socks5);
             }
             s
         });
@@ -1713,6 +1717,7 @@ impl Ui {
                     ovpn: None,
                     ss: None,
                     forti: None,
+                    socks5: None,
                     ts_exit: None,
                     ts_name: None,
                     own: None,
@@ -1799,7 +1804,7 @@ impl Ui {
         self.store.edit(|s| {
             let mut s = s.clone();
             for r in s.routes.iter_mut().filter(|r| r.id == id) {
-                name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss, &mut r.forti);
+                name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss, &mut r.forti, &mut r.socks5);
                 r.ts_name = r.ts_exit.as_ref().map(|_| n.clone());
             }
             s
@@ -2378,7 +2383,7 @@ pub(crate) mod tests {
     fn wg(name: &str) -> OwnServer {
         let peer =
             WgPeer::new(name, "priv", vec!["10.0.0.2/32".into()], "pub", "192.0.2.1:51820", vec!["0.0.0.0/0".into()]);
-        OwnServer { id: String::new(), wg: Some(peer), ovpn: None, ss: None, forti: None }
+        OwnServer { id: String::new(), wg: Some(peer), ovpn: None, ss: None, forti: None, socks5: None }
     }
 
     fn profile<'a>(s: &'a Setup, name: &str) -> &'a Profile {

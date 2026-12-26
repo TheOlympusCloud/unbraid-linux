@@ -440,7 +440,7 @@ impl Store {
         self.setup.send_if_modified(|s| {
             let new = f(s);
             let gone = s.routes.iter().map(|r| r.id.clone()).filter(|id| new.route(Some(id)).is_none()).collect();
-            let mut new = new.tidy(&gone).after(s);
+            let mut new = new.tidy(&gone).proxies_direct().after(s);
             new.home = std::mem::take(&mut new.home).trust_following(&s.home);
             let applies =
                 self.reserved.lock().unwrap().values().all(|going| new.refuses_removing(&going(&new), "").is_none());
