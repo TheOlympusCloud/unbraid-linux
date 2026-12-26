@@ -81,7 +81,11 @@ pub(super) fn status(ui: &Arc<Ui>) -> Reply {
         .iter()
         .map(|r| json!({ "id": r.id, "name": r.name(), "via": r.source(), "server": v.servers.get(&r.id).map(|x| &x.name) }))
         .collect();
-    let line = status_line(&v, &summary);
+    let mut line = status_line(&v, &summary);
+    // Proxies nothing goes through now, and why.
+    for (id, why) in &v.proxies {
+        line += &format!("\n{}: {why}", s.route_name(id));
+    }
     Reply::ok(recovery::shut(ui.store()).map_or(line.clone(), |why| format!("{line}\n{why}"))).with(json!({
         "running": true,
         "phase": phase_name(v.phase),
@@ -95,6 +99,7 @@ pub(super) fn status(ui: &Arc<Ui>) -> Reply {
         "dropping": v.dropping,
         "stalled": v.stalled,
         "not_answering": v.not_answering,
+        "proxies": v.proxies,
         "on_tcp": v.on_tcp,
         "offline": v.offline,
         "tailscale": { "state": v.ts_state, "login_url": v.ts_login_url },

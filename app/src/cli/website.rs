@@ -73,6 +73,9 @@ pub(super) fn website(ui: &Arc<Ui>, c: &WebsiteCmd, req: &Request) -> Reply {
                     Ok(id) => (name, id),
                 },
             };
+            if let Some(why) = s.needs_program(&id) {
+                return Reply::fail(FAILED, why);
+            }
             change(ui, req, || {
                 ui.set_site(&name, Some(&id));
                 let why = why(&ui.shown(), &name, &id);

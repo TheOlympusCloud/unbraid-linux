@@ -4,6 +4,7 @@ use super::place::{Target, place, same};
 use super::route::exit_id;
 use super::serve::{as_shown, change, table, until};
 use super::*;
+use crate::model::DIRECT;
 use crate::ui::{Ui, apps as apps_logic, picker};
 use serde_json::json;
 use std::sync::Arc;
@@ -136,6 +137,9 @@ pub(super) fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
                     format!("{} can't be told apart from other programs, so it follows the default route", a.label),
                 );
             }
+            if let Some(why) = s.stays_direct(&a.pkg).filter(|_| r.as_deref().is_none_or(|r| !same(r, DIRECT))) {
+                return Reply::fail(FAILED, why);
+            }
             if p.given() {
                 let (target, t) = match place(ui, p) {
                     Err(e) => return e,
@@ -193,6 +197,7 @@ mod tests {
     use crate::cli::serve::answer;
     use crate::cli::serve::tests::{ask, nord};
     use crate::limits::LIMIT_OPT;
+    use crate::model::{OwnServer, Socks5Profile};
     use crate::ui::tests::base;
     use indexmap::IndexMap;
 
@@ -230,6 +235,24 @@ mod tests {
         assert!(list.text.lines().any(|l| l.contains("Firefox") && l.contains("Block")), "{}", list.text);
         assert_eq!(OK, ask(&w, set("default")).code);
         assert!(w.setup().apps.is_empty());
+    }
+
+    /// The program that runs a proxy stays on Direct.
+    #[test]
+    fn a_proxys_program_keeps_its_route() {
+        let mut s = base();
+        let p = Socks5Profile { name: "Tunnel".into(), port: 1080, program: Some("ssh".into()), ..Default::default() };
+        s.servers = vec![OwnServer { id: "p".into(), wg: None, ovpn: None, ss: None, forti: None, socks5: Some(p) }];
+        let w = nord(s);
+        w.ui.disclosed.send_replace(true);
+        w.ui.apps.send_replace(vec![apps_logic::AppInfo::new("ssh", "SSH")]);
+        let set =
+            |to: &str| Cmd::App(AppCmd::Set { app: "ssh".into(), route: Some(to.into()), place: Place::default() });
+        for to in ["nl", "default", "block"] {
+            let r = ask(&w, set(to));
+            assert_eq!((FAILED, "It runs Tunnel, a proxy server, so it stays on Direct."), (r.code, r.text.as_str()));
+        }
+        assert_eq!(OK, ask(&w, set("Direct")).code);
     }
 
     /// The installed apps are read only once the user agreed to it.

@@ -3,7 +3,9 @@
 use super::place::same;
 use super::serve::table;
 use super::*;
-use crate::model::{OwnServer, Setup};
+use crate::apps;
+use crate::model::{DIRECT, OwnServer, Setup, Socks5Profile};
+use crate::socks5::{self, Ports};
 use crate::ui::importer::Draft;
 use crate::ui::{Ui, server_text, settings as logic};
 use serde_json::json;
@@ -64,6 +66,46 @@ pub enum ServerCmd {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Save a SOCKS5 proxy that a program of yours runs on this computer (ssh -D, a proxy client)
+    ///
+    /// unbraid connects to it at 127.0.0.1, and only while a program of yours listens on its port. The program that runs
+    /// it stays on Direct, so its own traffic never goes back into the proxy.
+    AddProxy {
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        name: Option<String>,
+        /// The login, if the proxy asks for one: give its password with --password-stdin or --password-file
+        #[arg(long)]
+        username: Option<String>,
+        #[command(flatten)]
+        secret: Secret,
+        /// The program that runs it, kept on Direct: its file or an app's key, or "none". The one that listens on the port
+        /// now by default. Without one, only the apps you choose can use the proxy
+        #[arg(long, value_name = "APP")]
+        program: Option<String>,
+        /// Calls, video and other UDP go through it too. Another program could take over the proxy's UDP port, read that
+        /// traffic or fake replies: unbraid can't check who holds it
+        #[arg(long)]
+        udp: bool,
+    },
+    /// Change a SOCKS5 proxy: another port, login or program turns its UDP off
+    SetProxy {
+        server: String,
+        #[arg(long)]
+        port: Option<u16>,
+        /// Another login ("" for none)
+        #[arg(long)]
+        username: Option<String>,
+        #[command(flatten)]
+        secret: Secret,
+        /// The program that runs it, kept on Direct: its file or an app's key, or "none"
+        #[arg(long, value_name = "APP")]
+        program: Option<String>,
+        /// Whether calls, video and other UDP go through it (see add-proxy)
+        #[arg(long)]
+        udp: Option<Switch>,
+    },
     /// Rename a server and every route on it
     Rename { server: String, name: String },
     /// Remove a server and the routes on it: their apps follow the default
@@ -87,9 +129,90 @@ fn server_json(s: &Setup, v: &OwnServer) -> Value {
             .map(|w| w.endpoint.clone())
             .or_else(|| v.ss.as_ref().map(|x| format!("{}:{}", x.server, x.port)))
             .or_else(|| v.forti.as_ref().map(|f| f.gateway.clone()))
+            .or_else(|| v.socks5.as_ref().map(|p| format!("127.0.0.1:{}", p.port)))
             .or_else(|| v.ovpn.as_ref().map(|o| crate::manual::ovpn_servers(o).join(", ")));
-    json!({ "id": v.id, "name": v.name(), "kind": v.kind(), "endpoint": endpoint,
-        "routes": s.routes.iter().filter(|r| r.own.as_deref() == Some(v.id.as_str())).map(|r| &r.id).collect::<Vec<_>>() })
+    let mut j = json!({ "id": v.id, "name": v.name(), "kind": v.kind(), "endpoint": endpoint,
+        "routes": s.routes.iter().filter(|r| r.own.as_deref() == Some(v.id.as_str())).map(|r| &r.id).collect::<Vec<_>>() });
+    if let Some(p) = &v.socks5 {
+        (j["program"], j["udp"]) = (json!(p.program), json!(p.allow_udp));
+    }
+    j
+}
+
+/// The program `--program` names, as the key the setup has for it: none for "none", or why it can't be.
+fn program(key: &str) -> Result<Option<String>, Reply> {
+    if same(key, "none") {
+        return Ok(None);
+    }
+    if apps::label(key).is_some() {
+        return Ok(Some(key.into()));
+    }
+    let path: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    let file = Some(key).filter(|k| !k.contains('/')).and_then(|k| apps::which(k, &path)).unwrap_or(key.into());
+    if let Some(why) = apps::unroutable(&file) {
+        return Err(Reply::fail(FAILED, why));
+    }
+    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    Ok(Some(apps::key_of(&file.to_string_lossy(), &[])))
+}
+
+/// The program to name for a new proxy on `port` when none was given, and what to say of it. One the user gave a route is
+/// not taken off it without asking.
+fn found(s: &Setup, port: u16) -> Result<(Option<String>, String), Reply> {
+    let held = Ports::default().held(port.into());
+    let (key, says) = socks5::runner(held, port.into(), None);
+    let routed = |k: &String| {
+        let own = [&s.apps].into_iter().chain(s.profiles.iter().map(|p| &p.apps)).filter_map(|a| a.get(k));
+        own.into_iter().any(|to| to != DIRECT)
+    };
+    match &key {
+        Some(k) if routed(k) => {
+            let name = socks5::app_name(k);
+            let why = format!(
+                "{name} runs this proxy, and you gave it a route. Name it to keep it on Direct, or let only the apps you \
+                 choose use this proxy:\n--program {k}, or --program none"
+            );
+            Err(Reply::fail(ASK, why))
+        }
+        _ => Ok((key, says.unwrap_or_default())),
+    }
+}
+
+/// `v` changed to `to`, UDP allowed again only when `udp` says so.
+fn change_proxy(ui: &Arc<Ui>, v: &OwnServer, to: Socks5Profile, udp: Option<bool>) -> Reply {
+    let to = match socks5::checked(to) {
+        Ok(p) => p,
+        Err(e) => return Reply::fail(USAGE, e.to_string()),
+    };
+    let before = v.socks5.as_ref().is_some_and(|p| p.allow_udp);
+    let now = |id: &str| ui.store().current().servers.iter().find(|x| x.id == id).cloned();
+    let done = ui.change_proxy(v, to).and_then(|()| match (udp, now(&v.id)) {
+        (Some(on), Some(v)) => {
+            let to = v.socks5.clone().map(|p| Socks5Profile { allow_udp: on, ..p }).unwrap_or_default();
+            ui.change_proxy(&v, to)
+        }
+        _ => Ok(()),
+    });
+    if let Err(why) = done {
+        return Reply::fail(FAILED, why);
+    }
+    let Some(v) = now(&v.id) else { return Reply::fail(FAILED, "That server is gone") };
+    let off = before && udp.is_none() && v.socks5.as_ref().is_some_and(|p| !p.allow_udp);
+    let text = if off { "UDP is off now: it was allowed for the proxy as it was" } else { "" };
+    Reply::ok(text).with(server_json(&ui.store().current(), &v))
+}
+
+/// Saves `server`, as the importer's prompt does.
+fn save(ui: &Arc<Ui>, server: OwnServer) -> Reply {
+    let before: Vec<String> = ui.store().current().servers.iter().map(|v| v.id.clone()).collect();
+    if !ui.rt().block_on(ui.import_server(None, server)) {
+        return Reply::fail(FAILED, "Couldn't save the server");
+    }
+    let s = ui.store().current();
+    match s.servers.iter().find(|v| !before.contains(&v.id)) {
+        Some(v) => Reply::ok(format!("{}  {}", v.id, v.name())).with(server_json(&s, v)),
+        None => Reply::fail(FAILED, "Couldn't save the server"),
+    }
 }
 
 /// Imports what the importer's prompt `d` holds, as its Import button does: a weak cipher stops it once, unless
@@ -106,15 +229,7 @@ fn import(ui: &Arc<Ui>, mut d: Draft, accept_weak: bool) -> Reply {
             (None, None) => Reply::fail(FAILED, "Nothing to import"),
         };
     };
-    let before: Vec<String> = ui.store().current().servers.iter().map(|v| v.id.clone()).collect();
-    if !ui.rt().block_on(ui.import_server(None, server)) {
-        return Reply::fail(FAILED, "Couldn't save the server");
-    }
-    let s = ui.store().current();
-    match s.servers.iter().find(|v| !before.contains(&v.id)) {
-        Some(v) => Reply::ok(format!("{}  {}", v.id, v.name())).with(server_json(&s, v)),
-        None => Reply::fail(FAILED, "Couldn't save the server"),
-    }
+    save(ui, server)
 }
 
 pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
@@ -165,6 +280,56 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
                 &trusted_certs.join(", "),
             );
             import(ui, d, false)
+        }
+        ServerCmd::AddProxy { port, name, username, secret, program: named, udp } => {
+            let (program, says) = match named.as_deref().map(program) {
+                Some(Err(e)) => return e,
+                Some(Ok(p)) => (p, String::new()),
+                None => match found(&s, *port) {
+                    Ok(f) => f,
+                    Err(e) => return e,
+                },
+            };
+            let p = Socks5Profile {
+                name: name.clone().unwrap_or_default(),
+                port: (*port).into(),
+                username: username.clone().unwrap_or_default(),
+                password: secret.password.clone().unwrap_or_default(),
+                allow_udp: *udp,
+                program,
+            };
+            let p = match socks5::checked(p) {
+                Ok(p) => p,
+                Err(e) => return Reply::fail(USAGE, e.to_string()),
+            };
+            let server = OwnServer { id: String::new(), wg: None, ovpn: None, ss: None, forti: None, socks5: Some(p) };
+            let mut r = save(ui, server);
+            if r.code == OK && !says.is_empty() {
+                r.text += &format!("\n{says}");
+            }
+            r
+        }
+        ServerCmd::SetProxy { server: key, port, username, secret, program: named, udp } => {
+            let v = match find_server(&s, key) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let Some(old) = v.socks5.clone() else {
+                return Reply::fail(FAILED, format!("{} isn't a SOCKS5 proxy", v.name()));
+            };
+            let program = match named.as_deref().map(program) {
+                Some(Err(e)) => return e,
+                Some(Ok(p)) => p,
+                None => old.program.clone(),
+            };
+            let (username, password) = match (username, &secret.password) {
+                (Some(u), p) => (u.clone(), p.clone().unwrap_or_default()),
+                (None, Some(p)) => (old.username.clone(), p.clone()),
+                (None, None) => (old.username.clone(), old.password.clone()),
+            };
+            let port = port.map_or(old.port, i32::from);
+            let to = Socks5Profile { port, username, password, program, ..old };
+            change_proxy(ui, v, to, udp.map(Switch::on))
         }
         ServerCmd::Rename { server: key, name } => match find_server(&s, key) {
             Err(e) => e,
@@ -227,5 +392,99 @@ mod tests {
         let r = ask(&w, Cmd::Server(ServerCmd::Remove { server: id }));
         assert_eq!((OK, "The route through it is removed. No app chose it."), (r.code, r.text.as_str()));
         assert!(w.setup().servers.is_empty() && !w.setup().routes.iter().any(|r| r.wg.is_some()));
+    }
+
+    /// A proxy on this computer: saved with the program that listens on its port kept on Direct, or without one, when it
+    /// only takes the apps chosen for it. Its password never comes back; another port, login or program turns UDP off.
+    #[test]
+    fn a_proxy_is_added_and_changed() {
+        let w = nord(base());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let secret = |p: &str| Secret { password: Some(p.into()), ..Secret::default() };
+        let add = |port, username: Option<&str>, program: Option<&str>, name: &str| {
+            Cmd::Server(ServerCmd::AddProxy {
+                port,
+                name: Some(name.into()),
+                username: username.map(String::from),
+                secret: if username.is_some() { secret("s5SECRET") } else { Secret::default() },
+                program: program.map(String::from),
+                udp: true,
+            })
+        };
+        let r = ask(&w, add(port, Some("ana"), None, "Tunnel"));
+        assert_eq!(OK, r.code, "{}", r.text);
+        assert!(r.text.contains("runs this proxy. unbraid will keep it on Direct"), "{}", r.text);
+        assert_eq!(
+            (json!(format!("127.0.0.1:{port}")), json!(me), json!(true)),
+            (r.data["endpoint"].clone(), r.data["program"].clone(), r.data["udp"].clone())
+        );
+        assert_eq!(Some(&DIRECT.to_string()), w.setup().apps.get(&me));
+        let saved = |w: &crate::ui::tests::World| w.setup().servers[0].socks5.clone().unwrap();
+        assert_eq!(("ana", "s5SECRET"), (saved(&w).username.as_str(), saved(&w).password.as_str()));
+        let all = ask(&w, Cmd::Server(ServerCmd::List));
+        assert!(!format!("{} {}", all.text, all.data).contains("s5SECRET"));
+
+        // It stays on Direct, whatever is asked.
+        let set = |username: Option<&str>, password: Option<&str>, port, program: Option<&str>, udp| {
+            Cmd::Server(ServerCmd::SetProxy {
+                server: "Tunnel".into(),
+                port,
+                username: username.map(String::from),
+                secret: password.map(secret).unwrap_or_default(),
+                program: program.map(String::from),
+                udp,
+            })
+        };
+        let r = ask(&w, set(None, None, Some(1081), None, None));
+        assert_eq!((OK, false), (r.code, saved(&w).allow_udp), "{}", r.text);
+        assert!(r.text.starts_with("UDP is off now"));
+        assert_eq!((1081, "s5SECRET"), (saved(&w).port, saved(&w).password.as_str()));
+        let r = ask(&w, set(Some(""), None, Some(1082), None, Some(Switch::On)));
+        assert_eq!((OK, "", true, ""), (r.code, r.text.as_str(), saved(&w).allow_udp, saved(&w).username.as_str()));
+        assert_eq!(USAGE, ask(&w, set(Some("ana"), None, None, None, None)).code, "a login is whole");
+        let r = ask(&w, set(None, None, None, Some("/etc/hostname"), None));
+        assert_eq!((FAILED, "hostname isn't a program this computer can run."), (r.code, r.text.as_str()));
+        let sleep = std::fs::canonicalize("/usr/bin/sleep").unwrap().to_string_lossy().into_owned();
+        assert_eq!(OK, ask(&w, set(None, None, None, Some("sleep"), None)).code, "found on the PATH");
+        assert_eq!(Some(sleep), saved(&w).program);
+
+        // Without its program it can't be the default, take a website, or domains and networks.
+        assert_eq!(OK, ask(&w, set(None, None, None, Some("none"), None)).code);
+        assert_eq!(None, saved(&w).program);
+        let to = Place { own: Some("Tunnel".into()), ..Place::default() };
+        let name_first = |r: Reply| assert!(r.code == FAILED && r.text.starts_with("Name the program"), "{}", r.text);
+        name_first(ask(&w, Cmd::Route(RouteCmd::Add { place: to.clone(), default: true })));
+        name_first(ask(&w, Cmd::Route(RouteCmd::Set { route: "nl".into(), place: to.clone() })));
+        assert_eq!(2, w.setup().routes.len(), "nothing changed");
+        let id =
+            ask(&w, Cmd::Route(RouteCmd::Add { place: to, default: false })).data["id"].as_str().unwrap().to_string();
+        name_first(ask(&w, Cmd::Route(RouteCmd::Default { route: id.clone() })));
+        name_first(ask(&w, Cmd::Website(WebsiteCmd::Set { website: "a.example".into(), route: id.clone() })));
+        name_first(ask(
+            &w,
+            Cmd::Route(RouteCmd::Destinations {
+                route: id.clone(),
+                set: Some("corp.example".into()),
+                clear: false,
+                vpn_dns: None,
+            }),
+        ));
+        assert_eq!(OK, ask(&w, set(None, None, None, Some(&me), None)).code);
+        assert_eq!(OK, ask(&w, Cmd::Route(RouteCmd::Default { route: id })).code);
+        let r = ask(&w, set(None, None, None, Some("none"), None));
+        assert!(r.code == FAILED && r.text.contains("has to stay on Direct"), "{}", r.text);
+
+        // A program the user gave a route isn't taken off it unasked; a port nobody listens on is said.
+        let w = nord(base());
+        w.ui.assign(&me, Some("us"));
+        let r = ask(&w, add(port, None, None, "Tunnel"));
+        assert_eq!((ASK, 0), (r.code, w.setup().servers.len()), "{}", r.text);
+        assert_eq!(OK, ask(&w, add(port, None, Some("none"), "Tunnel")).code);
+        assert_eq!(Some(&"us".to_string()), w.setup().apps.get(&me));
+        drop(listener);
+        let r = ask(&w, add(port, None, None, "Later"));
+        assert!(r.code == OK && r.text.contains("No program listens on port"), "{}", r.text);
     }
 }

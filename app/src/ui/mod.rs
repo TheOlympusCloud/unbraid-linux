@@ -1665,6 +1665,28 @@ impl Ui {
         id
     }
 
+    /// Saved proxy `was` becomes `to`, on its routes too ([`Setup::with_proxy`]); why it can't. Without its program
+    /// named it carries the apps on it only, so that is refused while it carries more.
+    pub fn change_proxy(&self, was: &OwnServer, to: Socks5Profile) -> Result<(), String> {
+        let mut said = Err("This server has changed meanwhile. Try again.".to_string());
+        self.store.edit(|s| {
+            let Some(n) = s.with_proxy(was, to) else { return s.clone() };
+            let views = n.profiles.iter().map(|p| n.view_as(Some(&p.name))).chain([n.clone()]);
+            let more = views.into_iter().any(|v| v.routes.iter().any(|r| v.proxy_problem(r).is_some()));
+            said = if more {
+                Err(format!(
+                    "{} is a default route, or carries websites, domains or networks, so the program that runs it has to \
+                     stay on Direct.",
+                    was.name()
+                ))
+            } else {
+                Ok(())
+            };
+            if more { s.clone() } else { n }
+        });
+        said
+    }
+
     /// Renames a saved server and every route using it.
     pub fn rename_server(&self, id: &str, name: &str) {
         let n = clean_name(name, importer::NAME);
@@ -2388,6 +2410,46 @@ pub(crate) mod tests {
 
     fn profile<'a>(s: &'a Setup, name: &str) -> &'a Profile {
         s.profiles.iter().find(|p| p.name == name).unwrap()
+    }
+
+    /// A saved proxy changes on its routes too; it can't lose its program while a default, in use or in a profile, or a
+    /// website depends on it, nor be changed from what it no longer is.
+    #[test]
+    fn a_proxy_changes_everywhere() {
+        let w = world(base(), &[]);
+        let p = Socks5Profile {
+            name: "Tunnel".into(),
+            port: 1080,
+            program: Some("/usr/bin/ssh".into()),
+            ..Default::default()
+        };
+        let v = OwnServer { socks5: Some(p.clone()), wg: None, ..wg("") };
+        w.rt.block_on(w.ui.import_server(Some(""), v));
+        let v = w.setup().servers[0].clone();
+        assert_eq!(Some(&DIRECT.to_string()), w.setup().apps.get("/usr/bin/ssh"), "kept on Direct");
+        let to = Socks5Profile { port: 1081, ..p.clone() };
+        assert_eq!(Ok(()), w.ui.change_proxy(&v, to.clone()));
+        let s = w.setup();
+        assert_eq!(
+            vec![Some(&to)],
+            s.routes.iter().filter_map(|r| r.own.as_ref().map(|_| r.socks5.as_ref())).collect::<Vec<_>>()
+        );
+        assert!(w.ui.change_proxy(&v, p).is_err_and(|e| e.contains("changed meanwhile")));
+        w.ui.rename_server(&v.id, "Work");
+        let to = Socks5Profile { name: "Work".into(), ..to };
+        let s = w.setup();
+        assert_eq!((Some(&to), Some(&to)), (s.servers[0].socks5.as_ref(), s.routes.last().unwrap().socks5.as_ref()));
+
+        let (id, v) = (s.routes.last().unwrap().id.clone(), s.servers[0].clone());
+        let unnamed = Socks5Profile { program: None, ..to };
+        w.ui.set_default(&id);
+        assert!(w.ui.change_proxy(&v, unnamed.clone()).is_err_and(|e| e.contains("has to stay on Direct")));
+        w.ui.set_default("nl");
+        w.ui.store.edit(|s| Setup { profiles: vec![Profile::new("Trip", &id)], ..s.clone() });
+        assert!(w.ui.change_proxy(&v, unnamed.clone()).is_err(), "a profile's default");
+        w.ui.store.edit(|s| Setup { profiles: vec![], ..s.clone() });
+        assert_eq!(Ok(()), w.ui.change_proxy(&v, unnamed.clone()));
+        assert_eq!(Some(unnamed), w.setup().servers[0].socks5);
     }
 
     /// The warning still knows the account's other apps long after the start: they are counted again when the window opens,

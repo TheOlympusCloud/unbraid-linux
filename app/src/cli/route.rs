@@ -112,6 +112,14 @@ pub(super) fn exit_id(s: &Setup, key: &str) -> Result<String, Reply> {
     }
 }
 
+/// Why `target` ([`Setup::proxy_refused`]) can't go through `t`.
+pub(super) fn refused(s: &Setup, target: &str, t: &Target) -> Option<String> {
+    match t {
+        Target::Own(v) => s.proxy_refused(target, v),
+        _ => None,
+    }
+}
+
 /// How many of `list` (the apps or the websites) are on route `r`.
 fn on(list: &IndexMap<String, String>, r: &Route) -> usize {
     list.values().filter(|v| **v == r.id).count()
@@ -193,6 +201,9 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 Ok(t) => t,
                 Err(r) => return r,
             };
+            if let Some(why) = refused(&s, if *default { "default" } else { "" }, &t) {
+                return Reply::fail(FAILED, why);
+            }
             change(ui, req, || {
                 // A new route, then the default if asked: the window's New route and Make default.
                 let id = match t {
@@ -226,6 +237,9 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                 Ok(t) => t,
                 Err(e) => return e,
             };
+            if let Some(why) = refused(&s, &r, &t) {
+                return Reply::fail(FAILED, why);
+            }
             change(ui, req, || {
                 let own = ui.own_route(&r);
                 match t {
@@ -252,6 +266,9 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                     Err(e) => return e,
                 }
             };
+            if let Some(why) = s.needs_program(&id) {
+                return Reply::fail(FAILED, why);
+            }
             change(ui, req, || {
                 ui.set_default(&id);
                 Reply::ok("")
@@ -293,6 +310,9 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                     "Domains like corp.example.com, or IPv4 networks like 10.20.0.0/16 (/8 or narrower, not this computer's own or multicast)",
                 );
             };
+            if let Some(why) = s.needs_program(&r.id).filter(|_| !d.is_empty()) {
+                return Reply::fail(FAILED, why);
+            }
             change(ui, req, || {
                 ui.set_destinations(&r.id, &text, vpn_dns);
                 Reply::ok("").with(json!({ "destinations": d, "vpn_dns": vpn_dns }))

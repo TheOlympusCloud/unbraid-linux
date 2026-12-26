@@ -212,7 +212,7 @@ pub enum Cmd {
     /// VPN providers: sign in and out, and each provider's settings
     #[command(subcommand)]
     Provider(ProviderCmd),
-    /// Your own servers: WireGuard, OpenVPN, Shadowsocks and FortiGate SSL VPN
+    /// Your own servers: WireGuard, OpenVPN, Shadowsocks, FortiGate SSL VPN and SOCKS5 proxies
     #[command(subcommand)]
     Server(ServerCmd),
     /// Tailscale: your tailnet, its devices and exit nodes, home subnets, and sending and receiving files
@@ -490,6 +490,18 @@ fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
                 return Err("give the password with --password-stdin or --password-file".into());
             }
         }
+        Cmd::Server(
+            ServerCmd::AddProxy { username, secret, program, .. }
+            | ServerCmd::SetProxy { username, secret, program, .. },
+        ) => {
+            secret.read("password")?;
+            if let Some(p) = program.as_mut().filter(|p| p.contains('/')) {
+                *p = absolute(Path::new(p))?.to_string_lossy().into_owned();
+            }
+            if username.as_ref().is_some_and(|u| !u.is_empty()) && secret.password.is_none() {
+                return Err("give the password with --password-stdin or --password-file".into());
+            }
+        }
         Cmd::Tailscale(TailscaleCmd::Server { auth_key_stdin, auth_key_file, auth_key, .. }) => {
             *auth_key = match (auth_key_file, *auth_key_stdin) {
                 (Some(f), _) => Some(first_line(&file_text(f)?).trim().to_string()),
@@ -568,6 +580,25 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["unbraid", "app", "set", "firefox"]).is_err(), "a route or a place");
         assert!(cli(&["profile", "move", "Work", "-1"]).cmd.is_some());
+    }
+
+    /// A proxy's password is read from a file or stdin, never typed on the command line, and is asked for with a username.
+    #[test]
+    fn a_proxys_password_is_read_from_a_file() {
+        let read = |args: &[&str]| {
+            read_secrets(cli(&[&["server", "add-proxy", "--port", "1080"], args].concat()).cmd.unwrap())
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(&file, "s5pw\nmore").unwrap();
+        let file = file.path().to_str().unwrap();
+        let Ok(Cmd::Server(ServerCmd::AddProxy { secret, .. })) = read(&["--username", "ana", "--password-file", file])
+        else {
+            panic!()
+        };
+        assert_eq!(Some("s5pw"), secret.password.as_deref());
+        assert!(read(&["--username", "ana"]).is_err_and(|e| e.contains("--password-stdin")));
+        assert!(read(&[]).is_ok(), "no login");
+        assert!(Cli::try_parse_from(["unbraid", "server", "add-proxy", "--port", "70000"]).is_err());
     }
 
     /// The request crosses the socket as JSON and comes back the same, secrets read in included; what only this side
