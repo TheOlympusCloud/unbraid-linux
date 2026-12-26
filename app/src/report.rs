@@ -55,6 +55,8 @@ fn kind(r: &Route) -> &'static str {
         Route { ovpn: Some(_), .. } => "Own OpenVPN",
         Route { ss: Some(_), .. } => "Own Shadowsocks",
         Route { forti: Some(_), .. } => "Own FortiGate",
+        Route { socks5: Some(p), .. } if p.allow_udp => "Own SOCKS5 proxy with UDP",
+        Route { socks5: Some(_), .. } => "Own SOCKS5 proxy",
         Route { ts_exit: Some(_), .. } => "Tailscale exit",
         r => providers::get(&r.loc.provider).map_or("Other provider", |p| p.name()),
     }
@@ -128,6 +130,7 @@ fn build(pc: &Computer, setup: &Setup, vpn: &VpnState, running: Option<&Setup>, 
     ];
     for (i, r) in s.routes.iter().enumerate() {
         let status = match r.id.as_str() {
+            id if vpn.proxies.contains_key(id) => "proxy not usable",
             id if vpn.not_answering.contains(id) => "not answering",
             id if vpn.dropping.contains(id) => "dropping",
             id if used.contains(id) => "active",
@@ -189,7 +192,9 @@ fn same(running: &Setup, setup: &Setup) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DnsRule, Filter, FortiProfile, Home, Location, OvpnProfile, Prefs, Profile, Server, SsProfile};
+    use crate::model::{
+        DnsRule, Filter, FortiProfile, Home, Location, OvpnProfile, Prefs, Profile, Server, Socks5Profile, SsProfile,
+    };
     use crate::vpn::Phase;
     use crate::wg_conf;
     use indexmap::IndexMap;
@@ -208,6 +213,10 @@ mod tests {
         "forti-user",
         "forti-passw0rd",
         "forti-realm",
+        "s5-user",
+        "s5-passw0rd",
+        "secret-proxy",
+        "41080",
         "10443",
         "deadbeef",
         "intranet.example",
@@ -312,6 +321,17 @@ mod tests {
                     vpn_dns: true,
                     ..own("h")
                 },
+                Route {
+                    socks5: Some(Socks5Profile {
+                        name: "SECRET-NAME s5".into(),
+                        port: 41080,
+                        username: "s5-user".into(),
+                        password: "s5-passw0rd".into(),
+                        allow_udp: false,
+                        program: Some("/opt/secret-proxy".into()),
+                    }),
+                    ..own("i")
+                },
             ],
             default_route: "a".into(),
             apps: map(&[
@@ -361,6 +381,7 @@ mod tests {
             stuck: [("nord".to_string(), true), ("mullvad".to_string(), false)].into(),
             not_answering: ["c".to_string()].into(),
             dropping: ["d".to_string()].into(),
+            proxies: [("i".to_string(), "secret-proxy listens on port 41080".to_string())].into(),
             servers: [("a".to_string(), Server { name: "nl9999".into(), ip: "1.2.3.4".into(), ..Server::default() })]
                 .into(),
             ..VpnState::default()
@@ -387,7 +408,7 @@ mod tests {
     fn no_secret_appears() {
         let s = setup();
         // Everything it must keep out is in the setup, or in the connection's state, in the first place.
-        let known = format!("{s:?} {:?}", vpn()).to_lowercase();
+        let known = format!("{s:?} {} {:?}", serde_json::to_string(&s).unwrap(), vpn()).to_lowercase();
         let text = report(&s, &vpn(), Some(&s), Some(20)).to_lowercase();
         for secret in SECRETS {
             assert!(known.contains(&secret.to_lowercase()), "{secret} is nowhere");
@@ -433,10 +454,14 @@ Routes (default: #1)
 6. Other provider, unknown, unused, 0 apps
 7. Mullvad, SE, unused, 0 apps
 8. Own FortiGate, n/a, active, 0 apps, 2 destinations on its own DNS
+9. Own SOCKS5 proxy, n/a, proxy not usable, 0 apps
 - Direct, active, 1 app
 - Block, active, 0 apps, 1 website";
         assert_eq!(expected, report(&s, &vpn(), Some(&s), Some(20)));
         assert_eq!(expected, report(&s, &vpn(), None, Some(20)));
+        let mut s = s;
+        s.routes[8].socks5.as_mut().unwrap().allow_udp = true;
+        has(&report(&s, &VpnState::default(), None, None), "9. Own SOCKS5 proxy with UDP, n/a, unused, 0 apps");
     }
 
     /// Started outside a desktop session, unbraid has no variables to name one.

@@ -98,6 +98,8 @@ pub struct VpnState {
     /// Own servers that stopped reaching the internet ([`health::failing`]), and routes in Mullvad's disguise whose latest
     /// check failed.
     pub not_answering: IndexSet<String>,
+    /// The running proxies on this computer that nothing goes through now, by route, and why ([`crate::socks5`]).
+    pub proxies: IndexMap<String, String>,
     /// Connecting again after a loss, with the engine refusing all but Direct apps until then ([`Session::lose`]).
     pub offline: bool,
     /// Counts engine starts, each of which restarts every tunnel: what was observed of an earlier one no longer holds.
@@ -115,9 +117,10 @@ impl VpnState {
         self.not_answering.clear();
     }
 
-    /// Whether provider route `r`'s tunnel stopped answering: its exit isn't asked, and no address of it shows.
+    /// Whether provider route `r`'s tunnel stopped answering, or it is a proxy nothing goes through now: its exit isn't
+    /// asked, and no address of it shows.
     pub fn silent(&self, r: &Route) -> bool {
-        !r.imported() && self.not_answering.contains(&r.id)
+        self.proxies.contains_key(&r.id) || !r.imported() && self.not_answering.contains(&r.id)
     }
 }
 
@@ -243,7 +246,7 @@ pub fn vpn_on(phase: Phase, ask: Option<Ask>) -> bool {
     ask.map(|a| a.on).unwrap_or(phase == Phase::On || phase == Phase::Connecting)
 }
 
-const TAG: &str = "Unbraid";
+pub(crate) const TAG: &str = "Unbraid";
 
 // ---- what the rest of the app asks of the connection ---------------------------------------------------------------
 
@@ -1499,18 +1502,21 @@ impl Session {
 
     /// The engine start and whether the health checks asked for it, and the tunnels to check: tag → its routes, and tag →
     /// its providers' servers. Pinned and Dedicated IP routes are checked too (to notice a removed device), but never moved,
-    /// and so is any route a provider's goes through first, as that one isn't moved while this one is down.
+    /// and so is any route a provider's goes through first, as that one isn't moved while this one is down. A proxy nothing
+    /// goes through now isn't: that is known already.
     fn checked_tags(&self) -> (i32, bool, ByTag, ByTag) {
         let (mut by_tag, mut servers) = (ByTag::new(), ByTag::new());
         if let Some(s) = self.live.running() {
             let tags = self.live.tags();
+            let closed: IndexSet<String> =
+                self.live.state.borrow().proxies.keys().filter_map(|id| tags.get(id).cloned()).collect();
             let two = s.active_routes().into_iter().filter(|r| !r.imported() && !r.via_native);
             let firsts: IndexSet<&String> = two.filter_map(|r| r.via.as_ref()).collect();
             for (id, l) in &self.links {
                 let Some(r) = s.route(Some(id)).filter(|r| health::eligible(r) || firsts.contains(id)) else {
                     continue;
                 };
-                let Some(t) = tags.get(id).filter(|t| *t != TS_TAG) else { continue };
+                let Some(t) = tags.get(id).filter(|t| *t != TS_TAG && !closed.contains(*t)) else { continue };
                 by_tag.entry(t.clone()).or_default().push(id.clone());
                 if !r.imported() {
                     servers.entry(t.clone()).or_default().push(link_picker::server_key(r, l));
@@ -3558,6 +3564,11 @@ mod tests {
         let r = round(&s, &mut c, 10_060_000, &["r-own"], true);
         s.judge(&mut c, &r);
         assert_eq!(vec!["office"], said(&s));
+        // Nothing goes through it now: not asked.
+        s.live.state.send_modify(|v| v.proxies = [("office".to_string(), "why".to_string())].into());
+        assert_eq!(vec!["r-own"], s.checked_tags().2.keys().collect::<Vec<_>>());
+        assert!(s.live.state().silent(&s.live.running().unwrap().routes[1]));
+        s.live.state.send_modify(|v| v.proxies.clear());
         // Switched off for it a moment ago, though the engine doesn't know yet.
         s.store.update(|_| with(&own, None));
         let r = round(&s, &mut c, 10_120_000, &["r-own"], true);

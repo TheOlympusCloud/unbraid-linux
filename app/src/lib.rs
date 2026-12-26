@@ -43,6 +43,7 @@ pub mod rotation;
 pub mod site_import;
 pub mod sites;
 pub mod snapshot;
+pub mod socks5;
 pub mod speed_test;
 pub mod sqlite;
 pub mod stats;

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tonic::transport::Channel;
 use unbraid::apps::Matchers;
-use unbraid::compiler::{HOME_SWITCH, HOME_WG, Input, compile, home_lan};
+use unbraid::compiler::{CLOSED, HOME_SWITCH, HOME_WG, Input, compile, home_lan, proxy_open};
 use unbraid::engine::{Engine, channel};
 use unbraid::engine_api::daemon::managed_service_client::ManagedServiceClient;
 use unbraid::engine_api::daemon::started_service_client::StartedServiceClient;
@@ -24,9 +24,10 @@ use unbraid::engine_api::desktop::desktop_service_client::DesktopServiceClient;
 use unbraid::link_picker::ported;
 use unbraid::linux_pass;
 use unbraid::model::{
-    BLOCK, DIRECT, DnsRule, Filter, FortiProfile, Link, Location, OWN, Prefs, Route, Server, Setup, SsHop, SsProfile,
-    TailnetDns, TsDnsRoute, TsDnsServer, Vmess, WgPeer,
+    BLOCK, DIRECT, DnsRule, Filter, FortiProfile, Link, Location, OWN, Prefs, Route, Server, Setup, Socks5Profile,
+    SsHop, SsProfile, TailnetDns, TsDnsRoute, TsDnsServer, Vmess, WgPeer,
 };
+use unbraid::socks5::{Held, Ports};
 
 /// A WireGuard key, for tunnels never brought up.
 const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
@@ -143,15 +144,42 @@ fn answering_at(at: &str, ip: [u8; 4]) -> (u16, Arc<Mutex<Vec<String>>>) {
         let mut b = [0; 512];
         while let Ok((n, from)) = socket.recv_from(&mut b) {
             by.lock().unwrap().push(from.ip().to_string());
-            // The question again (its type and class end 4 bytes after the name's 0), answered with 127.0.0.1.
-            let end = 12 + b[12..n].iter().position(|x| *x == 0).unwrap() + 5;
-            let mut r = [&b[..2], &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0], &b[12..end]].concat();
-            r.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-            r.extend(ip);
-            let _ = socket.send_to(&r, from);
+            let _ = socket.send_to(&reply(&b[..n], ip), from);
         }
     });
     (port, asked)
+}
+
+/// The DNS question `q` answered with `ip`.
+fn reply(q: &[u8], ip: [u8; 4]) -> Vec<u8> {
+    // The question again: its type and class end 4 bytes after the name's 0.
+    let end = 12 + q[12..].iter().position(|x| *x == 0).unwrap() + 5;
+    let mut r = [&q[..2], &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0], &q[12..end]].concat();
+    r.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+    r.extend(ip);
+    r
+}
+
+/// A DNS server asked over TCP, which answers every question with 127.0.0.1: its port.
+fn tcp_resolver() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut n = [0; 2];
+                while s.read_exact(&mut n).is_ok() {
+                    let mut q = vec![0; u16::from_be_bytes(n).into()];
+                    if s.read_exact(&mut q).is_err() {
+                        return;
+                    }
+                    let r = reply(&q, [127, 0, 0, 1]);
+                    let _ = s.write_all(&[&(r.len() as u16).to_be_bytes()[..], &r].concat());
+                }
+            });
+        }
+    });
+    port
 }
 
 /// The engine, run as this user: without a TUN it needs no root, and it then looks up processes as the system service
@@ -259,6 +287,9 @@ impl Exits {
 fn compiled(setup: Setup) -> Value {
     let link = |r: &Route| {
         let server = Server { name: r.name(), host: "127.0.0.1".into(), ip: "127.0.0.1".into(), ..Server::default() };
+        if let Some(profile) = r.socks5.clone() {
+            return Link::Socks5 { server, profile };
+        }
         match (&r.wg, &r.ss, &r.forti) {
             (Some(peer), ..) => Link::Wg {
                 server,
@@ -963,6 +994,239 @@ async fn pausing_the_home_tunnel_leaves_the_others_up() {
     assert_eq!("127.0.0.3", first(&own, loopback), "a new start is on the tunnel");
     let missing = engine.select_outbound("nothing", "direct").await.unwrap_err();
     assert_eq!(tonic::Code::NotFound, missing.code(), "a config without the pause has no such switch");
+}
+
+/// A SOCKS5 proxy on this computer, which this very program runs, for the user "ana". It fetches what it is asked for
+/// through the engine's inbound on `through`, as a program's own connections go into the TUN. It takes [`LocalProxy::MOST`]
+/// connections: one that came back to it would never end.
+struct LocalProxy {
+    port: u16,
+    /// The port each connection asked for.
+    took: Arc<Mutex<Vec<u16>>>,
+    stop: Arc<AtomicBool>,
+    open: Arc<Mutex<Vec<TcpStream>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LocalProxy {
+    const MOST: usize = 20;
+
+    fn start(through: u16) -> LocalProxy {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (took, stop, open) =
+            (Arc::<Mutex<Vec<u16>>>::default(), Arc::<AtomicBool>::default(), Arc::<Mutex<Vec<_>>>::default());
+        let (ports, stopped, streams) = (took.clone(), stop.clone(), open.clone());
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok((s, _)) = l.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                streams.lock().unwrap().push(s.try_clone().unwrap());
+                let ports = ports.clone();
+                std::thread::spawn(move || Self::serve(s, through, &ports));
+            }
+        });
+        LocalProxy { port, took, stop, open, thread: Some(thread) }
+    }
+
+    fn serve(mut s: TcpStream, through: u16, ports: &Mutex<Vec<u16>>) -> std::io::Result<()> {
+        let take = |s: &mut TcpStream, n: usize| -> std::io::Result<Vec<u8>> {
+            let mut b = vec![0; n];
+            s.read_exact(&mut b).map(|()| b)
+        };
+        // The login, then what to connect to: its kind, the address or name, the port.
+        let methods = take(&mut s, 2)?[1];
+        take(&mut s, methods.into())?;
+        s.write_all(&[5, 2])?;
+        let n = take(&mut s, 2)?[1];
+        let user = take(&mut s, n.into())?;
+        let n = take(&mut s, 1)?[0];
+        let right = user == b"ana" && take(&mut s, n.into())? == b"s5pw";
+        s.write_all(&[1, u8::from(!right)])?;
+        let mut asked = take(&mut s, 5)?;
+        let more = if asked[3] == 3 { usize::from(asked[4]) + 2 } else { 5 };
+        asked.extend(take(&mut s, more)?);
+        let port = u16::from_be_bytes([asked[asked.len() - 2], asked[asked.len() - 1]]);
+        ports.lock().unwrap().push(port);
+        if ports.lock().unwrap().len() > Self::MOST {
+            return s.shutdown(std::net::Shutdown::Both);
+        }
+        let mut out = TcpStream::connect(("127.0.0.1", through))?;
+        out.write_all(&[5, 1, 0])?;
+        take(&mut out, 2)?;
+        out.write_all(&asked)?;
+        let (mut back, mut to) = (s.try_clone()?, out.try_clone()?);
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut back, &mut to);
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+        std::io::copy(&mut out, &mut s)?;
+        s.shutdown(std::net::Shutdown::Both)
+    }
+
+    /// The ports it was asked for since this was last called.
+    fn took(&self) -> Vec<u16> {
+        std::mem::take(&mut *self.took.lock().unwrap())
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take().unwrap().join().unwrap();
+        self.open.lock().unwrap().drain(..).for_each(|s| drop(s.shutdown(std::net::Shutdown::Both)));
+    }
+}
+
+/// A web server whose answer never ends, a byte at a time: its port.
+fn dripping() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let _ = s.read(&mut [0; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+                while s.write_all(b".").is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A proxy on this computer, in the engine that runs. Nothing goes there until its switch opens; then other programs'
+/// traffic, and their lookups, arrive at the proxy once: what its own program sends leaves on Direct and never comes back.
+/// Once the proxy stops its port is nobody's, and with the switch closed what was open through it ends and nothing leaves
+/// another way, while another tunnel's connection stays open. So for a website on the proxy, with another default.
+#[tokio::test]
+async fn a_proxy_carries_traffic_while_it_runs_and_never_loops() {
+    let curl = Path::new("/usr/bin/curl");
+    let Some(bin) = engine().filter(|_| curl.exists()) else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN), or no curl");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (echo, drip, inbound, answers) = (echo(), dripping(), port(), tcp_resolver());
+    let exits = Exits::start(&bin, tmp.path(), "exits-proxy").await;
+    let me = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let on_a = copy_of_curl(&tmp.path().join("curl-a"));
+    let mut proxy = LocalProxy::start(inbound);
+    assert_eq!(Held::Ours(Some(me.to_string_lossy().into_owned())), Ports::default().held(proxy.port.into()));
+
+    // The proxy as the default, or with only a website on it.
+    let config = |program: &Path, default: &str| {
+        let mut s = exits.setup(&[(&on_a, "a"), (&program.into(), DIRECT)]);
+        let profile = Socks5Profile {
+            name: "Tunnel".into(),
+            port: proxy.port.into(),
+            username: "ana".into(),
+            password: "s5pw".into(),
+            allow_udp: false,
+            program: Some(program.to_string_lossy().into_owned()),
+        };
+        s.routes.push(Route { socks5: Some(profile), ..Route::new("s", Location::default()) });
+        s.default_route = default.into();
+        s.sites = [("site.example".to_string(), "s".to_string())].into();
+        let mut c = compiled(s);
+        asked_on(&mut c, inbound);
+        // As the app has it: the proxy must be reached though the engine picks an interface for each connection.
+        c["route"]["auto_detect_interface"] = json!(true);
+        for s in c["dns"]["servers"].as_array_mut().unwrap() {
+            if s["detour"] == "r-s" {
+                assert_eq!("tcp", s["type"]);
+                (s["server"], s["server_port"]) = (json!("127.0.0.1"), json!(answers));
+            }
+        }
+        // What this computer's own DNS would answer. One rule needs the real one's kind.
+        let own = json!({"type": "tcp", "tag": "own", "server": "127.0.0.1", "server_port": answers});
+        c["dns"]["servers"].as_array_mut().unwrap().push(own);
+        for part in ["dns", "route"] {
+            let rules = c[part]["rules"].as_array_mut().unwrap();
+            for r in rules.iter_mut().filter(|r| r["server"] == "local" && r.get("preferred_by").is_none()) {
+                r["server"] = json!("own");
+            }
+        }
+        c.to_string()
+    };
+    let app = daemon(&bin, tmp.path(), "proxy");
+    start(&app, config(&me, "s")).await;
+    let engine = Engine::new(&tmp.path().join("proxy.sock"), &bin, tmp.path());
+    let open = proxy_open("r-s", None);
+    let slow = |curl: &Path| {
+        Command::new(curl)
+            .args(["-sN", "--max-time", "30", "--proxy", &format!("socks5h://127.0.0.1:{inbound}")])
+            .arg(format!("http://127.0.0.1:{drip}/"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let ended = |c: &mut Child, within: Duration| {
+        let end = Instant::now() + within;
+        while Instant::now() < end {
+            if c.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+
+    let none = Vec::<u16>::new();
+    assert_eq!(("", &none), (seen(curl, inbound, echo).as_str(), &proxy.took()), "closed at first");
+    assert_eq!("127.0.0.2", seen(&on_a, inbound, echo), "the other tunnel");
+    engine.select_outbound("r-s", &open).await.unwrap();
+    assert_eq!(("127.0.0.1", vec![echo]), (seen(curl, inbound, echo).as_str(), proxy.took()), "arrives, and only once");
+    assert_eq!("127.0.0.1", seen_at(curl, inbound, "site.example", echo));
+    let took = proxy.took();
+    let (lookups, rest): (Vec<u16>, Vec<u16>) = took.iter().partition(|p| **p == answers);
+    assert!(!lookups.is_empty() && rest == [echo], "its lookups and one connection: {took:?}");
+    let (mut through, mut other) = (slow(curl), slow(&on_a));
+    assert!(!ended(&mut through, Duration::from_millis(500)) && !ended(&mut other, Duration::ZERO));
+    assert_eq!(vec![drip], proxy.took());
+
+    // Closed while the proxy still runs, as when another program takes its port: nothing more is sent there.
+    engine.select_outbound("r-s", CLOSED).await.unwrap();
+    assert!(ended(&mut through, Duration::from_secs(5)), "what was open through it ends");
+    assert_eq!(("", &none), (seen(curl, inbound, echo).as_str(), &proxy.took()));
+    engine.select_outbound("r-s", &open).await.unwrap();
+    assert_eq!(("127.0.0.1", vec![echo]), (seen(curl, inbound, echo).as_str(), proxy.took()), "open again");
+    assert!(!ended(&mut other, Duration::ZERO), "the other tunnel's connection was never closed");
+
+    // Without its program on Direct what the proxy sends would come back to it, again and again.
+    start(&app, config(Path::new("/opt/another/program"), "s")).await;
+    engine.select_outbound("r-s", &open).await.unwrap();
+    assert_eq!("", seen(curl, inbound, echo));
+    assert!(proxy.took().len() > 5, "it loops");
+
+    // A website on it, and everything else on the other tunnel. The proxy's own program gets there without the proxy.
+    start(&app, config(&me, "a")).await;
+    engine.select_outbound("r-s", &open).await.unwrap();
+    assert_eq!(("127.0.0.2", &none), (seen(curl, inbound, echo).as_str(), &proxy.took()));
+    assert_eq!("127.0.0.1", seen_at(curl, inbound, "site.example", echo));
+    assert_eq!(1, proxy.took().iter().filter(|p| **p == echo).count());
+    let mut own = TcpStream::connect(("127.0.0.1", inbound)).unwrap();
+    own.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    own.write_all(&[5, 1, 0]).unwrap();
+    own.read_exact(&mut [0; 2]).unwrap();
+    own.write_all(&[&[5, 1, 0, 3, 12], &b"site.example"[..], &echo.to_be_bytes()[..]].concat()).unwrap();
+    own.read_exact(&mut [0; 10]).unwrap();
+    own.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    own.read_to_string(&mut answer).unwrap();
+    assert!(answer.ends_with("127.0.0.1"), "{answer}");
+    assert_eq!(none, proxy.took(), "what its own program asks for never comes to it");
+
+    start(&app, config(&me, "s")).await;
+    engine.select_outbound("r-s", &open).await.unwrap();
+    proxy.stop();
+    assert_eq!(Held::Nobody, Ports::default().held(proxy.port.into()));
+    assert_eq!("", seen(curl, inbound, echo), "it stops with the proxy, and leaves no other way");
+    let _ = other.kill();
+    let _ = other.wait();
 }
 
 /// A route that goes through another one first: its tunnel's packets reach its server only out of the first tunnel. While
