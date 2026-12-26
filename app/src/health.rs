@@ -217,7 +217,8 @@ pub fn moved(m: Moves, now: i64) -> Moves {
 
 /// A dead tunnel handled at `now`: its run of moves and when it may be handled again. Only one the app `acts` on (moves
 /// it, or tries another port: each restarts every tunnel) spends the move budget; any other (an own server, a pinned
-/// one on a set port) is judged again after [`COOLDOWN`], so its warning keeps coming back while it fails.
+/// one on a set port) is judged again after [`COOLDOWN`], so its warning keeps coming back while it fails. So is a
+/// pinned one in Mullvad's disguise, whose next hop restarts every tunnel too: its few hops are the limit there.
 pub fn handle(m: Option<Moves>, now: i64, acts: bool) -> (Option<Moves>, i64) {
     if acts {
         let next = moved(m.unwrap_or_default(), now);
@@ -334,7 +335,6 @@ mod tests {
         assert_eq!(Some(set(&[])), blamed(&[], &["a"], false).await);
     }
 
-    /// On and off counts once three of the last six checks failed, and clears after three answers in a row.
     #[tokio::test]
     async fn provider_proof_only_judges_its_tunnels() {
         let judged = async |down: &[&str], its: &[&str], direct: Option<bool>, provider: Option<bool>| {
@@ -419,6 +419,7 @@ mod tests {
         assert!(dead(&streak, 61_000, 0));
     }
 
+    /// On and off counts once three of the last six checks failed, and clears after three answers in a row.
     #[test]
     fn keeps_dropping() {
         let h = |ok: &[bool]| ok.iter().fold(vec![], |acc, b| record(&acc, *b));

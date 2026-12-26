@@ -1610,7 +1610,7 @@ impl Session {
             tried.extend(ids.iter().filter_map(|id| hop(self.links.get(id)?)));
             let next = link_picker::retry_pinned(&s, &self.links, ids, tried);
             tried.extend(next.values().filter_map(hop)); // also when the engine refuses it
-            // Only what a move restarts every tunnel for spends the move budget.
+            // The next hop restarts every tunnel like a move, but spends none of the move budget: the hops run out.
             let acts = next.is_empty()
                 && ids.iter().any(|id| s.route(Some(id)).is_some_and(health::movable) || self.steps(&s, id));
             retried.extend(next);

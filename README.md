@@ -363,7 +363,8 @@ UDP. A route never connects without its disguise while it is on: if the provider
 have no internet. *Port* and *Junk packets* don't apply then, and it doesn't work together with *Via* yet.
 
 When a tunnel in Mullvad's disguise stops answering, a route to a country or city moves to another server. One you
-pinned to a server stays there, and tries up to seven other addresses and ports of that server.
+pinned to a server stays there, and tries up to seven other addresses and ports of that server. Each try takes about two
+minutes, and the other routes reconnect with it.
 
 IVPN's *Port* takes one of the listed ports or, under *Another port*, any UDP port from 5500–19999 or 30000–65000.
 
@@ -380,7 +381,8 @@ as Mullvad's own apps do; there is nothing to set.
 
 Mullvad rents some of its servers. *Mullvad-owned servers only*, on its page in Settings, leaves those out. Connected
 routes follow at once: one on a rented server stops and moves to an owned one, or its apps have no internet when its
-country or city has none. The same happens when Mullvad's list changes. A server you pinned stays.
+country or city has none. The same happens when unbraid next reads Mullvad's list and it says that a server is rented. A
+server you pinned stays.
 
 ```bash
 unbraid provider set mullvad owned on
