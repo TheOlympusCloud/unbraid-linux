@@ -114,6 +114,11 @@ impl VpnState {
         self.engine = engine;
         self.not_answering.clear();
     }
+
+    /// Whether provider route `r`'s tunnel stopped answering: its exit isn't asked, and no address of it shows.
+    pub fn silent(&self, r: &Route) -> bool {
+        !r.imported() && self.not_answering.contains(&r.id)
+    }
 }
 
 /// A start (`on`) or a stop or pause the connection hasn't handled yet, numbered in the order asked.

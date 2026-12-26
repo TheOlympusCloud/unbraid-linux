@@ -267,6 +267,15 @@ pub enum Fetch {
     Failed(String),
 }
 
+/// The rounds of asking the exits, four at most, also when Routes is opened again: counted for one engine start, and
+/// anew when other routes are silent ([`VpnState::silent`]).
+#[derive(Default)]
+struct Tried {
+    engine: i32,
+    silent: HashSet<String>,
+    rounds: i32,
+}
+
 /// The window's model, one for as long as the window lives.
 pub struct Ui {
     store: Arc<Store>,
@@ -290,8 +299,7 @@ pub struct Ui {
     pub site_undo: watch::Sender<Option<Arc<crate::site_import::Batch>>>,
     /// Exit checks by route id ([`exit_check`]): kept in memory only, and dropped when the VPN stops.
     pub exits: watch::Sender<IndexMap<String, ExitReport>>,
-    /// Engine start and attempts asked of it: four at most, also when Routes is opened again.
-    tried: Mutex<(i32, i32)>,
+    tried: Mutex<Tried>,
     /// The device slots of the providers signed out of.
     slots: releases::Slots,
     /// Something sign-out couldn't finish and the user must do by hand; shown in Settings until it is dismissed.
@@ -476,7 +484,7 @@ impl Ui {
             disclosed: watch::Sender::new(disclosed),
             site_undo: watch::Sender::new(None),
             exits: watch::Sender::new(IndexMap::new()),
-            tried: Mutex::new((0, 0)),
+            tried: Mutex::default(),
             notice: watch::Sender::new(None),
             forms: watch::Sender::new(Forms::default()),
             pending: Mutex::default(),
@@ -581,18 +589,15 @@ impl Ui {
 
     // ---- catalogs and the exit checks --------------------------------------------------------------------------------
 
-    // A stop or a restart retires every answer: they were about tunnels that no longer run.
+    // A stop or a restart retires every answer: they were about tunnels that no longer run. A tunnel that stops
+    // answering retires its own.
     fn follow_exits(self: &Arc<Self>) {
         let (me, mut state) = (Arc::downgrade(self), self.live.state.subscribe());
         self.rt.spawn(async move {
             loop {
                 {
                     let Some(ui) = me.upgrade() else { return };
-                    let v = state.borrow_and_update();
-                    let stale = v.phase != Phase::On || ui.exits.borrow().values().any(|r| r.engine != v.engine);
-                    if stale {
-                        ui.exits.send_if_modified(|x| !std::mem::take(x).is_empty());
-                    }
+                    ui.land_exits(&state.borrow_and_update(), IndexMap::new());
                 }
                 if state.changed().await.is_err() {
                     return;
@@ -601,16 +606,39 @@ impl Ui {
         });
     }
 
-    /// Whether the engine that runs now may still be asked.
-    pub fn exit_tries_left(&self) -> bool {
-        let e = self.live.state.borrow().engine;
-        let (engine, n) = *held(&self.tried);
-        engine != e || n < 4
+    /// Adds the answers just taken, `new`, to those there are, and keeps the ones that hold with the connection as `v`
+    /// has it: taken from the engine that runs, through a tunnel that still answers.
+    fn land_exits(&self, v: &VpnState, new: IndexMap<String, ExitReport>) {
+        let silent = self.tried(v).silent.clone();
+        let holds = |id: &String, r: &ExitReport| v.phase == Phase::On && r.engine == v.engine && !silent.contains(id);
+        self.exits.send_if_modified(|x| {
+            let before = x.clone();
+            x.retain(|id, r| holds(id, r));
+            x.extend(new.into_iter().filter(|(id, r)| holds(id, r)));
+            *x != before
+        });
     }
 
-    /// Asks the exits of running routes that have no answer yet from the engine that runs now; routes sharing a tunnel
-    /// share one request. Dropping the future stops the asking, so leaving the screen stops it. True when every route
-    /// has an answer.
+    /// The rounds asked so far with the connection as `v` has it.
+    fn tried(&self, v: &VpnState) -> MutexGuard<'_, Tried> {
+        let running = self.live.running();
+        let routes = running.iter().flat_map(Setup::active_routes);
+        let silent: HashSet<String> = routes.filter(|r| v.silent(r)).map(|r| r.id.clone()).collect();
+        let mut tried = held(&self.tried);
+        if (tried.engine, &tried.silent) != (v.engine, &silent) {
+            *tried = Tried { engine: v.engine, silent, rounds: 0 };
+        }
+        tried
+    }
+
+    /// Whether the exits may still be asked as things stand.
+    pub fn exit_tries_left(&self) -> bool {
+        self.tried(&self.live.state.borrow()).rounds < 4
+    }
+
+    /// Asks the exits of running routes that have no answer yet from the engine that runs now, but for silent ones;
+    /// routes sharing a tunnel share one request. Dropping the future stops the asking, so leaving the screen stops it.
+    /// True when none is left to ask.
     pub async fn check_exits(self: &Arc<Self>) -> bool {
         let ui = self.clone();
         let mut asking = JoinSet::new();
@@ -631,7 +659,8 @@ impl Ui {
             .filter(|(_, r)| r.engine == now.engine && r.ip.is_some())
             .map(|(id, _)| id.clone())
             .collect();
-        let active: HashSet<&str> = running.active_routes().into_iter().map(|r| r.id.as_str()).collect();
+        let active: HashSet<&str> =
+            running.active_routes().into_iter().filter(|r| !now.silent(r)).map(|r| r.id.as_str()).collect();
         let tags: IndexMap<String, String> = self
             .live
             .tags()
@@ -642,12 +671,11 @@ impl Ui {
             return true;
         }
         {
-            let mut tried = held(&self.tried);
-            let (e, n) = *tried;
-            if e == now.engine && n >= 4 {
+            let mut tried = self.tried(&now);
+            if tried.rounds >= 4 {
                 return false;
             }
-            *tried = (now.engine, if e == now.engine { n + 1 } else { 1 });
+            tried.rounds += 1;
         }
         let seen = exit_check::ask(tags.values().cloned()).await;
         let at = now_ms();
@@ -667,13 +695,7 @@ impl Ui {
             .collect();
         let all = reports.values().all(|r| r.ip.is_some());
         // Held while they land, as the clearing above reads it: a restart while asking means these answers are stale.
-        let v = self.live.state.borrow();
-        if v.phase == Phase::On && v.engine == now.engine {
-            self.exits.send_modify(|x| {
-                x.retain(|_, r| r.engine == now.engine);
-                x.extend(reports);
-            });
-        }
+        self.land_exits(&self.live.state.borrow(), reports);
         all
     }
 
@@ -3392,5 +3414,35 @@ pub(crate) mod tests {
         assert_eq!(2, w.ui.exits.borrow()["nl"].engine);
         w.live.state.send_replace(VpnState::default());
         until("stopped", || w.ui.exits.borrow().is_empty());
+    }
+
+    /// A provider's route whose tunnel stops answering loses its address, the one it had and one just read. It isn't
+    /// asked meanwhile, which uses up no attempt; once it answers it is asked again, though the engine had its four.
+    #[test]
+    fn a_silent_routes_exit_waits_until_it_answers() {
+        let w = world(base(), &[("nord", "{}")]);
+        *w.live.running.write().unwrap() = Some(base());
+        *w.live.tags.write().unwrap() = IndexMap::from([("nl".to_string(), "nl-tag".to_string())]);
+        let on = VpnState { phase: Phase::On, engine: 1, ..VpnState::default() };
+        w.live.state.send_replace(on.clone());
+        while w.ui.exit_tries_left() {
+            assert!(!w.rt.block_on(w.ui.check_exits()));
+        }
+        let read = ExitReport { ip: Some("192.0.2.20".into()), at: 1, engine: 1, server: None };
+        let read = IndexMap::from([("nl".to_string(), read)]);
+        w.ui.land_exits(&on, read.clone());
+        assert_eq!(read, *w.ui.exits.borrow());
+        w.live.state.send_modify(|v| v.not_answering = ["nl".to_string()].into());
+        until("its address dropped", || w.ui.exits.borrow().is_empty());
+        w.ui.land_exits(&w.live.state(), read);
+        assert!(w.ui.exits.borrow().is_empty(), "one read just before");
+        for _ in 0..5 {
+            assert!(w.rt.block_on(w.ui.check_exits()), "nothing to ask");
+        }
+        assert_eq!(0, w.ui.tried(&w.live.state()).rounds);
+        w.live.state.send_replace(on);
+        assert!(w.ui.exit_tries_left());
+        assert!(!w.rt.block_on(w.ui.check_exits()));
+        assert_eq!(1, w.ui.exits.borrow().len(), "asked again");
     }
 }

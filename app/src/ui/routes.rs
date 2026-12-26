@@ -425,6 +425,12 @@ fn warning(vpn: &VpnState, r: &Route) -> String {
     }
 }
 
+/// What the exits are asked anew for: a connect, an engine start, or other active routes with a tunnel that answers.
+pub fn asked_for(s: &Setup, vpn: &VpnState) -> (bool, i32, Vec<String>) {
+    let answering = s.active_routes().into_iter().filter(|r| !vpn.silent(r)).map(|r| r.id.clone()).collect();
+    (vpn.phase == Phase::On, vpn.engine, answering)
+}
+
 /// Mullvad route `r` as the engine still runs it, while its new location isn't taken up yet: what is known of its exit
 /// belongs to the old one.
 fn moving<'a>(running: Option<&'a Setup>, r: &Route) -> Option<&'a Route> {
@@ -833,11 +839,10 @@ pub fn view(i: &Inputs) -> RoutesView {
     // Refused, the location isn't being changed any more; the error says why.
     let changing = |r: &Route| moving(r).is_some() && vpn.refused != vpn::setup_hash(s);
     let place_now = |r: &Route| place_in(s, moving(r).unwrap_or(r), live);
-    let silent = |r: &Route| !r.imported() && vpn.not_answering.contains(&r.id);
     // A route's report holds only for the engine and server it was taken on. A route with a tunnel and no answer yet is
     // being checked, so its card keeps its size meanwhile; it couldn't be checked only once every attempt failed.
     let exit_of = |id: &str| -> ExitLine {
-        if !lit || shown.route(Some(id)).is_some_and(|r| silent(r) || moving(r).is_some()) {
+        if !lit || shown.route(Some(id)).is_some_and(|r| vpn.silent(r) || moving(r).is_some()) {
             return ExitLine::default();
         }
         let report = i.exits.get(id).filter(|r| r.engine == vpn.engine && r.server.as_ref() == vpn.servers.get(id));
@@ -990,7 +995,7 @@ pub fn view(i: &Inputs) -> RoutesView {
     });
     let error = error.filter(|e| !e.is_empty());
     let running_routes = || s.active_routes().into_iter().filter(|_| lit);
-    let mullvad = match running_routes().filter(|r| silent(r)).count() {
+    let mullvad = match running_routes().filter(|r| vpn.silent(r)).count() {
         0 if running_routes().any(changing) => "Changing Mullvad location…",
         0 => "",
         1 => "A Mullvad route isn't answering",
@@ -1683,6 +1688,8 @@ mod tests {
         assert_eq!("Doesn't work on this network", w[&s.default_route]);
         assert!(w[&own].contains("download a new one") && w["fg"].contains("Check the gateway"));
         assert_eq!(3, w.len());
+        let asked = asked_for(&s, &f.vpn).2;
+        assert!([own.as_str(), "fg"].iter().all(|id| asked.iter().any(|a| a == id)), "own servers' exits still are");
         assert!(warnings(f.view(Some("Home"))).is_empty());
         f.vpn.phase = Phase::Connecting;
         assert!(warnings(f.view(None)).is_empty());
@@ -1709,8 +1716,10 @@ mod tests {
         f.setup.apps.insert("steam".into(), "mv2".into());
         f.vpn.not_answering.insert("mv2".into());
         assert_eq!("Mullvad routes aren't answering", f.view(None).sub);
+        assert_eq!((true, 2, vec![]), asked_for(&f.setup, &f.vpn));
         f.vpn.not_answering.clear();
         assert_eq!(healthy, shown(&f));
+        assert_eq!((true, 2, vec!["mv".to_string(), "mv2".to_string()]), asked_for(&f.setup, &f.vpn), "asked anew");
     }
 
     /// From a new location chosen until the engine runs it, a Mullvad route says so, still names where it goes out now, and
