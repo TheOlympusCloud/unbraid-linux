@@ -32,7 +32,8 @@ connects to, and why.
 - **Your VPN provider's service**, when you sign in and to fetch its servers. A login only ever goes to its own
   provider.
   - NordVPN: `api.nordvpn.com`, and `downloads.nordcdn.com` for its OpenVPN files.
-  - Mullvad: `api.mullvad.net`.
+  - Mullvad: `api.mullvad.net`. When that gives no answer, the same requests go to a fixed address of Mullvad's,
+    45.83.223.196, which must prove that it is `api.mullvad.net`.
   - Private Internet Access: `www.privateinternetaccess.com` and `serverlist.piaservers.net`.
   - IVPN: `api.ivpn.net`. It gets a new key for this computer when unbraid connects, once a week or as often as you
     choose.
@@ -53,7 +54,7 @@ connects to, and why.
 - **Connection checks**, while connected. Through each tunnel, a small STUN query to `stun.l.google.com` or
   `stun.cloudflare.com`, or a TLS handshake with `www.google.com`, shows that the tunnel still carries traffic. When
   every tunnel fails, one HTTPS request to `www.google.com` over your own network tells whether your network or the
-  servers are down.
+  servers are down. When that fails too and a Mullvad route uses *Disguise*, Mullvad's fixed address above is asked.
 - **Your exits' addresses**, while Routes is on screen. After a connect or a server change, one request through each
   tunnel to Cloudflare's trace page (`www.cloudflare.com` or `one.one.one.one`) shows the address the tunnel leaves
   from. It is never made for Direct.

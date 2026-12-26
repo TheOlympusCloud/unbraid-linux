@@ -357,14 +357,33 @@ joins it, the home tunnel pauses there too. Changing to another home tunnel empt
 *Junk packets*, in a WireGuard provider's Advanced settings, sends a few random packets before each connection starts,
 which gets past some VPN blocking. The servers ignore them. It is off unless you turn it on.
 
-IVPN has two more, on its page in Settings. *Port* takes one of the listed ports or, under *Another port*, any UDP port
-from 5500–19999 or 30000–65000. *Disguise* carries the tunnel inside V2Ray, which looks like an ordinary web request, to
-TCP port 80 of IVPN's server. A route never connects without it while it is on: if IVPN's server can't do it, the
-route's apps have no internet. *Port* and *Junk packets* don't apply then, and it doesn't work together with *Via* yet.
+*Disguise*, on IVPN's and Mullvad's pages in Settings, hides that it is a VPN. IVPN's carries the tunnel inside V2Ray,
+which looks like an ordinary web request, to TCP port 80 of its server. Mullvad's carries it inside Shadowsocks, over
+UDP. A route never connects without its disguise while it is on: if the provider has no server for it, the route's apps
+have no internet. *Port* and *Junk packets* don't apply then, and it doesn't work together with *Via* yet.
+
+When a tunnel in Mullvad's disguise stops answering, a route to a country or city moves to another server. One you
+pinned to a server stays there, and tries up to seven other addresses and ports of that server.
+
+IVPN's *Port* takes one of the listed ports or, under *Another port*, any UDP port from 5500–19999 or 30000–65000.
 
 ```bash
+unbraid provider set mullvad disguise shadowsocks         # off again: off
+unbraid provider set ivpn disguise v2ray
 unbraid provider set ivpn port 12345
-unbraid provider set ivpn disguise v2ray                  # off again: off
+```
+
+Some networks also block Mullvad's sign-in and server list. unbraid then asks for them at a fixed address of Mullvad's,
+as Mullvad's own apps do; there is nothing to set.
+
+### Mullvad's own servers only
+
+Mullvad rents some of its servers. *Mullvad-owned servers only*, on its page in Settings, leaves those out. Connected
+routes follow at once: one on a rented server stops and moves to an owned one, or its apps have no internet when its
+country or city has none. The same happens when Mullvad's list changes. A server you pinned stays.
+
+```bash
+unbraid provider set mullvad owned on
 ```
 
 ### IVPN's keys and devices
