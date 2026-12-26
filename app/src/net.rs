@@ -87,6 +87,12 @@ impl NetMonitor {
         lock(&self.network).clone()
     }
 
+    /// One that stays on `network`.
+    #[cfg(test)]
+    pub(crate) fn on(network: &str) -> NetMonitor {
+        NetMonitor { network: Mutex::new(Some(network.into())), ..NetMonitor::default() }
+    }
+
     pub fn set_on_change(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
         *lock(&self.on_change) = f;
     }

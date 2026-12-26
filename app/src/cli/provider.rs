@@ -609,6 +609,29 @@ mod tests {
         );
     }
 
+    /// Mullvad's Disguise and its owned servers only are set as in the window.
+    #[test]
+    fn mullvads_settings() {
+        let account = r#"{"account":"1234567890123456","privateKey":"k","ipv4Address":"10.64.0.2/32","deviceId":"d"}"#;
+        let w = world(base(), &[("mullvad", account)]);
+        let run = |c: ProviderCmd| crate::http::fake::answering(|_| (503, String::new()), || ask(&w, Cmd::Provider(c)));
+        let set = |key: &str, value: &str| {
+            let r = run(ProviderCmd::Set { provider: "mullvad".into(), key: key.into(), value: value.into() });
+            (r.code, r.text)
+        };
+        for (key, value) in
+            [("disguise", "shadowsocks"), ("disguise", "off"), ("owned", "on"), ("disguise", "shadowsocks")]
+        {
+            assert_eq!((OK, String::new()), set(key, value));
+            assert_eq!(Some(value), w.setup().opt("mullvad", key).as_deref());
+        }
+        assert_eq!((USAGE, "disguise takes off, shadowsocks".to_string()), set("disguise", "v2ray"));
+        let r = run(ProviderCmd::Show { provider: "mullvad".into() });
+        let settings = r.data["settings"].as_array().unwrap();
+        let of = |key: &str| settings.iter().find(|o| o["key"] == key).unwrap()["value"].clone();
+        assert_eq!((json!("shadowsocks"), json!("on")), (of("disguise"), of("owned")));
+    }
+
     /// A question's secret field isn't taken from the command line either.
     #[test]
     fn a_secret_answer_stays_off_the_command_line() {

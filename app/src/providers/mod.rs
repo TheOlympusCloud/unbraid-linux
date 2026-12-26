@@ -186,6 +186,11 @@ pub trait Provider: Send + Sync {
     fn countries(&self, account: &str) -> Result<Vec<Country>>;
     /// Picks the best server for `loc` and returns a ready tunnel.
     fn connect(&self, loc: &Location, account: &str) -> Result<Link>;
+    /// [`Provider::connect`] for a route without a pinned server, away from the servers at the addresses that are `taken`
+    /// where the provider can tell from the list it picks from.
+    fn connect_avoiding(&self, loc: &Location, account: &str, _taken: &dyn Fn(&str) -> bool) -> Result<Link> {
+        self.connect(loc, account)
+    }
     /// Whether `server`, of a route without a pinned one, still fits the settings on its page as its last list says.
     fn suits(&self, _server: &Server) -> bool {
         true
@@ -767,15 +772,15 @@ pub(crate) mod tests {
                 city: "Gothenburg".into(),
                 ..Server::default()
             };
-            let l =
-                mullvad::link(Some(&list), &pinned_to("mullvad", stale.clone()), &a, &mut rand::rng(), false).unwrap();
+            let l = mullvad::link(Some(&list), &pinned_to("mullvad", stale.clone()), &a, &mut rand::rng(), false, None)
+                .unwrap();
             assert_eq!("185.65.135.9:51820", peer(&l).endpoint);
             assert_eq!(KEY2, peer(&l).public_key);
             assert_eq!(KEY2, l.server().public_key);
             // The list is down: the pinned values stand in, if the saved address is a public one.
             let saved = |ip: &str| {
                 let pin = Server { ip: ip.into(), ..stale.clone() };
-                mullvad::link(None, &pinned_to("mullvad", pin), &a, &mut rand::rng(), false)
+                mullvad::link(None, &pinned_to("mullvad", pin), &a, &mut rand::rng(), false, None)
             };
             assert_eq!("185.65.135.7:51820", peer(&saved("185.65.135.7").unwrap()).endpoint);
             // Saved before addresses were checked: refused with a clear reason, never dialled.
@@ -795,7 +800,7 @@ pub(crate) mod tests {
             let unknown = Server { name: "se-got-wg-777".into(), host: "se-got-wg-777".into(), ..stale.clone() };
             for gone in [inactive, unknown] {
                 assert!(
-                    mullvad::link(Some(&list), &pinned_to("mullvad", gone), &a, &mut rand::rng(), false)
+                    mullvad::link(Some(&list), &pinned_to("mullvad", gone), &a, &mut rand::rng(), false, None)
                         .is_err_and(|e| is_io(&e))
                 );
             }

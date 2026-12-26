@@ -402,6 +402,30 @@ mod tests {
         assert_eq!("1 app · New York-1", used(&w.view()));
     }
 
+    /// Mullvad's page has its Disguise under Advanced, puts the port out of use with it, and says which routes use it.
+    #[test]
+    fn mullvads_page() {
+        let mut w = World::new().at(&["providers", "provider:mullvad"]);
+        w.accounts.insert("mullvad".into(), "test".into());
+        w.setup.routes[1].loc.provider = "mullvad".into();
+        w.vpn.servers.insert("us".into(), Server { name: "us-nyc-wg-301".into(), ..Server::default() });
+        w.opts = provider_opts(crate::providers::get("mullvad").unwrap(), "test");
+        let rows = |w: &World| -> IndexMap<String, (String, Act)> {
+            let v = w.view();
+            assert!(v.dialogs.iter().any(|d| d.key == "opt:mullvad:disguise" && d.rows.len() == 2));
+            v.groups.into_iter().flat_map(|g| g.rows).map(|r| (r.title, (r.sub, r.act))).collect()
+        };
+        let off = rows(&w);
+        assert_eq!(("Off", "Automatic"), (off["Disguise"].0.as_str(), off["Port"].0.as_str()));
+        assert_eq!("1 app · us-nyc-wg-301", off["United States"].0);
+        assert!(off.contains_key("Mullvad-owned servers only"));
+        w.setup.opts.insert("mullvad".into(), [("disguise".to_string(), "shadowsocks".to_string())].into());
+        let on = rows(&w);
+        assert_eq!("Shadowsocks", on["Disguise"].0);
+        assert_eq!(("Not used while Disguise is on".to_string(), Act::None), on["Port"]);
+        assert_eq!("1 app · us-nyc-wg-301 · through Shadowsocks", on["United States"].0);
+    }
+
     /// The device slot a provider reports is this computer's, and opens the provider's device list when it has one.
     #[test]
     fn device_row() {

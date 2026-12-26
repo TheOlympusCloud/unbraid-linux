@@ -3,7 +3,8 @@
 //! Sign-in follows mullvad-api (github.com/mullvad/mullvadvpn-app): `POST auth/v1/token {account_number}` gives an
 //! `access_token`; `POST accounts/v1/devices {pubkey, hijack_dns}` with `Authorization: Bearer` returns 201 with the
 //! device `id` and `ipv4_address`. One device (one of the account's 5) serves every relay.
-//! Server list: `GET /public/relays/wireguard/v2`; port 51820 and DNS 10.64.0.1 as in Mullvad's own mullvad-wg.sh.
+//! Server list: `GET /public/relays/wireguard/v2`, or `GET /app/v1/relays` (the same shape, with where each relay takes
+//! Shadowsocks) for its Disguise; port 51820 and DNS 10.64.0.1 as in Mullvad's own mullvad-wg.sh.
 //! Every relay takes WireGuard on any port in the list's `port_ranges`; [`PORTS`] are the ones Automatic tries.
 //! Blocking DNS is 100.64.0.N, N the sum of the categories (ads 1, trackers 2, malware 4, adult 8, gambling 16, social 32).
 //! Sign-out frees the slot: `DELETE accounts/v1/devices/{id}` (204) with a fresh token. A device reply lost in transit
@@ -13,18 +14,21 @@
 //! Its page reads the paid-until date from `GET accounts/v1/accounts/me` and the device count from the device list.
 //! Where a network blocks the API or its name, the same requests go to [`BOOTSTRAP`] ([`Api`]).
 
-use super::{AUTO, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, encode, is_io, opt, plans, unless_io};
+use super::{AUTO, DISGUISE_OPT, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, encode, is_io, opt, plans};
+use crate::compiler::ipv4;
 use crate::error::{Error, Result};
 use crate::manual::require;
-use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
+use crate::model::{City, Country, Link, Location, Server, SsHop, Ways, WgPeer, eq_ignore_case, stable_id};
 use crate::wg_conf::valid_wg_key;
 use crate::{APP, addr, http, limits};
 use indexmap::{IndexMap, IndexSet};
 use rand::Rng;
 use rand::seq::IndexedRandom;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
+use std::ops::RangeInclusive;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
@@ -115,16 +119,48 @@ pub(crate) struct Relay {
     pub(crate) weight: i32,
     #[serde(default)]
     pub(crate) owned: bool,
+    /// Addresses it takes only Shadowsocks on.
+    #[serde(rename = "shadowsocks_extra_addr_in", default, deserialize_with = "addresses")]
+    ss_extra: Vec<String>,
 }
 
 fn yes() -> bool {
     true
 }
 
+/// A list of addresses, read leniently: an entry that isn't one is dropped, never the whole server list.
+fn addresses<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    let v = Value::deserialize(d)?;
+    Ok(v.as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect())
+}
+
+/// Port ranges, read as leniently: `[first, last]` pairs of ports, sorted, and joined where they meet.
+fn port_ranges<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<RangeInclusive<i32>>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let port = |v: &Value| v.as_i64().filter(|p| (1..=65535).contains(p)).map(|p| p as i32);
+    let pair = |v: &Value| match v.as_array()?.as_slice() {
+        [first, last] => Some((port(first)?, port(last)?)).filter(|(first, last)| first <= last),
+        _ => None,
+    };
+    let mut pairs: Vec<(i32, i32)> = v.as_array().into_iter().flatten().filter_map(pair).collect();
+    pairs.sort_unstable();
+    let mut all: Vec<RangeInclusive<i32>> = vec![];
+    for (first, last) in pairs {
+        match all.last_mut() {
+            Some(r) if first <= r.end() + 1 => *r = *r.start()..=last.max(*r.end()),
+            _ => all.push(first..=last),
+        }
+    }
+    Ok(all)
+}
+
 #[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Wireguard {
     #[serde(default)]
     pub(crate) relays: Vec<Relay>,
+    /// The ports every relay takes Shadowsocks on, at its own address too.
+    #[serde(rename = "shadowsocks_port_ranges", default, deserialize_with = "port_ranges")]
+    ss_ports: Vec<RangeInclusive<i32>>,
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -144,11 +180,70 @@ impl RelayList {
     }
 }
 
+/// The relay's addresses for Shadowsocks only, but for any no server is at.
+fn dedicated_ingress(r: &Relay) -> Vec<&str> {
+    let usable = r.ss_extra.iter().map(String::as_str).filter(|ip| *ip != r.ip && ss_address(ip));
+    usable.collect::<IndexSet<_>>().into_iter().collect()
+}
+
+/// Where the relay takes Shadowsocks: at the addresses it has for that, else at its own. The port is the same each time
+/// for a relay, so routes on it share a tunnel, and differs between relays. Those addresses take any port, also when the
+/// list names none; its own needs one of the list's.
+fn ss_ingress(r: &Relay, l: &RelayList) -> Vec<SsHop> {
+    let hop =
+        |ip: &str, port: i32| SsHop { server: ip.into(), port, method: SS_METHOD.into(), password: SS_PASSWORD.into() };
+    let dedicated = dedicated_ingress(r);
+    let ports = &l.wireguard.ss_ports;
+    let total: usize = ports.iter().map(|p| p.clone().count()).sum();
+    if total == 0 {
+        return dedicated.into_iter().map(|ip| hop(ip, 443)).collect();
+    }
+    let port = ports.iter().cloned().flatten().nth(crc32(r.hostname.as_bytes()) as usize % total).unwrap_or(443);
+    let own = Some(r.ip.as_str()).filter(|ip| dedicated.is_empty() && ss_address(ip));
+    dedicated.into_iter().chain(own).map(|ip| hop(ip, port)).collect()
+}
+
+/// The hops to a relay to try in turn, from its `ingress`: its addresses in the list's order, each time around on
+/// another port. Enough for each address and each of [`PORTS`] to come up, and few enough to end.
+fn ss_retry_candidates(ingress: &[SsHop], l: &RelayList) -> Vec<SsHop> {
+    const LIMIT: usize = 8;
+    let Some(first) = ingress.first().map(|h| h.port) else { return vec![] };
+    let listed = || l.wireguard.ss_ports.iter().cloned().flatten();
+    let ports: IndexSet<i32> = if l.wireguard.ss_ports.is_empty() {
+        std::iter::once(first).chain(PORTS).collect()
+    } else {
+        listed().filter(|p| *p >= first).chain(listed().filter(|p| *p < first)).take(LIMIT).collect()
+    };
+    (0..LIMIT.min(ingress.len() * ports.len()))
+        .map(|n| {
+            let (at, round) = (n % ingress.len(), n / ingress.len());
+            SsHop { port: ports[(at + round) % ports.len()], ..ingress[at].clone() }
+        })
+        .collect()
+}
+
+/// Whether a relay can take Shadowsocks at `ip`: an address a server can have, and none kept for documentation or
+/// measurements.
+fn ss_address(ip: &str) -> bool {
+    const NOWHERE: [&str; 4] = ["192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24"];
+    let within = |a: u64, range: &str| ipv4(range).is_some_and(|(b, len)| (a ^ b) >> (32 - len) == 0);
+    addr::server(ip) && ipv4(ip).is_some_and(|(a, _)| !NOWHERE.iter().any(|range| within(a, range)))
+}
+
+/// CRC-32 as zip files use it.
+fn crc32(bytes: &[u8]) -> u32 {
+    let bit = |c: u32, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 };
+    !bytes.iter().fold(!0, |c, b| (0..8).fold(c ^ u32::from(*b), bit))
+}
+
 const API: &str = "https://api.mullvad.net";
 /// Where Mullvad's own apps reach its API when its name can't be looked up (mullvad-api-constants in mullvadvpn-app).
 const BOOTSTRAP: At = Some(Ipv4Addr::new(45, 83, 223, 196));
 /// How long the API is asked at [`BOOTSTRAP`] first on a network where only that answered (ms).
 const HINT_AGE: i64 = 5 * 60_000;
+/// How long a hop that stopped answering is passed over ([`note_pinned_hop`]), and how many of them are remembered.
+const FAILED_AGE: i64 = 10 * 60_000;
+const FAILED_MAX: usize = 64;
 const DNS: &str = "10.64.0.1";
 const PORT: i32 = 51820;
 /// Automatic's order: the standard port, then ones restrictive networks tend to leave open. All inside Mullvad's ranges.
@@ -160,11 +255,18 @@ const EXTRA: [(&str, i32, &str); 3] =
 const SLOTS: i32 = 5;
 const DEVICES: &str = "https://mullvad.net/account/devices";
 const UNKNOWN: &str = "Mullvad doesn't recognise that account number";
+/// The Shadowsocks cipher and password of every relay (tunnel-obfuscation/src/shadowsocks.rs in mullvadvpn-app).
+const SS_METHOD: &str = "aes-256-gcm";
+const SS_PASSWORD: &str = "mullvad";
+
 /// Where a request to the API connects: an address, or none for its name as the computer looks it up.
 type At = Option<Ipv4Addr>;
 
 /// The relays Mullvad owns as the last list read said (host name, address, key); none until one is read.
 type Owned = Option<HashSet<(String, String, String)>>;
+
+/// A pinned relay's hop on one network, for one device: network, device id, host name, key, hop.
+type PinnedHop = (String, String, String, String, SsHop);
 
 /// What it remembers between calls, while the app runs.
 #[derive(Default)]
@@ -172,6 +274,8 @@ struct Memory {
     owned: watch::Sender<Owned>,
     /// The network where the API answered only at [`BOOTSTRAP`], and when that was seen.
     hint: Mutex<Option<(String, i64)>>,
+    /// Hops that stopped answering, oldest first, and when.
+    failed: Mutex<Vec<(PinnedHop, i64)>>,
 }
 
 #[cfg(not(test))]
@@ -260,9 +364,57 @@ impl Api {
     }
 }
 
+/// Whether the API answers at [`BOOTSTRAP`]: then the computer's network works, whatever else it blocks.
+pub(crate) fn reachable() -> bool {
+    http::get_at(BOOTSTRAP, &format!("{API}/app/v1/api-addrs"), &[]).is_ok()
+}
+
 /// Follows the relays Mullvad owns: changed whenever a list read, for whatever reason, says others.
 pub(crate) fn owned_changes() -> watch::Receiver<Owned> {
     memory().owned.subscribe()
+}
+
+/// Notes how a check of `l`, a pinned route's tunnel with the account `blob`, went on `network`: while its hop is one that
+/// failed lately, a new connection there takes another ([`prefer_unfailed_hop`]).
+pub(crate) fn note_pinned_hop(network: &str, blob: &str, l: &Link, failed: bool) {
+    let Ok(a) = account(blob) else { return };
+    let Link::Wg { ways: Ways { ss: Some(hop), ss_candidates, hop_entry: None, .. }, .. } = l else { return };
+    if a.device_id.trim().is_empty() || ss_candidates.len() < 2 || !ss_candidates.contains(hop) {
+        return;
+    }
+    let (hop, (_, now)) = (pinned_hop(network, &a, l.server(), hop), here());
+    let mut all = failed_hops(now);
+    all.retain(|(other, _)| *other != hop);
+    if failed {
+        all.push((hop, now));
+        let over = all.len().saturating_sub(FAILED_MAX);
+        all.drain(..over);
+    }
+}
+
+fn pinned_hop(network: &str, a: &Account, s: &Server, hop: &SsHop) -> PinnedHop {
+    (network.into(), a.device_id.clone(), s.host.clone(), s.public_key.clone(), hop.clone())
+}
+
+fn failed_hops(now: i64) -> MutexGuard<'static, Vec<(PinnedHop, i64)>> {
+    let mut all = lock(&memory().failed);
+    all.retain(|(_, at)| (0..FAILED_AGE).contains(&(now - at)));
+    all
+}
+
+/// `l`, through the first of its hops that hasn't failed lately on `network`; as it is when all of them have.
+fn prefer_unfailed_hop(mut l: Link, network: &str, a: &Account) -> Link {
+    let s = l.server().clone();
+    if let Link::Wg { ways, .. } = &mut l {
+        let all = failed_hops(here().1);
+        let failed = |hop: &SsHop| all.iter().any(|(other, _)| *other == pinned_hop(network, a, &s, hop));
+        if ways.ss.as_ref().is_some_and(failed)
+            && let Some(other) = ways.ss_candidates.iter().find(|h| !failed(h))
+        {
+            (ways.ss, ways.ss_unproven) = (Some(other.clone()), true);
+        }
+    }
+    l
 }
 
 pub struct Mullvad;
@@ -291,7 +443,7 @@ impl Provider for Mullvad {
     }
 
     fn defaults(&self) -> IndexMap<String, String> {
-        [(PROTECT, "off"), (PORT_OPT, AUTO), (OWNED, "off")]
+        [(PROTECT, "off"), (PORT_OPT, AUTO), (OWNED, "off"), (DISGUISE_OPT, "off")]
             .into_iter()
             .chain(EXTRA.map(|(k, ..)| (k, "off")))
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -325,6 +477,17 @@ impl Provider for Mullvad {
                         PORT_OPT,
                         "Port",
                         "Automatic tries 51820 first, then other ports when a network blocks it",
+                    )
+                },
+                Opt {
+                    choices: [("off", "Off"), ("shadowsocks", "Shadowsocks")]
+                        .map(|(k, label)| (k.into(), label.into()))
+                        .into(),
+                    advanced: true,
+                    ..Opt::new(
+                        DISGUISE_OPT,
+                        "Disguise",
+                        "Shadowsocks wraps the tunnel for networks that block VPNs. Needs UDP. A little slower",
                     )
                 },
             ])
@@ -410,21 +573,43 @@ impl Provider for Mullvad {
     }
 
     fn countries(&self, _account: &str) -> Result<Vec<Country>> {
-        Ok(countries(&fetch()?, owned_only()))
+        Ok(countries(&fetch(disguised())?, owned_only()))
     }
 
-    /// A pinned server is looked up in the fresh list so a changed IP or key is picked up; if the list is unreachable the
-    /// pinned values are used.
     fn connect(&self, loc: &Location, blob: &str) -> Result<Link> {
-        let mut list = if loc.pinned.is_none() { Some(fetch()?) } else { unless_io(fetch())? };
+        self.connect_avoiding(loc, blob, &|_| false)
+    }
+
+    /// A pinned server is looked up in the fresh list so a changed IP or key is picked up. If the list is unreachable the
+    /// pinned values are used, but not in a Disguise, whose way in only the list knows.
+    fn connect_avoiding(&self, loc: &Location, blob: &str, taken: &dyn Fn(&str) -> bool) -> Result<Link> {
+        // The page as it is now decides which list is asked for and how it is read, also if it changes meanwhile.
+        let (owned, disguise, (network, _)) = (owned_only(), disguised(), here());
+        let mut list = match fetch(disguise) {
+            Ok(l) => Some(l),
+            Err(e) if loc.pinned.is_none() || disguise || !is_io(&e) => return Err(e),
+            Err(_) => None,
+        };
         // A list without the pinned server is read once more: one glitch there would block the route for as long as the
         // connection lasts. A second read that fails says nothing of the server.
         if let (Some(l), Some(p)) = (&list, &loc.pinned)
             && current(l, p).is_err()
         {
-            list = Some(fetch()?);
+            list = Some(fetch(disguise)?);
         }
-        link(list.as_ref(), loc, &account(blob)?, &mut rand::rng(), owned_only())
+        let a = account(blob)?;
+        let l = link(list.as_ref(), loc, &a, &mut rand::rng(), owned, disguise.then_some(taken))?;
+        if disguise && !l.offers("shadowsocks") {
+            return Err(Error::Unsupported(format!(
+                "{} can't be reached through Shadowsocks right now. Pick another server, or turn Disguise off on the Mullvad page",
+                l.server().name
+            )));
+        }
+        // What failed on the network this started on says nothing of another one.
+        Ok(match network.filter(|n| here().0.as_ref() == Some(n)) {
+            Some(n) => prefer_unfailed_hop(l, &n, &a),
+            None => l,
+        })
     }
 
     fn suits(&self, s: &Server) -> bool {
@@ -433,8 +618,10 @@ impl Provider for Mullvad {
     }
 
     fn servers(&self, loc: &Location, _account: &str, limit: usize) -> Result<Vec<Server>> {
-        let l = fetch()?;
+        let disguise = disguised();
+        let l = fetch(disguise)?;
         let mut rs = matching(&l, loc, owned_only());
+        rs.retain(|r| !disguise || !ss_ingress(r, &l).is_empty());
         rs.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.hostname.cmp(&b.hostname)));
         Ok(rs.into_iter().take(limit).map(|r| server(r, &l)).collect())
     }
@@ -563,8 +750,13 @@ fn owned_only() -> bool {
     opt("mullvad", OWNED).as_deref() == Some("on")
 }
 
-fn fetch() -> Result<RelayList> {
-    let l = parse(&Api::default().get("public/relays/wireguard/v2", None)?)?;
+fn disguised() -> bool {
+    opt("mullvad", DISGUISE_OPT).as_deref() == Some("shadowsocks")
+}
+
+fn fetch(disguise: bool) -> Result<RelayList> {
+    let path = if disguise { "app/v1/relays" } else { "public/relays/wireguard/v2" };
+    let l = parse(&Api::default().get(path, None)?)?;
     let relay = |r: &Relay| (r.hostname.clone(), r.ip.clone(), r.public_key.clone());
     let owned = Some(l.usable().filter(|r| r.owned).map(relay).collect());
     memory().owned.send_if_modified(|was| {
@@ -631,28 +823,49 @@ pub(crate) fn matching<'a>(l: &'a RelayList, loc: &Location, owned_only: bool) -
         .collect()
 }
 
+/// The tunnel for `loc`. `disguise`: through Shadowsocks, where the relay takes it, and away from the servers at the
+/// addresses it says are taken; none for plain WireGuard.
 pub(crate) fn link(
     l: Option<&RelayList>,
     loc: &Location,
     a: &Account,
     rnd: &mut impl Rng,
     owned_only: bool,
+    disguise: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<Link> {
-    let sv = match (&loc.pinned, l) {
-        (Some(p), None) => p.clone(),
-        (Some(p), Some(l)) => current(l, p)?,
+    let (sv, hops) = match (&loc.pinned, l) {
+        (Some(p), None) => (p.clone(), vec![]),
         // A list is always read when nothing is pinned.
         (None, None) => return Err(Error::State(String::new())),
-        (None, Some(l)) => {
-            let rs = matching(l, loc, owned_only);
-            if rs.is_empty() {
-                return Err(Error::Io(format!(
-                    "No active {} server for {}",
-                    if owned_only { "Mullvad-owned" } else { "Mullvad" },
-                    loc.label()
-                )));
-            }
-            server(pick(&rs, rnd), l)
+        (pinned, Some(l)) => {
+            let r = match pinned {
+                Some(p) => current(l, p)?,
+                None => {
+                    let mut rs = matching(l, loc, owned_only);
+                    if rs.is_empty() {
+                        return Err(Error::Io(format!(
+                            "No active {} server for {}",
+                            if owned_only { "Mullvad-owned" } else { "Mullvad" },
+                            loc.label()
+                        )));
+                    }
+                    if let Some(taken) = disguise {
+                        rs.retain(|r| !ss_ingress(r, l).is_empty());
+                        if rs.is_empty() {
+                            return Err(Error::Unsupported(format!(
+                                "No Mullvad server for {} can be reached through Shadowsocks right now",
+                                loc.label()
+                            )));
+                        }
+                        // One of its own first, then one with addresses for Shadowsocks: those take any port.
+                        prefer(&mut rs, |r| !taken(&r.ip));
+                        prefer(&mut rs, |r| !dedicated_ingress(r).is_empty());
+                    }
+                    pick(&rs, rnd)
+                }
+            };
+            let hops = if disguise.is_some() { ss_retry_candidates(&ss_ingress(r, l), l) } else { vec![] };
+            (server(r, l), hops)
         }
     };
     addr::usable(&sv)?;
@@ -674,18 +887,23 @@ pub(crate) fn link(
         ports: PORTS.to_vec(),
         entries: vec![],
         port_entry: Default::default(),
-        ways: Default::default(),
+        ways: Ways { ss: hops.first().cloned(), ss_candidates: hops, ..Ways::default() },
     })
 }
 
+/// Leaves only the relays that `are` so, unless none is.
+fn prefer(rs: &mut Vec<&Relay>, are: impl Fn(&Relay) -> bool) {
+    if rs.iter().any(|r| are(r)) {
+        rs.retain(|r| are(r));
+    }
+}
+
 /// `p` as the fresh list has it, found by host name, else by IP.
-fn current(l: &RelayList, p: &Server) -> Result<Server> {
-    let r = l
-        .usable()
+fn current<'a>(l: &'a RelayList, p: &Server) -> Result<&'a Relay> {
+    l.usable()
         .find(|r| r.hostname == p.host)
         .or_else(|| l.usable().find(|r| r.ip == p.ip))
-        .ok_or_else(|| Error::NoLongerOffered(p.name.clone()))?;
-    Ok(server(r, l))
+        .ok_or_else(|| Error::NoLongerOffered(p.name.clone()))
 }
 
 /// Mullvad's `weight` is a selection weight (higher = preferred), not a load; the app picks weighted at random.
@@ -720,9 +938,9 @@ fn server(r: &Relay, l: &RelayList) -> Server {
 pub(crate) mod tests {
     use super::*;
     use crate::http::fake::Asked;
-    use crate::link_picker;
     use crate::model::{Route, Setup};
-    use crate::providers::tests::{by_code, fixture, input, peer, pinned_to, with_opts};
+    use crate::providers::tests::{by_code, fixture, give, input, peer, pinned_to, with_opts};
+    use crate::{compiler, link_picker};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use rand::SeedableRng;
@@ -840,7 +1058,7 @@ pub(crate) mod tests {
             .map(|r| r.hostname.as_str())
             .collect();
         let seen: Vec<Link> = (1..=60)
-            .map(|i| link(Some(&list), &by_code("mullvad", "SE"), &acct, &mut seeded(i), false).unwrap())
+            .map(|i| link(Some(&list), &by_code("mullvad", "SE"), &acct, &mut seeded(i), false, None).unwrap())
             .collect();
         for l in &seen {
             assert!(eligible.contains(l.server().host.as_str()));
@@ -860,7 +1078,7 @@ pub(crate) mod tests {
         let (list, acct) = (list(), acct());
         let malmo = Location { region: Some("se-mma".into()), ..by_code("mullvad", "SE") };
         let picks: Vec<Server> = (1..=60)
-            .map(|i| link(Some(&list), &malmo, &acct, &mut seeded(i), false).unwrap().server().clone())
+            .map(|i| link(Some(&list), &malmo, &acct, &mut seeded(i), false, None).unwrap().server().clone())
             .collect();
         assert!(picks.iter().all(|s| s.host.starts_with("se-mma-") && s.city == "Malmö"));
         assert!(picks.iter().any(|s| s.host == "se-mma-wg-004"));
@@ -875,16 +1093,18 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!((1..=30).all(|i| {
-            link(Some(&rs), &by_code("mullvad", "XX"), &acct(), &mut seeded(i), false).unwrap().server().host
+            link(Some(&rs), &by_code("mullvad", "XX"), &acct(), &mut seeded(i), false, None).unwrap().server().host
                 == "xx-aaa-wg-002"
         }));
     }
 
     #[test]
     fn pinned_server_needs_no_relay_list() {
-        let sv =
-            link(Some(&list()), &by_code("mullvad", "NL"), &acct(), &mut rand::rng(), false).unwrap().server().clone();
-        let l = link(None, &pinned_to("mullvad", sv.clone()), &acct(), &mut rand::rng(), false).unwrap();
+        let sv = link(Some(&list()), &by_code("mullvad", "NL"), &acct(), &mut rand::rng(), false, None)
+            .unwrap()
+            .server()
+            .clone();
+        let l = link(None, &pinned_to("mullvad", sv.clone()), &acct(), &mut rand::rng(), false, None).unwrap();
         assert_eq!(&sv, l.server());
         assert_eq!(format!("{}:51820", sv.ip), peer(&l).endpoint);
     }
@@ -892,11 +1112,13 @@ pub(crate) mod tests {
     #[test]
     fn missing_pinned_relay_is_no_longer_offered() {
         let list = list();
-        let sv =
-            link(Some(&list), &by_code("mullvad", "NL"), &acct(), &mut rand::rng(), false).unwrap().server().clone();
+        let sv = link(Some(&list), &by_code("mullvad", "NL"), &acct(), &mut rand::rng(), false, None)
+            .unwrap()
+            .server()
+            .clone();
         let gone = Server { host: "gone".into(), ip: "203.0.113.99".into(), ..sv };
         assert!(matches!(
-            link(Some(&list), &pinned_to("mullvad", gone), &acct(), &mut rand::rng(), false),
+            link(Some(&list), &pinned_to("mullvad", gone), &acct(), &mut rand::rng(), false, None),
             Err(Error::NoLongerOffered(_))
         ));
     }
@@ -917,27 +1139,29 @@ pub(crate) mod tests {
         assert_eq!(vec!["us-lax", "us-nyc"], us(false));
         assert_eq!(vec!["us-nyc"], us(true));
         assert!((1..=30).all(|i| {
-            link(Some(&list), &by_code("mullvad", "US"), &acct(), &mut seeded(i), true)
+            link(Some(&list), &by_code("mullvad", "US"), &acct(), &mut seeded(i), true, None)
                 .unwrap()
                 .server()
                 .host
                 .starts_with("us-nyc-")
         }));
         let lax = Location { region: Some("us-lax".into()), ..by_code("mullvad", "US") };
-        match link(Some(&list), &lax, &acct(), &mut rand::rng(), true) {
+        match link(Some(&list), &lax, &acct(), &mut rand::rng(), true, None) {
             Err(e) if is_io(&e) => assert!(e.to_string().contains("Mullvad-owned")),
             other => panic!("{other:?}"),
         }
-        let rented = link(Some(&list), &lax, &acct(), &mut rand::rng(), false).unwrap().server().clone();
+        let rented = link(Some(&list), &lax, &acct(), &mut rand::rng(), false, None).unwrap().server().clone();
         assert_eq!(
             &rented,
-            link(Some(&list), &pinned_to("mullvad", rented.clone()), &acct(), &mut rand::rng(), true).unwrap().server()
+            link(Some(&list), &pinned_to("mullvad", rented.clone()), &acct(), &mut rand::rng(), true, None)
+                .unwrap()
+                .server()
         );
     }
 
     #[test]
     fn automatic_ports_and_blocking_categories() {
-        let l = link(Some(&list()), &by_code("mullvad", "NL"), &acct(), &mut rand::rng(), false).unwrap();
+        let l = link(Some(&list()), &by_code("mullvad", "NL"), &acct(), &mut rand::rng(), false, None).unwrap();
         let Link::Wg { ports, .. } = &l else { panic!("not WireGuard") };
         assert_eq!(&vec![51820, 53, 123, 4500], ports);
         assert_eq!(Some("100.64.0.7".to_string()), Mullvad.blocking_dns(&|_| None));
@@ -947,7 +1171,7 @@ pub(crate) mod tests {
         );
         assert_eq!(Some("100.64.0.63".to_string()), Mullvad.blocking_dns(&|_| Some("on".into())));
         assert_eq!(
-            vec!["adult", "gambling", "social", "owned", "port"],
+            vec!["adult", "gambling", "social", "owned", "port", "disguise"],
             Mullvad.options("").iter().map(|o| o.key.as_str()).collect::<Vec<_>>()
         );
     }
@@ -955,7 +1179,8 @@ pub(crate) mod tests {
     #[test]
     fn unknown_country_fails() {
         assert!(
-            link(Some(&list()), &by_code("mullvad", "ZZ"), &acct(), &mut rand::rng(), false).is_err_and(|e| is_io(&e))
+            link(Some(&list()), &by_code("mullvad", "ZZ"), &acct(), &mut rand::rng(), false, None)
+                .is_err_and(|e| is_io(&e))
         );
     }
 
@@ -1120,7 +1345,10 @@ pub(crate) mod tests {
         }
     }
 
-    // ---- the other way to its API ----
+    // ---- its Shadowsocks disguise, and the other way to its API ----
+
+    const KEY: &str = "vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI=";
+    const SHADOWSOCKS: &[(&str, &str)] = &[(DISGUISE_OPT, "shadowsocks")];
 
     thread_local! {
         static MEMORY: &'static Memory = Box::leak(Box::default());
@@ -1148,6 +1376,11 @@ pub(crate) mod tests {
     pub(crate) fn owns(relays: Option<&[&Server]>) {
         let relay = |s: &&Server| (s.host.clone(), s.ip.clone(), s.public_key.clone());
         memory().owned.send_replace(relays.map(|all| all.iter().map(relay).collect()));
+    }
+
+    /// The hops noted as failed lately, oldest first.
+    pub(crate) fn failed() -> Vec<SsHop> {
+        lock(&memory().failed).iter().map(|((.., hop), _)| hop.clone()).collect()
     }
 
     type Reply = Box<dyn Fn(&Asked) -> Result<(u16, String)>>;
@@ -1187,6 +1420,7 @@ pub(crate) mod tests {
             HERE.set(here);
             owns(None);
             *lock(&memory().hint) = None;
+            lock(&memory().failed).clear();
         };
         forget((Some("11".into()), 20 * 60_000));
         let n = Rc::new(Network {
@@ -1203,6 +1437,7 @@ pub(crate) mod tests {
                 "/accounts/v1/devices" => "devices",
                 "/accounts/v1/devices/dev-1" => "device",
                 "/public/relays/wireguard/v2" => "list",
+                "/app/v1/relays" => "app list",
                 other => other,
             };
             to.asked.borrow_mut().push(format!("{way} {} {what}", a.method));
@@ -1464,40 +1699,265 @@ pub(crate) mod tests {
         });
     }
 
-    const NL: &str = r#"{"hostname":"nl-ams-wg-001","location":"nl-ams","active":true,"ipv4_addr_in":"185.65.135.7","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI="}"#;
-
-    const SE: &str = r#"{"hostname":"se-sto-wg-001","location":"se-sto","active":true,"ipv4_addr_in":"185.65.135.8","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI="}"#;
-
-    fn relays(rs: &[&str]) -> String {
-        format!(
-            r#"{{"locations":{{"nl-ams":{{"country":"Netherlands","city":"Amsterdam"}},"se-sto":{{"country":"Sweden","city":"Stockholm"}}}},"wireguard":{{"relays":[{}]}}}}"#,
-            rs.join(",")
-        )
-    }
-
-    /// A list that leaves the pinned relay out once is read again: a glitch must not block the pin for as long as the
-    /// connection lasts. Only a second list without it confirms it is gone; a read that failed doesn't.
+    /// The API is asked at its fixed address only, whatever its name says: that tells whether the network works.
     #[test]
-    fn a_mullvad_pin_left_out_of_one_list_is_found_again_in_the_next_read() {
+    fn the_api_answers_for_the_network() {
         on_network(|n| {
-            let l = parse(&relays(&[NL, SE])).unwrap();
-            let pin = pinned_to("mullvad", server(&l.wireguard.relays[0], &l));
-            let reads = |second: (u16, String)| {
-                let first = Cell::new(true);
-                n.system(move |_| Ok(if first.replace(false) { (200, relays(&[SE])) } else { second.clone() }));
-                let connected = Mullvad.connect(&pin, &blob_of("dev-1"));
-                assert_eq!(2, n.asked().len());
-                connected
-            };
-            assert_eq!("nl-ams-wg-001", reads((200, relays(&[NL, SE]))).unwrap().server().host);
-            assert!(matches!(reads((503, String::new())), Err(Error::Status { code: 503 })));
-            assert!(matches!(reads((200, relays(&[SE]))), Err(Error::NoLongerOffered(_))));
+            assert!(reachable());
+            assert_eq!(["bootstrap GET /app/v1/api-addrs"], *n.asked());
+            n.system(works);
+            n.bootstrap(dead);
+            assert!(!reachable());
         });
     }
 
-    fn plain(l: &RelayList, loc: &Location) -> Link {
-        link(Some(l), loc, &acct(), &mut rand::rng(), false).unwrap()
+    fn app_v1() -> RelayList {
+        parse(&fixture("providers/mullvad_app_v1.json")).unwrap()
     }
+
+    fn plain(l: &RelayList, loc: &Location) -> Link {
+        link(Some(l), loc, &acct(), &mut rand::rng(), false, None).unwrap()
+    }
+
+    fn wrapped(l: Option<&RelayList>, loc: &Location) -> Link {
+        link(l, loc, &acct(), &mut rand::rng(), false, Some(&|_| false)).unwrap()
+    }
+
+    fn ways(l: &Link) -> &Ways {
+        match l {
+            Link::Wg { ways, .. } => ways,
+            _ => panic!("not WireGuard"),
+        }
+    }
+
+    fn hop(server: &str, port: i32) -> SsHop {
+        SsHop { server: server.into(), port, method: "aes-256-gcm".into(), password: "mullvad".into() }
+    }
+
+    fn tia(l: &RelayList) -> &Relay {
+        l.usable().find(|r| r.hostname == "al-tia-wg-001").unwrap()
+    }
+
+    /// One relay at 45.142.26.2, with `extras` for Shadowsocks and the list's port `ranges`.
+    fn one_relay_json(ranges: &str, extras: &str) -> String {
+        format!(
+            r#"{{"locations":{{"xx-aaa":{{"country":"X","city":"A"}}}},"wireguard":{{"relays":[
+            {{"hostname":"xx-aaa-wg-001","location":"xx-aaa","active":true,"ipv4_addr_in":"45.142.26.2","public_key":"{KEY}",
+              "shadowsocks_extra_addr_in":{extras}}}],"shadowsocks_port_ranges":{ranges}}}}}"#
+        )
+    }
+
+    fn one_relay(ranges: &str, extras: &str) -> RelayList {
+        parse(&one_relay_json(ranges, extras)).unwrap()
+    }
+
+    fn ingress(l: &RelayList) -> Vec<SsHop> {
+        ss_ingress(l.usable().next().unwrap(), l)
+    }
+
+    fn addresses_of(hops: &[SsHop]) -> Vec<&str> {
+        hops.iter().map(|h| h.server.as_str()).collect()
+    }
+
+    #[test]
+    fn page_offers_disguise_off_and_shadowsocks() {
+        let d = Mullvad.options("").into_iter().find(|o| o.key == DISGUISE_OPT).unwrap();
+        assert!(d.advanced);
+        let choices = [("off", "Off"), ("shadowsocks", "Shadowsocks")].map(|(k, l)| (k.to_string(), l.to_string()));
+        assert_eq!(choices, *d.choices);
+        assert_eq!("off", Mullvad.defaults()[DISGUISE_OPT]);
+    }
+
+    #[test]
+    fn disguised_link_carries_the_shadowsocks_hop() {
+        let (l, albania) = (app_v1(), by_code("mullvad", "AL"));
+        assert_eq!(51942, ss_ingress(tia(&l), &l)[0].port);
+        let (plain, disguised) = (plain(&l, &albania), wrapped(Some(&l), &albania));
+        assert_eq!((plain.server(), peer(&plain)), (disguised.server(), peer(&disguised)));
+        assert_eq!(Some(&hop("45.142.26.12", 51942)), ways(&disguised).ss.as_ref());
+        assert!(disguised.offers("shadowsocks"));
+    }
+
+    #[test]
+    fn pinned_disguised_link_uses_its_dedicated_address() {
+        let l = app_v1();
+        let pin = plain(&l, &by_code("mullvad", "AL")).server().clone();
+        let disguised = wrapped(Some(&l), &pinned_to("mullvad", pin.clone()));
+        assert_eq!(&pin, disguised.server());
+        assert_eq!(Some(&hop("45.142.26.12", 51942)), ways(&disguised).ss.as_ref());
+    }
+
+    #[test]
+    fn pinned_disguise_offers_distinct_dedicated_retry_pairs() {
+        let l = app_v1();
+        let pin = plain(&l, &by_code("mullvad", "AL")).server().clone();
+        let disguised = wrapped(Some(&l), &pinned_to("mullvad", pin));
+        let Ways { ss, ss_candidates: all, .. } = ways(&disguised);
+        assert_eq!(ss.as_ref(), all.first());
+        assert_eq!((8, 8), (all.len(), all.iter().collect::<HashSet<_>>().len()));
+        let advertised = ss_ingress(tia(&l), &l);
+        let known = addresses_of(&advertised);
+        assert!(all.iter().all(|h| known.contains(&h.server.as_str()) && (51900..=51949).contains(&h.port)));
+        assert!(all[1..].iter().any(|h| h.server != all[0].server && h.port != all[0].port));
+    }
+
+    #[test]
+    fn retry_can_reach_the_fifth_dedicated_address() {
+        let extras: Vec<String> = (11..=15).map(|i| format!("45.142.26.{i}")).collect();
+        let l = one_relay("[]", &format!("{extras:?}"));
+        let pin = plain(&l, &by_code("mullvad", "XX")).server().clone();
+        let disguised = wrapped(Some(&l), &pinned_to("mullvad", pin));
+        let all = &ways(&disguised).ss_candidates;
+        assert_eq!(extras, addresses_of(&all[..5]));
+        assert_eq!((8, 8), (all.len(), all.iter().collect::<HashSet<_>>().len()));
+    }
+
+    #[test]
+    fn retry_pairs_need_a_fresh_disguised_link() {
+        let (l, albania) = (app_v1(), by_code("mullvad", "AL"));
+        let pin = pinned_to("mullvad", plain(&l, &albania).server().clone());
+        let all = |l: &Link| ways(l).ss_candidates.clone();
+        assert!(!all(&wrapped(Some(&l), &pin)).is_empty());
+        assert!(all(&plain(&l, &pin)).is_empty());
+        assert!(all(&wrapped(None, &pin)).is_empty());
+        assert_eq!(all(&wrapped(Some(&l), &pin)), all(&wrapped(Some(&l), &albania)));
+    }
+
+    #[test]
+    fn retry_pairs_respect_the_address_tier_and_port_availability() {
+        let pinned = |ranges: &str, extras: &str| {
+            let l = one_relay(ranges, extras);
+            ways(&wrapped(Some(&l), &pinned_to("mullvad", server(&l.wireguard.relays[0], &l)))).ss_candidates.clone()
+        };
+        let primary = pinned("[[65534,65535],[65535,65535]]", "[]");
+        assert_eq!(vec!["45.142.26.2"; 2], addresses_of(&primary));
+        assert_eq!(HashSet::from([65534, 65535]), primary.iter().map(|h| h.port).collect());
+        let dedicated = pinned("[]", r#"["10.0.0.1","45.142.26.12"]"#);
+        assert_eq!(hop("45.142.26.12", 443), dedicated[0]);
+        assert_eq!([443, 51820, 53, 123, 4500], *dedicated.iter().map(|h| h.port).collect::<Vec<_>>());
+        assert_eq!(vec!["45.142.26.12"; 5], addresses_of(&dedicated));
+        assert!(pinned("[]", "[]").is_empty());
+    }
+
+    #[test]
+    fn plain_mode_link_has_no_hop() {
+        let l = plain(&app_v1(), &by_code("mullvad", "AL"));
+        assert_eq!(&Ways::default(), ways(&l));
+        assert!(!l.offers("shadowsocks"));
+    }
+
+    #[test]
+    fn pinned_without_list_gets_no_hop() {
+        let pin = plain(&app_v1(), &by_code("mullvad", "AL")).server().clone();
+        let l = wrapped(None, &pinned_to("mullvad", pin.clone()));
+        assert_eq!((&pin, format!("{}:51820", pin.ip)), (l.server(), peer(&l).endpoint.clone()));
+        assert!(!l.offers("shadowsocks"));
+    }
+
+    #[test]
+    fn disguised_fetch_reads_the_app_relay_list() {
+        on_network(|n| {
+            n.system(|_| Ok((200, fixture("providers/mullvad_app_v1.json"))));
+            with_opts("mullvad", SHADOWSOCKS, read).unwrap();
+            assert_eq!(["system GET app list"], *n.asked());
+            read().unwrap();
+            assert_eq!(["system GET list"], *n.asked());
+        });
+    }
+
+    #[test]
+    fn special_purpose_ingress_is_dropped() {
+        for ip in ["198.18.0.1", "198.19.255.255", "192.0.2.7", "198.51.100.1", "203.0.113.255"] {
+            assert!(!ss_address(ip), "{ip}");
+        }
+        assert!(ss_address("198.20.0.1") && ss_address("192.0.3.1"));
+        let got = ingress(&one_relay("[[51900,51949]]", r#"["198.18.0.1","45.142.26.12"]"#));
+        assert_eq!(vec!["45.142.26.12"], addresses_of(&got));
+        assert!((51900..=51949).contains(&got[0].port));
+    }
+
+    #[test]
+    fn app_v1_list_parses_ss_ranges_and_extras() {
+        let l = app_v1();
+        assert_eq!(vec![51900..=51949], l.wireguard.ss_ports);
+        let extras = &tia(&l).ss_extra;
+        assert!(extras[0] == "45.142.26.12" && extras.iter().any(|a| a.contains(':')));
+        assert!(!l.usable().any(|r| r.hostname == "au-per-wg-002"));
+    }
+
+    #[test]
+    fn v2_list_has_no_ss_ingress() {
+        let l = list();
+        assert!(l.wireguard.ss_ports.is_empty() && l.usable().all(|r| ss_ingress(r, &l).is_empty()));
+    }
+
+    #[test]
+    fn ss_ingress_uses_dedicated_ipv4_when_available() {
+        let l = app_v1();
+        let got = ss_ingress(tia(&l), &l);
+        assert_eq!((12..=16).map(|i| format!("45.142.26.{i}")).collect::<Vec<_>>(), addresses_of(&got));
+        assert!(got.iter().all(|h| h.port == got[0].port && (51900..=51949).contains(&h.port)));
+        // The same each time: routes on one server share a tunnel.
+        assert_eq!(got, ss_ingress(tia(&app_v1()), &app_v1()));
+    }
+
+    #[test]
+    fn ipv6_only_or_missing_extras_keep_the_primary() {
+        let l = app_v1();
+        for host in ["au-syd-wg-001", "au-syd-wg-101"] {
+            let r = l.usable().find(|r| r.hostname == host).unwrap();
+            assert_eq!(vec![r.ip.as_str()], addresses_of(&ss_ingress(r, &l)));
+        }
+    }
+
+    #[test]
+    fn dedicated_ipv4_does_not_require_port_ranges() {
+        let extras = r#"["４５.１４２.２６.２","45.142.26.2","45.142.26.12","45.142.26.12","2001:db8::1","127.0.0.1"]"#;
+        for ranges in ["[]", "[[0,10],[65536,70000]]"] {
+            assert_eq!(vec![hop("45.142.26.12", 443)], ingress(&one_relay(ranges, extras)));
+        }
+        assert!(ingress(&one_relay("[]", r#"["45.142.26.2","2001:db8::1"]"#)).is_empty());
+    }
+
+    #[test]
+    fn bad_ranges_and_addresses_are_ignored() {
+        assert!(ingress(&one_relay("[[51949,51900],[0,10],[70000,70001],[51900]]", "[]")).is_empty());
+        let some = one_relay("[[51900,51949]]", r#"["127.0.0.1","10.1.2.3","not-an-ip","45.142.26.12"]"#);
+        assert_eq!(vec!["45.142.26.12"], addresses_of(&ingress(&some)));
+    }
+
+    #[test]
+    fn malformed_ss_fields_leave_the_list_usable() {
+        let l = one_relay(r#"[null,"x",[1],[51900,51949]]"#, r#"[{},5,"45.142.26.12"]"#);
+        assert_eq!(vec![51900..=51949], l.wireguard.ss_ports);
+        assert_eq!(vec!["45.142.26.12"], addresses_of(&ingress(&l)));
+        assert_eq!("45.142.26.2", plain(&l, &by_code("mullvad", "XX")).server().ip);
+        // A wholly wrong type for either field still leaves the list usable.
+        assert!(one_relay("\"51900\"", "[]").wireguard.ss_ports.is_empty());
+        assert!(one_relay("[[51900,51949]]", "5").wireguard.relays[0].ss_extra.is_empty());
+    }
+
+    #[test]
+    fn full_width_and_overlapping_ranges_pick_one_port_cheaply() {
+        let port = |ranges: &str| ingress(&one_relay(ranges, "[]"))[0].port;
+        assert!((1..=65535).contains(&port("[[1,65535]]")));
+        assert_eq!(port("[[51900,51960]]"), port("[[51900,51949],[51920,51960]]"));
+        assert_eq!(port("[[51900,51949]]"), port("[[51920,51949],[51900,51919]]"));
+    }
+
+    // ---- as the connection picks its servers ----
+
+    /// Two relays: the first is preferred, the second alone has addresses for Shadowsocks.
+    fn mixed_relays(extras: &str, ranges: &str) -> String {
+        format!(
+            r#"{{"locations":{{"xx-aaa":{{"country":"X","city":"A"}}}},"wireguard":{{"relays":[
+            {{"hostname":"xx-aaa-wg-001","location":"xx-aaa","active":true,"ipv4_addr_in":"45.142.26.2","public_key":"{KEY}","weight":10}},
+            {{"hostname":"xx-aaa-wg-002","location":"xx-aaa","active":true,"ipv4_addr_in":"45.142.26.3","public_key":"{KEY}","weight":0,
+              "shadowsocks_extra_addr_in":{extras}}}],"shadowsocks_port_ranges":{ranges}}}}}"#
+        )
+    }
+
+    const EXTRAS: &str = r#"["45.142.26.12"]"#;
 
     /// `routes`, the first one the default and an app on each other, with the Mullvad page saying `set`.
     fn setup(routes: &[(&str, &Location)], set: &[(&str, &str)]) -> Setup {
@@ -1521,6 +1981,254 @@ pub(crate) mod tests {
         link_picker::pick(s, keep, Some(s), &accounts, &accounts, last, &avoid, &none, offline, &steps, &|id| {
             Some(&Mullvad as &dyn Provider).filter(|p| p.id() == id)
         })
+    }
+
+    fn new_pick(s: &Setup, last: &Links) -> link_picker::Picked {
+        picked(s, &Links::new(), last, &[], false)
+    }
+
+    /// Without the hops still to try, as a tunnel is saved.
+    fn saved(l: &Link) -> Link {
+        serde_json::from_str(&serde_json::to_string(l).unwrap()).unwrap()
+    }
+
+    /// Runs `f` with the disguise on and `list` as what the API answers.
+    fn wrapped_with<T>(list: String, f: impl FnOnce(&Network) -> T) -> T {
+        on_network(|n| {
+            n.system(move |_| Ok((200, list.clone())));
+            with_opts("mullvad", SHADOWSOCKS, || f(n))
+        })
+    }
+
+    #[test]
+    fn disguised_unpinned_pick_skips_relays_without_ingress() {
+        let l = parse(&mixed_relays(EXTRAS, "[]")).unwrap();
+        let xx = by_code("mullvad", "XX");
+        assert_eq!("xx-aaa-wg-001", plain(&l, &xx).server().host);
+        let disguised = wrapped(Some(&l), &xx);
+        assert!(disguised.server().host == "xx-aaa-wg-002" && disguised.offers("shadowsocks"));
+    }
+
+    #[test]
+    fn disguised_server_picker_filters_before_its_limit() {
+        wrapped_with(mixed_relays(EXTRAS, "[]"), |_| {
+            let first = || Mullvad.servers(&by_code("mullvad", "XX"), "", 1).unwrap().remove(0).host;
+            assert_eq!("xx-aaa-wg-002", first());
+            give("mullvad", DISGUISE_OPT, "off");
+            assert_eq!("xx-aaa-wg-001", first());
+        });
+    }
+
+    #[test]
+    fn live_pinned_relay_without_ingress_does_not_use_its_saved_disguise() {
+        let l = parse(&mixed_relays(EXTRAS, "[]")).unwrap();
+        let pin = pinned_to("mullvad", server(&l.wireguard.relays[1], &l));
+        let cached = saved(&wrapped(Some(&l), &pin));
+        assert!(cached.offers("shadowsocks"));
+        let s = setup(&[("pin", &pin)], SHADOWSOCKS);
+        let last = Links::from([(link_picker::cache_key(&s.routes[0]), cached.clone())]);
+        wrapped_with(mixed_relays("[]", "[]"), |n| {
+            let out = new_pick(&s, &last);
+            assert!(out.links.is_empty() && out.remember.is_empty());
+            assert!(
+                matches!(&out.blocked["pin"], Error::Unsupported(m) if m.contains("xx-aaa-wg-002 can't be reached"))
+            );
+            n.system(|_| Ok((503, String::new())));
+            assert_eq!(cached, new_pick(&s, &last).links["pin"]);
+        });
+    }
+
+    #[test]
+    fn live_location_without_ingress_stays_blocked_even_with_a_cached_link() {
+        let xx = by_code("mullvad", "XX");
+        let cached = saved(&wrapped(Some(&parse(&mixed_relays(EXTRAS, "[[51900,51949]]")).unwrap()), &xx));
+        let s = setup(&[("region", &xx)], SHADOWSOCKS);
+        let last = Links::from([(link_picker::cache_key(&s.routes[0]), cached)]);
+        wrapped_with(mixed_relays("[]", "[]"), |_| {
+            let out = new_pick(&s, &last);
+            assert!(out.links.is_empty());
+            assert!(out.blocked["region"].to_string().starts_with("No Mullvad server for"));
+        });
+    }
+
+    #[test]
+    fn unavailable_alternate_keeps_the_working_disguised_relay() {
+        wrapped_with(String::new(), |n| {
+            let calls = Rc::new(Cell::new(0));
+            let count = calls.clone();
+            n.system(move |_| {
+                count.set(count.get() + 1);
+                Ok(match count.get() {
+                    // Listing its servers finds another one, but the lookup to connect to that one fails.
+                    3 => (200, mixed_relays(EXTRAS, "[[51900,51949]]")),
+                    4 => (503, String::new()),
+                    _ => (200, mixed_relays(EXTRAS, "[]")),
+                })
+            });
+            let xx = by_code("mullvad", "XX");
+            let out = new_pick(&setup(&[("first", &xx), ("second", &xx)], SHADOWSOCKS), &Links::new());
+            assert_eq!(4, calls.get());
+            assert!(out.blocked.is_empty() && out.links.len() == 2);
+            assert!(out.links.values().all(|l| l.offers("shadowsocks") && l.server().host == "xx-aaa-wg-002"));
+        });
+    }
+
+    #[test]
+    fn automatic_disguise_prefers_dedicated_ingress() {
+        let (l, xx) = (parse(&mixed_relays(EXTRAS, "[[51900,51949]]")).unwrap(), by_code("mullvad", "XX"));
+        let primary = plain(&l, &xx).server().clone();
+        assert_eq!("xx-aaa-wg-001", primary.host);
+        assert_eq!("xx-aaa-wg-002", wrapped(Some(&l), &xx).server().host);
+        let explicit = wrapped(Some(&l), &pinned_to("mullvad", primary.clone()));
+        assert_eq!((&primary, &primary.ip), (explicit.server(), &ways(&explicit).ss.as_ref().unwrap().server));
+    }
+
+    #[test]
+    fn automatic_avoidance_checks_the_full_catalog() {
+        let avoided: Vec<String> = (1..=11).map(|i| format!("45.142.27.{i}")).collect();
+        let relay = |ip: &str, weight: i32, extra: &str| {
+            format!(
+                r#"{{"hostname":"xx-{ip}","location":"xx-aaa","active":true,"ipv4_addr_in":"{ip}","public_key":"{KEY}",
+                "weight":{weight},"shadowsocks_extra_addr_in":[{extra}]}}"#
+            )
+        };
+        let mut relays: Vec<String> =
+            avoided.iter().map(|ip| relay(ip, 100, &format!("\"{}\"", ip.replace(".27.", ".28.")))).collect();
+        relays.push(relay("45.142.27.20", 0, ""));
+        let list = format!(
+            r#"{{"locations":{{"xx-aaa":{{"country":"X","city":"A"}}}},"wireguard":{{"relays":[{}],"shadowsocks_port_ranges":[[51900,51949]]}}}}"#,
+            relays.join(",")
+        );
+        wrapped_with(list, |n| {
+            let s = setup(&[("region", &by_code("mullvad", "XX"))], SHADOWSOCKS);
+            let avoid: Vec<&str> = avoided.iter().map(String::as_str).collect();
+            let out = picked(&s, &Links::new(), &Links::new(), &avoid, false);
+            assert_eq!("45.142.27.20", out.links["region"].server().ip);
+            assert!(out.links["region"].offers("shadowsocks"));
+            assert_eq!(1, n.asked().len());
+        });
+    }
+
+    #[test]
+    fn connect_uses_the_disguise_setting_from_before_the_catalog_request() {
+        wrapped_with(String::new(), |n| {
+            n.system(|_| {
+                give("mullvad", DISGUISE_OPT, "off");
+                Ok((200, mixed_relays(EXTRAS, "[]")))
+            });
+            let l = Mullvad.connect(&by_code("mullvad", "XX"), &blob_of("dev-1")).unwrap();
+            assert!(l.offers("shadowsocks"));
+            assert_eq!(["system GET app list"], *n.asked());
+        });
+    }
+
+    /// Reconnecting on one network to a relay pinned with two addresses for Shadowsocks.
+    fn reconnecting(f: impl FnOnce(&Network, &dyn Fn(&str) -> Link, &dyn Fn(&Link, bool))) {
+        let list = one_relay_json("[[51900,51949]]", r#"["45.142.26.12","45.142.26.13"]"#);
+        let l = parse(&list).unwrap();
+        let pin = pinned_to("mullvad", server(&l.wireguard.relays[0], &l));
+        let connect = |device: &str| Mullvad.connect(&pin, &blob_of(device)).unwrap();
+        let note = |l: &Link, failed: bool| note_pinned_hop(&here().0.unwrap(), &blob_of("dev-1"), l, failed);
+        wrapped_with(list, |n| f(n, &connect, &note));
+    }
+
+    #[test]
+    fn a_new_connection_avoids_the_confirmed_failure() {
+        reconnecting(|_, connect, note| {
+            let first = connect("dev-1");
+            note(&first, true);
+            let next = connect("dev-1");
+            assert_eq!(Some(&ways(&first).ss_candidates[1]), ways(&next).ss.as_ref());
+            assert!(ways(&next).ss_unproven);
+            assert_eq!((first.server(), peer(&first)), (next.server(), peer(&next)));
+            note(&first, false);
+            assert_eq!(first, connect("dev-1"));
+        });
+    }
+
+    #[test]
+    fn network_account_and_expiry_scope_the_preference() {
+        reconnecting(|_, connect, note| {
+            let first = connect("dev-1");
+            note(&first, true);
+            assert_ne!(first, connect("dev-1"));
+            assert_eq!(ways(&first), ways(&connect("other-device")));
+            moved_to(Some("12"));
+            assert_eq!(first, connect("dev-1"));
+            moved_to(Some("11"));
+            assert_ne!(first, connect("dev-1"));
+            minutes_pass(10);
+            assert_eq!(first, connect("dev-1"));
+        });
+    }
+
+    #[test]
+    fn a_network_change_during_fetch_keeps_the_ordinary_pair() {
+        reconnecting(|n, connect, note| {
+            let first = connect("dev-1");
+            note(&first, true);
+            n.system(|_| {
+                moved_to(Some("12"));
+                Ok((200, one_relay_json("[[51900,51949]]", r#"["45.142.26.12","45.142.26.13"]"#)))
+            });
+            assert_eq!(first, connect("dev-1"));
+        });
+    }
+
+    #[test]
+    fn exhausted_failures_keep_an_eligible_pair() {
+        reconnecting(|_, connect, note| {
+            let first = connect("dev-1");
+            for hop in &ways(&first).ss_candidates {
+                assert!(!ways(&connect("dev-1")).ss_unproven || *hop != ways(&first).ss_candidates[0]);
+                let mut l = first.clone();
+                if let Link::Wg { ways, .. } = &mut l {
+                    ways.ss = Some(hop.clone());
+                }
+                note(&l, true);
+            }
+            assert_eq!(first, connect("dev-1"));
+        });
+    }
+
+    /// Only the latest failures are kept, and only of hops there is another one for.
+    #[test]
+    fn few_failures_are_remembered() {
+        reconnecting(|_, connect, note| {
+            let mut l = connect("dev-1");
+            for n in 0..100 {
+                moved_to(Some(&format!("net {n}")));
+                note(&l, true);
+            }
+            assert_eq!(FAILED_MAX, lock(&memory().failed).len());
+            assert_eq!("net 36", lock(&memory().failed)[0].0.0);
+            moved_to(Some("another"));
+            if let Link::Wg { ways, .. } = &mut l {
+                ways.ss_candidates.truncate(1);
+            }
+            note(&l, true);
+            assert!(lock(&memory().failed).iter().all(|((network, ..), _)| network != "another"));
+        });
+    }
+
+    #[test]
+    fn fresh_pinned_and_automatic_routes_share_the_alternate_in_either_order() {
+        reconnecting(|_, connect, note| {
+            let first = connect("dev-1");
+            note(&first, true);
+            let (pin, automatic) = (pinned_to("mullvad", first.server().clone()), by_code("mullvad", "XX"));
+            for routes in [[("pin", &pin), ("auto", &automatic)], [("auto", &automatic), ("pin", &pin)]] {
+                let out = new_pick(&setup(&routes, SHADOWSOCKS), &Links::new());
+                assert!(out.blocked.is_empty() && out.links.len() == 2);
+                for l in out.links.values() {
+                    assert_eq!(
+                        (Some(&ways(&first).ss_candidates[1]), true),
+                        (ways(l).ss.as_ref(), ways(l).ss_unproven)
+                    );
+                }
+                assert!(out.remember.is_empty(), "no check answered through it yet");
+            }
+        });
     }
 
     /// Turned on, Mullvad-owned only moves a running or saved unpinned route off a rented server, or blocks it; a pin stays.
@@ -1577,5 +2285,164 @@ pub(crate) mod tests {
             read().unwrap();
             assert!(changes.has_changed().unwrap());
         });
+    }
+
+    const NL: &str = r#"{"hostname":"nl-ams-wg-001","location":"nl-ams","active":true,"ipv4_addr_in":"185.65.135.7","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI="}"#;
+    const SE: &str = r#"{"hostname":"se-sto-wg-001","location":"se-sto","active":true,"ipv4_addr_in":"185.65.135.8","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI="}"#;
+
+    fn relays(rs: &[&str]) -> String {
+        format!(
+            r#"{{"locations":{{"nl-ams":{{"country":"Netherlands","city":"Amsterdam"}},"se-sto":{{"country":"Sweden","city":"Stockholm"}}}},"wireguard":{{"relays":[{}]}}}}"#,
+            rs.join(",")
+        )
+    }
+
+    /// A list that leaves the pinned relay out once is read again: a glitch must not block the pin for as long as the
+    /// connection lasts. Only a second list without it confirms it is gone; a read that failed doesn't.
+    #[test]
+    fn a_mullvad_pin_left_out_of_one_list_is_found_again_in_the_next_read() {
+        on_network(|n| {
+            let l = parse(&relays(&[NL, SE])).unwrap();
+            let pin = pinned_to("mullvad", server(&l.wireguard.relays[0], &l));
+            let reads = |second: (u16, String)| {
+                let first = Cell::new(true);
+                n.system(move |_| Ok(if first.replace(false) { (200, relays(&[SE])) } else { second.clone() }));
+                let connected = Mullvad.connect(&pin, &blob_of("dev-1"));
+                assert_eq!(2, n.asked().len());
+                connected
+            };
+            assert_eq!("nl-ams-wg-001", reads((200, relays(&[NL, SE]))).unwrap().server().host);
+            assert!(matches!(reads((503, String::new())), Err(Error::Status { code: 503 })));
+            assert!(matches!(reads((200, relays(&[SE]))), Err(Error::NoLongerOffered(_))));
+        });
+    }
+
+    // ---- what the engine is given ----
+
+    /// `s` on `links` as the engine gets it, and how many Mullvad tunnels in it go through a Shadowsocks hop of their own
+    /// relay's and how many don't.
+    fn compiled(s: &Setup, picked: &link_picker::Picked, l: &RelayList) -> (String, usize, usize) {
+        let ported = link_picker::ported(s, &picked.links, &IndexMap::new());
+        let mut i = compiler::Input::new(s.clone(), ported, "app.unbraid", true, "/tmp/ts", "/tmp/cache.db");
+        i.blocked = picked.blocked.keys().cloned().collect();
+        let config = compiler::compile(&i).unwrap();
+        let v: Value = serde_json::from_str(&config).unwrap();
+        let (mut through, mut straight) = (0, 0);
+        for e in v["endpoints"].as_array().into_iter().flatten().filter(|e| e["type"] == "wireguard") {
+            for p in e["peers"].as_array().unwrap() {
+                let mut relays = l.wireguard.relays.iter();
+                let Some(r) = relays.find(|r| p["public_key"] == *r.public_key || p["address"] == *r.ip) else {
+                    continue;
+                };
+                let hop = v["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == e["detour"]);
+                let at = hop.filter(|o| o["type"] == "shadowsocks" && o["network"] == "udp").map(|o| &o["server"]);
+                let its = |ip: &Value| r.ss_extra.iter().chain([&r.ip]).any(|own| ip == own);
+                if p["address"] == "127.0.0.1" && at.is_some_and(its) { through += 1 } else { straight += 1 }
+            }
+        }
+        (config, through, straight)
+    }
+
+    /// With the disguise on, no config sends a tunnel to Mullvad plain: whatever ran or was saved before, whether servers
+    /// are asked for or not, and whatever the API says to that.
+    #[test]
+    fn a_disguised_setup_never_has_a_plain_tunnel() {
+        let l = app_v1();
+        let (al, au) = (by_code("mullvad", "AL"), by_code("mullvad", "AU"));
+        let pin = pinned_to("mullvad", server(tia(&l), &l));
+        let setups: [&[(&str, &Location)]; 5] =
+            [&[("a", &al)], &[("a", &pin)], &[("a", &pin), ("b", &al)], &[("a", &al), ("b", &au)], &[("a", &au)]];
+        let strip = |list: &str| {
+            let mut v: Value = serde_json::from_str(list).unwrap();
+            v["wireguard"].as_object_mut().unwrap().remove("shadowsocks_port_ranges");
+            for r in v["wireguard"]["relays"].as_array_mut().unwrap() {
+                r.as_object_mut().unwrap().remove("shadowsocks_extra_addr_in");
+            }
+            v.to_string()
+        };
+        let app = fixture("providers/mullvad_app_v1.json");
+        let answers = [Some((200, app.clone())), Some((200, strip(&app))), Some((503, String::new())), None];
+        let (mut configs, mut through) = (0, 0);
+        on_network(|n| {
+            for routes in setups {
+                let (off, on) = (setup(routes, &[]), setup(routes, SHADOWSOCKS));
+                n.system({
+                    let app = app.clone();
+                    move |_| Ok((200, app.clone()))
+                });
+                let plain = new_pick(&off, &Links::new());
+                assert_eq!((0, plain.links.values().map(|l| &l.server().ip).collect::<HashSet<_>>().len()), {
+                    let (_, through, straight) = compiled(&off, &plain, &l);
+                    (through, straight)
+                });
+                let disguised = with_opts("mullvad", SHADOWSOCKS, || new_pick(&on, &Links::new()));
+                assert_eq!(routes.len(), disguised.links.len());
+                let unproven = link_picker::retry_pinned(&on, &disguised.links, &["a".into()], &HashSet::new());
+                assert_eq!(routes[0].1.pinned.is_some(), !unproven.is_empty());
+                let none = Links::new();
+                for (running, saved) in [
+                    (&plain.links, &none),
+                    (&disguised.links, &none),
+                    (&unproven, &disguised.remember),
+                    (&none, &none),
+                    (&none, &plain.remember),
+                    (&none, &disguised.remember),
+                ] {
+                    for answer in &answers {
+                        let answer = answer.clone();
+                        n.system(move |_| answer.clone().ok_or_else(|| Error::Io("down".into())));
+                        n.bootstrap(dead);
+                        for offline in [true, false] {
+                            let out = with_opts("mullvad", SHADOWSOCKS, || picked(&on, running, saved, &[], offline));
+                            let (config, wrapped, straight) = compiled(&on, &out, &l);
+                            assert_eq!(0, straight, "{config}");
+                            assert_eq!(routes.len(), out.links.len() + out.blocked.len());
+                            assert!(out.links.is_empty() || wrapped > 0);
+                            (configs, through) = (configs + 1, through + wrapped);
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(5 * 6 * 4 * 2, configs);
+        assert!(through > configs / 3, "{through} of {configs}");
+    }
+
+    /// The pinned tunnel, and an unpinned one on the same relay, go on through the relay's next hop as one tunnel.
+    #[test]
+    fn pinned_mullvad_retries_same_shadowsocks_tunnel() {
+        let (l, al) = (app_v1(), by_code("mullvad", "AL"));
+        let pin = pinned_to("mullvad", server(tia(&l), &l));
+        let s = setup(&[("pin", &pin), ("other", &al)], SHADOWSOCKS);
+        let ids = ["pin".to_string(), "other".to_string()];
+        let links: Links = ids.iter().cloned().zip([wrapped(Some(&l), &pin), wrapped(Some(&l), &al)]).collect();
+        let hop_of = |s: &Setup, links: &Links| {
+            let none = IndexMap::new();
+            let picked = link_picker::Picked { links: links.clone(), remember: none, blocked: IndexMap::new() };
+            let (config, through, straight) = compiled(s, &picked, &l);
+            assert_eq!(1, through + straight, "one tunnel");
+            let v: Value = serde_json::from_str(&config).unwrap();
+            let hop = v["outbounds"].as_array().unwrap().iter().find(|o| o["type"] == "shadowsocks");
+            hop.map(|o| (o["server"].clone(), o["server_port"].clone()))
+        };
+        let (mut tried, mut now, mut seen) = (HashSet::new(), links.clone(), vec![hop_of(&s, &links).unwrap()]);
+        loop {
+            tried.insert(ways(&now["pin"]).ss.clone().unwrap());
+            let next = link_picker::retry_pinned(&s, &now, &ids, &tried);
+            if next.is_empty() {
+                break;
+            }
+            for id in &ids {
+                assert_eq!((links[id].server(), peer(&links[id])), (next[id].server(), peer(&next[id])));
+                assert!(ways(&next[id]).ss_unproven);
+            }
+            let hop = hop_of(&s, &next).unwrap();
+            assert!(!seen.contains(&hop));
+            seen.push(hop);
+            now = next;
+        }
+        assert_eq!(8, seen.len(), "the first and seven others");
+        let off = Setup { opts: IndexMap::new(), ..s };
+        assert_eq!(None, hop_of(&off, &now));
     }
 }

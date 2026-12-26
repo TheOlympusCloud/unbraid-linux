@@ -1534,6 +1534,13 @@ pub struct Ways {
     /// The address of the first server, once this tunnel goes to `hop_port` there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hop_entry: Option<String>,
+    /// The hops to this server to try in turn when `ss` stops answering, as its provider's list had them. Not saved: a
+    /// tunnel used without that list keeps the hop it has.
+    #[serde(skip)]
+    pub ss_candidates: Vec<SsHop>,
+    /// `ss` is one of the others, and no check has answered through it yet: the tunnel isn't saved until one does.
+    #[serde(skip)]
+    pub ss_unproven: bool,
 }
 
 /// A map with numbers as keys: JSON writes them as text, and serde hands a tagged enum's keys on as they are written.

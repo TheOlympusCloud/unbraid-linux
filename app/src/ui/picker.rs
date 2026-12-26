@@ -497,6 +497,8 @@ pub fn view(i: &Inputs) -> PickerView {
     let hit = |t: &str| query.is_empty() || holds(t, query);
     let on = |l: &Location| ticked(current, l);
     let protocol_label = protocol_label(protocols, protocol.as_deref());
+    // What carries the tunnel counts too where a server is reached through it.
+    let disguised = id == "mullvad" && s.disguise(id).as_deref() == Some("shadowsocks");
     let at = |l: Location| Location { group: group.clone(), protocol: protocol.clone(), ..l };
     let mut seen = HashSet::new();
     let own_favs: Vec<&Location> = s
@@ -850,6 +852,7 @@ pub fn view(i: &Inputs) -> PickerView {
             })
             .collect(),
         protocol: match provider {
+            Some(x) if disguised => format!("{} · Shadowsocks", x.protocol()),
             Some(x) if protocols.is_empty() => x.protocol(),
             Some(_) => protocol_label.into(),
             None => String::new(),
@@ -1309,6 +1312,21 @@ mod tests {
         assert!(v.groups.is_empty() && v.narrow.is_none() && !p.all_open);
         assert_eq!(Some("mullvad".to_string()), v.refresh, "no countries listed: asked for again");
         assert_eq!(vec!["Loading locations…"], titles(&v.rows));
+    }
+
+    #[test]
+    fn picker_names_the_mullvad_wrapper() {
+        let said = |provider: &str, disguise: &str| {
+            let mut w = World::new();
+            w.accounts.insert(provider.into(), "test".into());
+            w.setup.opts.insert(provider.into(), [("disguise".to_string(), disguise.to_string())].into());
+            let mut p = w.open("");
+            p.provider(provider);
+            w.view("", &p).protocol
+        };
+        assert_eq!("WireGuard · Shadowsocks", said("mullvad", "shadowsocks"));
+        assert_eq!("WireGuard", said("mullvad", "off"));
+        assert_eq!("WireGuard", said("ivpn", "shadowsocks"));
     }
 
     /// AirVPN's protocols are its own: a choice made for another provider never carries over, and comes back with it.

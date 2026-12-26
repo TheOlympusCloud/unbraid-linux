@@ -4,14 +4,14 @@ use crate::addr;
 use crate::compiler::{CLASH, clashes};
 use crate::dns_rules::Rules;
 use crate::error::{Error, Result};
-use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, Ways, WgPeer};
+use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, SsHop, Ways, WgPeer};
 use crate::providers::{
     AUTO_PROTOCOL, ENTRY_OPT, JUNK_COUNT, JUNK_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord,
 };
 use crate::sites::applied;
 use crate::store::same_account;
 use indexmap::{IndexMap, IndexSet};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// What an offline pick's route that needs its provider for a tunnel fails with; see [`waiting`].
 pub const WAITING: &str = "waiting for a server";
@@ -323,6 +323,7 @@ pub fn pick<'p>(
             out.shift_remove(&r.id);
         }
     }
+    share_hops(setup, keep, &mut out);
     // A tunnel that would clash with another one's identity is blocked, never started beside it. Checked on the ports and
     // entries it will be installed with, as [`crate::compiler::shared`] checks them: two tunnels can meet only there. Each
     // one blocked can change the provider's port list, so until none is left.
@@ -364,10 +365,70 @@ pub fn pick<'p>(
         .filter(|r| !r.imported())
         .filter_map(|r| {
             let l = out.get(&r.id)?;
-            Some((cache_key(r), straight.get(&r.id).unwrap_or(l).clone()))
+            let unproven = matches!(l, Link::Wg { ways, .. } if ways.ss_unproven);
+            (!unproven).then(|| (cache_key(r), straight.get(&r.id).unwrap_or(l).clone()))
         })
         .collect();
     Picked { links: out, remember, blocked }
+}
+
+/// Whether `r`'s tunnel goes through a Shadowsocks hop of its provider's.
+fn through_shadowsocks(setup: &Setup, r: &Route) -> bool {
+    !r.imported() && setup.disguise(&r.loc.provider).as_deref() == Some("shadowsocks")
+}
+
+/// Routes on one server share its tunnel, so they go through one hop: the running tunnel's, else the one a new tunnel
+/// took because its first had failed.
+fn share_hops(setup: &Setup, keep: &IndexMap<String, Link>, out: &mut IndexMap<String, Link>) {
+    let mut routes = setup.active_routes();
+    routes.retain(|r| through_shadowsocks(setup, r) && r.via.is_none() && out.contains_key(&r.id));
+    let (running, new): (Vec<&Route>, Vec<&Route>) =
+        routes.into_iter().partition(|r| keep.get(&r.id) == out.get(&r.id));
+    let unproven = |r: &&&Route| matches!(&out[&r.id], Link::Wg { ways, .. } if ways.ss_unproven);
+    let shared: Vec<Link> = running.iter().chain(new.iter().filter(unproven)).map(|r| out[&r.id].clone()).collect();
+    for r in new {
+        let Some(Link::Wg { server, peer, ways, .. }) = out.get_mut(&r.id) else { continue };
+        let same = |l: &Link| match l {
+            Link::Wg { server: s, peer: p, ways: w, .. } if s == server && p == peer => {
+                w.ss.clone().filter(|hop| ways.ss_candidates.contains(hop)).map(|hop| (hop, w.ss_unproven))
+            }
+            _ => None,
+        };
+        if let Some((hop, unproven)) = shared.iter().find_map(same) {
+            (ways.ss, ways.ss_unproven) = (Some(hop), unproven);
+        }
+    }
+}
+
+/// The tunnel of `ids`, which stopped answering, through its server's next Shadowsocks hop that isn't among those
+/// `tried`, for each of them. Only while one of them is pinned to that server, as the others can move to another; empty
+/// also when no hop is left.
+pub fn retry_pinned(
+    setup: &Setup,
+    links: &IndexMap<String, Link>,
+    ids: &[String],
+    tried: &HashSet<SsHop>,
+) -> IndexMap<String, Link> {
+    let through = |id: &String| {
+        let l = links.get(id).filter(|l| l.offers("shadowsocks") && l.hop_entry().is_none());
+        setup.route(Some(id)).filter(|r| through_shadowsocks(setup, r)).zip(l)
+    };
+    let Some(all) = ids.iter().map(through).collect::<Option<Vec<_>>>() else { return IndexMap::new() };
+    let candidates = |(r, l): &(&Route, &Link)| match l {
+        Link::Wg { ways, .. } if r.loc.pinned.is_some() => {
+            let new = |hop: &&SsHop| Some(*hop) != ways.ss.as_ref() && !tried.contains(hop) && hop.valid();
+            ways.ss_candidates.iter().find(new).cloned()
+        }
+        _ => None,
+    };
+    let Some(next) = all.iter().find_map(candidates) else { return IndexMap::new() };
+    let mut out: IndexMap<String, Link> = ids.iter().cloned().zip(all.into_iter().map(|(_, l)| l.clone())).collect();
+    for l in out.values_mut() {
+        if let Link::Wg { ways, .. } = l {
+            (ways.ss, ways.ss_unproven) = (Some(next.clone()), true);
+        }
+    }
+    out
 }
 
 /// `links` with each provider WireGuard tunnel on the entry address, port and MTU its provider page asks for: a fixed
@@ -710,8 +771,10 @@ fn fresh<'p>(
         (Some(_), Some(s)) => Location { pinned: Some(s.clone()), ..loc },
         _ => loc,
     };
+    let at = |ip: &str| used.contains(&format!("{}|{ip}", p.id()));
     let tried = match again(p, r, acc, last, used) {
         Ok(Some(l)) => Ok(l),
+        Ok(None) if pinned.is_none() => p.connect_avoiding(&loc, acc, &at),
         Ok(None) => p.connect(&loc, acc),
         Err(e) => Err(e),
     };
@@ -733,7 +796,7 @@ fn fresh<'p>(
             }
         },
     };
-    let taken = |s: &Server| used.contains(&format!("{}|{}", p.id(), server_id(s)));
+    let taken = |s: &Server| at(&server_id(s));
     let suited = |l: Link| if suits(&l, r, p) { Ok(l) } else { Err(unsuited(p, r)) };
     if pinned.is_some() || !taken(l.server()) {
         return suited(l);
@@ -2268,6 +2331,86 @@ mod tests {
         );
     }
 
+    /// A tunnel through `ss`, with `candidates` to try after it.
+    fn trying(s: &Server, ss: &SsHop, candidates: &[&SsHop]) -> Link {
+        let ss_candidates = candidates.iter().map(|h| (*h).clone()).collect();
+        by(s, Ways { ss: Some(ss.clone()), ss_candidates, ..Ways::default() })
+    }
+
+    fn ways(l: &Link) -> &Ways {
+        match l {
+            Link::Wg { ways, .. } => ways,
+            _ => panic!("not WireGuard"),
+        }
+    }
+
+    #[test]
+    fn pinned_mullvad_retry_rejects_exhausted_or_changed_groups() {
+        let (first, next) = (hop(), SsHop { port: 51910, ..hop() });
+        let invalid = SsHop { server: "127.0.0.1".into(), ..hop() };
+        let s = on(&setup(vec![Route::new("pin", pinned("AL", &a())), Route::new("other", loc("AL"))]), "shadowsocks");
+        let ids = strs(&["pin", "other"]);
+        let old = by_ss(&a());
+        let links = |pin: &Link, other: &Link| -> IndexMap<String, Link> {
+            [("pin", pin), ("other", other)].map(|(id, l)| (id.to_string(), l.clone())).into()
+        };
+        let running = links(&trying(&a(), &first, &[&first, &invalid, &next]), &old);
+        let retry = |s: &Setup, links: &IndexMap<String, Link>, tried: &[&SsHop]| {
+            retry_pinned(s, links, &ids, &tried.iter().map(|h| (*h).clone()).collect())
+        };
+        let new = retry(&s, &running, &[]);
+        assert_eq!([Some(&next); 2], ["pin", "other"].map(|id| ways(&new[id]).ss.as_ref()));
+        assert!(ways(&new["other"]).ss_candidates.is_empty() && new.values().all(|l| ways(l).ss_unproven));
+        assert!(retry(&s, &new, &[&first, &next]).is_empty());
+        // A saved tunnel has its working hop, but none to try after it.
+        assert!(retry(&s, &links(&old, &old), &[]).is_empty());
+        assert!(retry(&Setup { opts: none(), ..s.clone() }, &running, &[]).is_empty());
+        let mut unpinned = s.clone();
+        unpinned.routes[0].loc.pinned = None;
+        assert!(retry(&unpinned, &running, &[]).is_empty(), "it can move to another server");
+        let mut own = s.clone();
+        own.routes[1].wg = Some(peer(&old).clone());
+        assert!(retry(&own, &running, &[]).is_empty(), "not all of them the provider's");
+        assert!(retry(&s, &links(&running["pin"], &link(&a())), &[]).is_empty(), "nor all in the disguise");
+        assert!(retry_pinned(&s, &running, &strs(&["pin", "gone"]), &HashSet::new()).is_empty());
+    }
+
+    /// A route pinned to a server another one runs on joins the hop that works there. It is saved with it once a check has
+    /// answered through it.
+    #[test]
+    fn a_new_mullvad_pin_joins_the_working_retry_without_caching_an_unproven_hop() {
+        let (first, alternate) = (hop(), SsHop { port: 51910, ..hop() });
+        let routes = vec![Route::new("original", pinned("AL", &a())), Route::new("added", pinned("AL", &a()))];
+        let (before, after) = (on(&setup(routes[..1].to_vec()), "shadowsocks"), on(&setup(routes), "shadowsocks"));
+        let fresh = trying(&a(), &first, &[&first, &alternate]);
+        let answer = fresh.clone();
+        let p = Fake { connect: Some(Box::new(move |_| Ok(answer.clone()))), ..Fake::new(vec![]) };
+        let join = |unproven: bool, hop: &SsHop| {
+            let mut running = trying(&a(), hop, &[&first, &alternate]);
+            if let Link::Wg { ways, .. } = &mut running {
+                ways.ss_unproven = unproven;
+            }
+            let keep = IndexMap::from([("original".to_string(), running)]);
+            let (avoid, steps) = (IndexSet::new(), Steps::new());
+            let out =
+                pick(&after, &keep, Some(&before), &acc(), &acc(), &none(), &avoid, &none(), false, &steps, &|_| {
+                    Some(&p as &dyn Provider)
+                });
+            let hops = out.links.values().map(|l| ways(l).ss.clone().unwrap()).collect::<Vec<_>>();
+            assert_eq!(2, hops.len() + out.blocked.len());
+            (hops, out.remember)
+        };
+        let (hops, saved) = join(true, &alternate);
+        assert!(hops == [alternate.clone(), alternate.clone()] && saved.is_empty());
+        let (hops, saved) = join(false, &alternate);
+        assert_eq!(vec![alternate.clone(); 2], hops);
+        assert_eq!(Some(&alternate), ways(&saved[&cache_key(&after.routes[1])]).ss.as_ref());
+        // One the server's newest list no longer has isn't taken over: the new route waits rather than run a second tunnel
+        // as the same device.
+        let gone = SsHop { port: 1, ..hop() };
+        assert_eq!(vec![gone.clone()], join(false, &gone).0);
+    }
+
     /// The other ways to a server are saved with its tunnel, and a tunnel without any is saved as before.
     #[test]
     fn the_ways_to_a_server_are_saved() {
@@ -2276,9 +2419,14 @@ mod tests {
             ss: Some(hop()),
             hop_port: Some(4000),
             hop_entry: Some("203.0.113.9".into()),
+            ..Ways::default()
         };
-        let l = by(&a(), all);
+        let l = by(&a(), all.clone());
         assert_eq!(l, serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap());
+        // But not the hops still to try, which only a fresh list gives, nor whether this one is proven.
+        let trying =
+            serde_json::to_string(&by(&a(), Ways { ss_candidates: vec![hop()], ss_unproven: true, ..all })).unwrap();
+        assert_eq!(serde_json::to_string(&l).unwrap(), trying);
         let one = serde_json::to_string(&by_ss(&a())).unwrap();
         assert!(one.contains(r#""ways":{"ss":{"#) && !one.contains("disguise") && !one.contains("hop"), "{one}");
     }

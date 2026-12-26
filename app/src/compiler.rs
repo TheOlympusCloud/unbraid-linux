@@ -3511,11 +3511,14 @@ PersistentKeepalive = 25
     /// As the app runs it: picked (kept tunnels, imports built), ported, compiled under lockdown, then made a Linux
     /// config; equal to the earlier app's output for the same setup. The probe pair is fixed on both sides.
     fn golden(name: &str, g: Golden) {
-        let mut kept = IndexMap::from([
+        let mut kept: IndexMap<String, Link> = IndexMap::from([
             ("nl".to_string(), g_wg("NL #1", "185.1.1.1", vec![], &[], &[])),
             ("se".to_string(), g_wg("SE-GOT-1", "185.2.2.2", vec![51820, 53, 443], &[], &["10.64.0.1"])),
             ("ch".to_string(), g_wg("Alchiba", "185.3.3.3", vec![1637, 47107], &["185.3.3.3", "185.3.3.4"], &[])),
         ]);
+        if let Some(Link::Wg { ways, .. }) = kept.get_mut("se") {
+            ways.ss = Some(SsHop { server: "185.2.2.3".into(), port: 51942, ..hop() });
+        }
         kept.insert("iv".into(), g_ivpn("Amsterdam-1", "185.5.5.5", PUB, 20017));
         kept.insert(
             "is".into(),
@@ -3661,6 +3664,16 @@ PersistentKeepalive = 25
         let mut s = g_setup(g_ivpn_routes(), "iv", &[("firefox", "is")]);
         s.opts.insert("ivpn".into(), pairs(&[(DISGUISE_OPT, "v2ray"), (PORT_OPT, "53"), (JUNK_OPT, "on")]));
         golden("ivpn-disguise", g(s));
+    }
+
+    /// Mullvad's Disguise: the tunnel inside Shadowsocks, to WireGuard on the server it runs on; the Port, Automatic's steps
+    /// and Junk packets don't apply. The provider beside it goes on plain.
+    #[test]
+    fn golden_mullvad_disguise() {
+        use crate::providers::{DISGUISE_OPT, JUNK_OPT, PORT_OPT};
+        let mut s = g_setup(vec![g_nl(), g_se()], "se", &[("firefox", "nl")]);
+        s.opts.insert("mullvad".into(), pairs(&[(DISGUISE_OPT, "shadowsocks"), (PORT_OPT, "53"), (JUNK_OPT, "on")]));
+        golden("mullvad-disguise", Golden { step: &[("mullvad|185.2.2.2", 1)], ..g(s) });
     }
 
     /// A FortiGate route runs the engine's FortiGate client and asks the DNS its gateway pushes, unless unbraid's filter

@@ -3,11 +3,11 @@
 //! server, a server taken down) otherwise stays up but silent, and its apps just time out.
 
 use crate::error::Error;
-use crate::model::Route;
+use crate::model::{Link, Route, Setup};
 use crate::probe;
 use crate::providers::nord::DEDICATED_IP;
 use crate::vpn::live;
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use std::time::Duration;
 use tokio::sync::RwLock;
 use tokio::task::JoinSet;
@@ -109,6 +109,41 @@ pub async fn blame(
     direct: impl AsyncFnOnce() -> bool,
 ) -> Option<IndexSet<String>> {
     if !down.is_empty() && down == *checked && !direct().await { None } else { Some(down) }
+}
+
+/// As [`blame`], also saying which of the `checked` tunnels the round judges. When not even the computer's own network
+/// seemed to work, a `provider` that answers over it says otherwise: then the tunnels it can speak for (`its`) are blamed,
+/// and the others left alone. A network can block the site [`direct`] asks and still work.
+pub async fn blame_with_provider(
+    down: IndexSet<String>,
+    checked: IndexSet<String>,
+    its: &IndexSet<String>,
+    direct: impl AsyncFnOnce() -> bool,
+    provider: impl AsyncFnOnce() -> bool,
+) -> (IndexSet<String>, Option<IndexSet<String>>) {
+    let scoped: IndexSet<String> = down.intersection(its).cloned().collect();
+    match blame(down, &checked, direct).await {
+        None if !scoped.is_empty() && provider().await => (scoped.clone(), Some(scoped)),
+        down => (checked, down),
+    }
+}
+
+/// Of the tunnels `by_tag` (tag → its routes), those Mullvad's API can speak for: in its Shadowsocks disguise, which
+/// reaches a server the way that API is reached, and with no other provider's route on them.
+pub fn mullvad_tags(
+    s: &Setup,
+    by_tag: &IndexMap<String, Vec<String>>,
+    links: &IndexMap<String, Link>,
+) -> IndexSet<String> {
+    if s.disguise("mullvad").as_deref() != Some("shadowsocks") {
+        return IndexSet::new();
+    }
+    let disguised = |id: &String| {
+        s.route(Some(id)).is_some_and(|r| !r.imported() && r.loc.provider == "mullvad")
+            && links.get(id).is_some_and(|l| l.offers("shadowsocks") && l.hop_entry().is_none())
+    };
+    let its = by_tag.iter().filter(|(_, ids)| !ids.is_empty() && ids.iter().all(disguised));
+    its.map(|(t, _)| t.clone()).collect()
 }
 
 /// A tunnel's latest checks, oldest first (true = answered), as kept for [`dropping`]: the last six.
@@ -262,6 +297,8 @@ async fn binding(stun: &str, tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compiler::tests::home_peer;
+    use crate::model::{Location, Server, SsHop, Ways};
 
     fn set(s: &[&str]) -> IndexSet<String> {
         s.iter().map(|t| t.to_string()).collect()
@@ -298,6 +335,90 @@ mod tests {
     }
 
     /// On and off counts once three of the last six checks failed, and clears after three answers in a row.
+    #[tokio::test]
+    async fn provider_proof_only_judges_its_tunnels() {
+        let judged = async |down: &[&str], its: &[&str], direct: Option<bool>, provider: Option<bool>| {
+            let direct = async || direct.expect("a tunnel answered");
+            let provider = async || provider.expect("not needed, or none of its tunnels");
+            blame_with_provider(set(down), set(&["mullvad", "other"]), &set(its), direct, provider).await
+        };
+        let (all, its) = (["mullvad", "other"], ["mullvad"]);
+        assert_eq!((set(&its), Some(set(&its))), judged(&all, &its, Some(false), Some(true)).await);
+        assert_eq!((set(&all), None), judged(&all, &its, Some(false), Some(false)).await);
+        assert_eq!((set(&all), Some(set(&all))), judged(&all, &its, Some(true), None).await);
+        assert_eq!((set(&all), Some(set(&its))), judged(&its, &its, None, None).await);
+        assert_eq!((set(&all), None), judged(&all, &[], Some(false), None).await);
+        assert_eq!((set(&all), Some(set(&[]))), judged(&[], &its, None, None).await);
+    }
+
+    fn over(id: &str, provider: &str) -> Route {
+        Route::new(id, Location::of(provider))
+    }
+
+    fn through_shadowsocks(ss: bool) -> Link {
+        let hop = SsHop { server: "192.0.2.2".into(), port: 51900, method: "aes-256-gcm".into(), password: "x".into() };
+        Link::Wg {
+            server: Server::default(),
+            peer: home_peer(),
+            ports: vec![],
+            entries: vec![],
+            port_entry: Default::default(),
+            ways: Ways { ss: ss.then_some(hop), ..Ways::default() },
+        }
+    }
+
+    /// Its tunnels in the disguise, pinned or not, and none that another provider's or an own server's route shares.
+    #[test]
+    fn mixed_and_plain_tunnels_do_not_use_the_mullvad_witness() {
+        let pin =
+            Route { loc: Location { pinned: Some(Server::default()), ..Location::of("mullvad") }, ..over("pin", "") };
+        let own = Route { wg: Some(home_peer()), ..over("own", "mullvad") };
+        let mut s = Setup {
+            routes: vec![over("auto", "mullvad"), pin, over("other", "ivpn"), own],
+            opts: IndexMap::from([(
+                "mullvad".to_string(),
+                [("disguise".to_string(), "shadowsocks".to_string())].into(),
+            )]),
+            ..Setup::default()
+        };
+        let by_tag: IndexMap<String, Vec<String>> = [
+            ("a", vec!["auto"]),
+            ("p", vec!["pin"]),
+            ("both", vec!["auto", "pin"]),
+            ("mixed", vec!["auto", "other"]),
+            ("o", vec!["other"]),
+            ("w", vec!["own"]),
+            ("none", vec![]),
+        ]
+        .into_iter()
+        .map(|(t, ids)| (t.to_string(), ids.into_iter().map(String::from).collect()))
+        .collect();
+        let links = |ss: bool| -> IndexMap<String, Link> {
+            s.routes.iter().map(|r| (r.id.clone(), through_shadowsocks(ss))).collect()
+        };
+        let (wrapped, plain) = (links(true), links(false));
+        assert_eq!(set(&["a", "p", "both"]), mullvad_tags(&s, &by_tag, &wrapped));
+        assert!(mullvad_tags(&s, &by_tag, &plain).is_empty());
+        s.opts.clear();
+        assert!(mullvad_tags(&s, &by_tag, &wrapped).is_empty());
+    }
+
+    /// A network where only Mullvad's API answers: its tunnel is dead after a minute of failures, the other provider's
+    /// isn't blamed.
+    #[tokio::test]
+    async fn mullvad_evidence_allows_a_quick_failure_streak_without_blaming_another_provider() {
+        let its = set(&["auto"]);
+        let mut streak = Streak::default();
+        for (attempted, now) in
+            [(set(&["auto", "other"]), 1_000), (its.clone(), 11_000), (its.clone(), 21_000), (its.clone(), 61_000)]
+        {
+            let judged = blame_with_provider(attempted.clone(), attempted, &its, async || false, async || true).await;
+            assert_eq!((its.clone(), Some(its.clone())), judged);
+            streak = next(&streak, false, now);
+        }
+        assert!(dead(&streak, 61_000, 0));
+    }
+
     #[test]
     fn keeps_dropping() {
         let h = |ok: &[bool]| ok.iter().fold(vec![], |acc, b| record(&acc, *b));

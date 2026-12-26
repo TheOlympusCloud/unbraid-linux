@@ -14,7 +14,7 @@ use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
 use crate::limits::{self, Counts};
 use crate::link_picker::{self, Picked};
-use crate::model::{Link, Location, Route, Server, Setup, TailnetDns};
+use crate::model::{Link, Location, Route, Server, Setup, SsHop, TailnetDns};
 use crate::net::{self, NetMonitor};
 use crate::networks;
 use crate::providers::{self, AUTO, PORT_OPT, mullvad};
@@ -27,7 +27,7 @@ use crate::{
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use indexmap::{IndexMap, IndexSet};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -95,7 +95,8 @@ pub struct VpnState {
     /// Routes moved from server to server in vain ([`health::doesnt_work`]) that still don't answer: they don't work on
     /// this network.
     pub stalled: IndexSet<String>,
-    /// Own servers that stopped reaching the internet ([`health::failing`]).
+    /// Own servers that stopped reaching the internet ([`health::failing`]), and routes in Mullvad's disguise whose latest
+    /// check failed.
     pub not_answering: IndexSet<String>,
     /// Connecting again after a loss, with the engine refusing all but Direct apps until then ([`Session::lose`]).
     pub offline: bool,
@@ -472,7 +473,9 @@ struct Checks {
     holds: HashMap<String, i64>,
     /// Dead tunnels handled in a row on this network; survives restarts.
     moves: HashMap<String, Moves>,
-    /// Where each tunnel went ([`place`]) when `holds` and `moves` were counted.
+    /// The Shadowsocks hops each tunnel stopped answering through on this network; survives restarts.
+    hops: HashMap<String, HashSet<SsHop>>,
+    /// Where each tunnel went ([`place`]) when `holds`, `moves` and `hops` were counted.
     places: HashMap<String, Option<Location>>,
     /// When checks last answered or failed.
     last: i64,
@@ -483,6 +486,20 @@ struct Checks {
 impl Checks {
     fn hold(&self, tag: &str) -> i64 {
         self.holds.get(tag).copied().unwrap_or(0)
+    }
+
+    /// What didn't work on the last network may work on this one.
+    fn new_network(&mut self) {
+        self.moves.clear();
+        self.holds.clear();
+        self.hops.clear();
+    }
+
+    /// What was tried for the tunnel no longer counts: it holds, or goes elsewhere.
+    fn settle(&mut self, tag: &str) {
+        self.moves.remove(tag);
+        self.holds.remove(tag);
+        self.hops.remove(tag);
     }
 
     /// The checks start again (after a sleep, an engine start or a new network): no server is failing until new checks
@@ -1521,8 +1538,7 @@ impl Session {
         for t in r.by_tag.keys() {
             let to = t.strip_prefix("r-").and_then(|id| place(&s, id)).cloned();
             if c.places.insert(t.clone(), to.clone()).is_some_and(|was| was != to) {
-                c.moves.remove(t);
-                c.holds.remove(t);
+                c.settle(t);
             }
         }
         let failing = |c: &Checks| -> IndexSet<String> {
@@ -1570,8 +1586,7 @@ impl Session {
             if r.regular {
                 let h = health::record(c.history.get(t).map_or(&[][..], Vec::as_slice), ok);
                 if health::ends(c.moves.get(t), &h) {
-                    c.moves.remove(t);
-                    c.holds.remove(t);
+                    c.settle(t);
                 }
                 c.history.insert(t.clone(), h);
             }
@@ -1580,10 +1595,20 @@ impl Session {
         *self.live.failing.write().unwrap() = failing(c);
         let dead_tags: Vec<&String> =
             r.checked.iter().filter(|t| c.streaks.get(*t).is_some_and(|s| health::dead(s, r.now, c.hold(t)))).collect();
+        // A server pinned in Mullvad's disguise stays, and is reached by its next hop instead: each once, until the tunnel
+        // holds or the network changes.
+        let mut retried: IndexMap<String, Link> = IndexMap::new();
         for t in &dead_tags {
+            let ids = r.by_tag.get(*t).map_or(&[][..], Vec::as_slice);
+            let hop = |l: &Link| if let Link::Wg { ways, .. } = l { ways.ss.clone() } else { None };
+            let tried = c.hops.entry((*t).clone()).or_default();
+            tried.extend(ids.iter().filter_map(|id| hop(self.links.get(id)?)));
+            let next = link_picker::retry_pinned(&s, &self.links, ids, tried);
+            tried.extend(next.values().filter_map(hop)); // also when the engine refuses it
             // Only what a move restarts every tunnel for spends the move budget.
-            let ids = r.by_tag.get(*t).into_iter().flatten();
-            let acts = ids.into_iter().any(|id| s.route(Some(id)).is_some_and(health::movable) || self.steps(&s, id));
+            let acts = next.is_empty()
+                && ids.iter().any(|id| s.route(Some(id)).is_some_and(health::movable) || self.steps(&s, id));
+            retried.extend(next);
             let (moves, hold) = health::handle(c.moves.get(*t).copied(), r.now, acts);
             if let Some(m) = moves {
                 c.moves.insert((*t).clone(), m);
@@ -1609,20 +1634,25 @@ impl Session {
         let checked = |s: &Setup, id: &str| s.route(Some(id)).is_some_and(|r| r.imported() && health::eligible(r));
         let mut own = on(&|_| true);
         own.retain(|id| now.contains(id.as_str()) && checked(&s, id) && checked(&saved, id));
+        let its = health::mullvad_tags(&s, &r.by_tag, &self.links);
+        let silent = on(&|t| its.contains(t) && c.streaks.contains_key(t));
         self.live.state.send_if_modified(|v| {
             let stalled = health::failing(&v.stalled, &in_vain, &settled, &dead);
-            let not_answering = health::failing(&v.not_answering, &own, &passed, &dead);
+            let mut not_answering = health::failing(&v.not_answering, &own, &passed, &dead);
+            not_answering.extend(silent);
             let same = (&v.dropping, &v.stalled, &v.not_answering) == (&dropping, &stalled, &not_answering);
             (v.dropping, v.stalled, v.not_answering) = (dropping, stalled, not_answering);
             !same
         });
+        self.note_hops(&s, r.network.as_deref(), &passed, &dead);
         let dead = provided(dead);
         if dead.is_empty() {
             return None;
         }
-        // Given up on: still looked up for a removed device, but neither moved nor on to another port.
+        // Given up on: still looked up for a removed device, but neither moved nor on to another port or hop.
         let left = on(&given_up);
-        let moving: Vec<&String> = dead.iter().filter(|id| !left.contains(*id)).collect();
+        retried.retain(|id, _| !left.contains(id));
+        let moving: Vec<&String> = dead.iter().filter(|id| !left.contains(*id) && !retried.contains_key(*id)).collect();
         // A dead tunnel on Automatic also tries its next port: a failed check can't tell a blocked port from a dead server.
         // Per server, so one that died never moves its provider's healthy ones to a port this network may block. A route
         // that also moves takes its step along: a new server on the first port again would fail the same way.
@@ -1662,7 +1692,7 @@ impl Session {
                 .links
                 .iter()
                 .filter(|(id, _)| !movable.contains(id))
-                .map(|(id, l)| (id.clone(), l.clone()))
+                .map(|(id, l)| (id.clone(), retried.get(id).unwrap_or(l).clone()))
                 .collect(),
             avoid: movable
                 .iter()
@@ -1670,8 +1700,37 @@ impl Session {
                 .collect(),
             generation: self.generation,
             providers: dead.iter().filter_map(|id| s.route(Some(id)).map(|r| r.loc.provider.clone())).collect(),
-            any_movable: !movable.is_empty() || !stepped.is_empty(),
+            any_movable: !movable.is_empty() || !stepped.is_empty() || !retried.is_empty(),
         })
+    }
+
+    /// Notes what a round says of the hops of Mullvad's disguise on `network`: a pinned route's for the next connection
+    /// there, and one that answers for the first time is saved with its tunnel.
+    fn note_hops(&mut self, s: &Setup, network: Option<&str>, passed: &IndexSet<String>, dead: &IndexSet<String>) {
+        if s.disguise("mullvad").as_deref() != Some("shadowsocks") {
+            return;
+        }
+        let mut proven = IndexMap::new();
+        for id in passed.iter().chain(dead) {
+            let ok = passed.contains(id);
+            let r = s.route(Some(id)).filter(|r| !r.imported() && r.loc.provider == "mullvad");
+            let (Some(r), Some(l)) = (r, self.links.get_mut(id)) else { continue };
+            if let (Some(n), Some(account)) = (network, self.applied_accounts.get("mullvad"))
+                && r.loc.pinned.is_some()
+            {
+                mullvad::note_pinned_hop(n, account, l, !ok);
+            }
+            if let Link::Wg { ways, .. } = l
+                && ok
+                && std::mem::take(&mut ways.ss_unproven)
+            {
+                proven.insert(link_picker::cache_key(r), l.clone());
+            }
+        }
+        if !proven.is_empty() {
+            let (store, accounts) = (self.store.clone(), self.applied_accounts.clone());
+            tokio::task::spawn_blocking(move || store.remember_links(&proven, &accounts));
+        }
     }
 
     /// Tailscale's status: its sign-in link, state, exit nodes, devices and tailnet domain for the window. Beside it,
@@ -2056,16 +2115,19 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
             }
             Some(false) => {}
         }
-        let Some((engine, by_health, by_tag, servers)) = locked(&me, |s| s.checked_tags()).await else { return };
+        let tags = locked(&me, |s| {
+            let (engine, by_health, by_tag, servers) = s.checked_tags();
+            let its = s.live.running().map(|r| health::mullvad_tags(&r, &by_tag, &s.links)).unwrap_or_default();
+            (engine, by_health, by_tag, servers, its)
+        });
+        let Some((engine, by_health, by_tag, servers, its)) = tags.await else { return };
         // Restarted tunnels or another network: earlier checks don't carry over, and the new ones get time to settle.
         if basis.as_ref() != Some(&(engine, network.clone())) {
             let before = basis.replace((engine, network.clone()));
             if let Some((_, old)) = before {
                 let moved = old != network;
-                // What didn't work on the last network may work on this one.
                 if moved {
-                    c.moves.clear();
-                    c.holds.clear();
+                    c.new_network();
                     live.state.send_if_modified(|v| !std::mem::take(&mut v.stalled).is_empty());
                 }
                 c.slow = 1;
@@ -2105,7 +2167,13 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
         }
         let answered = reachable(&checked).await;
         let failed: IndexSet<String> = checked.iter().filter(|t| answered.get(*t) != Some(&true)).cloned().collect();
-        let down = health::blame(failed, &checked, async || health::direct(network.as_deref()).await).await;
+        // Mullvad's API gets 4 s to answer: without it, only this round's say is lost.
+        let api = async || {
+            let asked = tokio::task::spawn_blocking(mullvad::reachable);
+            matches!(tokio::time::timeout(Duration::from_secs(4), asked).await, Ok(Ok(true)))
+        };
+        let direct = async || health::direct(network.as_deref()).await;
+        let (checked, down) = health::blame_with_provider(failed, checked, &its, direct, api).await;
         now = clock::elapsed_realtime();
         if asleep() - slept >= health::SLEPT {
             grace = c.restart(live, now, false, now - c.last < health::KEPT);
@@ -3489,10 +3557,173 @@ mod tests {
         assert!(said(&s).is_empty());
     }
 
+    /// A tunnel to Mullvad server `ip`, in its disguise through the first of three hops.
+    fn through_shadowsocks(ip: &str) -> Link {
+        let mut l = disguisable(ip);
+        if let Link::Wg { ways, ports, .. } = &mut l {
+            let hop = |port| SsHop {
+                server: "45.142.26.12".into(),
+                port,
+                method: "aes-256-gcm".into(),
+                password: "mullvad".into(),
+            };
+            *ports = vec![51820, 53];
+            ways.ss_candidates = [51900, 51901, 51902].map(hop).into();
+            ways.ss = ways.ss_candidates.first().cloned();
+        }
+        l
+    }
+
+    fn hop_of(l: &Link) -> (i32, bool) {
+        let Link::Wg { ways, .. } = l else { panic!("not WireGuard") };
+        (ways.ss.as_ref().unwrap().port, ways.ss_unproven)
+    }
+
     fn mullvad_setup(pinned: bool) -> Setup {
-        let server = disguisable("45.142.26.2").server().clone();
+        let server = through_shadowsocks("45.142.26.2").server().clone();
         let loc = Location { pinned: pinned.then_some(server), ..Location::of("mullvad") };
-        Setup { routes: vec![Route::new("mv", loc)], default_route: "mv".into(), ..Setup::default() }
+        Setup {
+            routes: vec![Route::new("mv", loc)],
+            default_route: "mv".into(),
+            opts: [("mullvad".into(), [("disguise".into(), "shadowsocks".into())].into())].into(),
+            ..Setup::default()
+        }
+    }
+
+    /// A pinned tunnel in Mullvad's disguise that stops answering stays on its server and tries its other hops, each once,
+    /// until it holds, goes elsewhere or the network changes; none of that is a move. An unpinned one moves instead.
+    #[tokio::test]
+    async fn a_pinned_disguised_tunnel_tries_its_other_hops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let setup = mullvad_setup(true);
+        connected(&mut s, &setup);
+        s.links = [("mv".to_string(), through_shadowsocks("45.142.26.2"))].into();
+        *s.live.tags.write().unwrap() = [("mv".to_string(), "r-mv".to_string())].into();
+        let mut c = Checks { slow: 1, ..Checks::default() };
+        let mut now = 10_000_000;
+        let mut fails = |s: &mut Session, c: &mut Checks| {
+            now += health::COOLDOWN;
+            let r = round(s, c, now, &[], false);
+            let m = s.judge(c, &r).unwrap();
+            assert!(m.avoid.is_empty() && c.moves.is_empty() && s.live.state().stalled.is_empty());
+            assert_eq!(
+                IndexSet::from(["mullvad".to_string()]),
+                m.providers,
+                "a removed device is looked for each time"
+            );
+            (hop_of(&m.keep["mv"]), m)
+        };
+        let (hop, first) = fails(&mut s, &mut c);
+        assert_eq!(((51901, true), true), (hop, first.any_movable));
+        // The engine refused that one, so the first still runs: the next is tried, not the same one again.
+        let (hop, second) = fails(&mut s, &mut c);
+        assert_eq!((51902, true), hop);
+        // Taken up, that tunnel is the one kept, offline too.
+        let picked = s.pick_links(&setup, second.keep, &IndexMap::new(), IndexSet::new(), true).await;
+        assert_eq!((51902, true), hop_of(&picked.links["mv"]));
+        s.links = picked.links;
+        // None is left: it stays as it is, and is only judged again after a while.
+        let (hop, third) = fails(&mut s, &mut c);
+        assert_eq!(((51902, true), false), (hop, third.any_movable));
+        // Another network, or a tunnel that holds: from the start.
+        let again = c.hops.clone();
+        c.new_network();
+        assert_eq!((51900, true), fails(&mut s, &mut c).0);
+        c.hops = again;
+        let held = Round { regular: true, ..round(&s, &mut c, now + 1, &["r-mv"], true) };
+        c.history.insert("r-mv".into(), vec![true, true]);
+        assert!(s.judge(&mut c, &held).is_none() && c.hops.is_empty());
+
+        // Unpinned, it is the server that is left.
+        connected(&mut s, &mullvad_setup(false));
+        let r = round(&s, &mut c, now + health::COOLDOWN * 2, &[], false);
+        let m = s.judge(&mut c, &r).unwrap();
+        assert!(m.keep.is_empty() && m.any_movable && c.moves.len() == 1);
+        assert_eq!(IndexSet::from(["mullvad|45.142.26.2".to_string()]), m.avoid);
+
+        // On the pinned one's tunnel it goes along to the next hop, which isn't a move either.
+        let mut two = setup.clone();
+        two.routes.push(Route::new("too", Location::of("mullvad")));
+        two.apps.insert("steam".into(), "too".into());
+        connected(&mut s, &two);
+        s.links = ["mv", "too"].map(|id| (id.to_string(), through_shadowsocks("45.142.26.2"))).into();
+        *s.live.tags.write().unwrap() = ["mv", "too"].map(|id| (id.to_string(), "r-mv".to_string())).into();
+        let mut c = Checks { slow: 1, ..Checks::default() };
+        let r = round(&s, &mut c, 10_000_000, &[], false);
+        let m = s.judge(&mut c, &r).unwrap();
+        assert_eq!([(51901, true); 2], ["mv", "too"].map(|id| hop_of(&m.keep[id])));
+        assert!(m.avoid.is_empty() && c.moves.is_empty());
+    }
+
+    /// What a round says of a hop is kept: a pinned route's failure for the next connection on that network, and one that
+    /// answers for the first time with its tunnel, for the next start.
+    #[tokio::test]
+    async fn a_hop_that_answers_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let setup = mullvad_setup(true);
+        connected(&mut s, &setup);
+        let account =
+            r#"{"account":"1234567890123456","privateKey":"k","ipv4Address":"10.64.0.2/32","deviceId":"dev-1"}"#;
+        let accounts: IndexMap<String, String> = [("mullvad".to_string(), account.to_string())].into();
+        assert!(s.store.account("mullvad", Some(account)));
+        s.applied_accounts = accounts.clone();
+        s.links = [("mv".to_string(), through_shadowsocks("45.142.26.2"))].into();
+        *s.live.tags.write().unwrap() = [("mv".to_string(), "r-mv".to_string())].into();
+        s.net = Arc::new(NetMonitor::on("wlan0 test"));
+        let mut c = Checks { slow: 1, ..Checks::default() };
+        let on = |r| Round { network: Some("wlan0 test".into()), ..r };
+        let r = on(round(&s, &mut c, 10_000_000, &[], false));
+        s.links = s.judge(&mut c, &r).unwrap().keep;
+        let port = |all: Vec<SsHop>| all.into_iter().map(|h| h.port).collect::<Vec<_>>();
+        assert_eq!(vec![51900], port(mullvad::tests::failed()));
+        assert!(s.store.last_links(&accounts).is_empty());
+        let r = on(round(&s, &mut c, 10_100_000, &["r-mv"], false));
+        assert!(s.judge(&mut c, &r).is_none());
+        assert_eq!((51901, false), hop_of(&s.links["mv"]));
+        let key = link_picker::cache_key(&setup.routes[0]);
+        let saved = async {
+            loop {
+                if let Some(l) = s.store.last_links(&accounts).swap_remove(&key) {
+                    return hop_of(&l);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert_eq!((51901, false), tokio::time::timeout(Duration::from_secs(10), saved).await.unwrap());
+        // Working again, the first one is no longer passed over.
+        s.links = [("mv".to_string(), through_shadowsocks("45.142.26.2"))].into();
+        let r = on(round(&s, &mut c, 10_200_000, &["r-mv"], false));
+        s.judge(&mut c, &r);
+        assert!(mullvad::tests::failed().is_empty());
+    }
+
+    /// A route in Mullvad's disguise is said not to answer from its first failed check until one answers; one without it
+    /// only drops or stalls.
+    #[tokio::test]
+    async fn a_silent_disguised_tunnel_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        connected(&mut s, &mullvad_setup(false));
+        s.links = [("mv".to_string(), through_shadowsocks("45.142.26.2"))].into();
+        *s.live.tags.write().unwrap() = [("mv".to_string(), "r-mv".to_string())].into();
+        let mut c = Checks { slow: 1, ..Checks::default() };
+        let mut check = |s: &mut Session, ok: bool| {
+            let (engine, _, by_tag, servers) = s.checked_tags();
+            let checked: IndexSet<String> = by_tag.keys().cloned().collect();
+            let down = Some(if ok { IndexSet::new() } else { checked.clone() });
+            let now = c.last + 30_000;
+            assert!(
+                s.judge(&mut c, &Round { engine, network: None, regular: true, checked, down, now, by_tag, servers })
+                    .is_none()
+            );
+            s.live.state().not_answering.len()
+        };
+        assert_eq!([0, 1, 0], [true, false, true].map(|ok| check(&mut s, ok)));
+        let plain = Setup { opts: IndexMap::new(), ..mullvad_setup(false) };
+        connected(&mut s, &plain);
+        assert_eq!(0, check(&mut s, false));
     }
 
     /// Mullvad-owned servers only, turned on or with a new list that says others are: a running route on another server
@@ -3504,7 +3735,7 @@ mod tests {
         let (mut s, mut inbox) = session_on(dir.path(), engine);
         let setup = mullvad_setup(false);
         connected(&mut s, &setup);
-        s.links = [("mv".to_string(), disguisable("45.142.26.2"))].into();
+        s.links = [("mv".to_string(), through_shadowsocks("45.142.26.2"))].into();
         let server = s.links["mv"].server().clone();
         let picked = || Picked { links: s.links.clone(), remember: IndexMap::new(), blocked: IndexMap::new() };
         let (none, found) = (Picked { links: IndexMap::new(), ..picked() }, picked());
