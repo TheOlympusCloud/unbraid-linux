@@ -14,7 +14,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::io::Read;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
@@ -25,17 +25,28 @@ const MAX_BODY: usize = 8 << 20;
 /// A request with headers carries the account's credentials in them, so a 401 means they were refused. A 401 to one
 /// without, such as a public server list, is an ordinary failed request.
 pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
-    call(Method::GET, url, headers, None, None, !headers.is_empty())
+    get_at(None, url, headers)
+}
+
+/// As [`get`], connecting to `at` when given instead of looking the URL's host up: for a network that blocks or doesn't
+/// resolve the name of a provider with an address for that. The certificate must be the host's all the same.
+pub fn get_at(at: Option<Ipv4Addr>, url: &str, headers: &[(&str, &str)]) -> Result<String> {
+    call(Method::GET, at, url, headers, None, None, !headers.is_empty())
 }
 
 /// A request whose URL carries the account's credentials, to a server reached by IP: its certificate must be `tls`'s
 /// (the provider's own CA) and for `host`, whatever the URL says.
 pub fn get_pinned(url: &str, tls: &RootCertStore, host: &str) -> Result<String> {
-    call(Method::GET, url, &[], None, Some((tls, host)), true)
+    call(Method::GET, None, url, &[], None, Some((tls, host)), true)
 }
 
 pub fn delete(url: &str, headers: &[(&str, &str)]) -> Result<String> {
-    call(Method::DELETE, url, headers, None, None, true)
+    delete_at(None, url, headers)
+}
+
+/// [`delete`], as [`get_at`] connects.
+pub fn delete_at(at: Option<Ipv4Addr>, url: &str, headers: &[(&str, &str)]) -> Result<String> {
+    call(Method::DELETE, at, url, headers, None, None, true)
 }
 
 /// Runs a sign-in's first request with what the user entered. A refusal, or a 400, 401 or 403 to it, means the provider
@@ -102,7 +113,12 @@ pub fn explain_list(e: &Error, provider: &str) -> String {
 /// error body, which the other calls discard. The request is sent once, never replayed (a registration whose reply was
 /// lost must not be made twice); any error therefore means no HTTP status was seen.
 pub fn post_json(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
-    let (code, reply) = exchange(Method::POST, url, headers, Some((body.into(), "application/json")), None)?;
+    post_json_at(None, url, body, headers)
+}
+
+/// [`post_json`], as [`get_at`] connects.
+pub fn post_json_at(at: Option<Ipv4Addr>, url: &str, body: &str, headers: &[(&str, &str)]) -> Result<(u16, String)> {
+    let (code, reply) = exchange(Method::POST, at, url, headers, Some((body.into(), "application/json")), None)?;
     let mut b = Vec::new();
     reply.take(1 << 20).read_to_end(&mut b)?;
     Ok((code, String::from_utf8_lossy(&b).into_owned()))
@@ -110,7 +126,7 @@ pub fn post_json(url: &str, body: &str, headers: &[(&str, &str)]) -> Result<(u16
 
 pub fn post_form(url: &str, form: &[(&str, &str)], headers: &[(&str, &str)]) -> Result<String> {
     let body = form.iter().map(|(k, v)| enc(k) + "=" + &enc(v)).collect::<Vec<_>>().join("&");
-    call(Method::POST, url, headers, Some((body, "application/x-www-form-urlencoded")), None, true)
+    call(Method::POST, None, url, headers, Some((body, "application/x-www-form-urlencoded")), None, true)
 }
 
 /// `s` encoded for a form or a query: letters, digits and `.-*_` as they are, a space as `+`, the rest as `%XX`.
@@ -291,13 +307,14 @@ fn items(mut d: &[u8]) -> Option<Vec<(u8, &[u8])>> {
 /// `signed`: the request carries the account's credentials, so a 401 means they were refused.
 fn call(
     method: Method,
+    at: Option<Ipv4Addr>,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<(String, &str)>,
     pin: Option<(&RootCertStore, &str)>,
     signed: bool,
 ) -> Result<String> {
-    let (code, reply) = exchange(method, url, headers, body, pin)?;
+    let (code, reply) = exchange(method, at, url, headers, body, pin)?;
     if code == 401 && signed {
         return Err(Error::Auth { message: "Sign-in was refused".into(), url: None });
     }
@@ -312,10 +329,11 @@ fn call(
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
-/// Sends a request once and answers with its status and its body, not read yet. `pin` replaces the trust store, and
-/// checks the certificate against that name instead of the URL's host.
+/// Sends a request once and answers with its status and its body, not read yet. `at` is where to connect ([`get_at`]).
+/// `pin` replaces the trust store, and checks the certificate against that name instead of the URL's host.
 fn exchange(
     method: Method,
+    at: Option<Ipv4Addr>,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<(String, &str)>,
@@ -327,15 +345,25 @@ fn exchange(
         return Err(Error::Invalid("HTTPS only".into()));
     }
     #[cfg(test)]
-    if let Some((code, body)) = fake::reply(method.as_str(), url.as_str(), body.as_ref().map_or("", |(b, _)| b)) {
+    if let Some(answer) = fake::reply(&fake::Asked {
+        method: method.as_str(),
+        url: url.as_str(),
+        headers,
+        body: body.as_ref().map_or("", |(b, _)| b),
+        at,
+    }) {
+        let (code, body) = answer?;
         return Ok((code, Box::new(std::io::Cursor::new(body))));
     }
-    let addrs = match addresses(&url) {
-        Err(_) => {
+    let looked_up = || {
+        addresses(&url).or_else(|_| {
             thread::sleep(Duration::from_millis(1500));
-            addresses(&url)?
-        }
-        Ok(addrs) => addrs,
+            addresses(&url)
+        })
+    };
+    let addrs = match at {
+        Some(ip) => vec![SocketAddr::from((ip, url.port_or_known_default().unwrap_or(443)))],
+        None => looked_up()?,
     };
     let mut client = Client::builder()
         .tls_backend_preconfigured(named(pin.map(|(tls, _)| tls), pin.map(|(_, host)| host))?)
@@ -386,10 +414,21 @@ fn io(e: reqwest::Error) -> Error {
 /// Tests answer in the network's place.
 #[cfg(test)]
 pub(crate) mod fake {
+    use crate::error::Result;
     use std::cell::RefCell;
+    use std::net::Ipv4Addr;
     use std::sync::{Mutex, PoisonError};
 
-    type Answer = Box<dyn FnMut(&str, &str, &str) -> (u16, String)>;
+    /// A request, with the address it goes to in place of its host's own (`at`).
+    pub(crate) struct Asked<'a> {
+        pub(crate) method: &'a str,
+        pub(crate) url: &'a str,
+        pub(crate) headers: &'a [(&'a str, &'a str)],
+        pub(crate) body: &'a str,
+        pub(crate) at: Option<Ipv4Addr>,
+    }
+
+    type Answer = Box<dyn FnMut(&Asked) -> Result<(u16, String)>>;
     thread_local!(static ANSWER: RefCell<Option<Answer>> = const { RefCell::new(None) });
 
     type Shared = Box<dyn FnMut(&str, &str) -> (u16, String) + Send>;
@@ -402,7 +441,15 @@ pub(crate) mod fake {
 
     /// As [`answering`], given the method, the URL and the body.
     pub(crate) fn served<T>(
-        answer: impl FnMut(&str, &str, &str) -> (u16, String) + 'static,
+        mut answer: impl FnMut(&str, &str, &str) -> (u16, String) + 'static,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        reached(move |a| Ok(answer(a.method, a.url, a.body)), f)
+    }
+
+    /// As [`answering`], given all of the request; an error is one that got no answer.
+    pub(crate) fn reached<T>(
+        answer: impl FnMut(&Asked) -> Result<(u16, String)> + 'static,
         f: impl FnOnce() -> T,
     ) -> T {
         ANSWER.with(|a| *a.borrow_mut() = Some(Box::new(answer)));
@@ -426,11 +473,11 @@ pub(crate) mod fake {
         result
     }
 
-    pub(super) fn reply(method: &str, url: &str, body: &str) -> Option<(u16, String)> {
-        ANSWER.with(|a| a.borrow_mut().as_mut().map(|f| f(method, url, body))).or_else(|| {
+    pub(super) fn reply(asked: &Asked) -> Option<Result<(u16, String)>> {
+        ANSWER.with(|a| a.borrow_mut().as_mut().map(|f| f(asked))).or_else(|| {
             let mut all = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner);
             let (host, answer) = all.as_mut()?;
-            url.starts_with(*host).then(|| answer(url, body))
+            asked.url.starts_with(*host).then(|| Ok(answer(asked.url, asked.body)))
         })
     }
 }
@@ -535,10 +582,10 @@ mod tests {
             let (port, asked) = answering(cert.clone(), key, status);
             let url = format!("https://127.0.0.1:{port}/x");
             let pin = Some((&trusting(&cert), "unbraid-test"));
-            let e = call(Method::GET, &url, &[("API-KEY", "k")], None, pin, true).unwrap_err();
+            let e = call(Method::GET, None, &url, &[("API-KEY", "k")], None, pin, true).unwrap_err();
             assert!(matches!(e, Error::Status { code: c } if c == code), "{e:?}");
             let json = Some(("{}".to_string(), "application/json"));
-            let (posted, _) = exchange(Method::POST, &url, &[("Authorization", "Bearer t")], json, pin).unwrap();
+            let (posted, _) = exchange(Method::POST, None, &url, &[("Authorization", "Bearer t")], json, pin).unwrap();
             assert_eq!(code, posted);
             assert_eq!(2, asked.load(Ordering::SeqCst));
         }
@@ -587,6 +634,23 @@ mod tests {
         assert_eq!("{}", get_pinned(&url, &trusting(&cert), "unbraid-test").unwrap());
         let e = get_pinned(&url, &trusting(&cert), "other-test").unwrap_err();
         assert!(matches!(&e, Error::Io(m) if m.contains("certificate not valid for name")), "{e:?}");
+    }
+
+    /// A request to a given address reaches the server there under the URL's name, which its certificate must still be
+    /// for and which must still be trusted; nothing is looked up.
+    #[test]
+    fn a_given_address_changes_nothing_but_where_to_connect() {
+        let (cert, key) = keys("api.unbraid.invalid", Some("api.unbraid.invalid"));
+        let port = serving(cert.clone(), key);
+        let at = Some(Ipv4Addr::LOCALHOST);
+        let url = |host: &str| format!("https://{host}:{port}/x");
+        let roots = trusting(&cert);
+        let ask = |at, host: &str| call(Method::GET, at, &url(host), &[], None, Some((&roots, host)), false);
+        assert_eq!("{}", ask(at, "api.unbraid.invalid").unwrap());
+        let e = ask(at, "other.unbraid.invalid").unwrap_err();
+        assert!(matches!(&e, Error::Io(m) if m.contains("certificate not valid for name")), "{e:?}");
+        let e = get_at(at, &url("api.unbraid.invalid"), &[]).unwrap_err();
+        assert!(matches!(&e, Error::Io(m) if m.contains("invalid peer certificate")), "{e:?}");
     }
 
     /// The CN counts only for a certificate with no DNS name, only as the whole name and never for an address; and

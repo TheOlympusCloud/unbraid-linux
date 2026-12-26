@@ -11,6 +11,7 @@
 //! the entry with our public key.
 //! INVALID_ACCOUNT / MAX_DEVICES_REACHED are matched on the response body, not the HTTP status.
 //! Its page reads the paid-until date from `GET accounts/v1/accounts/me` and the device count from the device list.
+//! Where a network blocks the API or its name, the same requests go to [`BOOTSTRAP`] ([`Api`]).
 
 use super::{AUTO, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, encode, is_io, plans, unless_io};
 use crate::error::{Error, Result};
@@ -22,6 +23,8 @@ use indexmap::{IndexMap, IndexSet};
 use rand::Rng;
 use rand::seq::IndexedRandom;
 use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Curve25519 key pairs in WireGuard's base64 form, for providers that register our own public key.
 pub(crate) mod wg_keys {
@@ -140,6 +143,10 @@ impl RelayList {
 }
 
 const API: &str = "https://api.mullvad.net";
+/// Where Mullvad's own apps reach its API when its name can't be looked up (mullvad-api-constants in mullvadvpn-app).
+const BOOTSTRAP: At = Some(Ipv4Addr::new(45, 83, 223, 196));
+/// How long the API is asked at [`BOOTSTRAP`] first on a network where only that answered (ms).
+const HINT_AGE: i64 = 5 * 60_000;
 const DNS: &str = "10.64.0.1";
 const PORT: i32 = 51820;
 /// Automatic's order: the standard port, then ones restrictive networks tend to leave open. All inside Mullvad's ranges.
@@ -151,6 +158,101 @@ const EXTRA: [(&str, i32, &str); 3] =
 const SLOTS: i32 = 5;
 const DEVICES: &str = "https://mullvad.net/account/devices";
 const UNKNOWN: &str = "Mullvad doesn't recognise that account number";
+/// Where a request to the API connects: an address, or none for its name as the computer looks it up.
+type At = Option<Ipv4Addr>;
+
+/// What it remembers between calls, while the app runs.
+#[derive(Default)]
+struct Memory {
+    /// The network where the API answered only at [`BOOTSTRAP`], and when that was seen.
+    hint: Mutex<Option<(String, i64)>>,
+}
+
+#[cfg(not(test))]
+fn memory() -> &'static Memory {
+    static MEMORY: std::sync::LazyLock<Memory> = std::sync::LazyLock::new(Memory::default);
+    &MEMORY
+}
+
+/// The network the computer is on, and the time (ms).
+#[cfg(not(test))]
+fn here() -> (Option<String>, i64) {
+    (crate::net::current(), crate::clock::elapsed_realtime())
+}
+
+#[cfg(test)]
+use tests::{here, memory};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One operation at the API: its requests stay on the way that answered the first of them.
+#[derive(Default)]
+struct Api {
+    at: Option<At>,
+}
+
+impl Api {
+    fn token_reply(&mut self, account: &str) -> Result<(u16, String)> {
+        let body = format!(r#"{{"account_number":"{account}"}}"#);
+        let ask = |at| http::post_json_at(at, &format!("{API}/auth/v1/token"), &body, &[]);
+        self.read(ask, |(code, _)| (200..=299).contains(code))
+    }
+
+    fn access_token(&mut self, account: &str) -> Result<String> {
+        token(self.token_reply(account)?)
+    }
+
+    fn get(&mut self, path: &str, token: Option<&str>) -> Result<String> {
+        let auth = token.map(bearer);
+        let headers: Vec<(&str, &str)> = auth.iter().map(|a| ("Authorization", a.as_str())).collect();
+        self.read(|at| http::get_at(at, &format!("{API}/{path}"), &headers), |_| true)
+    }
+
+    /// Asked once: a registration whose reply is lost must not be made twice.
+    fn register(&self, token: &str, public_key: &str) -> Result<(u16, String)> {
+        let body = format!(r#"{{"pubkey":"{public_key}","hijack_dns":false}}"#);
+        let headers = [("Authorization", &*bearer(token))];
+        http::post_json_at(self.at.flatten(), &format!("{API}/accounts/v1/devices"), &body, &headers)
+    }
+
+    /// Asked once too: a second try would find the device gone whether or not the first one removed it.
+    fn remove(&self, token: &str, id: &str) -> Result<String> {
+        let url = format!("{API}/accounts/v1/devices/{}", http::enc(id));
+        http::delete_at(self.at.flatten(), &url, &[("Authorization", &bearer(token))])
+    }
+
+    /// `ask`, a request that changes nothing at Mullvad, given where to connect. When that gets no answer at all it goes
+    /// the other way once; an HTTP error is an answer. A network where only [`BOOTSTRAP`] `worked` is remembered for a
+    /// while, so what follows there doesn't wait for the other way to fail each time.
+    fn read<T>(&mut self, ask: impl Fn(At) -> Result<T>, worked: impl Fn(&T) -> bool) -> Result<T> {
+        let (network, now) = here();
+        let hinted = || {
+            let hint = lock(&memory().hint);
+            let fresh =
+                |(on, since): &(String, i64)| Some(on) == network.as_ref() && (0..HINT_AGE).contains(&(now - since));
+            hint.as_ref().is_some_and(fresh)
+        };
+        let at = self.at.unwrap_or_else(|| if hinted() { BOOTSTRAP } else { None });
+        self.at = Some(at);
+        let answer = ask(at);
+        if !matches!(answer, Err(Error::Io(_))) {
+            return answer;
+        }
+        if at.is_some() {
+            lock(&memory().hint).take_if(|(on, _)| Some(&*on) == network.as_ref());
+        }
+        let other = if at.is_none() { BOOTSTRAP } else { None };
+        let value = ask(other)?;
+        self.at = Some(other);
+        let (still, now) = here();
+        if other.is_some() && worked(&value) && still == network {
+            *lock(&memory().hint) = network.map(|n| (n, now));
+        }
+        Ok(value)
+    }
+}
 
 pub struct Mullvad;
 
@@ -231,24 +333,21 @@ impl Provider for Mullvad {
             .filter(|c| !c.is_whitespace() && *c != '-')
             .collect();
         require!(n.len() == 16 && n.bytes().all(|b| b.is_ascii_digit()), "A Mullvad account number has 16 digits");
-        let token = http::signing_in(UNKNOWN, None, || access_token(&n))?;
+        let mut api = Api::default();
+        let token = http::signing_in(UNKNOWN, None, || api.access_token(&n))?;
         let keys = wg_keys::generate();
-        let reply = match http::post_json(
-            &format!("{API}/accounts/v1/devices"),
-            &format!(r#"{{"pubkey":"{}","hijack_dns":false}}"#, keys.public),
-            &[("Authorization", &bearer(&token))],
-        ) {
+        let reply = match api.register(&token, &keys.public) {
             Ok(reply) => reply,
-            Err(e) if is_io(&e) => return adopted(&token, &n, &keys).ok_or(e),
+            Err(e) if is_io(&e) => return adopted(&mut api, &token, &n, &keys).ok_or(e),
             Err(e) => return Err(e),
         };
         // The registration went through, so the slot is taken by this key: a reply that says nothing the app can use is
         // reconciled as a reply that never arrived. The id it did give frees the slot when the list can't hand the
         // device back, so only a device that stays is said to be left.
         match device(reply.clone(), &n, &keys.private) {
-            Err(e @ Error::Fail(_)) => match adopted(&token, &n, &keys) {
+            Err(e @ Error::Fail(_)) => match adopted(&mut api, &token, &n, &keys) {
                 Some(blob) => Ok(blob),
-                None if made(&reply).is_some_and(|id| was_gone(remove(&token, &id)).is_ok()) => Err(e),
+                None if made(&reply).is_some_and(|id| was_gone(api.remove(&token, &id)).is_ok()) => Err(e),
                 None => Err(Error::DeviceLeft(format!(
                     "Mullvad took this device but its reply couldn't be used, so {APP} couldn't find the device this sign-in made. Remove it in the Mullvad account page, then try again later"
                 ))),
@@ -258,14 +357,17 @@ impl Provider for Mullvad {
     }
 
     fn sign_out(&self, blob: &str) -> bool {
-        account(blob).is_ok_and(|a| gone(token_reply(&a.account), |token| remove(token, &a.device_id)).is_ok())
+        let mut api = Api::default();
+        account(blob).is_ok_and(|a| gone(api.token_reply(&a.account), |token| api.remove(token, &a.device_id)).is_ok())
     }
 
     fn revoked(&self, blob: &str) -> bool {
-        let lookup = |token: &str, id: &str| {
-            http::get(&format!("{API}/accounts/v1/devices/{}", http::enc(id)), &[("Authorization", &bearer(token))])
+        let mut api = Api::default();
+        let mut lookup = |a: Account| {
+            let device = format!("accounts/v1/devices/{}", http::enc(&a.device_id));
+            gone(api.token_reply(&a.account), |token| api.get(&device, Some(token)))
         };
-        account(blob).and_then(|a| gone(token_reply(&a.account), |token| lookup(token, &a.device_id))).unwrap_or(false)
+        account(blob).and_then(&mut lookup).unwrap_or(false)
     }
 
     fn device_name(&self, blob: &str) -> Option<String> {
@@ -280,16 +382,19 @@ impl Provider for Mullvad {
     /// sign-in.
     fn device(&self, blob: &str) -> Option<Device> {
         let a = account(blob).ok()?;
-        let list = access_token(&a.account)
-            .and_then(|token| http::get(&format!("{API}/accounts/v1/devices"), &[("Authorization", &bearer(&token))]))
+        let mut api = Api::default();
+        let list = api
+            .access_token(&a.account)
+            .and_then(|token| api.get("accounts/v1/devices", Some(&token)))
             .and_then(|body| devices(&body))
             .ok();
         Some(device_line(&a, list.as_deref()))
     }
 
     fn plan(&self, blob: &str) -> Option<String> {
-        let token = access_token(&account(blob).ok()?.account).ok()?;
-        let body = http::get(&format!("{API}/accounts/v1/accounts/me"), &[("Authorization", &bearer(&token))]).ok()?;
+        let mut api = Api::default();
+        let token = api.access_token(&account(blob).ok()?.account).ok()?;
+        let body = api.get("accounts/v1/accounts/me", Some(&token)).ok()?;
         expiry(&body).ok()?.map(|t| plans::line(Some(t), chrono::Utc::now().timestamp()))
     }
 
@@ -300,7 +405,14 @@ impl Provider for Mullvad {
     /// A pinned server is looked up in the fresh list so a changed IP or key is picked up; if the list is unreachable the
     /// pinned values are used.
     fn connect(&self, loc: &Location, blob: &str) -> Result<Link> {
-        let list = if loc.pinned.is_none() { Some(fetch()?) } else { unless_io(fetch())? };
+        let mut list = if loc.pinned.is_none() { Some(fetch()?) } else { unless_io(fetch())? };
+        // A list without the pinned server is read once more: one glitch there would block the route for as long as the
+        // connection lasts. A second read that fails says nothing of the server.
+        if let (Some(l), Some(p)) = (&list, &loc.pinned)
+            && current(l, p).is_err()
+        {
+            list = Some(fetch()?);
+        }
         link(list.as_ref(), loc, &account(blob)?, &mut rand::rng(), owned_only())
     }
 
@@ -348,18 +460,6 @@ fn bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
 
-fn token_reply(account: &str) -> Result<(u16, String)> {
-    http::post_json(&format!("{API}/auth/v1/token"), &format!(r#"{{"account_number":"{account}"}}"#), &[])
-}
-
-fn access_token(account: &str) -> Result<String> {
-    token(token_reply(account)?)
-}
-
-fn remove(token: &str, id: &str) -> Result<String> {
-    http::delete(&format!("{API}/accounts/v1/devices/{}", http::enc(id)), &[("Authorization", &bearer(token))])
-}
-
 /// Whether Mullvad says a device is gone when `ask` asks about it (or deletes it): it answers 404, or the account number
 /// is no longer valid and its devices went with it. Any other refusal is no proof (a 401 means the request wasn't
 /// authorised, not that the device was removed), and the token request's own 404 says nothing about the device.
@@ -385,11 +485,8 @@ fn unknown_account((code, body): &(u16, String)) -> bool {
 }
 
 /// The device Mullvad registered for `keys` although its reply never arrived, if the account lists one.
-fn adopted(token: &str, account: &str, keys: &wg_keys::Keys) -> Option<String> {
-    http::get(&format!("{API}/accounts/v1/devices"), &[("Authorization", &bearer(token))])
-        .and_then(|list| adopt(&list, account, keys))
-        .ok()
-        .flatten()
+fn adopted(api: &mut Api, token: &str, account: &str, keys: &wg_keys::Keys) -> Option<String> {
+    api.get("accounts/v1/devices", Some(token)).and_then(|list| adopt(&list, account, keys)).ok().flatten()
 }
 
 pub(crate) fn adopt(list: &str, account: &str, keys: &wg_keys::Keys) -> Result<Option<String>> {
@@ -451,7 +548,7 @@ fn owned_only() -> bool {
 }
 
 fn fetch() -> Result<RelayList> {
-    parse(&http::get(&format!("{API}/public/relays/wireguard/v2"), &[])?)
+    parse(&Api::default().get("public/relays/wireguard/v2", None)?)
 }
 
 pub(crate) fn parse(body: &str) -> Result<RelayList> {
@@ -598,12 +695,15 @@ fn server(r: &Relay, l: &RelayList) -> Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::fake::Asked;
     use crate::providers::tests::{by_code, fixture, input, peer, pinned_to};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
+    use std::rc::Rc;
     use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
 
     fn list() -> RelayList {
@@ -992,5 +1092,373 @@ mod tests {
         for bad in ["", "1234", "12345678901234567", "abcd1234abcd1234"] {
             assert!(matches!(Mullvad.sign_in(&input(&[("account", bad)])), Err(Error::Invalid(_))), "{bad}");
         }
+    }
+
+    // ---- the other way to its API ----
+
+    thread_local! {
+        static MEMORY: &'static Memory = Box::leak(Box::default());
+        static HERE: RefCell<(Option<String>, i64)> = const { RefCell::new((None, 0)) };
+    }
+
+    /// Each test thread's own.
+    pub(super) fn memory() -> &'static Memory {
+        MEMORY.with(|m| *m)
+    }
+
+    pub(super) fn here() -> (Option<String>, i64) {
+        HERE.with_borrow(Clone::clone)
+    }
+
+    fn moved_to(network: Option<&str>) {
+        HERE.with_borrow_mut(|h| h.0 = network.map(String::from));
+    }
+
+    fn minutes_pass(n: i64) {
+        HERE.with_borrow_mut(|h| h.1 += n * 60_000);
+    }
+
+    type Reply = Box<dyn Fn(&Asked) -> Result<(u16, String)>>;
+
+    /// Mullvad's API as a network lets it through: each way to it answers for itself. At first only [`BOOTSTRAP`] does.
+    struct Network {
+        system: RefCell<Reply>,
+        bootstrap: RefCell<Reply>,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl Network {
+        /// What was asked since the last call, and which way.
+        fn asked(&self) -> Vec<String> {
+            self.asked.take()
+        }
+        fn system(&self, reply: impl Fn(&Asked) -> Result<(u16, String)> + 'static) {
+            *self.system.borrow_mut() = Box::new(reply);
+        }
+        fn bootstrap(&self, reply: impl Fn(&Asked) -> Result<(u16, String)> + 'static) {
+            *self.bootstrap.borrow_mut() = Box::new(reply);
+        }
+    }
+
+    const TOKEN: &str = r#"{"access_token":"test-token"}"#;
+
+    fn dead<T>(_: &Asked) -> Result<T> {
+        Err(Error::Io("timed out".into()))
+    }
+
+    fn works(a: &Asked) -> Result<(u16, String)> {
+        Ok((200, if a.url.ends_with("/token") { TOKEN } else { "{}" }.into()))
+    }
+
+    fn on_network<T>(f: impl FnOnce(&Network) -> T) -> T {
+        let forget = |here| {
+            HERE.set(here);
+            *lock(&memory().hint) = None;
+        };
+        forget((Some("11".into()), 20 * 60_000));
+        let n = Rc::new(Network {
+            system: RefCell::new(Box::new(dead)),
+            bootstrap: RefCell::new(Box::new(works)),
+            asked: RefCell::default(),
+        });
+        let to = n.clone();
+        let answer = move |a: &Asked| {
+            let (way, reply) = if a.at.is_none() { ("system", &to.system) } else { ("bootstrap", &to.bootstrap) };
+            assert!(a.at.is_none() || a.at == BOOTSTRAP);
+            let what = match a.url.strip_prefix(API).unwrap() {
+                "/auth/v1/token" => "token",
+                "/accounts/v1/devices" => "devices",
+                "/accounts/v1/devices/dev-1" => "device",
+                "/public/relays/wireguard/v2" => "list",
+                other => other,
+            };
+            to.asked.borrow_mut().push(format!("{way} {} {what}", a.method));
+            reply.borrow()(a)
+        };
+        let result = http::fake::reached(answer, || f(&n));
+        forget((None, 0));
+        result
+    }
+
+    fn blob_of(device: &str) -> String {
+        encode(&Account { device_id: device.into(), ..acct() }).unwrap()
+    }
+
+    fn read() -> Result<Vec<Country>> {
+        Mullvad.countries("")
+    }
+
+    #[test]
+    fn relay_list_uses_bootstrap_after_socket_timeout() {
+        on_network(|n| {
+            n.bootstrap(|a| {
+                assert_eq!(("GET", "", 0), (a.method, a.body, a.headers.len()));
+                works(a)
+            });
+            assert!(read().unwrap().is_empty());
+            assert_eq!(["system GET list", "bootstrap GET list"], *n.asked());
+        });
+    }
+
+    #[test]
+    fn a_real_api_error_does_not_switch_addresses() {
+        on_network(|n| {
+            n.system(|_| Ok((429, String::new())));
+            assert!(matches!(read(), Err(Error::Status { code: 429 })));
+            assert_eq!(["system GET list"], *n.asked());
+        });
+    }
+
+    /// The public key in a registration, and the device list with a device `id` that has it.
+    fn registered(body: &str) -> String {
+        body.split('"').nth(3).unwrap().to_string()
+    }
+
+    fn listing(id: &str, key: &RefCell<String>) -> Result<(u16, String)> {
+        let key = key.borrow();
+        Ok((200, format!(r#"[{{"id":"{id}","pubkey":"{key}","ipv4_address":"10.66.0.2/32"}}]"#)))
+    }
+
+    #[test]
+    fn a_lost_bootstrap_registration_reply_uses_device_list_instead_of_another_post() {
+        on_network(|n| {
+            let key = RefCell::new(String::new());
+            n.bootstrap(move |a| match a.method {
+                _ if a.url.ends_with("/token") => works(a),
+                "POST" => {
+                    key.replace(registered(a.body));
+                    dead(a)
+                }
+                _ => {
+                    assert_eq!([("Authorization", "Bearer test-token")], a.headers);
+                    listing("device-id", &key)
+                }
+            });
+            let signed = Mullvad.sign_in(&input(&[("account", "1234567890123456")])).unwrap();
+            assert_eq!("device-id", account(&signed).unwrap().device_id);
+            let asked =
+                ["system POST token", "bootstrap POST token", "bootstrap POST devices", "bootstrap GET devices"];
+            assert_eq!(asked, *n.asked());
+        });
+    }
+
+    const NO_ACCOUNT: (u16, &str) = (400, r#"{"code":"INVALID_ACCOUNT"}"#);
+
+    /// What the API answers to a sign-in and to what follows it (none: no answer).
+    fn answers(n: &Network, token: Option<(u16, &'static str)>, device: Option<(u16, &'static str)>) {
+        n.asked();
+        n.system(move |a| {
+            let reply = if a.url.ends_with("/token") { token } else { device };
+            reply.map_or_else(|| dead(a), |(code, body)| Ok((code, body.into())))
+        });
+        n.bootstrap(dead);
+    }
+
+    /// A device counts as removed only when Mullvad says so itself: it, or its account, is unknown.
+    #[test]
+    fn revoked_only_on_mullvads_own_answer() {
+        on_network(|n| {
+            let ok = Some((200, TOKEN));
+            for (token, device, revoked) in [
+                (ok, Some((404, "")), true),
+                (Some(NO_ACCOUNT), None, true),
+                (ok, Some((200, "{}")), false),
+                (ok, Some((401, "")), false),
+                (ok, Some((403, "")), false),
+                (ok, Some((503, "")), false),
+                (ok, None, false),
+                (Some((401, "")), None, false),
+                // The token's own 404 says nothing of the device.
+                (Some((404, "")), Some((404, "")), false),
+                (None, None, false),
+            ] {
+                answers(n, token, device);
+                assert_eq!(revoked, Mullvad.revoked(&blob_of("dev-1")), "{token:?} {device:?}");
+            }
+        });
+    }
+
+    /// A sign-out frees the slot when it removes the device, or when the device or its account was already gone.
+    #[test]
+    fn released_also_when_the_account_is_gone() {
+        on_network(|n| {
+            let ok = Some((200, TOKEN));
+            for (token, device, released) in [
+                (ok, Some((200, "")), true),
+                (ok, Some((404, "")), true),
+                (Some((401, "")), None, false),
+                (Some((404, "")), None, false),
+                (ok, Some((503, "")), false),
+                (None, None, false),
+            ] {
+                answers(n, token, device);
+                assert_eq!(released, Mullvad.sign_out(&blob_of("dev-1")), "{token:?} {device:?}");
+            }
+            answers(n, Some(NO_ACCOUNT), None);
+            assert!(Mullvad.sign_out(&blob_of("dev-1")));
+            assert_eq!(["system POST token"], *n.asked(), "nothing left to remove");
+        });
+    }
+
+    #[test]
+    fn direct_fallback_is_remembered_across_independent_device_checks() {
+        on_network(|n| {
+            assert!(!Mullvad.revoked(&blob_of("dev-1")));
+            assert_eq!(["system POST token", "bootstrap POST token", "bootstrap GET device"], *n.asked());
+            assert!(!Mullvad.revoked(&blob_of("dev-1")));
+            assert_eq!(["bootstrap POST token", "bootstrap GET device"], *n.asked());
+        });
+    }
+
+    #[test]
+    fn warmed_catalogue_path_keeps_the_device_delete_single_shot() {
+        on_network(|n| {
+            read().unwrap();
+            n.asked();
+            n.system(works);
+            n.bootstrap(|a| if a.method == "DELETE" { dead(a) } else { works(a) });
+            assert!(!Mullvad.sign_out(&blob_of("dev-1")));
+            assert_eq!(["bootstrap POST token", "bootstrap DELETE device"], *n.asked());
+        });
+    }
+
+    #[test]
+    fn cached_transport_failure_can_switch_the_token_before_deleting_once() {
+        on_network(|n| {
+            read().unwrap();
+            n.asked();
+            n.system(works);
+            n.bootstrap(dead);
+            assert!(Mullvad.sign_out(&blob_of("dev-1")));
+            assert_eq!(["bootstrap POST token", "system POST token", "system DELETE device"], *n.asked());
+        });
+    }
+
+    #[test]
+    fn warmed_token_http_error_does_not_retry_or_mutate() {
+        on_network(|n| {
+            read().unwrap();
+            n.asked();
+            n.system(works);
+            n.bootstrap(|_| Ok((429, "{}".into())));
+            assert!(!Mullvad.sign_out(&blob_of("dev-1")));
+            assert_eq!(["bootstrap POST token"], *n.asked());
+        });
+    }
+
+    #[test]
+    fn unsuccessful_token_does_not_warm_the_network_preference() {
+        on_network(|n| {
+            n.bootstrap(|_| Ok((503, "{}".into())));
+            for _ in 0..2 {
+                assert!(!Mullvad.revoked(&blob_of("dev-1")));
+                assert_eq!(["system POST token", "bootstrap POST token"], *n.asked());
+            }
+        });
+    }
+
+    #[test]
+    fn lost_device_creation_reply_can_be_reconciled_after_switching_networks() {
+        on_network(|n| {
+            read().unwrap();
+            n.asked();
+            let key = Rc::new(RefCell::new(String::new()));
+            let made = key.clone();
+            n.system(move |a| if a.url.ends_with("/devices") { listing("new-device", &key) } else { dead(a) });
+            n.bootstrap(move |a| match a.method {
+                _ if a.url.ends_with("/token") => works(a),
+                "POST" => {
+                    made.replace(registered(a.body));
+                    moved_to(Some("42"));
+                    dead(a)
+                }
+                _ => dead(a),
+            });
+            let signed = Mullvad.sign_in(&input(&[("account", "1234567890123456")])).unwrap();
+            assert_eq!("new-device", account(&signed).unwrap().device_id);
+            let asked =
+                ["bootstrap POST token", "bootstrap POST devices", "bootstrap GET devices", "system GET devices"];
+            assert_eq!(asked, *n.asked());
+        });
+    }
+
+    #[test]
+    fn bootstrap_preference_expires_and_stays_on_one_network() {
+        on_network(|n| {
+            let asks = |expected: &[&str]| {
+                read().unwrap();
+                assert_eq!(expected, n.asked());
+            };
+            let (both, warm) = (["system GET list", "bootstrap GET list"], ["bootstrap GET list"]);
+            asks(&both);
+            asks(&warm);
+            minutes_pass(5);
+            asks(&both);
+            moved_to(Some("12"));
+            asks(&both);
+            asks(&warm);
+            // Nor is anything remembered of a network that isn't known.
+            moved_to(None);
+            asks(&both);
+            asks(&both);
+            // One left before the answer came isn't the one that answered.
+            moved_to(Some("13"));
+            n.bootstrap(|a| {
+                moved_to(Some("14"));
+                works(a)
+            });
+            asks(&both);
+            moved_to(Some("13"));
+            asks(&both);
+            asks(&both);
+        });
+    }
+
+    #[test]
+    fn hinted_http_errors_stay_on_their_path_and_transport_failure_discards_the_hint() {
+        on_network(|n| {
+            read().unwrap();
+            n.asked();
+            n.bootstrap(|_| Ok((429, "{}".into())));
+            assert!(matches!(read(), Err(Error::Status { code: 429 })));
+            assert_eq!(["bootstrap GET list"], *n.asked());
+            n.bootstrap(dead);
+            n.system(works);
+            read().unwrap();
+            assert_eq!(["bootstrap GET list", "system GET list"], *n.asked());
+            read().unwrap();
+            assert_eq!(["system GET list"], *n.asked());
+        });
+    }
+
+    const NL: &str = r#"{"hostname":"nl-ams-wg-001","location":"nl-ams","active":true,"ipv4_addr_in":"185.65.135.7","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI="}"#;
+
+    const SE: &str = r#"{"hostname":"se-sto-wg-001","location":"se-sto","active":true,"ipv4_addr_in":"185.65.135.8","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI="}"#;
+
+    fn relays(rs: &[&str]) -> String {
+        format!(
+            r#"{{"locations":{{"nl-ams":{{"country":"Netherlands","city":"Amsterdam"}},"se-sto":{{"country":"Sweden","city":"Stockholm"}}}},"wireguard":{{"relays":[{}]}}}}"#,
+            rs.join(",")
+        )
+    }
+
+    /// A list that leaves the pinned relay out once is read again: a glitch must not block the pin for as long as the
+    /// connection lasts. Only a second list without it confirms it is gone; a read that failed doesn't.
+    #[test]
+    fn a_mullvad_pin_left_out_of_one_list_is_found_again_in_the_next_read() {
+        on_network(|n| {
+            let l = parse(&relays(&[NL, SE])).unwrap();
+            let pin = pinned_to("mullvad", server(&l.wireguard.relays[0], &l));
+            let reads = |second: (u16, String)| {
+                let first = Cell::new(true);
+                n.system(move |_| Ok(if first.replace(false) { (200, relays(&[SE])) } else { second.clone() }));
+                let connected = Mullvad.connect(&pin, &blob_of("dev-1"));
+                assert_eq!(2, n.asked().len());
+                connected
+            };
+            assert_eq!("nl-ams-wg-001", reads((200, relays(&[NL, SE]))).unwrap().server().host);
+            assert!(matches!(reads((503, String::new())), Err(Error::Status { code: 503 })));
+            assert!(matches!(reads((200, relays(&[SE]))), Err(Error::NoLongerOffered(_))));
+        });
     }
 }

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,18 @@ pub struct NetMonitor {
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Dropping it ends the running poll at once.
     job: Mutex<Option<mpsc::Sender<()>>>,
+}
+
+/// The connection's own monitor, for the whole app: networks have the same names wherever they are asked about.
+static SHARED: LazyLock<Arc<NetMonitor>> = LazyLock::new(Arc::default);
+
+pub fn shared() -> Arc<NetMonitor> {
+    SHARED.clone()
+}
+
+/// The network the computer is on now, also while nothing is connected; none without one.
+pub fn current() -> Option<String> {
+    SHARED.look()
 }
 
 impl Default for NetMonitor {

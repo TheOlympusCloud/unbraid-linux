@@ -15,7 +15,7 @@ use crate::health::{self, Moves, Streak};
 use crate::limits::{self, Counts};
 use crate::link_picker::{self, Picked};
 use crate::model::{Link, Location, Route, Server, Setup, TailnetDns};
-use crate::net::NetMonitor;
+use crate::net::{self, NetMonitor};
 use crate::networks;
 use crate::providers::{self, AUTO, PORT_OPT};
 use crate::store::Store;
@@ -385,8 +385,9 @@ fn send(m: Msg) -> bool {
         let (tx, rx) = mpsc::unbounded_channel();
         let me = tx.clone();
         // Made on the runtime: the engine's channel starts a task of its own.
-        app::runtime()
-            .spawn(async move { Session::new(live(), app::store().clone(), engine::get(), me).run(rx).await });
+        app::runtime().spawn(async move {
+            Session::new(live(), app::store().clone(), engine::get(), net::shared(), me).run(rx).await
+        });
         tx
     });
     inbox.send(m).is_ok()
@@ -595,7 +596,13 @@ struct Session {
 }
 
 impl Session {
-    fn new(live: &'static Live, store: Arc<Store>, engine: &'static Engine, me: Inbox) -> Session {
+    fn new(
+        live: &'static Live,
+        store: Arc<Store>,
+        engine: &'static Engine,
+        net: Arc<NetMonitor>,
+        me: Inbox,
+    ) -> Session {
         // Only a program the engine can tell apart: one that other programs share would take them out of the VPN too.
         let own = std::env::current_exe()
             .ok()
@@ -606,7 +613,7 @@ impl Session {
             store,
             engine,
             me,
-            net: Arc::new(NetMonitor::default()),
+            net,
             own,
             watch: None,
             health: None,
@@ -2574,7 +2581,8 @@ mod tests {
 
     fn session_on(dir: &Path, engine: Engine) -> (Session, mpsc::UnboundedReceiver<Msg>) {
         let (me, inbox) = mpsc::unbounded_channel();
-        (Session::new(Box::leak(Box::default()), test_store(dir), Box::leak(Box::new(engine)), me), inbox)
+        let (live, engine) = (Box::leak(Box::default()), Box::leak(Box::new(engine)));
+        (Session::new(live, test_store(dir), engine, Arc::default(), me), inbox)
     }
 
     /// A pinned server found no longer offered stays refused while connected, but not another one of its host name.
