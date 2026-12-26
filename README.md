@@ -386,8 +386,9 @@ as Mullvad's own apps do; there is nothing to set.
 
 Mullvad rents some of its servers. *Mullvad-owned servers only*, on its page in Settings, leaves those out. Connected
 routes follow at once: one on a rented server stops and moves to an owned one, or its apps have no internet when its
-country or city has none. The same happens when unbraid next reads Mullvad's list and it says that a server is rented. A
-server you pinned stays.
+country or city has none. The same happens when unbraid next reads Mullvad's list and it says that a server is rented.
+After unbraid starts, these routes have no internet until it has read that list once. None of this applies to a server
+you pinned.
 
 ```bash
 unbraid provider set mullvad owned on

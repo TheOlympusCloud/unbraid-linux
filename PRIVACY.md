@@ -59,9 +59,9 @@ connects to, and why.
   `stun.cloudflare.com`, or a TLS handshake with `www.google.com`, shows that the tunnel still carries traffic. When
   every tunnel fails, one HTTPS request to `www.google.com` over your own network tells whether your network or the
   servers are down. When that fails too and a Mullvad route uses *Disguise*, Mullvad's fixed address above is asked.
-- **Your exits' addresses**, while Routes is on screen. After a connect or a server change, one request through each
-  tunnel to Cloudflare's trace page (`www.cloudflare.com` or `one.one.one.one`) shows the address the tunnel leaves
-  from. It is never made for Direct.
+- **Your exits' addresses**, while Routes is on screen. After a connect, a server change, or when a tunnel answers
+  again, one request through each tunnel to Cloudflare's trace page (`www.cloudflare.com` or `one.one.one.one`) shows the
+  address the tunnel leaves from. It is never made for Direct.
 - **Name lookups:**
   - An app on a VPN route has its names looked up inside that route's tunnel, by the resolver its server or provider
     gives, or else by Quad9 (`9.9.9.9`). A website you gave a VPN route is looked up that way for every app.
