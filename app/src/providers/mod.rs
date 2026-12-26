@@ -186,6 +186,10 @@ pub trait Provider: Send + Sync {
     fn countries(&self, account: &str) -> Result<Vec<Country>>;
     /// Picks the best server for `loc` and returns a ready tunnel.
     fn connect(&self, loc: &Location, account: &str) -> Result<Link>;
+    /// Whether `server`, of a route without a pinned one, still fits the settings on its page as its last list says.
+    fn suits(&self, _server: &Server) -> bool {
+        true
+    }
     /// Up to `limit` servers for a manual pick, best first.
     fn servers(&self, _loc: &Location, _account: &str, _limit: usize) -> Result<Vec<Server>> {
         Ok(vec![])
@@ -418,6 +422,10 @@ static OPT: RwLock<Option<Lookup>> = RwLock::new(None);
 /// A provider page setting's saved value, for choices made outside [`Provider::connect`]'s arguments: the provider's
 /// default until the app points it at the saved settings ([`set_opt`]).
 pub fn opt(provider: &str, key: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(given) = tests::given(provider, key) {
+        return Some(given);
+    }
     let lookup = OPT.read().unwrap_or_else(PoisonError::into_inner).clone();
     match lookup {
         Some(f) => f(provider, key),
@@ -474,6 +482,7 @@ pub(crate) mod tests {
     use crate::model::WgPeer;
     use crate::snapshot::Snapshot;
     use serde_json::{Map, Value, json};
+    use std::cell::RefCell;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -508,6 +517,27 @@ pub(crate) mod tests {
             Link::Wg { peer, .. } => peer,
             _ => panic!("not a WireGuard tunnel"),
         }
+    }
+
+    thread_local!(static GIVEN: RefCell<HashMap<(String, String), String>> = RefCell::default());
+
+    /// What [`give`] set on this thread, for [`opt`].
+    pub(super) fn given(provider: &str, key: &str) -> Option<String> {
+        GIVEN.with_borrow(|g| g.get(&(provider.into(), key.into())).cloned())
+    }
+
+    /// Sets what [`opt`] says on this thread, until the [`with_opts`] it is in ends.
+    pub(crate) fn give(provider: &str, key: &str, value: &str) {
+        GIVEN.with_borrow_mut(|g| g.insert((provider.into(), key.into()), value.into()));
+    }
+
+    /// Runs `f` with `provider`'s page saying `set` on this thread.
+    pub(crate) fn with_opts<T>(provider: &str, set: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        let before = GIVEN.with_borrow(Clone::clone);
+        set.iter().for_each(|(key, value)| give(provider, key, value));
+        let result = f();
+        GIVEN.set(before);
+        result
     }
 
     fn down<T>() -> Result<T> {

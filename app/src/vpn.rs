@@ -17,7 +17,7 @@ use crate::link_picker::{self, Picked};
 use crate::model::{Link, Location, Route, Server, Setup, TailnetDns};
 use crate::net::{self, NetMonitor};
 use crate::networks;
-use crate::providers::{self, AUTO, PORT_OPT};
+use crate::providers::{self, AUTO, PORT_OPT, mullvad};
 use crate::store::Store;
 use crate::ts_devices::{self, TsDirectory};
 use crate::ts_login::{self, SignIn};
@@ -778,6 +778,7 @@ impl Session {
         // The app's own tests get a fresh way in with each engine start (see apply); none until it runs.
         self.live.set_probe(None);
         let keep = if again { self.links.clone() } else { IndexMap::new() };
+        let owned = mullvad::owned_changes(); // before any server is picked, so no change is missed
         let picked = self.pick_links(&setup, keep, &accounts, IndexSet::new(), again).await;
         self.apply(&setup, &picked, &accounts).await?;
         self.hold = None;
@@ -800,7 +801,9 @@ impl Session {
         // Anything edited while connecting is picked up here: only the applied setup is skipped. Setup edits and
         // sign-ins and sign-outs both change what the engine must run.
         replace(&mut self.health, watch_health(self.me.clone(), self.live, self.net.clone(), self.store.clone()));
-        replace(&mut self.watch, watch_edits(self.store.clone(), self.me.clone(), self.live));
+        let (edits, lists) =
+            (watch_edits(self.store.clone(), self.me.clone(), self.live), watch_lists(owned, self.me.clone()));
+        replace(&mut self.watch, async { _ = tokio::join!(edits, lists) });
         replace(&mut self.pool, watch_pool(self.me.clone(), self.engine));
         if again && waits(&picked) {
             self.reload(Reload::default()).await;
@@ -1241,8 +1244,9 @@ impl Session {
 
     /// While a provider is asked for a server, apps moving off Direct already leave through their new route, or wait blocked
     /// if that is the one still waiting (`ready`): never on their real address for the time it takes. A tunnel whose account
-    /// was signed out or refused stops now too, not once the others are found. So does one that goes another way now,
-    /// through another route or in a disguise, and what moves onto such a route leaves its old one.
+    /// was signed out or refused stops now too, not once the others are found. So does one whose server its provider's
+    /// settings rule out, and one that goes another way now, through another route or in a disguise, and what moves onto
+    /// such a route leaves its old one.
     fn cant_wait(&self, setup: &Setup, ready: &Picked) -> bool {
         let was = self.applied.as_ref();
         let running = |id: &String| self.links.contains_key(id);
@@ -1257,6 +1261,7 @@ impl Session {
         ready.blocked.iter().any(blocked)
             || self.links.keys().any(|id| via(setup, id) != was.and_then(|w| via(w, id)))
             || !link_picker::exposed_routes(setup, was, &self.links).is_empty()
+            || !link_picker::still_suits(setup, &self.links, &providers::get)
             || link_picker::leaves_direct(was, setup, &routes)
     }
 
@@ -1268,6 +1273,11 @@ impl Session {
             || self.store.current() != p.setup
             || self.store.current_accounts() != p.accounts
         {
+            return;
+        }
+        // A list read meanwhile rules out a server picked from an older one: picked again.
+        if !link_picker::still_suits(&p.setup, &picked.links, &providers::get) {
+            let _ = self.me.send(Msg::Reload(Reload::default()));
             return;
         }
         self.note_refusals(&p.setup, &p.accounts, &picked);
@@ -2131,6 +2141,18 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
         if m.any_movable || !dropped.is_empty() {
             let (keep, keep_from) = (Some(m.keep), m.generation);
             let _ = me.send(Msg::Reload(Reload { keep, avoid: m.avoid, keep_from, health: true }));
+        }
+    }
+}
+
+/// Has the connection look at its tunnels again when a list read anywhere, a server picker's too, changes which relays
+/// Mullvad owns ([`providers::Provider::suits`]).
+async fn watch_lists<T>(mut owned: watch::Receiver<T>, me: Inbox) {
+    while owned.changed().await.is_ok() {
+        let suits =
+            |s: &mut Session| s.applied.as_ref().is_none_or(|a| link_picker::still_suits(a, &s.links, &providers::get));
+        if locked(&me, suits).await == Some(false) {
+            let _ = me.send(Msg::Reload(Reload::default()));
         }
     }
 }
@@ -3465,6 +3487,73 @@ mod tests {
         let r = round(&s, &mut c, 10_120_000, &["r-own"], true);
         s.judge(&mut c, &r);
         assert!(said(&s).is_empty());
+    }
+
+    fn mullvad_setup(pinned: bool) -> Setup {
+        let server = disguisable("45.142.26.2").server().clone();
+        let loc = Location { pinned: pinned.then_some(server), ..Location::of("mullvad") };
+        Setup { routes: vec![Route::new("mv", loc)], default_route: "mv".into(), ..Setup::default() }
+    }
+
+    /// Mullvad-owned servers only, turned on or with a new list that says others are: a running route on another server
+    /// stops at once, and a server picked from an older list isn't installed. A pinned one goes on.
+    #[tokio::test]
+    async fn a_rented_server_is_left_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(&dir.path().join("engine.sock"), &dir.path().join("unbraid-engine"), dir.path());
+        let (mut s, mut inbox) = session_on(dir.path(), engine);
+        let setup = mullvad_setup(false);
+        connected(&mut s, &setup);
+        s.links = [("mv".to_string(), disguisable("45.142.26.2"))].into();
+        let server = s.links["mv"].server().clone();
+        let picked = || Picked { links: s.links.clone(), remember: IndexMap::new(), blocked: IndexMap::new() };
+        let (none, found) = (Picked { links: IndexMap::new(), ..picked() }, picked());
+        assert!(!s.cant_wait(&setup, &none));
+        providers::tests::give("mullvad", "owned", "on");
+        mullvad::tests::owns(Some(&[&server]));
+        assert!(!s.cant_wait(&setup, &none));
+
+        // Another list, read by whoever: the connection looks again by itself, once its tunnels don't suit it.
+        let watching = tokio::spawn(watch_lists(mullvad::owned_changes(), s.me.clone()));
+        let mut asks = async |s: &mut Session| {
+            let mut looked = false;
+            loop {
+                match tokio::time::timeout(Duration::from_millis(500), inbox.recv()).await {
+                    Ok(Some(Msg::Locked(f))) => {
+                        f(s);
+                        looked = true;
+                    }
+                    Ok(Some(Msg::Reload(r))) => {
+                        assert!(looked && r.keep.is_none() && !r.health);
+                        return true;
+                    }
+                    Ok(_) => panic!("another message"),
+                    Err(_) => return false,
+                }
+            }
+        };
+        tokio::task::yield_now().await;
+        let other = Server { ip: "45.142.26.3".into(), ..server.clone() };
+        mullvad::tests::owns(Some(&[&server, &other]));
+        assert!(!asks(&mut s).await);
+        mullvad::tests::owns(Some(&[&other]));
+        assert!(asks(&mut s).await);
+        watching.abort();
+        assert!(s.cant_wait(&setup, &none));
+        assert!(!s.cant_wait(&mullvad_setup(true), &none));
+
+        let asked = |s: &Session, setup: &Setup| Pending {
+            generation: s.generation,
+            setup: setup.clone(),
+            accounts: s.store.current_accounts(),
+            health: false,
+        };
+        let starts = s.starts;
+        s.picked(asked(&s, &setup), found).await;
+        assert_eq!(starts, s.starts);
+        assert!(matches!(inbox.try_recv(), Ok(Msg::Reload(_))));
+        mullvad::tests::owns(None);
+        providers::tests::give("mullvad", "owned", "off");
     }
 
     /// What the checks said before stands after a sleep, when nothing else changed; an engine start or a new network

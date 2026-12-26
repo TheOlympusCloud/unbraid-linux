@@ -282,6 +282,15 @@ pub fn pick<'p>(
             out.shift_remove(&r.id);
         }
     }
+    // A list read for a later route can rule out an earlier one's server.
+    for r in setup.active_routes().into_iter().filter(|r| !r.imported()) {
+        if let Some(p) = providers(&r.loc.provider)
+            && out.get(&r.id).is_some_and(|l| !suits(l, r, p))
+        {
+            blocked.insert(r.id.clone(), unsuited(p, r));
+            out.shift_remove(&r.id);
+        }
+    }
     // The provider's own multi-hop: the tunnel goes to its server's forwarding port at the first server. That one needs no
     // tunnel of its own: its server is asked for when nothing uses it. Anything missing blocks the route.
     let mut straight: IndexMap<String, Link> = IndexMap::new(); // as picked, for the fallback cache: a multi-hop is never reused
@@ -643,7 +652,28 @@ pub fn leaves_direct(old: Option<&Setup>, new: &Setup, routes: &IndexSet<String>
     })
 }
 
-/// A kept or cached tunnel is reused only if its provider still vouches for its server key ([`Provider::trusts`]).
+/// Whether route `r` may go on through `l`: a pinned server always, another while it suits the settings on its provider's
+/// page ([`Provider::suits`]).
+fn suits(l: &Link, r: &Route, p: &dyn Provider) -> bool {
+    r.loc.pinned.is_some() || p.suits(l.server())
+}
+
+/// Whether every provider route's tunnel in `links` may go on, as the providers' settings and latest lists are now.
+pub fn still_suits<'p>(
+    setup: &Setup,
+    links: &IndexMap<String, Link>,
+    providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
+) -> bool {
+    let fine = |r: &Route| links.get(&r.id).zip(providers(&r.loc.provider)).is_none_or(|(l, p)| suits(l, r, p));
+    setup.active_routes().into_iter().all(|r| r.imported() || fine(r))
+}
+
+fn unsuited(p: &dyn Provider, r: &Route) -> Error {
+    Error::Fail(format!("No {} server for {} suits your settings right now", p.name(), r.name()))
+}
+
+/// A kept or cached tunnel is reused only if its server suits the settings on its provider's page and the provider still
+/// vouches for its key ([`Provider::trusts`]).
 fn trusted<'p>(
     l: &Link,
     r: &Route,
@@ -651,8 +681,7 @@ fn trusted<'p>(
     providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
 ) -> bool {
     let Some(p) = providers(&r.loc.provider) else { return true };
-    let Some(acc) = accounts.get(p.id()) else { return true };
-    p.trusts(l, acc)
+    suits(l, r, p) && accounts.get(p.id()).is_none_or(|acc| p.trusts(l, acc))
 }
 
 /// `l`, or why not: an address in it is one no server can have, which would stop every route's config.
@@ -705,17 +734,18 @@ fn fresh<'p>(
         },
     };
     let taken = |s: &Server| used.contains(&format!("{}|{}", p.id(), server_id(s)));
+    let suited = |l: Link| if suits(&l, r, p) { Ok(l) } else { Err(unsuited(p, r)) };
     if pinned.is_some() || !taken(l.server()) {
-        return Ok(l);
+        return suited(l);
     }
     let other = p.servers(&loc, acc, 10).and_then(|list| match list.into_iter().find(|s| !taken(s)) {
         Some(s) => p.connect(&Location { pinned: Some(s), ..loc.clone() }, acc).map(Some),
         None => Ok(None),
     });
     match other {
-        Ok(Some(o)) => Ok(o),
+        Ok(Some(o)) if suits(&o, r, p) => Ok(o),
         Err(e @ Error::Auth { .. }) => Err(e),
-        _ => Ok(l),
+        _ => suited(l),
     }
 }
 
@@ -816,6 +846,8 @@ mod tests {
         /// [`Provider::connect`] contacts the server itself.
         contacts: bool,
         connect: Option<Connect>,
+        /// Servers its page's settings rule out, by name.
+        ruled_out: Arc<Mutex<Vec<&'static str>>>,
     }
 
     impl Fake {
@@ -829,6 +861,7 @@ mod tests {
                 hops: false,
                 contacts: false,
                 connect: None,
+                ruled_out: Arc::default(),
             }
         }
     }
@@ -876,6 +909,9 @@ mod tests {
         }
         fn falls_back(&self, account: &str) -> bool {
             account != "pasted"
+        }
+        fn suits(&self, s: &Server) -> bool {
+            !self.ruled_out.lock().unwrap().contains(&s.name.as_str())
         }
         fn native_hop(&self) -> bool {
             self.hops
@@ -948,6 +984,48 @@ mod tests {
         let r = pick_from(&setup(vec![Route::new("1", loc("NL")), Route::new("2", loc("DE"))]), &p, &none(), &[]);
         assert_eq!("a", name(&r, "1"));
         assert_eq!("bb", name(&r, "2"));
+    }
+
+    /// Two unpinned routes on one server: the other one taken for the second must suit the page's settings too, else it
+    /// shares the first's. A pinned server needn't.
+    #[test]
+    fn another_server_suits_the_page_too() {
+        let p = Fake { ruled_out: Arc::new(Mutex::new(vec!["bb"])), ..Fake::new(vec![a(), b()]) };
+        let two = setup(vec![Route::new("1", loc("NL")), Route::new("2", loc("DE"))]);
+        let out = pick_from(&two, &p, &none(), &[]);
+        assert_eq!(("a", "a"), (name(&out, "1").as_str(), name(&out, "2").as_str()));
+        let s = setup(vec![Route::new("1", loc("NL")), Route::new("2", pinned("DE", &b()))]);
+        let out = pick_from(&s, &p, &none(), &[]);
+        assert_eq!(("a", "bb"), (name(&out, "1").as_str(), name(&out, "2").as_str()));
+        assert!(still_suits(&s, &out.links, &|_| Some(&p)));
+        // The only one found, saved or running: no tunnel at all.
+        p.ruled_out.lock().unwrap().push("a");
+        assert!(!still_suits(&s, &out.links, &|_| Some(&p)));
+        let last = cached(&two.routes[0], &a());
+        let out = pick_from(&two, &p, &last, &[]);
+        assert!(out.links.is_empty() && out.blocked["1"].to_string().contains("suits your settings"));
+        assert!(pick_from(&two, &Fake { online: false, ..p }, &last, &[]).links.is_empty());
+    }
+
+    /// A list read for the second route that rules out the first one's server blocks the first.
+    #[test]
+    fn a_later_list_can_rule_out_an_earlier_server() {
+        let ruled_out = Arc::new(Mutex::new(vec![]));
+        let read = ruled_out.clone();
+        let p = Fake {
+            ruled_out,
+            connect: Some(Box::new(move |l| {
+                if l.country_code.as_deref() == Some("NL") {
+                    return Ok(link(&a()));
+                }
+                read.lock().unwrap().push("a");
+                Ok(link(&b()))
+            })),
+            ..Fake::new(vec![])
+        };
+        let out = pick_from(&setup(vec![Route::new("1", loc("NL")), Route::new("2", loc("DE"))]), &p, &none(), &[]);
+        assert_eq!(vec!["2"], out.links.keys().collect::<Vec<_>>());
+        assert!(out.blocked["1"].to_string().contains("suits your settings"));
     }
 
     #[test]

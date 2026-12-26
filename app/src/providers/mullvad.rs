@@ -13,7 +13,7 @@
 //! Its page reads the paid-until date from `GET accounts/v1/accounts/me` and the device count from the device list.
 //! Where a network blocks the API or its name, the same requests go to [`BOOTSTRAP`] ([`Api`]).
 
-use super::{AUTO, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, encode, is_io, plans, unless_io};
+use super::{AUTO, Device, Field, Limit, Opt, PORT_OPT, PROTECT, Provider, encode, is_io, opt, plans, unless_io};
 use crate::error::{Error, Result};
 use crate::manual::require;
 use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
@@ -23,8 +23,10 @@ use indexmap::{IndexMap, IndexSet};
 use rand::Rng;
 use rand::seq::IndexedRandom;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use tokio::sync::watch;
 
 /// Curve25519 key pairs in WireGuard's base64 form, for providers that register our own public key.
 pub(crate) mod wg_keys {
@@ -161,9 +163,13 @@ const UNKNOWN: &str = "Mullvad doesn't recognise that account number";
 /// Where a request to the API connects: an address, or none for its name as the computer looks it up.
 type At = Option<Ipv4Addr>;
 
+/// The relays Mullvad owns as the last list read said (host name, address, key); none until one is read.
+type Owned = Option<HashSet<(String, String, String)>>;
+
 /// What it remembers between calls, while the app runs.
 #[derive(Default)]
 struct Memory {
+    owned: watch::Sender<Owned>,
     /// The network where the API answered only at [`BOOTSTRAP`], and when that was seen.
     hint: Mutex<Option<(String, i64)>>,
 }
@@ -252,6 +258,11 @@ impl Api {
         }
         Ok(value)
     }
+}
+
+/// Follows the relays Mullvad owns: changed whenever a list read, for whatever reason, says others.
+pub(crate) fn owned_changes() -> watch::Receiver<Owned> {
+    memory().owned.subscribe()
 }
 
 pub struct Mullvad;
@@ -416,6 +427,11 @@ impl Provider for Mullvad {
         link(list.as_ref(), loc, &account(blob)?, &mut rand::rng(), owned_only())
     }
 
+    fn suits(&self, s: &Server) -> bool {
+        let relay = || (s.host.clone(), s.ip.clone(), s.public_key.clone());
+        !owned_only() || memory().owned.borrow().as_ref().is_some_and(|owned| owned.contains(&relay()))
+    }
+
     fn servers(&self, loc: &Location, _account: &str, limit: usize) -> Result<Vec<Server>> {
         let l = fetch()?;
         let mut rs = matching(&l, loc, owned_only());
@@ -544,11 +560,19 @@ pub fn account(blob: &str) -> Result<Account> {
 }
 
 fn owned_only() -> bool {
-    super::opt("mullvad", OWNED).as_deref() == Some("on")
+    opt("mullvad", OWNED).as_deref() == Some("on")
 }
 
 fn fetch() -> Result<RelayList> {
-    parse(&Api::default().get("public/relays/wireguard/v2", None)?)
+    let l = parse(&Api::default().get("public/relays/wireguard/v2", None)?)?;
+    let relay = |r: &Relay| (r.hostname.clone(), r.ip.clone(), r.public_key.clone());
+    let owned = Some(l.usable().filter(|r| r.owned).map(relay).collect());
+    memory().owned.send_if_modified(|was| {
+        let changed = *was != owned;
+        *was = owned;
+        changed
+    });
+    Ok(l)
 }
 
 pub(crate) fn parse(body: &str) -> Result<RelayList> {
@@ -693,10 +717,12 @@ fn server(r: &Relay, l: &RelayList) -> Server {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::http::fake::Asked;
-    use crate::providers::tests::{by_code, fixture, input, peer, pinned_to};
+    use crate::link_picker;
+    use crate::model::{Route, Setup};
+    use crate::providers::tests::{by_code, fixture, input, peer, pinned_to, with_opts};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use rand::SeedableRng;
@@ -1118,6 +1144,12 @@ mod tests {
         HERE.with_borrow_mut(|h| h.1 += n * 60_000);
     }
 
+    /// A list was read that says `relays` are Mullvad's own; none: no list was read yet.
+    pub(crate) fn owns(relays: Option<&[&Server]>) {
+        let relay = |s: &&Server| (s.host.clone(), s.ip.clone(), s.public_key.clone());
+        memory().owned.send_replace(relays.map(|all| all.iter().map(relay).collect()));
+    }
+
     type Reply = Box<dyn Fn(&Asked) -> Result<(u16, String)>>;
 
     /// Mullvad's API as a network lets it through: each way to it answers for itself. At first only [`BOOTSTRAP`] does.
@@ -1153,6 +1185,7 @@ mod tests {
     fn on_network<T>(f: impl FnOnce(&Network) -> T) -> T {
         let forget = |here| {
             HERE.set(here);
+            owns(None);
             *lock(&memory().hint) = None;
         };
         forget((Some("11".into()), 20 * 60_000));
@@ -1459,6 +1492,90 @@ mod tests {
             assert_eq!("nl-ams-wg-001", reads((200, relays(&[NL, SE]))).unwrap().server().host);
             assert!(matches!(reads((503, String::new())), Err(Error::Status { code: 503 })));
             assert!(matches!(reads((200, relays(&[SE]))), Err(Error::NoLongerOffered(_))));
+        });
+    }
+
+    fn plain(l: &RelayList, loc: &Location) -> Link {
+        link(Some(l), loc, &acct(), &mut rand::rng(), false).unwrap()
+    }
+
+    /// `routes`, the first one the default and an app on each other, with the Mullvad page saying `set`.
+    fn setup(routes: &[(&str, &Location)], set: &[(&str, &str)]) -> Setup {
+        let mut s = Setup {
+            routes: routes.iter().map(|(id, loc)| Route::new(id, (*loc).clone())).collect(),
+            default_route: routes[0].0.into(),
+            apps: routes[1..].iter().map(|(id, _)| (format!("app.{id}"), id.to_string())).collect(),
+            ..Setup::default()
+        };
+        s.opts.insert("mullvad".into(), input(set));
+        s
+    }
+
+    type Links = IndexMap<String, Link>;
+
+    /// What `s` runs with, from the tunnels it `keep`s and the `last` ones saved.
+    fn picked(s: &Setup, keep: &Links, last: &Links, avoid: &[&str], offline: bool) -> link_picker::Picked {
+        let accounts = input(&[("mullvad", &blob_of("dev-1"))]);
+        let avoid = avoid.iter().map(|ip| format!("mullvad|{ip}")).collect();
+        let (none, steps) = (IndexMap::new(), IndexMap::new());
+        link_picker::pick(s, keep, Some(s), &accounts, &accounts, last, &avoid, &none, offline, &steps, &|id| {
+            Some(&Mullvad as &dyn Provider).filter(|p| p.id() == id)
+        })
+    }
+
+    /// Turned on, Mullvad-owned only moves a running or saved unpinned route off a rented server, or blocks it; a pin stays.
+    #[test]
+    fn owned_only_moves_a_running_route_off_a_rented_server() {
+        on_network(|n| {
+            n.system(|_| Ok((200, fixture("providers/mullvad_relays.json"))));
+            let l = list();
+            let owned: Vec<Server> = l.usable().filter(|r| r.owned).map(|r| server(r, &l)).collect();
+            let lax = Location { region: Some("us-lax".into()), ..by_code("mullvad", "US") };
+            let us = by_code("mullvad", "US");
+            let rented = plain(&l, &lax);
+            let pin = Location { pinned: Some(rented.server().clone()), ..us.clone() };
+            let run = |loc: &Location, offline: bool| {
+                let s = setup(&[("1", loc)], &[]);
+                let last = Links::from([(link_picker::cache_key(&s.routes[0]), rented.clone())]);
+                picked(&s, &Links::from([("1".into(), rented.clone())]), &last, &[], offline)
+            };
+            assert_eq!(rented, run(&lax, false).links["1"]);
+            with_opts("mullvad", &[(OWNED, "on")], || {
+                owns(Some(&owned.iter().collect::<Vec<_>>()));
+                // Before the provider is asked, the running tunnel already stops: its apps wait blocked.
+                assert!(run(&lax, true).links.is_empty());
+                assert_eq!(rented, run(&pin, true).links["1"]);
+                let blocked = run(&lax, false);
+                assert!(blocked.links.is_empty());
+                assert!(blocked.blocked["1"].to_string().contains("Mullvad-owned"));
+                let found = run(&us, false).links["1"].server().clone();
+                assert!(found.host.starts_with("us-nyc-"));
+                assert_eq!(rented, run(&pin, false).links["1"]);
+                // Owned is confirmed for the relay as listed: another address or key under its name isn't.
+                assert!(Mullvad.suits(&found));
+                assert!(!Mullvad.suits(&Server { ip: "203.0.113.99".into(), ..found.clone() }));
+                assert!(!Mullvad.suits(&Server { public_key: "other".into(), ..found.clone() }));
+                // Without a list read to confirm it, a saved server isn't taken for owned.
+                owns(None);
+                assert!(!Mullvad.suits(&found));
+            });
+        });
+    }
+
+    /// Whoever follows the relays Mullvad owns hears of a list that says others, and only then.
+    #[test]
+    fn a_list_with_other_owned_relays_is_heard() {
+        on_network(|n| {
+            let changes = owned_changes();
+            n.system(|_| Ok((200, fixture("providers/mullvad_relays.json"))));
+            read().unwrap();
+            assert!(changes.has_changed().unwrap());
+            let changes = owned_changes();
+            read().unwrap();
+            assert!(!changes.has_changed().unwrap());
+            n.system(|_| Ok((200, fixture("providers/mullvad_app_v1.json"))));
+            read().unwrap();
+            assert!(changes.has_changed().unwrap());
         });
     }
 }
