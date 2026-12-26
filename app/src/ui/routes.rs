@@ -1218,7 +1218,7 @@ mod tests {
             (v.update, v.update_action)
         };
         let (text, action) = card(&f);
-        assert!(text.contains("bout once a day") && text.contains("normal connection"), "{text}");
+        assert!(text.contains("About once a day") && text.contains("normal connection"), "{text}");
         assert!(text.contains("GitHub sees your own IP address"), "{text}");
         assert_eq!("Turn on", action);
         for on in [true, false] {
