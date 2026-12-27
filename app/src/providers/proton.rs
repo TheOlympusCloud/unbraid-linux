@@ -219,9 +219,14 @@ fn asks_code(pending: &Session, message: &str) -> Error {
     }
 }
 
+/// The sign-in to Proton that a question held in `keep` is for.
+fn pending(keep: &IndexMap<String, String>) -> Option<Session> {
+    serde_json::from_str(keep.get(PENDING)?).ok()
+}
+
 /// Gives back the sign-in to Proton that a question still held in `keep` was for: nobody will answer it any more.
 pub fn abandon(keep: &IndexMap<String, String>) {
-    if let Some(pending) = keep.get(PENDING).and_then(|kept| serde_json::from_str::<Session>(kept).ok()) {
+    if let Some(pending) = pending(keep) {
         std::thread::spawn(move || proton_auth::revoke(&pending));
     }
 }
@@ -525,6 +530,7 @@ impl ProtonVpn {
             Err(e @ Error::Auth { .. }) => e,
             _ => return Ok(Some(session)),
         };
+        proton_directory::forget(&session.uid);
         proton_auth::revoke(&session);
         Err(refused)
     }
@@ -666,12 +672,21 @@ impl Provider for ProtonVpn {
 
     fn sign_in(&self, input: &IndexMap<String, String>) -> Result<String> {
         let get = |k: &str| input.get(k).map_or("", |v| v.trim());
-        let mut a = self.read(get("key"))?;
         let lists = get(SWITCH) == "on" || !get(USERNAME).is_empty();
-        require!(
-            lists || a.config_ip.is_some(),
-            "Choose the whole WireGuard .conf from Proton. It contains the server's public key and endpoint."
-        );
+        let read = || {
+            let a = self.read(get("key"))?;
+            require!(
+                lists || a.config_ip.is_some(),
+                "Choose the whole WireGuard .conf from Proton. It contains the server's public key and endpoint."
+            );
+            Ok(a)
+        };
+        // Signed out while Proton waited for the code, whose answer brings no config.
+        let mut a = read().inspect_err(|_| {
+            if let Some(pending) = pending(input) {
+                proton_auth::revoke(&pending);
+            }
+        })?;
         a.proton_catalogue = Some(get(SWITCH) == "on");
         a.proton_session = self.signs_in(input)?;
         encode(&a)
@@ -1737,7 +1752,7 @@ pub(crate) mod tests {
         };
         let (empty, returned) = served((200, &fake::listed(&[])));
         assert_eq!("Proton returned no WireGuard servers for this plan.", empty.unwrap_err().to_string());
-        assert!(returned);
+        assert!(returned && proton_directory::entries("uid-list").is_none());
         let (refused, returned) = served((401, r#"{"Code":401}"#));
         assert!(matches!(refused, Err(Error::Auth { .. })) && returned);
         let (later, returned) = served((503, ""));
@@ -1758,6 +1773,11 @@ pub(crate) mod tests {
             assert!(matches!(PROTON.sign_in(&answers), Err(Error::Fail(m)) if m.contains("human check")));
         });
         assert_eq!(Some("/auth/v4"), p.seen().last().map(String::as_str));
+        // The account it was to be added to is gone, and with it the config.
+        let mut answers = form(&[(CODE, "123456")]);
+        answers.insert(PENDING.into(), encode(&fake::session("orphan")).unwrap());
+        assert!(p.serve(|| PROTON.sign_in(&answers)).is_err());
+        assert_eq!(vec!["/auth/v4"], p.seen());
     }
 
     /// Signing out of an account waits for nothing when it ends a sign-in to Proton that the account now doesn't use.

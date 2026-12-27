@@ -102,7 +102,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
     // A provider whose only server list is gluetun's public one: how old it is.
     let list = pr.list_source(acc).map(|c| {
         let date = i.list_dates.get(&c).map(|t| format!(", published {}", published_on(*t))).unwrap_or_default();
-        row("Server list", format!("From gluetun's public list{date}")).icon(Glyph::Dns)
+        row("Server list", format!("From Gluetun's public list{date}")).icon(Glyph::Dns)
     });
     let plan = std::iter::once("Signed in").chain(i.plan).collect::<Vec<_>>().join(" · ");
     let device = i.device.map(|d| match &d.url {

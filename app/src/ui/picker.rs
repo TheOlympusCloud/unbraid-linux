@@ -182,7 +182,7 @@ fn no_locations(narrowed: bool, fetch: Option<&Fetch>, group: &str) -> (String, 
 
 /// What the picker says in place of Proton's places on `list`: that it needs a sign-in to Proton or a config, or that
 /// Proton's own list isn't here (`any`: it is).
-fn no_places(a: &key_provider::Account, list: Option<&str>, any: bool) -> Option<PickRow> {
+fn no_places(a: &key_provider::Account, list: Option<&str>, own: Option<&[Country]>) -> Option<PickRow> {
     let settings = |text: &str| PickRow {
         kind: PickKind::Settings,
         title: text.into(),
@@ -194,11 +194,14 @@ fn no_places(a: &key_provider::Account, list: Option<&str>, any: bool) -> Option
             "In Settings, turn on the third-party server list or sign in again with a WireGuard config from Proton.",
         )),
         (Some(proton::DIRECT), None) => Some(settings("Sign in to Proton in Settings to use its server list.")),
-        (Some(proton::DIRECT), Some(session)) if !any => Some(if proton_directory::failed(&session.uid) {
-            message("Proton's server list is unavailable. Trying again.", "")
-        } else {
-            message("Loading Proton's server list…", "")
-        }),
+        (Some(proton::DIRECT), Some(session)) => match own {
+            None if proton_directory::failed(&session.uid) => {
+                Some(message("Proton's server list is unavailable. Trying again.", ""))
+            }
+            None => Some(message("Loading Proton's server list…", "")),
+            Some([]) => Some(message("Proton lists no servers for this plan right now.", "")),
+            Some(_) => None,
+        },
         _ => None,
     }
 }
@@ -697,10 +700,11 @@ pub fn view(i: &Inputs) -> PickerView {
     // Proton: the list a click shows instead, then the config's own server, beside either list.
     if let Some((_, a)) = proton.as_ref().filter(|_| query.is_empty() && !p.mine) {
         if proton::uses_catalogue(a) && (direct || a.proton_session.is_some()) {
+            let shown = Location { group: list.map(String::from), ..Location::of(id) };
             rows.push(PickRow {
                 kind: PickKind::Source,
                 key: if direct { proton::CATALOGUE } else { proton::DIRECT }.into(),
-                title: if direct { "Proton's server list" } else { "Gluetun's server list" }.into(),
+                title: proton::list_name(&shown).unwrap_or_default().into(),
                 sub: format!("Click to browse {} instead", if direct { "Gluetun" } else { "Proton" }),
                 ..PickRow::default()
             });
@@ -792,7 +796,7 @@ pub fn view(i: &Inputs) -> PickerView {
         });
     } else if provider.is_none() {
         rows.push(message("No providers signed in. Sign in to browse their locations.", "Add a provider"));
-    } else if let Some(row) = proton.as_ref().and_then(|(_, a)| no_places(a, list, !countries.is_empty())) {
+    } else if let Some(row) = proton.as_ref().and_then(|(_, a)| no_places(a, list, own.as_deref().map(Vec::as_slice))) {
         rows.push(row);
     } else if countries.is_empty() && cached {
         // While the saved lists are still being read there is nothing to say yet.
@@ -1235,6 +1239,10 @@ mod tests {
         let v = shown(&mut w, &blob, &new);
         assert_eq!(["Proton's server list", "Configured server", "Loading Proton's server list…"], titles(&v.rows)[..]);
         assert!(v.refresh.is_none());
+        let none = Proton::new(&[("/vpn/v2", fake::PLAN), (fake::LOGICALS, &fake::listed(&[]))]);
+        assert_eq!(0, none.serve(|| proton_directory::load(&PROTON, &fake::session("picker"))).unwrap());
+        let v = shown(&mut w, &blob, &new);
+        assert_eq!(Some(&"Proton lists no servers for this plan right now."), titles(&v.rows).last());
         let nl = fake::logical("NL#1", 0, &[fake::peer("one", "8.8.8.8", fake::KEY_A, "nl-1.invalid")]);
         let answers = Proton::new(&[("/vpn/v2", fake::PLAN), (fake::LOGICALS, &fake::listed(&[nl]))]);
         assert_eq!(1, answers.serve(|| proton_directory::load(&PROTON, &fake::session("picker"))).unwrap());
