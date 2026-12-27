@@ -869,7 +869,15 @@ mod tests {
         let mut s = setup();
         let p =
             Socks5Profile { name: "Tunnel".into(), port: 1080, program: Some("firefox".into()), ..Default::default() };
-        s.servers = vec![OwnServer { id: "p".into(), wg: None, ovpn: None, ss: None, forti: None, socks5: Some(p) }];
+        s.servers = vec![OwnServer {
+            id: "p".into(),
+            wg: None,
+            ovpn: None,
+            ss: None,
+            forti: None,
+            socks5: Some(p),
+            keyless: false,
+        }];
         s.apps.insert("firefox".into(), DIRECT.into());
         let d = view(&apps(), &s, None, true, &today(), &selected("firefox"), program).detail;
         assert_eq!(vec![(DIRECT, true)], d.choices.iter().map(|c| (c.id.as_str(), c.on)).collect::<Vec<_>>());

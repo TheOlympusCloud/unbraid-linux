@@ -584,6 +584,7 @@ fn my_servers() {
         ss: None,
         forti: None,
         socks5: None,
+        keyless: false,
     }];
     p.setup.routes[3].own = Some("s1".into());
     p.nodes = vec![

@@ -166,7 +166,8 @@ impl Draft {
     /// `error`, the prompt staying open with what was typed). The window saves the server, also on the route the
     /// import is for, then clears the clipboard of [`Draft::secrets`] once it's written, and closes the prompt.
     pub fn import(&mut self) -> Option<OwnServer> {
-        let server = |wg, ovpn, ss| OwnServer { id: String::new(), wg, ovpn, ss, forti: None, socks5: None };
+        let server =
+            |wg, ovpn, ss| OwnServer { id: String::new(), wg, ovpn, ss, forti: None, socks5: None, keyless: false };
         let made = if let Some(text) = self.wg.clone() {
             wg_conf::parse(&text, &self.named("WireGuard")).map(|p| Some(server(Some(p), None, None)))
         } else if let Some((text, name)) = self.ovpn.clone() {

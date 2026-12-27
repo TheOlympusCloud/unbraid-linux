@@ -302,7 +302,15 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
                 Ok(p) => p,
                 Err(e) => return Reply::fail(USAGE, e.to_string()),
             };
-            let server = OwnServer { id: String::new(), wg: None, ovpn: None, ss: None, forti: None, socks5: Some(p) };
+            let server = OwnServer {
+                id: String::new(),
+                wg: None,
+                ovpn: None,
+                ss: None,
+                forti: None,
+                socks5: Some(p),
+                keyless: false,
+            };
             let mut r = save(ui, server);
             if r.code == OK && !says.is_empty() {
                 r.text += &format!("\n{says}");

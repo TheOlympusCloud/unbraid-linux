@@ -244,6 +244,7 @@ impl World {
                 ss: None,
                 forti: None,
                 socks5: None,
+                keyless: false,
             }],
             ..Setup::default()
         };

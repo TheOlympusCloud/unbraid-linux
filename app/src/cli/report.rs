@@ -37,6 +37,7 @@ mod tests {
                 ss: None,
                 forti: Some(forti.clone()),
                 socks5: None,
+                keyless: false,
             });
             s.routes.push(Route { forti: Some(forti.clone()), ..Route::new("office", Location::of("nord")) });
             s

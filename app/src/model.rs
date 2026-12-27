@@ -434,6 +434,10 @@ pub struct Route {
     /// of two. The first route then needs no tunnel of its own.
     #[serde(default, skip_serializing_if = "is_default")]
     pub via_native: bool,
+    /// Its own server came from a backup without keys: blocked until that server gets its config again
+    /// ([`OwnServer::keyless`]).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub keyless: bool,
 }
 
 impl Route {
@@ -456,6 +460,7 @@ impl Route {
             check_internet: None,
             via: None,
             via_native: false,
+            keyless: false,
         }
     }
 
@@ -706,9 +711,56 @@ pub struct OwnServer {
     pub forti: Option<FortiProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socks5: Option<Socks5Profile>,
+    /// Restored from a backup without keys: what is here isn't enough to connect, and its config has to be given again
+    /// ([`Setup::refilled`]).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub keyless: bool,
 }
 
 impl OwnServer {
+    /// Route `r` through this server: a copy of its config, tied to it.
+    pub fn on(&self, r: Route) -> Route {
+        Route {
+            wg: self.wg.clone(),
+            ovpn: self.ovpn.clone(),
+            ss: self.ss.clone(),
+            forti: self.forti.clone(),
+            socks5: self.socks5.clone(),
+            own: Some(self.id.clone()),
+            keyless: self.keyless,
+            ..r
+        }
+    }
+
+    /// This server without what is secret in it, as a backup without keys holds it: WireGuard keeps only its name,
+    /// endpoint and public key, OpenVPN only its name. A proxy that had no login stays whole.
+    pub fn without_secrets(&self) -> OwnServer {
+        let login = self.socks5.as_ref().is_none_or(|p| !p.username.is_empty());
+        OwnServer {
+            id: self.id.clone(),
+            wg: self.wg.as_ref().map(|w| WgPeer::new(&w.name, "", vec![], &w.public_key, &w.endpoint, vec![])),
+            ovpn: self.ovpn.as_ref().map(|o| OvpnProfile {
+                name: o.name.clone(),
+                config: String::new(),
+                username: String::new(),
+                password: String::new(),
+            }),
+            ss: self.ss.as_ref().map(|s| SsProfile { password: String::new(), plugin_opts: None, ..s.clone() }),
+            forti: self.forti.as_ref().map(|f| FortiProfile {
+                username: String::new(),
+                password: String::new(),
+                ..f.clone()
+            }),
+            socks5: self.socks5.as_ref().map(|p| Socks5Profile {
+                username: String::new(),
+                password: String::new(),
+                allow_udp: p.allow_udp && !login && !self.keyless,
+                ..p.clone()
+            }),
+            keyless: self.keyless || login,
+        }
+    }
+
     pub fn name(&self) -> String {
         self.wg
             .as_ref()
@@ -743,6 +795,42 @@ impl OwnServer {
             "S5"
         } else {
             "SS"
+        }
+    }
+}
+
+/// Gives a server's config, whichever kind it is, the name `n`.
+pub fn name_all(
+    n: &str,
+    wg: &mut Option<WgPeer>,
+    ovpn: &mut Option<OvpnProfile>,
+    ss: &mut Option<SsProfile>,
+    forti: &mut Option<FortiProfile>,
+    socks5: &mut Option<Socks5Profile>,
+) {
+    if let Some(w) = wg {
+        w.name = n.into();
+    }
+    if let Some(o) = ovpn {
+        o.name = n.into();
+    }
+    if let Some(x) = ss {
+        x.name = n.into();
+    }
+    if let Some(f) = forti {
+        f.name = n.into();
+    }
+    if let Some(p) = socks5 {
+        p.name = n.into();
+    }
+}
+
+/// An id no server in `taken` has.
+pub fn new_server_id(taken: &[OwnServer]) -> String {
+    loop {
+        let id = format!("s{:08x}", rand::random::<u32>());
+        if taken.iter().all(|s| s.id != id) {
+            return id;
         }
     }
 }
@@ -887,6 +975,10 @@ pub struct Setup {
     /// or an import replace its placeholder route. A file without it (older versions) reads as false: set up by its user.
     #[serde(skip_serializing_if = "is_default")]
     pub pristine: bool,
+    /// Apps a restored backup chose a route for that weren't installed then → until when that choice is kept for them
+    /// (ms since 1970, [`crate::backup::WAIT_MS`]).
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub waiting: IndexMap<String, i64>,
     /// Routes without apps connected only for a combined speed test; never saved.
     #[serde(skip)]
     pub testing: IndexSet<String>,
@@ -919,6 +1011,7 @@ impl Default for Setup {
             on_wifi: IndexMap::new(),
             profile: None,
             pristine: false,
+            waiting: IndexMap::new(),
             testing: IndexSet::new(),
         }
     }
@@ -979,7 +1072,7 @@ impl Setup {
     }
 
     /// The live setup as a profile: what is in use.
-    fn live(&self) -> Profile {
+    pub(crate) fn live(&self) -> Profile {
         Profile {
             name: self.profile.clone().unwrap_or_default(),
             default_route: self.default_route.clone(),
@@ -1482,11 +1575,65 @@ impl Setup {
         let same = Socks5Profile { name: old.name.clone(), allow_udp: old.allow_udp, ..to.clone() } == *old;
         let to = Some(Socks5Profile { allow_udp: to.allow_udp && same, ..to });
         let mut s = self.clone();
-        s.servers.iter_mut().find(|v| *v == was)?.socks5.clone_from(&to);
+        // Typed again, its login is what the user wants, also when it was left out of a backup.
+        let v = s.servers.iter_mut().find(|v| *v == was)?;
+        (v.socks5, v.keyless) = (to.clone(), false);
         for r in s.routes.iter_mut().filter(|r| r.own.as_ref() == Some(&was.id) && r.socks5.is_some()) {
-            r.socks5.clone_from(&to);
+            (r.socks5, r.keyless) = (to.clone(), false);
         }
         Some(s)
+    }
+
+    /// Saved server `id`, which waits for its config ([`OwnServer::keyless`]), given `server`'s, on its routes too. It
+    /// keeps its name. Why it can't be.
+    pub fn refilled(&self, id: &str, server: &OwnServer) -> Result<Setup, String> {
+        let gone = || "This server has changed meanwhile. Try again.".to_string();
+        let was = self.servers.iter().find(|v| v.id == id && v.keyless).ok_or_else(gone)?;
+        if server.keyless || was.kind() != server.kind() {
+            return Err(format!("{} needs a {} config, and this one isn't.", was.name(), was.kind()));
+        }
+        let mut new = OwnServer { id: id.into(), ..server.clone() };
+        name_all(&was.name(), &mut new.wg, &mut new.ovpn, &mut new.ss, &mut new.forti, &mut new.socks5);
+        let mut s = self.clone();
+        s.routes = s.routes.into_iter().map(|r| if r.own.as_deref() == Some(id) { new.on(r) } else { r }).collect();
+        s.servers.iter_mut().filter(|v| v.id == id).for_each(|v| *v = new.clone());
+        Ok(s)
+    }
+
+    /// Every imported route tied to a saved server: one from before saved servers existed, or whose server is gone, gets
+    /// the server with its config, or a new one.
+    pub fn with_saved_servers(&self) -> Setup {
+        let mut s = self.clone();
+        for r in s.routes.iter_mut().filter(|r| r.own_server()) {
+            if r.own.as_ref().is_some_and(|own| s.servers.iter().any(|v| v.id == *own)) {
+                continue;
+            }
+            let v = OwnServer {
+                id: new_server_id(&s.servers),
+                wg: r.wg.clone(),
+                ovpn: r.ovpn.clone(),
+                ss: r.ss.clone(),
+                forti: r.forti.clone(),
+                socks5: r.socks5.clone(),
+                keyless: r.keyless,
+            };
+            let same = |o: &&OwnServer| OwnServer { id: v.id.clone(), ..(*o).clone() } == v;
+            r.own = Some(match s.servers.iter().find(same) {
+                Some(o) => o.id.clone(),
+                None => {
+                    s.servers.push(v.clone());
+                    v.id
+                }
+            });
+        }
+        s
+    }
+
+    /// Why route `r` waits for its own server's config, left out of the backup it came from; none for any other.
+    pub fn needs_config(&self, r: &Route) -> Option<String> {
+        let waits = |own: &String| self.servers.iter().any(|v| v.id == *own && v.keyless);
+        (r.keyless || r.own.as_ref().is_some_and(waits))
+            .then(|| format!("Add the config for {} again in Settings, Providers & servers", r.name()))
     }
 
     /// Why app `pkg` stays on Direct: it runs a saved proxy.
@@ -2092,7 +2239,7 @@ mod tests {
     }
 
     fn own_server(id: &str) -> OwnServer {
-        OwnServer { id: id.into(), wg: None, ovpn: None, ss: None, forti: None, socks5: None }
+        OwnServer { id: id.into(), wg: None, ovpn: None, ss: None, forti: None, socks5: None, keyless: false }
     }
 
     fn proxy() -> Socks5Profile {

@@ -196,6 +196,11 @@ pub fn pick<'p>(
             blocked.insert(r.id.clone(), e.clone());
             continue;
         }
+        // Its server came from a backup without keys: nothing to connect with, so never a try.
+        if let Some(why) = setup.needs_config(r) {
+            blocked.insert(r.id.clone(), Error::Unsupported(why));
+            continue;
+        }
         let account = accounts.get(&r.loc.provider).filter(|_| !r.imported());
         if let Some(e) = account.zip(providers(&r.loc.provider)).and_then(|(a, p)| p.blocked(a)) {
             blocked.insert(r.id.clone(), e);

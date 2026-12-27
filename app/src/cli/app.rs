@@ -242,7 +242,15 @@ mod tests {
     fn a_proxys_program_keeps_its_route() {
         let mut s = base();
         let p = Socks5Profile { name: "Tunnel".into(), port: 1080, program: Some("ssh".into()), ..Default::default() };
-        s.servers = vec![OwnServer { id: "p".into(), wg: None, ovpn: None, ss: None, forti: None, socks5: Some(p) }];
+        s.servers = vec![OwnServer {
+            id: "p".into(),
+            wg: None,
+            ovpn: None,
+            ss: None,
+            forti: None,
+            socks5: Some(p),
+            keyless: false,
+        }];
         let w = nord(s);
         w.ui.disclosed.send_replace(true);
         w.ui.apps.send_replace(vec![apps_logic::AppInfo::new("ssh", "SSH")]);

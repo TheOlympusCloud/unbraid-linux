@@ -28,8 +28,8 @@ use crate::error::{Challenge, Error, SlotsFull};
 use crate::exit_check::{self, ExitReport};
 use crate::manual::clean_name;
 use crate::model::{
-    CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, PREVIOUS,
-    Prefs, Profile, Route, Setup, Socks5Profile, SsProfile, WgPeer,
+    CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OwnServer, PREVIOUS, Prefs, Profile,
+    Route, Setup, Socks5Profile, WgPeer, name_all, new_server_id,
 };
 use crate::prefs::SharedPreferences;
 use crate::providers::proton::{self, ProtonVpn};
@@ -407,15 +407,6 @@ fn new_id(s: &Setup) -> String {
     }
 }
 
-fn new_server_id(taken: &[OwnServer]) -> String {
-    loop {
-        let id = format!("s{:08x}", rand::random::<u32>());
-        if taken.iter().all(|s| s.id != id) {
-            return id;
-        }
-    }
-}
-
 fn next_hue(s: &Setup) -> i32 {
     (0..=6).find(|h| s.routes.iter().all(|r| r.hue != *h)).unwrap_or(s.routes.len() as i32)
 }
@@ -423,32 +414,6 @@ fn next_hue(s: &Setup) -> i32 {
 /// The viewed profile, if it exists in `s` and isn't the one in use: edits go to it alone.
 fn draft_of(viewing: Option<&str>, s: &Setup) -> Option<String> {
     viewing.filter(|n| Some(*n) != s.profile.as_deref() && s.profiles.iter().any(|p| p.name == *n)).map(str::to_string)
-}
-
-/// Gives a server's config, whichever kind it is, the name `n`.
-fn name_all(
-    n: &str,
-    wg: &mut Option<WgPeer>,
-    ovpn: &mut Option<OvpnProfile>,
-    ss: &mut Option<SsProfile>,
-    forti: &mut Option<FortiProfile>,
-    socks5: &mut Option<Socks5Profile>,
-) {
-    if let Some(w) = wg {
-        w.name = n.into();
-    }
-    if let Some(o) = ovpn {
-        o.name = n.into();
-    }
-    if let Some(x) = ss {
-        x.name = n.into();
-    }
-    if let Some(f) = forti {
-        f.name = n.into();
-    }
-    if let Some(p) = socks5 {
-        p.name = n.into();
-    }
 }
 
 /// `f` as straight RGBA: a PNG at its own size, an SVG drawn to fill 96 px.
@@ -1507,6 +1472,7 @@ impl Ui {
                             ss: None,
                             forti: None,
                             socks5: None,
+                            keyless: false,
                             ts_exit: None,
                             ts_name: None,
                             own: None,
@@ -1631,39 +1597,9 @@ impl Ui {
 
     /// Before saved servers existed, an imported config lived only in its route: save each one once and link it.
     fn save_imported_servers(&self) {
-        let unsaved = |r: &Route| r.imported() && r.ts_exit.is_none() && r.own.is_none();
-        if !self.store.current().routes.iter().any(unsaved) {
-            return;
+        if self.store.current().with_saved_servers() != self.store.current() {
+            self.store.edit(Setup::with_saved_servers);
         }
-        self.store.edit(|s| {
-            let mut n = s.clone();
-            for i in 0..n.routes.len() {
-                let r = &n.routes[i];
-                if !unsaved(r) {
-                    continue;
-                }
-                let id = match n.servers.iter().find(|v| {
-                    v.wg == r.wg && v.ovpn == r.ovpn && v.ss == r.ss && v.forti == r.forti && v.socks5 == r.socks5
-                }) {
-                    Some(v) => v.id.clone(),
-                    None => {
-                        let v = OwnServer {
-                            id: new_server_id(&n.servers),
-                            wg: r.wg.clone(),
-                            ovpn: r.ovpn.clone(),
-                            ss: r.ss.clone(),
-                            forti: r.forti.clone(),
-                            socks5: r.socks5.clone(),
-                        };
-                        let id = v.id.clone();
-                        n.servers.push(v);
-                        id
-                    }
-                };
-                n.routes[i].own = Some(id);
-            }
-            n
-        });
     }
 
     /// Saves one of the user's own servers; with a `target` ("" new route, "app:<key>" or a route id) that route uses
@@ -1708,15 +1644,7 @@ impl Ui {
         let now = self.store.current();
         let reuse = if now.route(Some(target)).is_none() { now.server_route(s, self.draft().as_deref()) } else { None };
         let Some(id) = reuse else {
-            return self.add_imported(target, |r| Route {
-                wg: s.wg.clone(),
-                ovpn: s.ovpn.clone(),
-                ss: s.ss.clone(),
-                forti: s.forti.clone(),
-                socks5: s.socks5.clone(),
-                own: Some(s.id.clone()),
-                ..r
-            });
+            return self.add_imported(target, |r| s.on(r));
         };
         if let Some(pkg) = target.strip_prefix("app:") {
             self.assign(pkg, Some(&id));
@@ -1801,6 +1729,7 @@ impl Ui {
                     ss: None,
                     forti: None,
                     socks5: None,
+                    keyless: false,
                     ts_exit: None,
                     ts_name: None,
                     own: None,
@@ -2469,7 +2398,7 @@ pub(crate) mod tests {
     fn wg(name: &str) -> OwnServer {
         let peer =
             WgPeer::new(name, "priv", vec!["10.0.0.2/32".into()], "pub", "192.0.2.1:51820", vec!["0.0.0.0/0".into()]);
-        OwnServer { id: String::new(), wg: Some(peer), ovpn: None, ss: None, forti: None, socks5: None }
+        OwnServer { id: String::new(), wg: Some(peer), ovpn: None, ss: None, forti: None, socks5: None, keyless: false }
     }
 
     fn profile<'a>(s: &'a Setup, name: &str) -> &'a Profile {

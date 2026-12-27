@@ -1686,6 +1686,7 @@ mod tests {
             ss: None,
             forti: None,
             socks5: None,
+            keyless: false,
         }];
         w.setup.routes[3].own = Some("s1".into());
         let v = w.view("lab", &p);
@@ -1774,6 +1775,7 @@ mod tests {
             ss: None,
             forti: None,
             socks5: None,
+            keyless: false,
         }];
         assert!(w.open("").mine);
     }
