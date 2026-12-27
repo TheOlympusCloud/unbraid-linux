@@ -841,7 +841,6 @@ fn f_five_thousand_websites() {
     edit(|s| s.sites.clear());
 }
 
-/// Settings that can't be opened: their page stands in front of everything until they open, or are reset.
 /// A proxy on this computer, here this test's own: Settings says which program runs it before it is saved, and has a page
 /// for it. While its program isn't named the picker won't have it as the default, and says why; its route leads back to
 /// its page.
@@ -935,6 +934,7 @@ fn g_a_proxy_on_this_computer() {
     win.ui.set_default(&default);
 }
 
+/// Settings that can't be opened: their page stands in front of everything until they open, or are reset.
 #[test]
 fn h_settings_that_cant_be_opened() {
     let _turn = turn(7);
