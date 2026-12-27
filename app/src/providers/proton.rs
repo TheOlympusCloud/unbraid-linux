@@ -502,8 +502,8 @@ impl ProtonVpn {
     }
 
     /// Signs in to Proton with the form's username and password, or with the code Proton asked for; none when the form has
-    /// neither. The account's server list is asked for at once: one Proton refuses ends the sign-in, one that can't be
-    /// reached now is tried again later.
+    /// neither. The account's server list is asked for at once: one Proton refuses ends the sign-in, as does one
+    /// too large to read; one that can't be reached now is tried again later.
     pub fn signs_in(&self, input: &IndexMap<String, String>) -> Result<Option<Session>> {
         let get = |k: &str| input.get(k).map_or("", |v| v.as_str());
         let session = if let Some(kept) = input.get(PENDING) {
@@ -528,6 +528,7 @@ impl ProtonVpn {
         let refused = match proton_directory::load(self, &session) {
             Ok(0) => Error::Fail("Proton returned no WireGuard servers for this plan.".into()),
             Err(e @ Error::Auth { .. }) => e,
+            Err(Error::Fail(m)) if m == http::TOO_LARGE => Error::Fail(m),
             _ => return Ok(Some(session)),
         };
         proton_directory::forget(&session.uid);
@@ -1755,6 +1756,8 @@ pub(crate) mod tests {
         assert!(returned && proton_directory::entries("uid-list").is_none());
         let (refused, returned) = served((401, r#"{"Code":401}"#));
         assert!(matches!(refused, Err(Error::Auth { .. })) && returned);
+        let (large, returned) = served((200, &" ".repeat(proton_auth::MAX_BODY + 1)));
+        assert!(large.unwrap_err().to_string() == http::TOO_LARGE && returned);
         let (later, returned) = served((503, ""));
         assert!(session(&later.unwrap()).is_some() && !returned);
     }

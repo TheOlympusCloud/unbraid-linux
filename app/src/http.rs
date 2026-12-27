@@ -21,7 +21,10 @@ use std::thread;
 use std::time::Duration;
 use url::{Host, Url};
 
+/// The longest reply read, unpacked: replies come compressed where the server can.
 const MAX_BODY: usize = 8 << 20;
+/// What [`answer`] says of a longer reply than it may read.
+pub const TOO_LARGE: &str = "The server's reply is too large for this version of unbraid.";
 
 /// A request with headers carries the account's credentials in them, so a 401 means they were refused. A 401 to one
 /// without, such as a public server list, is an ordinary failed request.
@@ -126,7 +129,7 @@ pub fn post_json_at(at: Option<Ipv4Addr>, url: &str, body: &str, headers: &[(&st
 }
 
 /// Status and body whatever they are, as [`post_json`], for an API that says what is wrong in the body of any request;
-/// `max` is the longest body it may send.
+/// `max` is the longest body it may send. A longer one is [`TOO_LARGE`], since asking again can't help.
 pub fn answer(
     method: Method,
     url: &str,
@@ -135,16 +138,14 @@ pub fn answer(
     max: usize,
 ) -> Result<(u16, String)> {
     let (code, reply) = exchange(method, None, url, headers, body.map(|b| (b, "application/json")), None)?;
-    Ok((code, read(reply, max)?))
+    Ok((code, read(reply, max)?.ok_or_else(|| Error::Fail(TOO_LARGE.into()))?))
 }
 
-fn read(reply: Box<dyn Read>, max: usize) -> Result<String> {
+/// The body of `reply`; none when it is longer than `max`.
+fn read(reply: Box<dyn Read>, max: usize) -> Result<Option<String>> {
     let mut b = Vec::new();
     reply.take(max as u64 + 1).read_to_end(&mut b)?;
-    if b.len() > max {
-        return Err(Error::Io("Response too large".into()));
-    }
-    Ok(String::from_utf8_lossy(&b).into_owned())
+    Ok((b.len() <= max).then(|| String::from_utf8_lossy(&b).into_owned()))
 }
 
 pub fn post_form(url: &str, form: &[(&str, &str)], headers: &[(&str, &str)]) -> Result<String> {
@@ -344,7 +345,7 @@ fn call(
     if !(200..=299).contains(&code) {
         return Err(Error::Status { code });
     }
-    read(reply, MAX_BODY)
+    read(reply, MAX_BODY)?.ok_or_else(|| Error::Io("Response too large".into()))
 }
 
 /// Sends a request once and answers with its status and its body, not read yet. `at` is where to connect ([`get_at`]).
@@ -564,14 +565,22 @@ mod tests {
 
     /// An HTTPS server on 127.0.0.1 answering "{}" to every request, for as long as the tests run; its port.
     fn serving(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> u16 {
-        answering(cert, key, "200 OK").0
+        answering(cert, key, "200 OK", b"{}").0
     }
 
-    /// As [`serving`], with that status (a redirect to itself, when it is one); its port and how often it was asked.
+    /// "{}" and 998 spaces, compressed.
+    const PACKED: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0xae, 0x55, 0x18, 0x05, 0xa3, 0x60, 0x14,
+        0x0c, 0x73, 0x00, 0x00, 0xcb, 0x90, 0x25, 0x35, 0xe8, 0x03, 0x00, 0x00,
+    ];
+
+    /// As [`serving`], with that status (a redirect to itself, when it is one) and `body`, but [`PACKED`] for whoever takes
+    /// it when that is the body; its port and how often it was asked.
     fn answering(
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
         status: &'static str,
+        body: &'static [u8],
     ) -> (u16, Arc<AtomicUsize>) {
         let tls = Arc::new(
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -588,14 +597,22 @@ mod tests {
         thread::spawn(move || {
             for tcp in listener.incoming().flatten() {
                 let mut s = BufReader::new(StreamOwned::new(ServerConnection::new(tls.clone()).unwrap(), tcp));
-                let mut line = String::new();
+                let (mut line, mut unpacks) = (String::new(), false);
                 while s.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    unpacks |= line.to_lowercase().starts_with("accept-encoding:") && line.contains("gzip");
                     line.clear();
                 }
+                let (body, kind) = match body {
+                    PACKED if unpacks => (PACKED, "Content-Encoding: gzip\r\n"),
+                    PACKED => (&b"sent as it is"[..], ""),
+                    plain => (plain, ""),
+                };
                 let mut s = s.into_inner();
                 count.fetch_add(1, Ordering::SeqCst);
-                let head = format!("HTTP/1.1 {status}\r\nLocation: https://127.0.0.1:{port}/\r\nContent-Length: 2");
-                let _ = s.write_all(format!("{head}\r\nConnection: close\r\n\r\n{{}}").as_bytes());
+                let head = format!("HTTP/1.1 {status}\r\nLocation: https://127.0.0.1:{port}/\r\n{kind}");
+                let _ = s
+                    .write_all(format!("{head}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                let _ = s.write_all(body);
                 s.conn.send_close_notify();
                 let _ = s.flush();
             }
@@ -608,7 +625,7 @@ mod tests {
     fn redirects_are_not_followed() {
         for (status, code) in [("302 Found", 302), ("307 Temporary Redirect", 307)] {
             let (cert, key) = keys("unbraid-test", None);
-            let (port, asked) = answering(cert.clone(), key, status);
+            let (port, asked) = answering(cert.clone(), key, status, b"{}");
             let url = format!("https://127.0.0.1:{port}/x");
             let pin = Some((&trusting(&cert), "unbraid-test"));
             let e = call(Method::GET, None, &url, &[("API-KEY", "k")], None, pin, true).unwrap_err();
@@ -618,6 +635,20 @@ mod tests {
             assert_eq!(code, posted);
             assert_eq!(2, asked.load(Ordering::SeqCst));
         }
+    }
+
+    /// Replies are asked for compressed, and the longest one that may be read counts unpacked.
+    #[test]
+    fn a_compressed_reply_is_unpacked_and_its_length_counts_then() {
+        let (cert, key) = keys("unbraid-test", None);
+        let (port, _) = answering(cert.clone(), key, "200 OK", PACKED);
+        let url = format!("https://127.0.0.1:{port}/x");
+        let roots = trusting(&cert);
+        let ask = |max: usize| {
+            read(exchange(Method::GET, None, &url, &[], None, Some((&roots, "unbraid-test"))).unwrap().1, max).unwrap()
+        };
+        assert_eq!(Some(format!("{{}}{}", " ".repeat(998))), ask(1000));
+        assert_eq!(None, ask(999));
     }
 
     /// A 401 means refused credentials only for a request that carried them; a public list's 401 is an ordinary failure.

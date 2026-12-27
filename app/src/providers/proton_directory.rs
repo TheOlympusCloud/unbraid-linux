@@ -339,6 +339,22 @@ pub(crate) mod tests {
         assert_eq!("test-wireguard", key_provider::account(blob).unwrap().private_key);
     }
 
+    /// All of Proton's servers fit: over 20,000, each row as long as Proton's own apps show it.
+    #[test]
+    fn a_list_as_long_as_protons_is_read() {
+        let row = |i: usize| {
+            let ip = format!("8.{}.{}.{}", i >> 16, i >> 8 & 255, i & 255);
+            let mut row = fake::logical(&format!("NL#{i}"), 0, &[fake::peer("one", &ip, KEY_A, "nl-1.proton.invalid")]);
+            row["Padding"] = "x".repeat(724 - row.to_string().len().min(700)).into();
+            row
+        };
+        let all = fake::listed(&(1..=25_000).map(row).collect::<Vec<_>>());
+        assert!(all.len() > 17 << 20, "{}", all.len());
+        let p = Proton::new(&[("/vpn/v2", fake::PLAN), (fake::LOGICALS, &all)]);
+        assert_eq!(25_000, p.serve(|| load(&PROTON, &fake::session("long"))).unwrap());
+        forget("uid-long");
+    }
+
     /// A list that can't be asked for again is used for two hours, not longer.
     #[test]
     fn a_list_is_used_until_it_is_too_old() {

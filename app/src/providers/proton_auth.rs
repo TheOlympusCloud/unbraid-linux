@@ -29,8 +29,8 @@ const TOTP: i64 = 1;
 const ONLINE: i64 = 1;
 /// The `Features` bits of Secure Core and Tor.
 const HOPS: i64 = 1 | 2;
-/// Several thousand servers are a few megabytes; anything past this is no list unbraid asked for.
-const MAX_BODY: usize = 12 << 20;
+/// Proton's 20,000 servers are about 15 MB, unpacked; anything far past that is no list unbraid asked for.
+pub(super) const MAX_BODY: usize = 64 << 20;
 
 const CREDENTIALS: &str = "Proton VPN didn't accept that username or password.";
 const HUMAN: &str = "Proton asked for a human check, which this app can't do. Sign in at protonvpn.com in a browser, then try again here.";
