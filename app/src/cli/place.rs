@@ -152,7 +152,10 @@ impl Source {
         }
         until(WAIT, || p.direct_countries(a).is_some() || proton_directory::failed(&session.uid));
         let here = p.direct_countries(a).map(|all| all.to_vec());
-        here.ok_or_else(|| Reply::fail(FAILED, "Proton's server list isn't available right now. Try again"))
+        here.ok_or_else(|| {
+            let how = format!("Read it again: unbraid provider refresh {id}");
+            Reply::fail(FAILED, format!("Proton's server list isn't available right now. {how}"))
+        })
     }
 }
 
@@ -356,6 +359,9 @@ mod tests {
         };
         let failed = |text: &str| Err((FAILED, text.to_string()));
         assert_eq!(failed("Proton's server list couldn't be read again."), read(503));
+        let source = Source::of(&PROTON, &blob, None).ok().unwrap();
+        let told = source.countries(&w.ui, "proton", false).unwrap_err().text;
+        assert!(told.ends_with("isn't available right now. Read it again: unbraid provider refresh proton"), "{told}");
         assert_eq!(Ok(1), read(200));
         assert_eq!(
             failed("Proton's server list couldn't be read again. The one from before is still used."),
