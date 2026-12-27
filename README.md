@@ -327,16 +327,19 @@ and its login if it asks for one. unbraid only ever connects to it at 127.0.0.1.
 
 Any user's program can listen on a port of 127.0.0.1, so unbraid checks whose it is: before anything goes to the proxy,
 and every few seconds from then on. If no program listens there, another user's does, or another program than the one
-you named, the proxy's route carries nothing and its card says why; your other routes stay connected, and the route works
-again a few seconds after the proxy is back. This is a check every few seconds, not at each connection: another user of
-the computer could take the port in between. A proxy that runs as a system service, under a user of its own (Tor as most
-distributions package it), counts as another user's and isn't used.
+you named, the proxy's route carries nothing and its card says why; your other routes stay connected, and the route
+works again a few seconds after the proxy is back. This is a check every few seconds, not at each connection: another
+user of the computer could take the port in between. If unbraid can't tell which of your programs listens there, it uses
+the proxy all the same. A proxy that runs as a system service, under a user of its own (Tor as most distributions
+package it), counts as another user's and isn't used.
 
 unbraid names the program that listens on the port as you add the proxy, and keeps it on Direct in every profile, so its
-own traffic never goes back into the proxy. A script's program is its interpreter, which other scripts share, so it can't
-be named. A proxy whose program isn't named carries only the apps you put on its route: it can't be the default, or take
-websites, domains or networks. A helper program that the proxy starts, and that isn't part of the same app, follows its
-own route: put it on Direct too if you add it.
+own traffic never goes back into the proxy. That holds for everything the program sends: with `ssh` named, your other
+SSH sessions go on Direct too, and Stats leaves them out, as it can't tell them from what the proxy sends on. It stays
+there when you remove the proxy, until you give it another route. A script's program is its interpreter, which other
+scripts share, so it can't be named. A proxy whose program isn't named carries only the apps you put on its route: it
+can't be the default, or take websites, domains or networks. A helper program that the proxy starts, and that isn't part
+of the same app, follows its own route: put it on Direct too if you add it.
 
 Lookups go through the proxy over TCP. Calls, video and other UDP don't go through it until you allow that on the proxy's
 page, or with `--udp`: the proxy must support it (`ssh -D` doesn't), and another program on this computer could take over

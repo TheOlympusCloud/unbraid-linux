@@ -7,7 +7,7 @@ use crate::apps;
 use crate::model::{DIRECT, OwnServer, Setup, Socks5Profile};
 use crate::socks5::{self, Ports};
 use crate::ui::importer::Draft;
-use crate::ui::{Ui, server_text, settings as logic};
+use crate::ui::{Ui, left_direct, server_text, settings as logic};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -342,10 +342,11 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
         ServerCmd::Remove { server: key } => match find_server(&s, key) {
             Err(e) => e,
             Ok(v) => {
-                let text = server_text(&s, &v.id);
+                let text: Vec<String> =
+                    [server_text(&s, &v.id), left_direct(&s, &v.id)].into_iter().flatten().collect();
                 match ui.remove_server(&v.id) {
                     Some(refused) => Reply::fail(FAILED, refused.text()),
-                    None => Reply::ok(text.unwrap_or_default()),
+                    None => Reply::ok(text.join(" ")),
                 }
             }
         },
@@ -483,6 +484,9 @@ mod tests {
         assert_eq!((ASK, 0), (r.code, w.setup().servers.len()), "{}", r.text);
         assert_eq!(OK, ask(&w, add(port, None, Some("none"), "Tunnel")).code);
         assert_eq!(Some(&"us".to_string()), w.setup().apps.get(&me));
+        assert_eq!(OK, ask(&w, set(None, None, None, Some("sleep"), None)).code);
+        let r = ask(&w, Cmd::Server(ServerCmd::Remove { server: "Tunnel".into() }));
+        assert_eq!((OK, "sleep stays on Direct until you give it another route in Apps."), (r.code, r.text.as_str()));
         drop(listener);
         let r = ask(&w, add(port, None, None, "Later"));
         assert!(r.code == OK && r.text.contains("No program listens on port"), "{}", r.text);

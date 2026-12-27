@@ -145,12 +145,16 @@ fn server_dialogs(s: &Setup, sv: &OwnServer) -> [Dialog; 2] {
     let key = format!("remove:{}", sv.id);
     let removed = match crate::ui::server_refused(s, &sv.id) {
         Some(r) => choose_first(key, &r),
-        None => prompt(
-            key,
-            format!("Remove {}?", sv.name()),
-            crate::ui::server_text(s, &sv.id).unwrap_or_else(|| "It isn't used by any route.".into()),
-            row("Remove", "").act(Act::RemoveServer, &sv.id).danger(),
-        ),
+        None => {
+            let gone = crate::ui::server_text(s, &sv.id).unwrap_or_else(|| "It isn't used by any route.".into());
+            let left = crate::ui::left_direct(s, &sv.id).map(|l| format!(" {l}")).unwrap_or_default();
+            prompt(
+                key,
+                format!("Remove {}?", sv.name()),
+                gone + &left,
+                row("Remove", "").act(Act::RemoveServer, &sv.id).danger(),
+            )
+        }
     };
     [named, removed]
 }
@@ -285,6 +289,7 @@ mod tests {
         assert_eq!((Act::ProxyUdp, "p", false), (ask.confirm.act, ask.confirm.arg.as_str(), ask.confirm.checked));
         assert!(of(&v, "server:p").is_some() && of(&v, "remove:p").is_some() && of(&v, "program:p").is_none());
         assert_eq!("", v.groups[0].error);
+        assert_eq!("The route through it is removed. No app chose it.", of(&v, "remove:p").unwrap().text);
 
         let set = |w: &mut World, f: fn(&mut Socks5Profile)| f(w.setup.servers[1].socks5.as_mut().unwrap());
         set(&mut w, |p| (p.program, p.allow_udp, p.username) = (Some("/usr/bin/ssh".into()), true, "u".into()));
@@ -298,6 +303,17 @@ mod tests {
         assert_eq!((Act::Dialog, Act::ProxyUdp, true), (rows[0].act, rows[2].act, rows[2].checked));
         assert_eq!("Its proxy isn't running", v.groups[0].error);
         assert_eq!(Act::ProxyForget, of(&v, "program:p").unwrap().confirm.act);
+        // Removing it says that its program stays on Direct, unless another proxy keeps it there anyway.
+        let left = "ssh stays on Direct until you give it another route in Apps.";
+        let gone = "The route through it is removed. No app chose it.";
+        assert_eq!(format!("{gone} {left}"), of(&v, "remove:p").unwrap().text);
+        let route = w.setup.routes.pop().unwrap();
+        assert_eq!(format!("It isn't used by any route. {left}"), of(&w.view(), "remove:p").unwrap().text);
+        w.setup.routes.push(route);
+        let other = OwnServer { id: "q".into(), ..w.setup.servers[1].clone() };
+        w.setup.servers.push(other);
+        assert_eq!(gone, of(&w.view(), "remove:p").unwrap().text);
+        w.setup.servers.pop();
         w.setup.servers.pop();
         assert_eq!("providers", w.view().page);
     }

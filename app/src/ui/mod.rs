@@ -135,6 +135,15 @@ pub fn server_text(s: &Setup, id: &str) -> Option<String> {
     routes::gone_text(s, &server_routes(s, id))
 }
 
+/// What removing saved server `id`, a proxy, leaves as it is: its program stays on Direct. None for any other server, or
+/// while another proxy names that program too.
+pub fn left_direct(s: &Setup, id: &str) -> Option<String> {
+    let app = s.servers.iter().find(|v| v.id == id)?.socks5.as_ref()?.program.as_deref()?;
+    let left = Setup { servers: s.servers.iter().filter(|v| v.id != id).cloned().collect(), ..Setup::default() };
+    let says = format!("{} stays on Direct until you give it another route in Apps.", crate::socks5::app_name(app));
+    left.runs_proxy(app).is_none().then_some(says)
+}
+
 /// Why route `id` can't be removed from `s`: it is a default, there or in a saved profile.
 pub fn route_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
     let name = s.route(Some(id)).map(Route::name);
