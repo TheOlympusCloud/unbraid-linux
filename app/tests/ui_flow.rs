@@ -877,19 +877,19 @@ fn g_a_proxy_on_this_computer() {
     let before = app::store().current().routes;
     win.open_picker(&format!("app:{program}"));
     let refused = |win: &Win| {
-        let why = win.ui.notice.send_replace(None);
-        assert!(why.is_some_and(|n| n.contains("so it stays on Direct")));
-        assert!(!w.get_picker() && app::store().current().routes == before);
+        wait_until(win, "why not", |_| picker.get_rows().iter().any(|r| r.title.contains("so it stays on Direct")));
+        assert!(w.get_picker() && app::store().current().routes == before);
     };
     picker.invoke_toggle_all();
     let germany = picker.get_rows().iter().find(|r| r.title == "Germany").expect("Germany listed").key;
     picker.invoke_choose(germany);
     refused(&win);
+    shot(&win, "15-proxy-program", 1280, 800);
     let lab = app::store().current().servers.iter().find(|v| v.wg.is_some()).unwrap().id.clone();
-    win.open_picker(&format!("app:{program}"));
     picker.invoke_tab(true);
     picker.invoke_use_server(lab.into());
     refused(&win);
+    win.close_picker();
     w.invoke_page_clicked(3);
     page.invoke_open(format!("proxy:{id}").into());
     wait_until(&win, "its page", its_page);

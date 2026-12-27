@@ -247,10 +247,11 @@ impl Picks {
         }
     }
 
-    /// Another tab: each tab searches only itself, so the search starts over.
+    /// Another tab: each tab searches only itself, so the search starts over, and what was refused was on the other.
     pub fn tab(&mut self, mine: bool) {
         self.mine = mine;
         self.query.clear();
+        self.ts_note = None;
     }
 
     /// Another provider, from its field: All countries closes.
@@ -511,7 +512,7 @@ pub fn view(i: &Inputs) -> PickerView {
     let exit_node =
         s.routes.iter().find(|r| r.ts_exit.is_some()).and_then(|r| r.ts_name.clone().or_else(|| r.ts_exit.clone()));
     let custom = s.prefs.filter.routes && !s.prefs.filter.servers().is_empty();
-    let mut rows = Vec::new();
+    let mut rows: Vec<PickRow> = p.ts_note.iter().map(|n| note(n.clone(), true)).collect();
     let mut places = IndexMap::new();
     let mut place = |rows: &mut Vec<PickRow>, row: PickRow, l: Location| {
         places.insert(row.key.clone(), l);
@@ -635,7 +636,6 @@ pub fn view(i: &Inputs) -> PickerView {
         if devices.is_empty() && own.is_empty() && typed.is_none() {
             rows.push(message("No matches", ""));
         }
-        rows.extend(p.ts_note.iter().map(|n| note(n.clone(), true)));
         if !devices.is_empty() || typed.is_some() {
             tailscale(&mut rows, &devices, true, typed);
         }
@@ -678,9 +678,6 @@ pub fn view(i: &Inputs) -> PickerView {
             }
         }
     } else if p.mine {
-        if let Some(n) = &p.ts_note {
-            rows.push(note(n.clone(), true));
-        }
         tailscale(&mut rows, &nodes, false, None);
         saved(&mut rows, &s.servers.iter().collect::<Vec<_>>());
         // Setting servers up happens in Settings; this tab only picks among them.
@@ -1541,6 +1538,11 @@ mod tests {
         );
         // A saved server found by typing can be refused too.
         p.query = "wireguard".into();
+        p.ts_note = Some("why not".into());
+        assert_eq!("why not", w.view("ts", &p).rows[0].title);
+        // So can a place, on the other tab; what was refused here isn't said there.
+        p.tab(false);
+        assert_ne!(PickKind::Note, w.view("ts", &p).rows[0].kind);
         p.ts_note = Some("why not".into());
         assert_eq!("why not", w.view("ts", &p).rows[0].title);
     }

@@ -102,13 +102,13 @@ fn place(win: &Win, key: &str) -> Option<Location> {
     win.picker.borrow().last.as_ref().and_then(|v| v.places.get(key).cloned())
 }
 
-/// Whether the picker is open for an app that stays on Direct ([`Setup::stays_direct`]): it then closes, and says why.
+/// Whether the picker is open for an app that stays on Direct ([`Setup::stays_direct`]): it then says why.
 fn stays_direct(win: &Win) -> bool {
     let why = win.picker.borrow().target.strip_prefix("app:").and_then(|pkg| win.ui.shown().stays_direct(pkg));
     let stays = why.is_some();
     if stays {
-        win.ui.notice.send_replace(why);
-        win.close_picker();
+        win.picker.borrow_mut().picks.ts_note = why;
+        win.refresh();
     }
     stays
 }
