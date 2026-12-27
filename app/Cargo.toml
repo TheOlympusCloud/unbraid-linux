@@ -30,6 +30,10 @@ rusqlite = { version = "0.41.1", features = ["bundled"] }
 aes-gcm = "0.11.1"
 base64 = "0.22"
 sha2 = "0.10"
+hmac = "0.12"
+# scrypt alone, without its own password-hash strings.
+scrypt = { version = "0.11", default-features = false }
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 sha1 = "0.10"
 rand = "0.9"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }

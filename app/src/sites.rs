@@ -26,7 +26,7 @@ static SHARED: LazyLock<HashSet<&str>> =
     LazyLock::new(|| include_str!("../assets/shared_suffixes.txt").lines().filter(|l| !l.starts_with("//")).collect());
 
 /// `name` is an ending many websites share, or holds a whole level of them ("*.kawasaki.jp" for kawasaki.jp).
-fn shared(name: &str) -> bool {
+pub(crate) fn shared(name: &str) -> bool {
     let has = |rule: String| SHARED.contains(rule.as_str());
     let above = name.split_once('.').map_or("", |(_, above)| above);
     has(name.into()) || has(format!("*.{name}")) || has(format!("*.{above}")) && !has(format!("!{name}"))

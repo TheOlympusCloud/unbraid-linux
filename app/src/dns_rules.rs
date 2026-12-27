@@ -67,6 +67,19 @@ pub fn public_ending(name: &str) -> Option<String> {
     })
 }
 
+/// Whether `rules` are as the app saves them: each name once, each server one a rule can have.
+pub fn valid(rules: &[DnsRule]) -> bool {
+    let names: IndexSet<&str> = rules.iter().map(|r| r.names.as_str()).collect();
+    names.len() == rules.len()
+        && rules.len() <= MAX
+        && rules.iter().all(|r| {
+            canonical(&r.names).as_deref() == Some(r.names.as_str())
+                && refusal(&r.names).is_none()
+                && server(&r.server).as_deref() == Some(r.server.as_str())
+                && (r.via == VIA_TS || r.via == VIA_WG)
+        })
+}
+
 /// The IPv4 address in `raw` as a rule keeps it; none when no DNS server can have it (this computer, multicast,
 /// broadcast), or when it is Tailscale's own resolver.
 pub fn server(raw: &str) -> Option<String> {
