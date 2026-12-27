@@ -1047,7 +1047,7 @@ pub fn view(i: &Inputs) -> RoutesView {
     });
     let error = error.filter(|e| !e.is_empty());
     let running_routes = || s.active_routes().into_iter().filter(|_| lit);
-    let mullvad = match running_routes().filter(|r| vpn.silent(r)).count() {
+    let mullvad = match running_routes().filter(|r| !r.imported() && vpn.silent(r)).count() {
         0 if running_routes().any(changing) => "Changing Mullvad location…",
         0 => "",
         1 => "A Mullvad route isn't answering",
@@ -1775,6 +1775,7 @@ mod tests {
             cards.filter(|c| !c.warning.is_empty()).map(|c| (c.id, c.warning)).collect()
         };
         let w = warnings(f.view(None));
+        assert!(f.view(None).sub.starts_with("Every app leaves"), "its card says it");
         assert_eq!("Doesn't work on this network", w[&s.default_route]);
         assert!(w[&own].contains("download a new one") && w["fg"].contains("Check the gateway"));
         assert_eq!("Its proxy isn't running", w["s5"]);
