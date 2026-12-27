@@ -1205,8 +1205,10 @@ impl Ui {
                         _ => f.shift_remove(id),
                     };
                 });
+                // The country of a Proton config is no list: saved, it would pass for the third-party one, turned on later.
+                let own = asked.0.as_ref().is_some_and(|a| proton::of(id).is_some() && !proton::third_party(a));
                 // A fetched list is shown even when its cache can't be written; only a saved one counts as refreshed.
-                if let (Some(Ok(c)), false) = (&got, again)
+                if let (Some(Ok(c)), false) = (&got, again || own)
                     && ui.store.set_countries(id, c)
                 {
                     ui.refreshed.send_modify(|n| *n += 1);
@@ -3345,6 +3347,19 @@ pub(crate) mod tests {
             w.ui.set_opt("proton", proton::SWITCH, "on");
             assert_eq!(&blob, &w.ui.store.current_accounts()["proton"]);
         });
+    }
+
+    /// The country a Proton config names is never saved as the third-party list: turned on while that can't be read, it
+    /// would pass for all of it.
+    #[test]
+    fn a_configs_country_is_not_saved_as_a_list() {
+        let blob = proton::tests::signed(&proton::PROTON, &proton::tests::conf("1.1.1.1:51820", "DE#1"), false);
+        let w = world(base(), &[("proton", &blob)]);
+        w.ui.refresh_countries("proton");
+        until("read", || w.ui.countries.borrow().get("proton").is_some_and(|all| all.len() == 1));
+        until("over", || !w.ui.fetches.borrow().contains_key("proton"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(w.ui.store.countries("proton").is_empty());
     }
 
     /// A code nobody will type any more: the sign-in it was for is given back at once, whether the form was closed,
