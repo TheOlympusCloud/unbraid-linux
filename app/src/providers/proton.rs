@@ -379,9 +379,13 @@ impl ProtonVpn {
         if !on(loc, DIRECT) {
             return None;
         }
+        if loc.pinned.is_none() {
+            // The picker asks this of each favourite it draws: one server there is enough, without ordering them all.
+            let here = |e: &Entry| catalog::at(e, loc) && catalog::server(e, None).is_ok_and(|s| listed_at(loc, &s));
+            return directory(a).ok()?.iter().any(here).then(|| loc.clone());
+        }
         let link = self.link(loc, a, || Ok(vec![])).ok()?;
-        let pinned = loc.pinned.as_ref().map(|_| link.server().clone());
-        Some(Location { pinned, ..loc.clone() })
+        Some(Location { pinned: Some(link.server().clone()), ..loc.clone() })
     }
 
     /// Whether a favourite can be picked while the locations of `browsing` are shown, without asking for a list.
