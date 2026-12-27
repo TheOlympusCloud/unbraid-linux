@@ -3,7 +3,7 @@
 use super::*;
 use crate::limits;
 use crate::model::OwnServer;
-use crate::providers::{self, IMPORTS};
+use crate::providers::{self, IMPORTS, proton};
 use crate::ui::status::{OLD_LIST_MS, provider_status, published_on};
 
 pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
@@ -31,8 +31,9 @@ pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
                 _ => None,
             };
             let dropping = active.iter().filter(|_| on).find_map(failing);
+            let account = i.accounts.get(id).map_or("", String::as_str);
             let old = pr
-                .list_source()
+                .list_source(account)
                 .and_then(|c| i.list_dates.get(&c).copied())
                 .filter(|t| i.now - t * 1000 > OLD_LIST_MS)
                 .map(published_on);
@@ -42,7 +43,7 @@ pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
                 stuck == Some(true),
                 on && i.setting_up.contains(id),
                 on && stuck == Some(false),
-                i.fresh.contains(id),
+                i.fresh.contains(id) || proton::of(id).is_some() && !proton::third_party(account),
                 connected,
                 dropping.as_deref(),
                 old.as_deref(),

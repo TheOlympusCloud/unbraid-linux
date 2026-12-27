@@ -6,6 +6,7 @@ use crate::error::Error;
 use crate::model::{Link, Route, Setup};
 use crate::probe;
 use crate::providers::nord::DEDICATED_IP;
+use crate::providers::proton;
 use crate::vpn::live;
 use indexmap::{IndexMap, IndexSet};
 use std::time::Duration;
@@ -17,9 +18,11 @@ pub fn eligible(r: &Route) -> bool {
     !r.imported() || r.checks_internet()
 }
 
-/// Routes that get another server when theirs is dead; a pinned one or a Dedicated IP keeps it.
+/// Routes that get another server when theirs is dead; a pinned one, a Dedicated IP or the server of Proton's config keeps
+/// it.
 pub fn movable(r: &Route) -> bool {
-    !r.imported() && r.loc.pinned.is_none() && r.loc.group.as_deref() != Some(DEDICATED_IP)
+    let fixed = [DEDICATED_IP, proton::CONFIGURED];
+    !r.imported() && r.loc.pinned.is_none() && !r.loc.group.as_deref().is_some_and(|g| fixed.contains(&g))
 }
 
 /// Routes shown as failing after a round: those `marked` before or `dead` now, still `eligible`, but for the ones that
@@ -629,6 +632,7 @@ mod tests {
         assert_eq!((true, true), verdict(&of(Location::of("nord"))));
         assert_eq!((true, false), verdict(&of(Location { pinned: Some(Server::default()), ..Location::of("nord") })));
         assert_eq!((true, false), verdict(&of(Location { group: Some(DEDICATED_IP.into()), ..Location::of("nord") })));
+        assert_eq!((true, false), verdict(&of(proton::tests::own(&proton::PROTON))));
         let own = of(Location::default());
         let wg = |allowed: &[&str]| Route {
             wg: Some(WgPeer::new("w", "k", vec![], "p", "h.example:51820", strs(allowed))),

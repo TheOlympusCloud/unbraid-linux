@@ -18,9 +18,10 @@ not to them.
 You bring the VPN. unbraid has no servers of its own and works with the accounts and servers you already have.
 
 You can sign in with NordVPN (NordLynx, OpenVPN, Double VPN and Onion over VPN), Mullvad, Private Internet Access, IVPN,
-AirVPN (with an API key: WireGuard, OpenVPN, or whichever gets through) or ExpressVPN. For Proton VPN (Free included)
-and Surfshark you add your WireGuard key once, and for Windscribe (or AirVPN without an API key) you paste one WireGuard
-config from their website. After that you choose from the servers your plan includes. You can also import your own
+AirVPN (with an API key: WireGuard, OpenVPN, or whichever gets through) or ExpressVPN. For Surfshark you add your
+WireGuard key once, and for Windscribe (or AirVPN without an API key) you paste one WireGuard config from their website.
+After that you choose from the servers your plan includes. For Proton VPN (Free included) you add the WireGuard config of
+the server you want; [its other servers](#proton-vpns-server-lists) take one more step. You can also import your own
 WireGuard or OpenVPN config, paste a Shadowsocks key, add a FortiGate SSL VPN gateway (the work VPN FortiClient and
 openfortivpn connect to), use a SOCKS5 proxy that runs on your computer (`ssh -D`, a proxy client), or join a Tailscale
 tailnet (a self-hosted Headscale works as well).
@@ -424,6 +425,31 @@ you pinned.
 
 ```bash
 unbraid provider set mullvad owned on
+```
+
+### Proton VPN's server lists
+
+Proton's config file names one server, and unbraid connects only to that one, checked against the file. For the rest of
+Proton's servers there are two lists. You choose on the sign-in form or later, on Proton's page in Settings:
+
+- *Sign in for Proton's server list* signs in to Proton with your username and password, and a two-factor code if you
+  use one. Proton gets a proof of the password, never the password, and unbraid doesn't save it. The session is saved,
+  encrypted on this computer, until you disconnect it there or sign out. A security key as the only second factor
+  doesn't work here.
+- *Use third-party server list* takes Proton's servers from gluetun's list, which Proton doesn't check. A wrong entry
+  there could send your traffic through a server that isn't Proton's. It is off until you turn it on.
+
+unbraid reads the lists again while it runs. When a route's list is turned off or disconnected, or no longer has its
+location, that route's apps have no internet until you choose another one. If you signed in to Proton VPN with an earlier
+version of unbraid, the third-party list is on and your routes keep working as they did.
+
+```bash
+unbraid provider sign-in proton --field-file key=~/proton.conf
+unbraid provider sign-in proton --field username=me --field-file password=~/.proton    # adds Proton's own list
+unbraid provider disconnect proton                        # ends that; the account and its config stay
+unbraid provider set proton third-party-list on
+unbraid locations proton --list third-party               # or proton, or config for the file's own server
+unbraid route add --provider proton --list proton --country nl
 ```
 
 ### IVPN's keys and devices

@@ -6,13 +6,13 @@
 use super::Fetch;
 use crate::http;
 use crate::model::{Country, Location, Route, Server, Setup, eq_ignore_case};
-use crate::providers::{self, Protocol, Provider, nord::OPEN_VPN_ONLY};
+use crate::providers::{self, Protocol, Provider, key_provider, nord::OPEN_VPN_ONLY, proton, proton_directory};
 use crate::ui::routes::{via_entries, via_labels};
 use crate::vpn::TsNode;
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Nord's server types, as the picker offers them and a route's place names them; none = standard servers.
 pub const NORD_GROUPS: [(Option<&str>, &str); 5] = [
@@ -71,6 +71,15 @@ pub fn picked(l: &Location) -> Location {
     let usable =
         |p: &Server| l.provider != "nord" || l.protocol.is_some() || !p.public_key.is_empty() || p.ip.is_empty();
     Location { pinned: l.pinned.clone().filter(usable), ..l.clone() }
+}
+
+/// `l`, picked, as its list has it now: Proton's own list may have changed under the picker. None when it no longer has it
+/// as it was shown.
+pub fn still_listed(l: &Location, accounts: &IndexMap<String, String>) -> Option<Location> {
+    match proton::of(&l.provider).filter(|_| proton::on(l, proton::DIRECT)) {
+        Some(p) => p.current_direct(l, &key_provider::account(accounts.get(p.id())?).ok()?),
+        None => Some(l.clone()),
+    }
 }
 
 /// The server type (NordVPN's) and protocol the picker opens on for `l`. It may name the standard servers and NordLynx
@@ -171,6 +180,32 @@ fn no_locations(narrowed: bool, fetch: Option<&Fetch>, group: &str) -> (String, 
     }
 }
 
+/// What the picker says in place of Proton's places on `list`: that it needs a sign-in to Proton or a config, or that
+/// Proton's own list isn't here (`own`: its countries, once it is).
+fn no_places(a: &key_provider::Account, list: Option<&str>, own: Option<&[Country]>) -> Option<PickRow> {
+    let settings = |text: &str| PickRow {
+        kind: PickKind::Settings,
+        title: text.into(),
+        action: "Open Settings".into(),
+        ..PickRow::default()
+    };
+    match (list, &a.proton_session) {
+        (None, _) if a.public_key.is_none() => Some(settings(
+            "In Settings, turn on the third-party server list or sign in again with a WireGuard config from Proton.",
+        )),
+        (Some(proton::DIRECT), None) => Some(settings("Sign in to Proton in Settings to use its server list.")),
+        (Some(proton::DIRECT), Some(session)) => match own {
+            None if proton_directory::failed(&session.uid) => {
+                Some(message("Proton's server list is unavailable. Trying again.", ""))
+            }
+            None => Some(message("Loading Proton's server list…", "")),
+            Some([]) => Some(message("Proton lists no servers for this plan right now.", "")),
+            Some(_) => None,
+        },
+        _ => None,
+    }
+}
+
 /// The line under the list while choices wait for a location (`protocol` and `blocking`, none = unchanged); "" none do.
 fn pending_note(protocol: Option<&str>, blocking: Option<(&str, bool)>) -> String {
     let blocking = blocking.map(|(name, on)| format!("{name} blocking {}", if on { "on" } else { "off" }));
@@ -221,6 +256,9 @@ pub struct Picks {
     /// Nord's server type, and the provider's protocol (with whose it is) and blocking on the route (none = unchanged):
     /// they wait for the next pick, and go with it.
     pub group: Option<String>,
+    /// Which of Proton's lists shows, once one is chosen; and whether it changed under a pick, which has to be made again.
+    pub list: Option<String>,
+    pub list_changed: bool,
     pub protocol: Option<(String, Option<String>)>,
     pub blocking: Option<bool>,
     /// My servers is open, not Providers.
@@ -241,7 +279,7 @@ impl Picks {
         let current = route.filter(|r| !r.imported()).map(|r| &r.loc);
         let none = shown(None, current, &signed(accounts)).is_none();
         Picks {
-            group: opening(current).0,
+            group: opening(current.filter(|l| l.provider == "nord")).0,
             mine: route.is_some_and(Route::imported) || none && (s.tailscale() || !s.servers.is_empty()),
             ..Picks::default()
         }
@@ -258,6 +296,14 @@ impl Picks {
     pub fn provider(&mut self, id: &str) {
         self.chosen = Some(id.into());
         self.all_open = false;
+        self.list(None);
+    }
+
+    /// Another of Proton's lists, or with none the one it opens on.
+    pub fn list(&mut self, list: Option<&str>) {
+        self.list = list.map(String::from);
+        self.list_changed = false;
+        self.show(Sheet::None);
     }
 
     /// Another protocol of `provider`, from its field.
@@ -345,6 +391,8 @@ pub enum PickKind {
     Server,
     /// Where servers are set up, with Open Settings.
     Settings,
+    /// The list shown, of the two a Proton account can use: a click shows the other one, `key`.
+    Source,
 }
 
 /// What a place row has at its start.
@@ -476,7 +524,15 @@ pub fn view(i: &Inputs) -> PickerView {
     let provider = shown(p.chosen.as_deref(), current, &signed);
     let id = provider.map_or("", |x| x.id());
     let nord = id == "nord";
-    let group = p.group.clone().filter(|_| nord);
+    // Proton's places come from one of three sources, and are saved under it.
+    let proton = proton::of(id).zip(i.accounts.get(id).and_then(|a| key_provider::account(a).ok()));
+    let saved = current.filter(|c| c.provider == id).and_then(|c| c.group.as_deref());
+    let list = proton.as_ref().and_then(|(x, a)| x.browsing(a, p.list.as_deref().or(saved)));
+    let direct = list == Some(proton::DIRECT);
+    let group = match &proton {
+        Some((x, a)) => x.group(a, list),
+        None => p.group.clone().filter(|_| nord),
+    };
     // Double VPN and Onion only run over OpenVPN: UDP unless TCP was chosen.
     let openvpn_only = group.as_deref().is_some_and(|g| OPEN_VPN_ONLY.contains(&g));
     let protocols = provider.map_or(&[][..], |x| x.protocols());
@@ -487,13 +543,23 @@ pub fn view(i: &Inputs) -> PickerView {
         .filter(|x| !openvpn_only || x.starts_with("openvpn"))
         .or_else(|| openvpn_only.then(|| "openvpn_udp".into()));
     // Specialty groups exist in a few countries only: list just those.
-    let narrow = group.clone().filter(|g| g != "legacy_standard");
-    let catalog = provider.and_then(|x| i.catalogs.get(x.id())).map_or(&[][..], Vec::as_slice);
+    let narrow = group.clone().filter(|g| nord && g != "legacy_standard");
+    let own = match &proton {
+        Some((x, a)) if direct => x.direct_countries(a),
+        Some((x, a)) if list.is_none() => Some(Arc::new(x.configured_countries(a))),
+        _ => None,
+    };
+    // Only gluetun's list is one of the saved ones.
+    let cached = proton.is_none() || list == Some(proton::CATALOGUE);
+    let catalog = match provider.and_then(|x| i.catalogs.get(x.id())).filter(|_| cached) {
+        Some(all) => all.as_slice(),
+        None => own.as_deref().map_or(&[][..], Vec::as_slice),
+    };
     let countries: Vec<&Country> = match i.allowed.filter(|_| narrow.is_some()) {
         Some(a) => catalog.iter().filter(|c| a.contains(&c.code)).collect(),
         None => catalog.iter().collect(),
     };
-    let has_load = provider.is_some_and(|x| x.has_load());
+    let has_load = direct || provider.is_some_and(|x| x.has_load());
     let query = p.query.trim();
     let hit = |t: &str| query.is_empty() || holds(t, query);
     let on = |l: &Location| ticked(current, l);
@@ -505,7 +571,9 @@ pub fn view(i: &Inputs) -> PickerView {
     let own_favs: Vec<&Location> = s
         .favorites
         .iter()
-        .filter(|f| f.provider == id && provider.is_some() && !stale(f) && seen.insert(f.fav_key()))
+        .filter(|f| f.provider == id && provider.is_some() && !stale(f))
+        .filter(|f| proton.as_ref().is_none_or(|(x, a)| x.favourite_available(f, a, list)))
+        .filter(|f| seen.insert(f.fav_key()))
         .collect();
     let mut nodes: Vec<&TsNode> = i.nodes.iter().collect();
     nodes.sort_by_key(|n| !n.online);
@@ -537,18 +605,22 @@ pub fn view(i: &Inputs) -> PickerView {
     let favorites = |rows: &mut Vec<PickRow>,
                      place: &mut dyn FnMut(&mut Vec<PickRow>, PickRow, Location),
                      shown: &dyn Fn(&Location) -> bool| {
-        let list: Vec<(usize, &&Location)> = own_favs.iter().enumerate().filter(|(_, f)| shown(f)).collect();
-        if list.is_empty() {
+        let favs: Vec<(usize, &&Location)> = own_favs.iter().enumerate().filter(|(_, f)| shown(f)).collect();
+        if favs.is_empty() {
             return;
         }
         rows.push(label("Favorites"));
-        for (n, f) in list {
-            let l = Location { group: group.clone(), protocol: protocol.clone(), ..(*f).clone() };
+        for (n, f) in favs {
+            let l = match &proton {
+                Some((x, a)) => x.picked_favourite(f, a, list),
+                None => Location { group: group.clone(), protocol: protocol.clone(), ..(*f).clone() },
+            };
             let row = PickRow {
                 key: format!("fav:{n}"),
                 lead: Lead::Code,
                 code: f.code(),
                 title: f.label(),
+                sub: proton::list_name(&l).unwrap_or_default().into(),
                 on: on(&l),
                 star: true,
                 starred: true,
@@ -626,6 +698,33 @@ pub fn view(i: &Inputs) -> PickerView {
             ..PickRow::default()
         });
     }
+    // Proton: the list a click shows instead, then the config's own server, beside either list.
+    if let Some((_, a)) = proton.as_ref().filter(|_| query.is_empty() && !p.mine) {
+        if proton::uses_catalogue(a) && (direct || a.proton_session.is_some()) {
+            let shown = Location { group: list.map(String::from), ..Location::of(id) };
+            rows.push(PickRow {
+                kind: PickKind::Source,
+                key: if direct { proton::CATALOGUE } else { proton::DIRECT }.into(),
+                title: proton::list_name(&shown).unwrap_or_default().into(),
+                sub: format!("Click to browse {} instead", if direct { "Gluetun" } else { "Proton" }),
+                ..PickRow::default()
+            });
+        }
+        if list.is_some() && a.public_key.is_some() {
+            let own = Location { group: Some(proton::CONFIGURED.into()), ..Location::of(id) };
+            let row = PickRow {
+                key: "configured".into(),
+                title: proton::CONFIGURED_NAME.into(),
+                sub: "From your Proton WireGuard file".into(),
+                on: on(&own),
+                ..PickRow::default()
+            };
+            place(&mut rows, row, own);
+        }
+        if p.list_changed && direct {
+            rows.push(note("Proton's server list changed. Choose a location from the updated list.", true));
+        }
+    }
     // Search covers the open tab: favourites, countries and cities, or devices and saved servers.
     if !query.is_empty() && p.mine {
         let devices: Vec<&TsNode> = nodes.iter().copied().filter(|d| hit(&d.name) || hit(&d.ip)).collect();
@@ -695,7 +794,9 @@ pub fn view(i: &Inputs) -> PickerView {
         });
     } else if provider.is_none() {
         rows.push(message("No providers signed in. Sign in to browse their locations.", "Add a provider"));
-    } else if countries.is_empty() {
+    } else if let Some(row) = proton.as_ref().and_then(|(_, a)| no_places(a, list, own.as_deref().map(Vec::as_slice))) {
+        rows.push(row);
+    } else if countries.is_empty() && cached {
         // While the saved lists are still being read there is nothing to say yet.
         if i.catalogs_read {
             let (text, retry) = no_locations(!catalog.is_empty(), i.fetches.get(id), group_label(group.as_deref()));
@@ -703,24 +804,37 @@ pub fn view(i: &Inputs) -> PickerView {
         }
     } else {
         let any = at(Location::of(id));
+        let (title, sub) = match list {
+            _ if proton.is_none() => ("", "Any country, picked on connect"),
+            Some(proton::DIRECT) => ("", "Any country from Proton's list"),
+            Some(_) => ("", "Any country from Gluetun's list"),
+            None => (proton::CONFIGURED_NAME, "The server in your Proton WireGuard file"),
+        };
         let row = PickRow {
             key: "fastest".into(),
             lead: Lead::Fastest,
-            title: if has_load { "Fastest anywhere" } else { "Automatic" }.into(),
-            sub: "Any country, picked on connect".into(),
+            title: match title {
+                "" if has_load => "Fastest anywhere",
+                "" => "Automatic",
+                own => own,
+            }
+            .into(),
+            sub: sub.into(),
             on: on(&any),
             ..PickRow::default()
         };
         place(&mut rows, row, any);
         favorites(&mut rows, &mut place, &|_| true);
-        rows.push(PickRow {
-            kind: PickKind::All,
-            title: "All countries".into(),
-            sub: if p.all_open { "" } else { "Click a country to use its fastest server" }.into(),
-            code: countries.len().to_string(),
-            on: p.all_open,
-            ..PickRow::default()
-        });
+        if !countries.is_empty() {
+            rows.push(PickRow {
+                kind: PickKind::All,
+                title: "All countries".into(),
+                sub: if p.all_open { "" } else { "Click a country to use its fastest server" }.into(),
+                code: countries.len().to_string(),
+                on: p.all_open,
+                ..PickRow::default()
+            });
+        }
         if p.all_open {
             for c in &countries {
                 let (row, l) = country_row(c);
@@ -823,10 +937,12 @@ pub fn view(i: &Inputs) -> PickerView {
             None if target == "default" => "Apps that follow the default go where you pick".into(),
             None => "Pick where this route exits".into(),
             Some(c) => {
-                let how = c
-                    .pinned
-                    .is_none()
-                    .then(|| if has_load { "fastest server" } else { "automatic server" }.to_string());
+                let how = match () {
+                    _ if proton::on(c, proton::CONFIGURED) => "configured server",
+                    _ if has_load => "fastest server",
+                    _ => "automatic server",
+                };
+                let how = c.pinned.is_none().then(|| how.to_string());
                 [route.map(Route::source), c.pinned.as_ref().map(|v| v.name.clone()).or_else(|| c.city.clone()), how]
                     .into_iter()
                     .flatten()
@@ -922,7 +1038,7 @@ pub fn view(i: &Inputs) -> PickerView {
             enabled: !custom,
         }),
         places,
-        refresh: provider.filter(|_| i.catalogs_read && countries.is_empty()).map(|x| x.id().to_string()),
+        refresh: provider.filter(|_| i.catalogs_read && cached && countries.is_empty()).map(|x| x.id().to_string()),
         narrow,
         load,
     }
@@ -1074,6 +1190,97 @@ mod tests {
         assert!(holds("Zürich", "ZÜR"));
         assert!(!holds("Italy", "France"));
         assert!(holds("Italy", ""));
+    }
+
+    /// Proton's places come from three sources, a list at a time: Proton's own once signed in to Proton, gluetun's while the
+    /// user allows it, and the config's server. What is picked is saved under the one it was picked on.
+    #[test]
+    fn protons_lists_are_browsed_apart() {
+        use crate::catalog;
+        use crate::model::stable_id;
+        use crate::providers::proton::tests::{conf, legacy, on_list, own, row, signed, with_uid};
+        use crate::providers::proton_auth::tests::{self as fake, Proton};
+        use crate::providers::proton_directory;
+        use proton::{CATALOGUE, CONFIGURED, DIRECT, PROTON};
+        let mut w = World::new();
+        w.catalogs.insert("proton".into(), catalog::countries(&[row("Norway", "NO#1", "1.1.1.2")]));
+        let shown = |w: &mut World, blob: &str, p: &Picks| {
+            w.accounts = IndexMap::from([("proton".to_string(), blob.to_string())]);
+            w.view("", p)
+        };
+        let group = |v: &PickerView, key: &str| v.places[key].group.clone();
+        let (file, new) = (conf("1.1.1.1:51820", "DE#1"), Picks { all_open: true, ..Picks::default() });
+
+        // The config alone: its server, by its name or its country. No list is asked for.
+        let v = shown(&mut w, &signed(&PROTON, &file, false), &new);
+        assert_eq!(["Configured server", "All countries", "Germany"], titles(&v.rows)[..]);
+        assert!(v.places.values().all(|l| proton::on(l, CONFIGURED)) && v.refresh.is_none());
+        let v = shown(&mut w, &signed(&PROTON, &conf("1.1.1.1:51820", ""), false), &new);
+        assert_eq!(
+            (vec!["Configured server"], None),
+            (titles(&v.rows), v.refresh.clone()),
+            "a file that names no country"
+        );
+
+        // Gluetun's list, once turned on.
+        let blob = signed(&PROTON, &file, true);
+        let v = shown(&mut w, &blob, &new);
+        assert_eq!(["Configured server", "Automatic", "All countries", "Norway"], titles(&v.rows)[..]);
+        assert_eq!(Some(CONFIGURED.into()), group(&v, "configured"));
+        assert_eq!(Some(CATALOGUE.into()), group(&v, "fastest"));
+        // An account saved before the switch existed picks from it as it did.
+        let v = shown(&mut w, &legacy(), &new);
+        assert_eq!((None, "Any country from Gluetun's list"), (group(&v, "fastest"), v.rows[1].sub.as_str()));
+
+        // Proton's own, once it is here.
+        let blob = with_uid(&blob, "picker");
+        let v = shown(&mut w, &blob, &new);
+        assert_eq!(["Proton's server list", "Configured server", "Loading Proton's server list…"], titles(&v.rows)[..]);
+        assert!(v.refresh.is_none());
+        let none = Proton::new(&[("/vpn/v2", fake::PLAN), (fake::LOGICALS, &fake::listed(&[]))]);
+        assert_eq!(0, none.serve(|| proton_directory::load(&PROTON, &fake::session("picker"))).unwrap());
+        let v = shown(&mut w, &blob, &new);
+        assert_eq!(Some(&"Proton lists no servers for this plan right now."), titles(&v.rows).last());
+        let nl = fake::logical("NL#1", 0, &[fake::peer("one", "8.8.8.8", fake::KEY_A, "nl-1.invalid")]);
+        let answers = Proton::new(&[("/vpn/v2", fake::PLAN), (fake::LOGICALS, &fake::listed(&[nl]))]);
+        assert_eq!(1, answers.serve(|| proton_directory::load(&PROTON, &fake::session("picker"))).unwrap());
+        let v = shown(&mut w, &blob, &new);
+        assert_eq!(
+            ["Proton's server list", "Configured server", "Fastest anywhere", "All countries", "Netherlands"],
+            titles(&v.rows)[..]
+        );
+        assert_eq!((PickKind::Source, CATALOGUE), (v.rows[0].kind, v.rows[0].key.as_str()));
+        assert_eq!(Some(DIRECT.into()), group(&v, "fastest"));
+        let mut other = new.clone();
+        other.list(Some(&v.rows[0].key));
+        let v = shown(&mut w, &blob, &other);
+        assert_eq!(("Gluetun's server list", DIRECT), (v.rows[0].title.as_str(), v.rows[0].key.as_str()));
+        assert_eq!(Some(CATALOGUE.into()), group(&v, "fastest"));
+
+        // A place Proton's list no longer has can't be picked: the picker says so, over the list as it is now.
+        let picked = |l: Location| still_listed(&l, &w.accounts);
+        let at = |code: &str, name: &str| Location::country("proton", stable_id(name), code, name);
+        let gone = on_list(at("NO", "Norway"), DIRECT);
+        assert!(picked(on_list(Location::of("proton"), DIRECT)).is_some() && picked(gone.clone()).is_none());
+        assert_eq!(Some(own(&PROTON)), picked(own(&PROTON)));
+        let v = shown(&mut w, &blob, &Picks { list_changed: true, ..new.clone() });
+        assert!(titles(&v.rows).contains(&"Proton's server list changed. Choose a location from the updated list."));
+
+        // Each list shows its own favourites, and the config's with either, but not on Proton's own.
+        let fav = |list: &str| on_list(at("DE", "Germany"), list).favorite();
+        w.setup.favorites = vec![fav(CATALOGUE), fav(CONFIGURED), gone.favorite()];
+        let subs = |v: &PickerView| -> Vec<String> {
+            v.rows.iter().filter(|r| r.key.starts_with("fav:")).map(|r| r.sub.clone()).collect()
+        };
+        assert!(subs(&shown(&mut w, &blob, &new)).is_empty());
+        assert_eq!(["Gluetun's server list", "Configured server"], subs(&shown(&mut w, &blob, &other))[..]);
+
+        // Signed out of Proton, a route on its list still opens there, and says what it takes.
+        w.setup.routes[0].loc = on_list(Location::of("proton"), DIRECT);
+        w.accounts = IndexMap::from([("proton".to_string(), signed(&PROTON, &file, false))]);
+        let v = w.view("nl", &w.open("nl"));
+        assert_eq!(["Configured server", "Sign in to Proton in Settings to use its server list."], titles(&v.rows)[..]);
+        assert_eq!(PickKind::Settings, v.rows[1].kind);
     }
 
     /// The new route of the approved screenshot: Fastest, the three favourites, All countries closed; Standard.

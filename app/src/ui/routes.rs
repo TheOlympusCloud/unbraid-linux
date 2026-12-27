@@ -527,7 +527,7 @@ pub fn place(r: &Route, live: Option<&VpnState>) -> String {
         _ if live.is_some_and(|v| v.on_tcp.contains(&r.id)) => Some("Using OpenVPN TCP".to_string()),
         _ => None,
     };
-    [Some(r.source()), group, Some(city.unwrap_or_else(|| "Fastest".into())), tech]
+    [Some(r.source()), group, Some(city.unwrap_or_else(|| r.loc.anywhere().into())), tech]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()

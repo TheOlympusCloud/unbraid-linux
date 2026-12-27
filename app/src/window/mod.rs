@@ -515,6 +515,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(ui.catalogs_read.subscribe());
     follow(ui.fetches.subscribe());
     follow(ui.refreshed.subscribe());
+    follow(crate::providers::proton_directory::changes());
     follow(app::store().ts_node.subscribe());
     follow(live.ts_try.subscribe());
     follow(ds::theme().subscribe());
@@ -617,6 +618,12 @@ impl Win {
 
     /// Add provider, beside the sidebar.
     pub fn add_provider(&self) {
+        self.add(None);
+    }
+
+    /// Add provider, or with `list` that provider's sign-in to Proton for Proton's own server list.
+    pub(crate) fn add(&self, list: Option<&str>) {
+        sign_in::opens(self, list);
         let mut s = self.s.borrow_mut();
         s.picker = None;
         s.adding = true;

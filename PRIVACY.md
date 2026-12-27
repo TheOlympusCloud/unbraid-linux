@@ -52,8 +52,13 @@ connects to, and why.
     time an OpenVPN route connects, and a new key for this computer's device as often as you choose. It publishes how its
     servers did; when you ask about one (on its route's page in Stats, or with `unbraid provider server`), it learns that
     server's name.
-  - ExpressVPN, Proton VPN, Surfshark and AirVPN: the server lists that the gluetun project publishes on GitHub
-    (`raw.githubusercontent.com`). Nothing about you is sent with these requests.
+  - Proton VPN: `vpn-api.proton.me`, only if you sign in to Proton for its own server list: when you do, to read your
+    plan and the list again while unbraid runs, and when you end it. It gets your username, a proof of your password
+    (never the password) and your two-factor code; unbraid keeps only the session, sealed with your logins.
+  - ExpressVPN, Surfshark, AirVPN, and Proton VPN while you let it use the third-party list: the server lists that the
+    gluetun project publishes on GitHub (`raw.githubusercontent.com`). Nothing about you is sent with these requests.
+    With the third-party list off, an account from an earlier version of unbraid still reads it to find the address of the
+    server in its own config, until you sign in again with the whole file.
 - **Tailscale**, when you turn it on: its control server (Tailscale's own, or your Headscale server), the relay servers
   that the control server names, and your own devices. The engine is built without Tailscale's log upload.
 - **Connection checks**, while connected. Through each tunnel, a small STUN query to `stun.l.google.com` or

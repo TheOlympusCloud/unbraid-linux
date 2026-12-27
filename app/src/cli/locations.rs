@@ -1,6 +1,6 @@
 //! `unbraid locations`: a provider's countries, cities and servers.
 
-use super::place::{countries, nord_group, same, signed_in};
+use super::place::{Source, nord_group, same, signed_in};
 use super::serve::table;
 use super::*;
 use crate::model::Location;
@@ -21,6 +21,10 @@ pub struct LocationsArgs {
     /// NordVPN: only countries with this server type (p2p, dedicated-ip, double-vpn, onion)
     #[arg(long)]
     pub group: Option<String>,
+    /// Proton VPN: which list: proton (its own), third-party (gluetun's) or config (the country your config names)
+    #[arg(long)]
+    #[serde(default)]
+    pub list: Option<String>,
     /// Read the provider's list again first
     #[arg(long)]
     pub refresh: bool,
@@ -31,8 +35,10 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
         Ok(x) => x,
         Err(e) => return e,
     };
-    let mut list = match countries(ui, p.id(), a.refresh) {
-        Ok(list) => list,
+    let source = Source::of(p, &account, a.list.as_deref());
+    let read = source.and_then(|s| s.countries(ui, p.id(), a.refresh).map(|list| (list, s.group)));
+    let (mut list, group) = match read {
+        Ok(x) => x,
         Err(e) => return e,
     };
     if let Some(g) = &a.group {
@@ -81,7 +87,8 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
     let mut data =
         json!({ "code": c.code, "name": c.name, "cities": c.cities.iter().map(|t| &t.name).collect::<Vec<_>>() });
     if a.servers {
-        let list = match picker::servers(&Location::country(p.id(), c.id, &c.code, &c.name), Some(&account)) {
+        let at = Location { group, ..Location::country(p.id(), c.id, &c.code, &c.name) };
+        let list = match picker::servers(&at, Some(&account)) {
             Ok(list) => list,
             Err(why) => return Reply::fail(FAILED, why),
         };

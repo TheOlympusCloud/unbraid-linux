@@ -77,7 +77,7 @@ impl Provider for ExpressVpn {
         encode(&Account { username: user.into(), password: pass.into() })
     }
 
-    fn list_source(&self) -> Option<String> {
+    fn list_source(&self, _account: &str) -> Option<String> {
         Some("expressvpn".into())
     }
 

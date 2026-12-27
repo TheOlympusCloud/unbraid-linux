@@ -6,7 +6,7 @@ use crate::dns_rules::Rules;
 use crate::error::{Error, Result};
 use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, SsHop, Ways, WgPeer};
 use crate::providers::{
-    AUTO_PROTOCOL, ENTRY_OPT, JUNK_COUNT, JUNK_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord,
+    AUTO_PROTOCOL, ENTRY_OPT, JUNK_COUNT, JUNK_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord, proton,
 };
 use crate::sites::applied;
 use crate::store::same_account;
@@ -105,9 +105,15 @@ fn pin_key(provider: &str, s: &Server) -> String {
 }
 
 /// What a pinned server no longer offered is remembered by: that server on that protocol. NordVPN's lists differ by
-/// protocol, so one without it rules out only the routes on it. None for a route without a pinned server.
+/// protocol, so one without it rules out only the routes on it, and Proton's by where they come from. None for a route
+/// without a pinned server.
 pub fn gone_key(l: &Location) -> Option<String> {
-    let mode = if l.provider == "nord" { nord::tech(l) } else { l.protocol.clone().unwrap_or_default() };
+    let mode = match l.provider.as_str() {
+        "nord" => nord::tech(l),
+        // Proton's own list and the third-party one say nothing of each other.
+        "proton" | "proton-free" => l.group.clone().unwrap_or_default(),
+        _ => l.protocol.clone().unwrap_or_default(),
+    };
     Some(format!("{}|{mode}", pin_key(&l.provider, l.pinned.as_ref()?)))
 }
 
@@ -501,7 +507,8 @@ fn ported_one(setup: &Setup, p: Option<&str>, l: &Link, lists: &IndexMap<Option<
         peer.endpoint.rsplit_once(':').unwrap_or((peer.endpoint.as_str(), peer.endpoint.as_str()));
     let junk = if setup.opt(p, JUNK_OPT).as_deref() == Some("on") { JUNK_COUNT } else { 0 };
     let plain = WgPeer { mtu: mtu(setup.opt(p, MTU_OPT).as_deref()), junk, ..peer.clone() };
-    if l.hop_entry().is_some() {
+    // A Proton config's server answers on the port in that file.
+    if l.hop_entry().is_some() || proton::of(p).is_some() {
         return with(plain);
     }
     // Inside a disguise the port setting and junk packets have no meaning.
@@ -728,14 +735,42 @@ fn suits(l: &Link, r: &Route, p: &dyn Provider) -> bool {
     r.loc.pinned.is_some() || p.suits(l.server())
 }
 
-/// Whether every provider route's tunnel in `links` may go on, as the providers' settings and latest lists are now.
+/// Whether route `r` may go on through `l` with the account it has now ([`Provider::allows`]). Without one, its sign-out
+/// says so.
+fn allowed(l: &Link, r: &Route, p: &dyn Provider, accounts: &IndexMap<String, String>) -> bool {
+    accounts.get(p.id()).is_none_or(|acc| p.allows(l, acc, &r.loc))
+}
+
+/// Whether every provider route's tunnel in `links` may go on, as the providers' settings and latest lists, and what
+/// their `accounts` allow, are now.
 pub fn still_suits<'p>(
     setup: &Setup,
     links: &IndexMap<String, Link>,
+    accounts: &IndexMap<String, String>,
     providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
 ) -> bool {
-    let fine = |r: &Route| links.get(&r.id).zip(providers(&r.loc.provider)).is_none_or(|(l, p)| suits(l, r, p));
+    let fine = |r: &Route| {
+        let link = links.get(&r.id).zip(providers(&r.loc.provider));
+        link.is_none_or(|(l, p)| suits(l, r, p) && allowed(l, r, p, accounts))
+    };
     setup.active_routes().into_iter().all(|r| r.imported() || fine(r))
+}
+
+/// The routes of `ran` whose tunnel in `links`, as it was picked, `accounts` no longer allow, and those that go through one
+/// of them.
+pub fn withdrawn<'p>(
+    ran: &Setup,
+    links: &IndexMap<String, Link>,
+    accounts: &IndexMap<String, String>,
+    providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
+) -> IndexSet<String> {
+    let mine = |r: &&Route| {
+        let link = links.get(&r.id).zip(providers(&r.loc.provider)).filter(|_| !r.imported());
+        link.is_some_and(|(l, p)| !allowed(l, r, p, accounts))
+    };
+    let gone: IndexSet<String> = ran.routes.iter().filter(mine).map(|r| r.id.clone()).collect();
+    let through = ran.routes.iter().filter(|r| r.via.as_ref().is_some_and(|v| gone.contains(v)));
+    gone.iter().cloned().chain(through.map(|r| r.id.clone())).collect()
 }
 
 fn unsuited(p: &dyn Provider, r: &Route) -> Error {
@@ -751,7 +786,7 @@ fn trusted<'p>(
     providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
 ) -> bool {
     let Some(p) = providers(&r.loc.provider) else { return true };
-    suits(l, r, p) && accounts.get(p.id()).is_none_or(|acc| p.trusts(l, acc))
+    suits(l, r, p) && allowed(l, r, p, accounts) && accounts.get(p.id()).is_none_or(|acc| p.trusts(l, acc))
 }
 
 /// `l`, or why not: an address in it is one no server can have, which would stop every route's config.
@@ -773,7 +808,7 @@ fn fresh<'p>(
         .get(p.id())
         .ok_or_else(|| Error::Auth { message: format!("Sign in to {} for {}", p.name(), r.name()), url: None })?;
     let pinned = r.loc.pinned.as_ref();
-    let cached = saved(r, last);
+    let cached = saved(r, last).filter(|c| allowed(c, r, p, accounts));
     // A pinned server starts from its last refreshed copy, so going offline never brings back older details.
     let loc = resolved(r, tcp);
     let loc = match (pinned, cached.map(Link::server)) {
@@ -1069,10 +1104,10 @@ mod tests {
         let s = setup(vec![Route::new("1", loc("NL")), Route::new("2", pinned("DE", &b()))]);
         let out = pick_from(&s, &p, &none(), &[]);
         assert_eq!(("a", "bb"), (name(&out, "1").as_str(), name(&out, "2").as_str()));
-        assert!(still_suits(&s, &out.links, &|_| Some(&p)));
+        assert!(still_suits(&s, &out.links, &none(), &|_| Some(&p)));
         // The only one found, saved or running: no tunnel at all.
         p.ruled_out.lock().unwrap().push("a");
-        assert!(!still_suits(&s, &out.links, &|_| Some(&p)));
+        assert!(!still_suits(&s, &out.links, &none(), &|_| Some(&p)));
         let last = cached(&two.routes[0], &a());
         let out = pick_from(&two, &p, &last, &[]);
         assert!(out.links.is_empty() && out.blocked["1"].to_string().contains("suits your settings"));

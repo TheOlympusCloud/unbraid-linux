@@ -17,7 +17,7 @@ use crate::link_picker::{self, Picked};
 use crate::model::{Link, Location, Route, Server, Setup, SsHop, TailnetDns};
 use crate::net::{self, NetMonitor};
 use crate::networks;
-use crate::providers::{self, AUTO, PORT_OPT, mullvad};
+use crate::providers::{self, AUTO, PORT_OPT, mullvad, proton, proton_directory};
 use crate::store::Store;
 use crate::ts_devices::{self, TsDirectory};
 use crate::ts_login::{self, SignIn};
@@ -803,7 +803,8 @@ impl Session {
         // The app's own tests get a fresh way in with each engine start (see apply); none until it runs.
         self.live.set_probe(None);
         let keep = if again { self.links.clone() } else { IndexMap::new() };
-        let owned = mullvad::owned_changes(); // before any server is picked, so no change is missed
+        // Before any server is picked, so no change is missed.
+        let (owned, direct) = (mullvad::owned_changes(), proton_directory::changes());
         let picked = self.pick_links(&setup, keep, &accounts, IndexSet::new(), again).await;
         self.apply(&setup, &picked, &accounts).await?;
         self.hold = None;
@@ -826,9 +827,9 @@ impl Session {
         // Anything edited while connecting is picked up here: only the applied setup is skipped. Setup edits and
         // sign-ins and sign-outs both change what the engine must run.
         replace(&mut self.health, watch_health(self.me.clone(), self.live, self.net.clone(), self.store.clone()));
-        let (edits, lists) =
-            (watch_edits(self.store.clone(), self.me.clone(), self.live), watch_lists(owned, self.me.clone()));
-        replace(&mut self.watch, async { _ = tokio::join!(edits, lists) });
+        let edits = watch_edits(self.store.clone(), self.me.clone(), self.live);
+        let lists = (watch_lists(owned, self.me.clone()), watch_lists(direct, self.me.clone()));
+        replace(&mut self.watch, async { _ = tokio::join!(edits, lists.0, lists.1) });
         replace(&mut self.pool, watch_pool(self.me.clone(), self.engine));
         if again && waits(&picked) {
             self.reload(Reload::default()).await;
@@ -1021,6 +1022,15 @@ impl Session {
         })));
     }
 
+    /// The routes of `ran` whose tunnel may not go on as it is: plain or straight where a disguise or a Via is asked for
+    /// since, or to a server its account no longer allows.
+    fn taken_back(&self, ran: &Input) -> IndexSet<String> {
+        let mut routes = link_picker::exposed_routes(&self.store.current(), Some(&ran.setup), &ran.links);
+        let accounts = self.store.current_accounts();
+        routes.extend(link_picker::withdrawn(&ran.setup, &self.links, &accounts, &providers::get));
+        routes
+    }
+
     /// What the engine runs, or ran before a failed reload or its own end, started again exactly as it was compiled, with
     /// a fresh probe pair and in the next fake-IP block: the last start's may have answered lookups before it failed.
     /// Until it runs the app's own tests have no way in.
@@ -1028,10 +1038,10 @@ impl Session {
         let failed = |s: &Session| if s.restarting { Outcome::Failed } else { Outcome::Kept };
         let (Some(mut last), Ok(next)) = (self.last_input.clone(), new_probe()) else { return failed(self) };
         // What ran, but never with tailnet DNS authority, a DNS rule or a sign-in way around the exit that was taken back
-        // since, nor receiving files again, nor plain or straight where a disguise or a Via is asked for since: that route
-        // waits blocked for the next change.
+        // since, nor receiving files again, nor plain or straight where a disguise or a Via is asked for since, nor a server
+        // from a list turned off since: that route waits blocked for the next change.
         let saved = self.store.current();
-        let exposed = link_picker::exposed_routes(&saved, Some(&last.setup), &last.links);
+        let exposed = self.taken_back(&last);
         last.links.retain(|id, _| !exposed.contains(id));
         last.blocked.extend(exposed.iter().cloned());
         let mut setup = dns_rules::held(last.setup.clone(), &saved);
@@ -1286,7 +1296,7 @@ impl Session {
         ready.blocked.iter().any(blocked)
             || self.links.keys().any(|id| via(setup, id) != was.and_then(|w| via(w, id)))
             || !link_picker::exposed_routes(setup, was, &self.links).is_empty()
-            || !link_picker::still_suits(setup, &self.links, &providers::get)
+            || !link_picker::still_suits(setup, &self.links, &self.store.current_accounts(), &providers::get)
             || link_picker::leaves_direct(was, setup, &routes)
     }
 
@@ -1301,7 +1311,7 @@ impl Session {
             return;
         }
         // A list read meanwhile rules out a server picked from an older one: picked again.
-        if !link_picker::still_suits(&p.setup, &picked.links, &providers::get) {
+        if !link_picker::still_suits(&p.setup, &picked.links, &p.accounts, &providers::get) {
             let _ = self.me.send(Msg::Reload(Reload::default()));
             return;
         }
@@ -1370,11 +1380,8 @@ impl Session {
         self.rejected = Some((setup.clone(), accounts.clone()));
         // The engine stops the old service before starting the new one: only then bring the last good config back. It
         // comes back with a new probe pair too: the old password may have been seen while the old engine's port was free.
-        // One that kept running doesn't go on plain or straight where a disguise or a Via is asked for since.
-        let exposed = self
-            .last_input
-            .as_ref()
-            .is_some_and(|i| !link_picker::exposed_routes(&self.store.current(), Some(&i.setup), &i.links).is_empty());
+        // One that kept running doesn't go on where that was taken back since.
+        let exposed = self.last_input.as_ref().is_some_and(|i| !self.taken_back(i).is_empty());
         let restarted = self.restarting || exposed;
         if restarted && self.run_last().await != Outcome::Ran {
             self.lose(redact::message(&e, "Connection lost.")).await;
@@ -2228,11 +2235,16 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
 }
 
 /// Has the connection look at its tunnels again when a list read anywhere, a server picker's too, changes which relays
-/// Mullvad owns ([`providers::Provider::suits`]).
-async fn watch_lists<T>(mut owned: watch::Receiver<T>, me: Inbox) {
-    while owned.changed().await.is_ok() {
-        let suits =
-            |s: &mut Session| s.applied.as_ref().is_none_or(|a| link_picker::still_suits(a, &s.links, &providers::get));
+/// Mullvad owns ([`providers::Provider::suits`]) or which servers Proton has ([`providers::Provider::allows`]), or is the
+/// one a route waits for.
+async fn watch_lists<T>(mut list: watch::Receiver<T>, me: Inbox) {
+    while list.changed().await.is_ok() {
+        let suits = |s: &mut Session| {
+            let Some(a) = &s.applied else { return true };
+            let waits = |r: &&Route| proton::on(&r.loc, proton::DIRECT) && !s.links.contains_key(&r.id);
+            !a.active_routes().iter().any(waits)
+                && link_picker::still_suits(a, &s.links, &s.store.current_accounts(), &providers::get)
+        };
         if locked(&me, suits).await == Some(false) {
             let _ = me.send(Msg::Reload(Reload::default()));
         }
@@ -4261,6 +4273,77 @@ mod tests {
             s.edited(setup.clone(), accounts.clone()).await;
             assert_eq!((both.clone(), false), (runs(&s), s.reduced()), "{stops}");
         }
+    }
+
+    /// Proton's third-party list turned off: a tunnel to one of its servers can't wait for another, and isn't started again
+    /// when the change fails; nor is what goes through it. The config's own server goes on. A route that waits for Proton's
+    /// own list has the connection look again when one arrives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_taken_back_stops_its_tunnels() {
+        use proton::tests::{conf, on_list, own, signed};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut inbox) =
+            session_on(dir.path(), Engine::new(&dir.path().join("engine.sock"), &dir.path().join("none"), dir.path()));
+        let p = &proton::PROTON;
+        let (on, id) = (signed(p, &conf("1.1.1.1:51820", "DE#1"), true), "proton");
+        let off = proton::with_catalogue(&on, false).unwrap();
+        let listed = on_list(Location { country_code: Some("DE".into()), ..Location::of(id) }, proton::CATALOGUE);
+        let mut setup = Setup {
+            routes: vec![
+                Route::new("listed", listed.clone()),
+                Route { via: Some("listed".into()), ..Route::new("through", Location::of("nord")) },
+                Route::new("own", own(p)),
+            ],
+            default_route: "through".into(),
+            apps: [("mpv".to_string(), "own".to_string())].into(),
+            ..Setup::default()
+        };
+        connected(&mut s, &setup);
+        s.store.account(id, Some(&on));
+        let accounts = s.store.current_accounts();
+        let file = providers::get(id).unwrap().connect(&own(p), &on).unwrap();
+        let mut found = file.clone();
+        if let Link::Wg { server, peer, .. } = &mut found {
+            (server.name, server.host, server.ip) = ("DE#2".into(), "x.protonvpn.net".into(), "1.1.1.2".into());
+            (peer.name, peer.endpoint) = ("DE#2".into(), "1.1.1.2:51820".into());
+        }
+        s.links = [("listed", found), ("through", disguisable("194.0.0.1")), ("own", file)]
+            .map(|(id, l)| (id.to_string(), l))
+            .into();
+        let ran = s.input(&setup, &s.links, &IndexSet::new(), None, false);
+        let none = Picked { links: IndexMap::new(), remember: IndexMap::new(), blocked: IndexMap::new() };
+        assert!(s.taken_back(&ran).is_empty() && !s.cant_wait(&setup, &none));
+        assert!(link_picker::still_suits(&setup, &s.links, &accounts, &providers::get));
+        s.store.account(id, Some(&off));
+        assert_eq!(IndexSet::from(["listed".to_string(), "through".into()]), s.taken_back(&ran));
+        assert!(s.cant_wait(&setup, &none));
+
+        // Nothing here waits for Proton's own list, then a route does.
+        s.store.account(id, Some(&on));
+        let watching = tokio::spawn(watch_lists(proton_directory::changes(), s.me.clone()));
+        let mut asks = async |s: &mut Session| {
+            tokio::task::yield_now().await;
+            loop {
+                proton_directory::tests::tick();
+                match tokio::time::timeout(Duration::from_millis(300), inbox.recv()).await {
+                    Ok(Some(Msg::Locked(f))) => {
+                        f(s);
+                        if let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(300), inbox.recv()).await {
+                            return matches!(m, Msg::Reload(_));
+                        }
+                        return false;
+                    }
+                    Ok(_) => panic!("another message"),
+                    Err(_) => {}
+                }
+            }
+        };
+        assert!(!asks(&mut s).await);
+        setup.routes[0].loc.group = Some(proton::DIRECT.into());
+        s.applied = Some(setup);
+        s.links.shift_remove("listed");
+        assert!(asks(&mut s).await);
+        watching.abort();
     }
 
     /// The engine restarted under connected apps, as an update of its package does, gone for longer, on a full disk,

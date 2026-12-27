@@ -5,6 +5,7 @@
 //!
 //! Each key provider implements [`Provider`] with the functions here, and [`KeyProvider`] for what differs.
 
+use super::proton_auth::Session;
 use super::{Provider, encode, is_io, unless_io};
 use crate::catalog::{self, Entry};
 use crate::error::{Error, Result};
@@ -55,6 +56,18 @@ pub struct Account {
     /// The provider listed another key for that renewal, even if its config wasn't ready.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renewal_key_seen: bool,
+    /// Proton's: the address of the server in the pasted .conf, and the name the file gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_name: Option<String>,
+    /// Proton's: whether the third-party server list may be used; none in an account saved before that was asked, which
+    /// goes on using it as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton_catalogue: Option<bool>,
+    /// The sign-in to Proton itself, for its own server list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton_session: Option<Session>,
 }
 
 fn is_zero(n: &i64) -> bool {
@@ -80,6 +93,10 @@ impl Account {
             key_at: 0,
             renewing: 0,
             renewal_key_seen: false,
+            config_ip: None,
+            config_name: None,
+            proton_catalogue: None,
+            proton_session: None,
         }
     }
 }
@@ -166,13 +183,16 @@ pub fn trusts<P: KeyProvider + ?Sized>(p: &P, link: &Link, blob: &str) -> bool {
 }
 
 pub fn sign_in<P: KeyProvider + ?Sized>(p: &P, input: &IndexMap<String, String>) -> Result<String> {
-    let text = input.get("key").map_or("", |k| k.trim());
-    let a = if text.contains('[') {
-        from_conf(p, text)?
+    encode(&read(p, input.get("key").map_or("", |k| k.trim()))?)
+}
+
+/// The account in a pasted .conf, or of a pasted key.
+pub(crate) fn read<P: KeyProvider + ?Sized>(p: &P, text: &str) -> Result<Account> {
+    if text.contains('[') {
+        from_conf(p, text)
     } else {
-        from_key(p, &text.chars().filter(|c| !c.is_whitespace()).collect::<String>())?
-    };
-    encode(&a)
+        from_key(p, &text.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+    }
 }
 
 fn from_key<P: KeyProvider + ?Sized>(p: &P, key: &str) -> Result<Account> {
@@ -286,6 +306,11 @@ pub(crate) fn link<P: KeyProvider + ?Sized>(
             None => return Err(Error::Io(format!("No {} server for {}", p.name(), loc.label()))),
         },
     };
+    tunnel(p, sv, e.as_ref(), a)
+}
+
+/// The tunnel to server `sv`; `e`: its row in the list, when it was found there.
+pub(crate) fn tunnel<P: KeyProvider + ?Sized>(p: &P, sv: Server, e: Option<&Entry>, a: &Account) -> Result<Link> {
     addr::usable(&sv)?;
     let ports = p.ports();
     let ports = if ports.is_empty() {
@@ -306,7 +331,7 @@ pub(crate) fn link<P: KeyProvider + ?Sized>(
             vec!["0.0.0.0/0".into()],
         )
     };
-    let entries = e.map(|e| p.addresses(&e)).unwrap_or_default();
+    let entries = e.map(|e| p.addresses(e)).unwrap_or_default();
     Ok(Link::Wg { server: sv, peer, ports, entries, port_entry: p.port_entry(), ways: Default::default() })
 }
 
@@ -371,6 +396,11 @@ mod tests {
             account(&p.sign_in(&input(&[("key", key)])).unwrap()).unwrap()
         }
 
+        /// The account Proton's `p` saved for `key` before its lists were asked about ([`Account::proton_catalogue`]).
+        fn saved(p: &dyn KeyProvider, key: &str) -> Account {
+            read(p, key).unwrap()
+        }
+
         fn assert_rejected(p: &dyn KeyProvider, key: &str) {
             match p.sign_in(&input(&[("key", key)])) {
                 Err(Error::Invalid(m)) => assert!(!m.contains(PRIV), "{m}"),
@@ -416,7 +446,7 @@ mod tests {
                 PROTON_FREE.facts(&a)
             );
             assert!(!a.contains("Bouncing") && !a.contains("Secret"));
-            assert_eq!(Some(String::new()), PROTON_FREE.facts(&PROTON_FREE.sign_in(&input(&[("key", PRIV)])).unwrap())); // a bare key: not known
+            assert_eq!(Some(String::new()), PROTON_FREE.facts(&encode(&saved(&PROTON_FREE, PRIV)).unwrap())); // a bare key: not known
             assert_eq!(None, Surfshark.facts(&a));
         }
 
@@ -438,7 +468,7 @@ mod tests {
 
         #[test]
         fn proton_bare_key_connects_to_a_country_and_a_city() {
-            let a = signed(&PROTON, PRIV);
+            let a = saved(&PROTON, PRIV);
             let entries = PROTON.filtered(catalogue("protonvpn"));
             let l = link(
                 &PROTON,
@@ -485,7 +515,7 @@ mod tests {
             assert_eq!("proton", PROTON.id());
             assert!(PROTON_FREE.help().contains("free-vpn/server"));
 
-            let a = signed(&PROTON_FREE, PRIV);
+            let a = saved(&PROTON_FREE, PRIV);
             let l = link(&PROTON_FREE, &by_code("proton-free", "AT"), &a, || Ok(free.clone())).unwrap();
             assert_eq!("Austria", place_of(&free, &l.server().ip));
             match link(&PROTON_FREE, &by_country("proton-free", "Germany"), &a, || Ok(free.clone())) {
@@ -512,7 +542,7 @@ mod tests {
 
         #[test]
         fn proton_pinned_server_needs_no_list() {
-            let a = signed(&PROTON, PRIV);
+            let a = saved(&PROTON, PRIV);
             let sv =
                 link(&PROTON, &by_country("proton", "Germany"), &a, || Ok(PROTON.filtered(catalogue("protonvpn"))))
                     .unwrap()
@@ -858,7 +888,7 @@ mod tests {
             let clusters = clusters();
             surfshark_at(&clusters, "203.0.113.7");
             let pe = PROTON.filtered(catalogue("protonvpn"));
-            let (pa, sa, aa) = (signed(&PROTON, PRIV), signed(&Surfshark, PRIV), signed(&AirVpn, &air_conf()));
+            let (pa, sa, aa) = (saved(&PROTON, PRIV), signed(&Surfshark, PRIV), signed(&AirVpn, &air_conf()));
             let ae =
                 airvpn::parse(&fixture("providers/airvpn_status.json"), aa.public_key.as_deref().unwrap()).unwrap();
             let links = [

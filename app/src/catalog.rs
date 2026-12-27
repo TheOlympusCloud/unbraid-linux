@@ -155,19 +155,20 @@ pub fn countries(entries: &[Entry]) -> Vec<Country> {
 /// Servers for a location, shuffled so equals share the traffic: those without a warning first, and in each group the
 /// ones that carry a live [`Entry::load`] by lowest load.
 pub fn pick(entries: &[Entry], loc: &Location) -> Vec<Entry> {
-    let mut picked: Vec<Entry> = entries
-        .iter()
-        .filter(|e| match (&loc.country, &loc.country_code) {
-            (Some(country), _) => country == e.place(),
-            (None, Some(cc)) => *cc == code(e.place()),
-            (None, None) => true,
-        })
-        .filter(|e| loc.region.is_none() || e.city == loc.region)
-        .cloned()
-        .collect();
+    let mut picked: Vec<Entry> = entries.iter().filter(|e| at(e, loc)).cloned().collect();
     picked.shuffle(&mut rand::rng());
     picked.sort_by_key(|e| (e.warning.is_some(), if e.load < 0 { i32::MAX } else { e.load }));
     picked
+}
+
+/// Whether `e` is at `loc`.
+pub fn at(e: &Entry, loc: &Location) -> bool {
+    let country = match (&loc.country, &loc.country_code) {
+        (Some(country), _) => country == e.place(),
+        (None, Some(cc)) => *cc == code(e.place()),
+        (None, None) => true,
+    };
+    country && (loc.region.is_none() || e.city == loc.region)
 }
 
 /// English country names, normalised ("Hong Kong SAR China" → "hong kong", "Myanmar (Burma)" → "myanmar").

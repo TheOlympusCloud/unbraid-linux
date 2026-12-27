@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::limits::{self, LIMIT_OPT};
-use crate::providers::{self, JUNK, JUNK_OPT, MTU, PORT_OPT, PROTECT, port_ranges, takes_port};
+use crate::providers::{
+    self, JUNK, JUNK_OPT, MTU, PORT_OPT, PROTECT, port_ranges, proton, proton_directory, takes_port,
+};
 use crate::ui::routes::used_by;
 use crate::ui::status::published_on;
 
@@ -23,6 +25,48 @@ fn disguise_label(mode: &str) -> Option<&'static str> {
         "v2ray" => Some("through V2Ray"),
         _ => None,
     }
+}
+
+/// Where Proton's places come from besides the config: its own list, after a sign-in to Proton, and the third-party one.
+/// And the questions before what can block routes, or trust someone else.
+fn proton_lists(id: &str, account: &str) -> (Group, Vec<Dialog>) {
+    let own = match proton::session(account) {
+        Some(session) => {
+            let here = proton_directory::countries(&session.uid).is_some();
+            let sub = match here {
+                true => "Refreshes automatically, including after a restart",
+                false if proton_directory::failed(&session.uid) => "Proton's server list is unavailable. Trying again",
+                false => "Waiting for Proton's server list",
+            };
+            row("Disconnect Proton server list", sub).act(Act::Dialog, format!("unlist:{id}"))
+        }
+        None => row("Sign in for Proton's server list", "Pick servers from Proton with your imported key")
+            .act(Act::ProtonSignIn, id),
+    };
+    let on = proton::third_party(account);
+    let sub = if on {
+        "From Gluetun · turning this off may block routes that use it"
+    } else {
+        "Pick Proton servers with one WireGuard key"
+    };
+    let third = row(proton::SWITCH_NAME, sub).icon(Glyph::Dns).switch(on);
+    let third = if on { third.act(Act::Opt, proton::SWITCH) } else { third.act(Act::Dialog, format!("trust:{id}")) };
+    let rows = vec![own.icon(Glyph::Dns).end(End::Chevron), third];
+    let dialogs = vec![
+        prompt(
+            format!("unlist:{id}"),
+            "Disconnect Proton's server list?",
+            "Apps on routes that use it are blocked until you sign in to Proton again or choose another location for them. Your WireGuard config stays.",
+            row("Disconnect", "").act(Act::ProtonSignOut, id).danger(),
+        ),
+        prompt(
+            format!("trust:{id}"),
+            "Use Gluetun's server list?",
+            proton::TRUST,
+            row("Turn on", "").act(Act::Opt, proton::SWITCH).value("on"),
+        ),
+    ];
+    (group("Server lists", rows), dialogs)
 }
 
 pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
@@ -56,9 +100,9 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
     .icon(Glyph::Phone)
     .end(End::Chevron);
     // A provider whose only server list is gluetun's public one: how old it is.
-    let list = pr.list_source().map(|c| {
+    let list = pr.list_source(acc).map(|c| {
         let date = i.list_dates.get(&c).map(|t| format!(", published {}", published_on(*t))).unwrap_or_default();
-        row("Server list", format!("From gluetun's public list{date}")).icon(Glyph::Dns)
+        row("Server list", format!("From Gluetun's public list{date}")).icon(Glyph::Dns)
     });
     let plan = std::iter::once("Signed in").chain(i.plan).collect::<Vec<_>>().join(" · ");
     let device = i.device.map(|d| match &d.url {
@@ -76,6 +120,8 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
     let account = row("Account", plan).icon(Glyph::VpnKey);
     let mut groups =
         vec![group("", [Some(account), quantum_safe, Some(counted), list, device].into_iter().flatten().collect())];
+    let lists = proton::of(id).map(|_| proton_lists(id, acc));
+    groups.extend(lists.iter().map(|(rows, _)| rows.clone()));
 
     // The Port setting's own number, when it is none of the listed ones.
     let port = s.opt(id, PORT_OPT).filter(|v| takes_port(pr, v));
@@ -216,6 +262,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
             sheet(format!("opt:{id}:{}", o.key), &o.label, &o.sub, listed.chain(other).collect())
         })
         .collect();
+    dialogs.extend(lists.into_iter().flat_map(|(_, asked)| asked));
     if !pr.typed_ports().is_empty() {
         dialogs.push(Dialog {
             inputs: vec![input("Port", "e.g. 12345", port.unwrap_or_default())],
@@ -400,6 +447,50 @@ mod tests {
         }
         set(&mut w, DISGUISE_OPT, "off");
         assert_eq!("1 app · New York-1", used(&w.view()));
+    }
+
+    /// Proton's page: its own list, to sign in for or to disconnect, and the third-party one, which says what it trusts
+    /// before it is turned on. An account saved before the switch existed has it on.
+    #[test]
+    fn protons_page() {
+        use crate::providers::proton::{tests as config, with_catalogue};
+        for id in ["proton", "proton-free"] {
+            let mut w = World::new().at(&["providers", &format!("provider:{id}")]);
+            w.setup.routes[1].loc.provider = id.into();
+            let page = |w: &mut World, account: String| {
+                w.accounts.insert(id.into(), account);
+                w.view()
+            };
+            let find = |v: &SettingsView, title: &str| -> Option<Row> {
+                v.groups.iter().flat_map(|g| &g.rows).find(|r| r.title == title).cloned()
+            };
+            let v = page(&mut w, config::legacy());
+            assert_eq!(["Sign in for Proton's server list", "Use third-party server list"], titles(&v.groups[1])[..]);
+            let sign_in = find(&v, "Sign in for Proton's server list").unwrap();
+            assert_eq!((Act::ProtonSignIn, id), (sign_in.act, sign_in.arg.as_str()));
+            let on = find(&v, "Use third-party server list").unwrap();
+            assert_eq!((Act::Opt, proton::SWITCH, true, End::Toggle), (on.act, on.arg.as_str(), on.checked, on.end));
+            assert!(find(&v, "Server list").is_some());
+
+            let v = page(&mut w, with_catalogue(&config::legacy(), false).unwrap());
+            let off = find(&v, "Use third-party server list").unwrap();
+            assert_eq!((Act::Dialog, format!("trust:{id}"), false), (off.act, off.arg, off.checked));
+            let ask = v.dialogs.iter().find(|d| d.key == format!("trust:{id}")).unwrap();
+            assert!(ask.text.contains("trust Gluetun"), "{}", ask.text);
+            assert_eq!(
+                (Act::Opt, proton::SWITCH, "on"),
+                (ask.confirm.act, ask.confirm.arg.as_str(), ask.confirm.value.as_str())
+            );
+            assert!(find(&v, "Server list").is_none(), "gluetun's list isn't used, so its age says nothing");
+
+            let v = page(&mut w, config::with_uid(&config::legacy(), "page"));
+            let row = find(&v, "Disconnect Proton server list").unwrap();
+            assert_eq!(("Waiting for Proton's server list", Act::Dialog), (row.sub.as_str(), row.act));
+            let ask = v.dialogs.iter().find(|d| d.key == row.arg).unwrap();
+            assert_eq!((Act::ProtonSignOut, id, true), (ask.confirm.act, ask.confirm.arg.as_str(), ask.confirm.danger));
+        }
+        let nord = World::new().at(&["providers", "provider:nord"]).view();
+        assert!(nord.groups.iter().all(|g| g.label != "Server lists"));
     }
 
     /// Mullvad's page has its Disguise under Advanced, puts the port out of use with it, and says which routes use it.

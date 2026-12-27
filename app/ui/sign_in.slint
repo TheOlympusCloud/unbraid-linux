@@ -3,7 +3,7 @@
 
 import { Ink, Sub, Caption } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Metrics, Tappable, Screen, SectionLabel, GroupRow, RowKind, Primary, Secondary } from "components.slint";
+import { Metrics, Tappable, Screen, SectionLabel, GroupRow, RowKind, Primary, Secondary, Toggle } from "components.slint";
 import { Chevron, PillField, CaptionRow, Prompt } from "inputs.slint";
 import { Tonal } from "settings.slint";
 import { WebLink } from "welcome.slint";
@@ -24,7 +24,8 @@ export struct OtherRow {
     sub: string,
 }
 
-// One field of a provider's form; [asked] is the provider's question, under its picture.
+// One field of a provider's form; [asked] is the provider's question, under its picture. A [switch] is [on] or off, and
+// [note] says what it does.
 export struct FormField {
     key: string,
     label: string,
@@ -34,6 +35,9 @@ export struct FormField {
     qr: bool,
     file: bool,
     file-note: string,
+    switch: bool,
+    on: bool,
+    note: string,
     last: bool,
     asked: bool,
 }
@@ -231,6 +235,37 @@ component FieldBlock inherits VerticalLayout {
     }
 }
 
+// One field that is a switch: its name, what it does, and the switch.
+component SwitchBlock inherits HorizontalLayout {
+    in property <FormField> field;
+    callback edited(text: string);
+    padding-left: 8px;
+    padding-right: 8px;
+    padding-top: 6px;
+    spacing: 16px;
+    cross-axis-alignment: center;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+        Sub {
+            text: root.field.label;
+            font-weight: 500;
+            color: Ink.text;
+        }
+        Caption {
+            text: root.field.note;
+            wrap: word-wrap;
+        }
+    }
+    Toggle {
+        on: root.field.on;
+        label: root.field.label;
+        toggled(on) => {
+            root.edited(on ? "on" : "off");
+        }
+    }
+}
+
 export component SignInScreen inherits Rectangle {
     private property <bool> form: SignInPage.form.id != "";
     private property <int> next-field: -1;
@@ -362,29 +397,38 @@ export component SignInScreen inherits Rectangle {
                     padding-bottom: 24px;
                     spacing: 10px;
                     alignment: start;
-                    for f[i] in SignInPage.form.fields: FieldBlock {
-                        field: f;
-                        captcha: SignInPage.form.captcha;
-                        index: i;
-                        target: root.next-field;
-                        nudge: root.nudge;
-                        edited(text) => {
-                            SignInPage.field-changed(SignInPage.form.id, f.key, text);
-                        }
-                        // Enter moves on to the next field; in the last one it sends the form, once it is filled.
-                        entered => {
-                            if !f.last {
-                                root.next-field = i + 1;
-                                root.nudge += 1;
-                            } else if SignInPage.form.ready && !SignInPage.form.busy {
-                                SignInPage.submit(SignInPage.form.id);
+                    for f[i] in SignInPage.form.fields: VerticalLayout {
+                        if f.switch: SwitchBlock {
+                            field: f;
+                            edited(text) => {
+                                SignInPage.field-changed(SignInPage.form.id, f.key, text);
                             }
                         }
-                        scan => {
-                            SignInPage.scan-qr(SignInPage.form.id, f.key);
-                        }
-                        load => {
-                            SignInPage.choose-file(SignInPage.form.id, f.key);
+                        if !f.switch: FieldBlock {
+                            field: f;
+                            captcha: SignInPage.form.captcha;
+                            index: i;
+                            target: root.next-field;
+                            nudge: root.nudge;
+                            edited(text) => {
+                                SignInPage.field-changed(SignInPage.form.id, f.key, text);
+                            }
+                            // Enter moves on to the next field, past a switch; in the last one it sends the form, once it
+                            // is filled.
+                            entered => {
+                                if !f.last {
+                                    root.next-field = SignInPage.form.fields[i + 1].switch ? i + 2 : i + 1;
+                                    root.nudge += 1;
+                                } else if SignInPage.form.ready && !SignInPage.form.busy {
+                                    SignInPage.submit(SignInPage.form.id);
+                                }
+                            }
+                            scan => {
+                                SignInPage.scan-qr(SignInPage.form.id, f.key);
+                            }
+                            load => {
+                                SignInPage.choose-file(SignInPage.form.id, f.key);
+                            }
                         }
                     }
                     // A question isn't a failure: it reads as an instruction, not in red.

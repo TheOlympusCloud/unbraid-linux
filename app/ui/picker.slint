@@ -16,7 +16,7 @@ export global PickerIcons {
 }
 
 // What a row of the picker's lists is.
-export enum PickKind { place, label, title, all, note, message, device, typed, server, settings }
+export enum PickKind { place, label, title, all, note, message, device, typed, server, settings, source }
 
 // What a place row has at its start.
 export enum Lead { none, code, fastest, direct }
@@ -103,6 +103,8 @@ export global PickerPage {
     callback star(key: string);
     callback direct();
     callback toggle-all();
+    // Another of Proton's server lists, by its key.
+    callback choose-list(list: string);
     callback open-country(key: string);
     callback close-country();
     callback toggle-servers();
@@ -701,6 +703,22 @@ component PickItem inherits VerticalLayout {
                 size: 20px;
                 tint: Ink.dim;
             }
+        }
+    }
+    if root.item.kind == PickKind.source: HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Place {
+            label: root.item.title;
+            description: root.item.sub;
+            clicked => {
+                PickerPage.choose-list(root.item.key);
+            }
+            PlaceText {
+                title: root.item.title;
+                sub: root.item.sub;
+            }
+            Chevron { }
         }
     }
     if root.item.kind == PickKind.label: SectionLabel {
