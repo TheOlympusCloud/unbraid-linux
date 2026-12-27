@@ -874,6 +874,24 @@ fn g_a_proxy_on_this_computer() {
     let (id, program): (SharedString, _) = (saved().unwrap().id.into(), proxy().program.expect("its program"));
     assert_eq!(Some(DIRECT), app::store().current().apps.get(&program).map(String::as_str));
     let its_page = |w: &Win| SettingsPage::get(&w.w).get_title() == "Tunnel";
+    // Its program goes nowhere else, whatever is chosen for it.
+    let before = app::store().current().routes;
+    win.open_picker(&format!("app:{program}"));
+    let refused = |win: &Win| {
+        let why = win.ui.notice.send_replace(None);
+        assert!(why.is_some_and(|n| n.contains("so it stays on Direct")));
+        assert!(!w.get_picker() && app::store().current().routes == before);
+    };
+    picker.invoke_toggle_all();
+    let germany = picker.get_rows().iter().find(|r| r.title == "Germany").expect("Germany listed").key;
+    picker.invoke_choose(germany);
+    refused(&win);
+    let lab = app::store().current().servers.iter().find(|v| v.wg.is_some()).unwrap().id.clone();
+    win.open_picker(&format!("app:{program}"));
+    picker.invoke_tab(true);
+    picker.invoke_use_server(lab.into());
+    refused(&win);
+    w.invoke_page_clicked(3);
     page.invoke_open(format!("proxy:{id}").into());
     wait_until(&win, "its page", its_page);
     shot(&win, "15-proxy", 1280, 800);

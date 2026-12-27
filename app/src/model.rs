@@ -1496,11 +1496,7 @@ impl Setup {
 
     /// Why saved server `v` can't be what `target` goes through: a route's id, "default", or "app:<key>" for an app.
     pub fn proxy_refused(&self, target: &str, v: &OwnServer) -> Option<String> {
-        let p = v.socks5.as_ref()?;
-        match target.strip_prefix("app:") {
-            Some(pkg) => self.stays_direct(pkg),
-            None => p.unnamed().filter(|_| target == "default" || self.whole(target)),
-        }
+        v.socks5.as_ref()?.unnamed().filter(|_| target == "default" || self.whole(target))
     }
 
     /// The Tailscale exit node in use, if any active route goes out through one (Tailscale allows one at a time).
@@ -2218,7 +2214,6 @@ mod tests {
         let v = named.servers.last().unwrap();
         assert_eq!([None, None], ["default", "app:mail"].map(|to| named.proxy_refused(to, v)));
         let stays = "It runs Tunnel, a proxy server, so it stays on Direct.";
-        assert_eq!(Some(stays.into()), named.proxy_refused("app:/usr/bin/ssh", v));
         assert_eq!([Some(stays.into()), None], ["/usr/bin/ssh", "mail"].map(|a| named.stays_direct(a)));
         assert_eq!(None, named.proxy_refused("default", &own_server("w")), "no proxy");
     }

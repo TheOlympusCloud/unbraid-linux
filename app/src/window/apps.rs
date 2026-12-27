@@ -90,6 +90,7 @@ fn detail(win: &Win, d: &logic::AppDetail) -> AppDetail {
         show_leader: text(&d.show_leader),
         default_only: d.default_only,
         choices: choices(&d.choices),
+        can_add: d.can_add,
         note: text(&d.note),
         also: list(
             d.also

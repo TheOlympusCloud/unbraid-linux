@@ -249,6 +249,7 @@ fn show(page: &AppsPage, v: &AppsView) {
             block: c.block,
             on: c.on,
         })),
+        can_add: d.can_add,
         note: text(&d.note),
         also: model(d.also.iter().map(|a| AlsoRow {
             key: text(&a.key),

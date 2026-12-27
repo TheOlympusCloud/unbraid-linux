@@ -81,6 +81,8 @@ export struct AppDetail {
     show-leader: string,
     default-only: bool,
     choices: [RouteChoice],
+    // A new route can be made for it.
+    can-add: bool,
     note: string,
     also: [AlsoRow],
     lookups: bool,
@@ -1059,7 +1061,7 @@ export component AppsScreen inherits Rectangle {
                     }
                     if AppsPage.detail.choices.length > 0: RouteTiles {
                         choices: AppsPage.detail.choices;
-                        can-add: true;
+                        can-add: AppsPage.detail.can-add;
                         chosen(id) => {
                             AppsPage.assign(AppsPage.detail.key, id);
                         }
@@ -1154,8 +1156,8 @@ export component AppsScreen inherits Rectangle {
                 accessible-role: none;
             }
         }
-        if AppsPage.detail.choices.length > 0: MenuLine { }
-        if AppsPage.detail.choices.length > 0: MenuItem {
+        if AppsPage.detail.can-add: MenuLine { }
+        if AppsPage.detail.can-add: MenuItem {
             text: "New route for this app…";
             icon: Icons.add;
             clicked => {

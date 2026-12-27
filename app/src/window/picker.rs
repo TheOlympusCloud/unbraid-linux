@@ -102,6 +102,17 @@ fn place(win: &Win, key: &str) -> Option<Location> {
     win.picker.borrow().last.as_ref().and_then(|v| v.places.get(key).cloned())
 }
 
+/// Whether the picker is open for an app that stays on Direct ([`Setup::stays_direct`]): it then closes, and says why.
+fn stays_direct(win: &Win) -> bool {
+    let why = win.picker.borrow().target.strip_prefix("app:").and_then(|pkg| win.ui.shown().stays_direct(pkg));
+    let stays = why.is_some();
+    if stays {
+        win.ui.notice.send_replace(why);
+        win.close_picker();
+    }
+    stays
+}
+
 pub(super) fn wire(w: &AppWindow) {
     let p = PickerPage::get(w);
     p.on_close(|| {
@@ -136,6 +147,9 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_choose(|key| {
         with(|win| {
             let Some(l) = place(win, &key).map(|l| logic::picked(&l)) else { return };
+            if stays_direct(win) {
+                return;
+            }
             let (target, pending) = {
                 let g = win.picker.borrow();
                 (g.target.clone(), g.picks.blocking)
@@ -184,6 +198,9 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_ts_exit(|ip, name| {
         with(|win| {
+            if stays_direct(win) {
+                return;
+            }
             if let Some(r) = win.ui.ts_lock(&ip) {
                 let s = win.ui.setup().borrow().clone();
                 win.picker.borrow_mut().picks.ts_note = Some(logic::lock_note(&s, &r));
@@ -197,6 +214,9 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_use_server(|id| {
         with(|win| {
+            if stays_direct(win) {
+                return;
+            }
             let s = win.ui.setup().borrow().servers.iter().find(|s| s.id == id.as_str()).cloned();
             let target = win.picker.borrow().target.clone();
             if let Some(s) = s {

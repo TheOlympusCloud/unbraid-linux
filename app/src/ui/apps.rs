@@ -221,7 +221,9 @@ pub struct AppDetail {
     /// What it can choose: Follow default, the routes of the profile shown (the default's first: a choice that stays when
     /// the default changes), then Direct and Block; none when it can't have its own.
     pub choices: Vec<RouteChoice>,
-    /// What Block means for it; "" on any other choice.
+    /// It can go to a new route as well.
+    pub can_add: bool,
+    /// Why it has no other choice, or what Block means for it; "" else.
     pub note: String,
     /// The apps that take its route.
     pub also: Vec<AlsoRow>,
@@ -542,7 +544,9 @@ pub fn view(
             }];
             d.choices.extend(choices(setup, &offered, explicit.map(String::as_str)));
             d.note = if current == BLOCK { BLOCK_NOTE.into() } else { String::new() };
+            d.can_add = true;
             if let Some(why) = setup.stays_direct(&a.pkg) {
+                d.can_add = false;
                 d.choices.retain(|c| c.id == DIRECT);
                 d.note = why;
             }
@@ -870,6 +874,8 @@ mod tests {
         let d = view(&apps(), &s, None, true, &today(), &selected("firefox"), program).detail;
         assert_eq!(vec![(DIRECT, true)], d.choices.iter().map(|c| (c.id.as_str(), c.on)).collect::<Vec<_>>());
         assert_eq!("It runs Tunnel, a proxy server, so it stays on Direct.", d.note);
+        assert!(!d.can_add);
+        assert!(view(&apps(), &s, None, true, &today(), &selected("discord"), program).detail.can_add);
     }
 
     /// A script, an interpreter or an AppImage only follows the default route: no choices, in the panel or the menu.
