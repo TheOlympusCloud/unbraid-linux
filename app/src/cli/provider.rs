@@ -1,10 +1,10 @@
 //! `unbraid provider`: signing in and out, and each provider's settings.
 
-use super::place::{countries, signed_in};
+use super::place::{Source, signed_in};
 use super::serve::{signed_out, table, until};
 use super::*;
 use crate::limits::LIMIT_OPT;
-use crate::providers::{Opt, PORT_OPT, Provider};
+use crate::providers::{Opt, PORT_OPT, Provider, proton, proton_directory};
 use crate::ui::{Ui, settings as logic};
 use indexmap::IndexMap;
 use serde_json::json;
@@ -18,7 +18,8 @@ pub enum ProviderCmd {
     List,
     /// A provider's sign-in fields, settings, device slot, plan and connection limit
     Show { provider: String },
-    /// Sign in. Fields that aren't secret: --field KEY=VALUE; secret ones from --stdin KEY or --field-file KEY=FILE
+    /// Sign in. Fields that aren't secret: --field KEY=VALUE; secret ones from --stdin KEY or --field-file KEY=FILE.
+    /// Proton VPN signed in with its config alone takes username and password later too, for Proton's own server list
     SignIn {
         provider: String,
         /// A field that isn't secret, as KEY=VALUE (unbraid provider show PROVIDER lists the keys)
@@ -42,6 +43,8 @@ pub enum ProviderCmd {
     },
     /// Sign out of a provider: its routes' apps wait until you sign in again or move them
     SignOut { provider: String },
+    /// End the sign-in to Proton that gives Proton VPN's own server list. The account stays, and so does its config
+    Disconnect { provider: String },
     /// Change one of a provider's settings (unbraid provider show PROVIDER lists them), or its connection limit ("limit")
     Set { provider: String, key: String, value: String },
     /// Read a provider's countries and servers again
@@ -103,7 +106,13 @@ pub(super) fn no_provider(id: &str) -> Reply {
 }
 
 fn fields_json(p: &dyn Provider) -> Vec<Value> {
-    p.fields().iter().map(|f| json!({ "key": f.key, "label": f.label, "secret": f.secret, "file": f.file, "qr": f.qr, "hint": f.hint })).collect()
+    p.fields().iter().map(|f| json!({ "key": f.key, "label": f.label, "secret": f.secret, "file": f.file, "qr": f.qr, "optional": f.optional, "hint": f.hint })).collect()
+}
+
+/// `p`'s settings with `account`, as its page has them; Proton's list switch too, which the page shows apart.
+fn settings(p: &dyn Provider, account: &str) -> Vec<Opt> {
+    let list = proton::of(p.id()).map(|_| Opt::new(proton::SWITCH, proton::SWITCH_NAME, ""));
+    logic::provider_opts(p, account).into_iter().chain(list).collect()
 }
 
 /// The port numbers setting `o` of provider `p` takes besides its choices.
@@ -134,7 +143,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                     let fields = p
                         .fields()
                         .iter()
-                        .map(|f| if f.secret { format!("{}*", f.key) } else { f.key.clone() })
+                        .map(|f| if f.secret { format!("{}*", f.key) } else { f.key.clone() } + if f.optional { "?" } else { "" })
                         .collect::<Vec<_>>()
                         .join(", ");
                     vec![
@@ -150,7 +159,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 .map(|p| json!({ "id": p.id(), "name": p.name(), "signed_in": accounts.contains_key(p.id()), "fields": fields_json(*p) }))
                 .collect();
             Reply::ok(format!(
-                "{}\n* signed in; a field marked * is secret: give it on stdin or in a file",
+                "{}\n* signed in; a field marked * is secret: give it on stdin or in a file; one marked ? is optional",
                 table(&["", "ID", "NAME", "SIGN-IN FIELDS"], &rows)
             ))
             .with(json!(data))
@@ -165,14 +174,23 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 p.id(),
                 p.fields()
                     .iter()
-                    .map(|f| format!("{}{}", f.key, if f.secret { " (secret)" } else { "" }))
+                    .map(|f| match (f.secret, f.optional) {
+                        (true, true) => format!("{} (secret, optional)", f.key),
+                        (true, false) => format!("{} (secret)", f.key),
+                        (false, true) => format!("{} (optional)", f.key),
+                        _ => f.key.clone(),
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             );
             if let Some(account) = accounts.get(p.id()) {
-                let opts = logic::provider_opts(p, account);
-                let value =
-                    |k: &str| s.opt(p.id(), k).or_else(|| providers::default_opt(p.id(), k)).unwrap_or_default();
+                let opts = settings(p, account);
+                let value = |k: &str| match k {
+                    proton::SWITCH => if proton::third_party(account) { "on" } else { "off" }.into(),
+                    _ => s.opt(p.id(), k).or_else(|| providers::default_opt(p.id(), k)).unwrap_or_default(),
+                };
+                let own = proton::of(p.id()).map(|_| proton::session(account));
+                let countries = own.iter().flatten().find_map(|s| proton_directory::countries(&s.uid)).map(|c| c.len());
                 let rows: Vec<Vec<String>> = opts
                     .iter()
                     .map(|o| vec![o.key.clone(), value(&o.key), choices(p, o, ", "), o.label.clone()])
@@ -185,7 +203,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 let in_use =
                     live.counts.ask(p, account, || live.tunnels(p.id())).or(device.as_ref().and_then(|d| d.used));
                 text = format!(
-                    "{text}\nSigned in{}{}{}\nConnection limit: {} {}s{}{}\n{}",
+                    "{text}\nSigned in{}{}{}{}\nConnection limit: {} {}s{}{}\n{}",
                     plan.as_ref().map_or(String::new(), |v| format!(" · {v}")),
                     quantum_safe.map_or("", |on| if on {
                         "\nQuantum-safe connection: on"
@@ -193,6 +211,12 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                         "\nQuantum-safe connection: not yet, it comes with the next new key"
                     }),
                     device.as_ref().map_or(String::new(), |d| format!("\n{}", d.line)),
+                    match (&own, countries) {
+                        (None, _) => String::new(),
+                        (Some(None), _) => "\nProton's own server list: not signed in".into(),
+                        (Some(_), None) => "\nProton's own server list: signed in, not here yet".into(),
+                        (Some(_), Some(n)) => format!("\nProton's own server list: signed in, {n} countries"),
+                    },
                     s.opt(p.id(), LIMIT_OPT).or(limit.value.map(|v| v.to_string())).unwrap_or_else(|| "unknown".into()),
                     limit.unit,
                     if limit.per_tunnel { ", one per tunnel" } else { "" },
@@ -207,6 +231,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 data["device"] = json!(device.map(|d| json!({ "line": d.line, "url": d.url, "used": d.used })));
                 data["plan"] = json!(plan);
                 data["in_use"] = json!(in_use);
+                data["proton_list"] = json!(own.map(|s| json!({ "signed_in": s.is_some(), "countries": countries })));
             }
             Reply::ok(text).with(data)
         }
@@ -221,6 +246,18 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
             ui.sign_out(p.id());
             signed_out(ui, &[p.id().into()], || !ui.store().current_accounts().contains_key(p.id()))
         }
+        ProviderCmd::Disconnect { provider: id } => {
+            let Some(p) = find_provider(id) else { return no_provider(id) };
+            let on = |ui: &Ui| ui.store().current_accounts().get(p.id()).is_some_and(|a| proton::session(a).is_some());
+            if proton::of(p.id()).is_none() {
+                return Reply::fail(USAGE, format!("{} has one server list: this is for Proton VPN", p.name()));
+            }
+            if !on(ui) {
+                return Reply::ok("Not signed in to Proton for its server list");
+            }
+            ui.drop_list(p.id());
+            Reply::ok("")
+        }
         ProviderCmd::Set { provider: id, key, value } => {
             let (p, account) = match signed_in(ui, id) {
                 Ok(x) => x,
@@ -234,7 +271,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 ui.set_opt(p.id(), LIMIT_OPT, &v);
                 return Reply::ok("");
             }
-            let opts = logic::provider_opts(p, &account);
+            let opts = settings(p, &account);
             let Some(o) = opts.iter().find(|o| o.key == *key) else {
                 return Reply::fail(
                     NOT_FOUND,
@@ -251,14 +288,14 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 return Reply::fail(USAGE, format!("{key} takes {}", choices(p, o, " or ")));
             }
             ui.set_opt(p.id(), key, value);
-            Reply::ok("")
+            Reply::ok(if key == proton::SWITCH && value == "on" { proton::TRUST } else { "" })
         }
         ProviderCmd::Refresh { provider: id } => {
-            let (p, _) = match signed_in(ui, id) {
+            let (p, account) = match signed_in(ui, id) {
                 Ok(x) => x,
                 Err(e) => return e,
             };
-            let n = match countries(ui, p.id(), true) {
+            let n = match Source::of(p, &account, None).and_then(|s| s.countries(ui, p.id(), true)) {
                 Ok(list) => list.len(),
                 Err(e) => return e,
             };
@@ -284,7 +321,10 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
 fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String)], sign_out_others: bool) -> Reply {
     let Some(p) = find_provider(id) else { return no_provider(id) };
     let id = p.id();
-    if ui.store().current_accounts().contains_key(id) {
+    let account = || ui.store().current_accounts().get(id).cloned();
+    // Signed in with its config alone, Proton's account still takes a sign-in to Proton, for its own server list.
+    let adds = proton::of(id).filter(|_| account().is_some_and(|a| proton::lacks_list(id, &a)));
+    if account().is_some() && (adds.is_none() || input.is_empty()) {
         return Reply::ok(format!("Already signed in to {}", p.name()));
     }
     let mut typed = IndexMap::new();
@@ -298,7 +338,8 @@ fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String
         };
     }
     let asked = ui.forms.borrow().challenges.get(id).map(|c| c.field.clone());
-    let known: Vec<String> = p.fields().into_iter().chain(asked.clone()).map(|f| f.key).collect();
+    let fields = adds.map_or_else(|| p.fields(), |p| p.list_fields());
+    let known: Vec<String> = fields.into_iter().chain(asked.clone()).map(|f| f.key).collect();
     if let Some(k) = typed.keys().find(|k| !known.contains(k)) {
         return Reply::fail(USAGE, format!("{} asks for {}, not {k}", p.name(), known.join(", ")));
     }
@@ -317,9 +358,7 @@ fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String
     loop {
         ui.sign_in(id, typed.clone(), agreed);
         ui.withdraw_forced(id);
-        until(Duration::from_secs(1), || {
-            ui.signing.borrow().contains(id) || ui.store().current_accounts().contains_key(id)
-        });
+        until(Duration::from_secs(1), || ui.signing.borrow().contains(id) || account().is_some());
         if !until(Duration::from_secs(120), || !ui.signing.borrow().contains(id)) {
             return Reply::fail(FAILED, "The sign-in is taking long; the window shows how it ends");
         }
@@ -328,8 +367,10 @@ fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String
         }
         agreed = true;
     }
-    if ui.store().current_accounts().contains_key(id) {
-        return Reply::ok(format!("Signed in to {}", p.name()));
+    match account() {
+        Some(_) if adds.is_none() => return Reply::ok(format!("Signed in to {}", p.name())),
+        Some(a) if !proton::lacks_list(id, &a) => return Reply::ok("Signed in to Proton for its server list"),
+        _ => {}
     }
     let f = ui.forms.borrow().clone();
     if let Some(c) = f.challenges.get(id) {
@@ -632,6 +673,78 @@ mod tests {
         let settings = r.data["settings"].as_array().unwrap();
         let of = |key: &str| settings.iter().find(|o| o["key"] == key).unwrap()["value"].clone();
         assert_eq!((json!("shadowsocks"), json!("on")), (of("disguise"), of("owned")));
+    }
+
+    /// Proton VPN from the command line: the password never on it; the two-factor code asked for; Proton's own list added
+    /// to an account signed in with its config alone, and disconnected; and the third-party list a setting like any other.
+    #[test]
+    fn protons_lists() {
+        let _turn = signing_out();
+        let e = sign_in_input("proton", &["username=a".into(), "password=b".into()], &[], None, &[]).unwrap_err();
+        assert_eq!("password is secret: give it with --stdin password or --field-file password=FILE", e);
+        let w = world(base(), &[]);
+        let run = |c: ProviderCmd| ask(&w, Cmd::Provider(c));
+        let said = |r: Reply| (r.code, r.text);
+        let proton = || "proton".to_string();
+        let sign_in = |typed: &[(&str, &str)]| {
+            let input = typed.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let (fields, files, qr) = Default::default();
+            run(ProviderCmd::SignIn {
+                provider: proton(),
+                fields,
+                files,
+                stdin: None,
+                qr,
+                sign_out_others: false,
+                input,
+            })
+        };
+        let show = || run(ProviderCmd::Show { provider: proton() });
+        let set =
+            |v: &str| run(ProviderCmd::Set { provider: proton(), key: "third-party-list".into(), value: v.into() });
+        let switch = || show().data["settings"].as_array().unwrap().last().unwrap()["value"].clone();
+        let fields = "key (secret), username (optional), password (secret, optional), third-party-list (optional)";
+        assert!(show().text.contains(fields), "{}", show().text);
+        crate::ui::tests::proton(|_| {
+            // Everything at once: the config, the Proton account and then its code.
+            let conf = proton::tests::conf("1.1.1.1:51820", "NL#1");
+            let all = [("key", conf.as_str()), ("username", "someone"), ("password", "hunter2")];
+            let r = sign_in(&all);
+            assert_eq!(
+                (ASK, &json!("code"), &json!(false)),
+                (r.code, &r.data["field"], &r.data["secret"]),
+                "{}",
+                r.text
+            );
+            assert!(
+                r.text.ends_with("Answer with: unbraid provider sign-in proton --field code=… again"),
+                "{}",
+                r.text
+            );
+            assert!(!r.text.contains("hunter2") && !r.data.to_string().contains("restricted"), "{}", r.data);
+            let signed_in = said(sign_in(&[&all[..], &[("code", "123456")]].concat()));
+            assert_eq!((OK, "Signed in to Proton VPN".into()), signed_in);
+            let r = show();
+            assert!(r.text.contains("\nProton's own server list: signed in, 1 countries\n"), "{}", r.text);
+            assert_eq!(json!({ "signed_in": true, "countries": 1 }), r.data["proton_list"]);
+            assert_eq!(json!("off"), switch());
+
+            // Its own list alone, taken away and added again.
+            assert_eq!((OK, String::new()), said(run(ProviderCmd::Disconnect { provider: proton() })));
+            assert!(show().text.contains("\nProton's own server list: not signed in\n"));
+            assert_eq!("Already signed in to Proton VPN", sign_in(&[]).text);
+            assert_eq!((USAGE, "Proton VPN asks for username, password, not key".into()), said(sign_in(&all)));
+            assert_eq!(ASK, sign_in(&all[1..]).code);
+            assert_eq!("Signed in to Proton for its server list", sign_in(&[("code", "123456")]).text);
+            assert_eq!("Already signed in to Proton VPN", sign_in(&all[1..]).text);
+        });
+        assert_eq!((OK, proton::TRUST.into()), said(set("on")));
+        assert_eq!(json!("on"), switch());
+        assert_eq!((OK, json!("off")), (set("off").code, switch()));
+        assert_eq!((USAGE, "third-party-list takes on or off".into()), said(set("maybe")));
+        assert!(w.setup().opts.get("proton").is_none(), "part of the account, not of the setup");
+        let other = said(run(ProviderCmd::Disconnect { provider: "nord".into() }));
+        assert_eq!((USAGE, "NordVPN has one server list: this is for Proton VPN".into()), other);
     }
 
     /// A question's secret field isn't taken from the command line either.

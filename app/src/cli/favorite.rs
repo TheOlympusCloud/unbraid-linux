@@ -3,6 +3,8 @@
 use super::place::{Target, place};
 use super::serve::table;
 use super::*;
+use crate::model::Location;
+use crate::providers::proton;
 use crate::ui::Ui;
 use serde_json::json;
 use std::sync::Arc;
@@ -25,14 +27,15 @@ pub(super) fn favorite(ui: &Arc<Ui>, c: &FavoriteCmd) -> Reply {
     let s = ui.store().current();
     let (p, add) = match c {
         FavoriteCmd::List => {
+            let list = |f: &Location| proton::list_name(f).unwrap_or_default().to_string();
             let rows: Vec<Vec<String>> =
-                s.favorites.iter().map(|f| vec![providers::short(&f.provider), f.code(), f.label()]).collect();
+                s.favorites.iter().map(|f| vec![providers::short(&f.provider), f.code(), f.label(), list(f)]).collect();
             let data: Vec<Value> = s
                 .favorites
                 .iter()
-                .map(|f| json!({ "provider": f.provider, "country_code": f.country_code, "label": f.label() }))
+                .map(|f| json!({ "provider": f.provider, "country_code": f.country_code, "label": f.label(), "list": proton::list_name(f) }))
                 .collect();
-            return Reply::ok(table(&["PROVIDER", "CODE", "PLACE"], &rows)).with(json!(data));
+            return Reply::ok(table(&["PROVIDER", "CODE", "PLACE", "LIST"], &rows)).with(json!(data));
         }
         FavoriteCmd::Add { place } => (place, true),
         FavoriteCmd::Remove { place } => (place, false),

@@ -7,7 +7,9 @@ use super::server::find_server;
 use super::tailscale::find_node;
 use super::*;
 use crate::model::{Country, Location, OwnServer};
-use crate::providers::{Protocol, Provider};
+use crate::providers::key_provider::{self, Account};
+use crate::providers::proton::{self, ProtonVpn};
+use crate::providers::{Protocol, Provider, proton_directory};
 use crate::ui::picker::{self, NORD_GROUPS};
 use crate::ui::{Fetch, Ui};
 use std::sync::Arc;
@@ -34,6 +36,12 @@ pub struct Place {
     /// default), openvpn-udp, openvpn-tcp or auto (WireGuard, then OpenVPN TCP when a network blocks it)
     #[arg(long, requires = "provider")]
     pub protocol: Option<String>,
+    /// For Proton VPN, where the place comes from: proton (its own list, after a sign-in to Proton), third-party
+    /// (gluetun's, while that is on) or config (the server in your WireGuard config). The default is the first of them
+    /// this account can use
+    #[arg(long, requires = "provider")]
+    #[serde(default)]
+    pub list: Option<String>,
     /// One of your own servers, by id or name (unbraid server list)
     #[arg(long, value_name = "SERVER", conflicts_with = "tailscale_exit")]
     pub own: Option<String>,
@@ -80,6 +88,64 @@ pub(super) fn countries(ui: &Arc<Ui>, id: &str, refresh: bool) -> Result<Vec<Cou
         }
     }
     Ok(have())
+}
+
+/// Which list a provider's places are read from, and the group they are saved under: Proton's alone has a choice.
+#[derive(Default)]
+pub(super) struct Source {
+    proton: Option<(&'static ProtonVpn, Account)>,
+    list: Option<&'static str>,
+    pub(super) group: Option<String>,
+}
+
+impl Source {
+    /// The one `word` names, else the one the picker opens on.
+    pub(super) fn of(p: &dyn Provider, account: &str, word: Option<&str>) -> Result<Source, Reply> {
+        let Some(proton) = proton::of(p.id()) else {
+            let refused = Reply::fail(USAGE, "--list is Proton VPN's");
+            return if word.is_some() { Err(refused) } else { Ok(Source::default()) };
+        };
+        let id = p.id();
+        let a = key_provider::account(account).map_err(|_| Reply::fail(FAILED, "The saved account can't be read"))?;
+        let list = match word {
+            None => proton.browsing(&a, None),
+            Some("proton") if a.proton_session.is_some() => Some(proton::DIRECT),
+            Some("proton") => {
+                let how = format!("unbraid provider sign-in {id} --field username=NAME --stdin password");
+                return Err(Reply::fail(FAILED, format!("Sign in to Proton for its own server list first: {how}")));
+            }
+            Some("third-party") if proton::uses_catalogue(&a) => Some(proton::CATALOGUE),
+            Some("third-party") => {
+                let how = format!("unbraid provider set {id} {} on", proton::SWITCH);
+                return Err(Reply::fail(FAILED, format!("The third-party list is off: {how}")));
+            }
+            Some("config") => None,
+            Some(w) => return Err(Reply::fail(USAGE, format!("No list {w}: proton, third-party or config"))),
+        };
+        Ok(Source { group: proton.group(&a, list), list, proton: Some((proton, a)) })
+    }
+
+    /// Its countries: the ones here, else read now, or again with `refresh`.
+    pub(super) fn countries(&self, ui: &Arc<Ui>, id: &str, refresh: bool) -> Result<Vec<Country>, Reply> {
+        let Some((p, a)) = self.proton.as_ref().filter(|_| self.list != Some(proton::CATALOGUE)) else {
+            return countries(ui, id, refresh);
+        };
+        let Some(session) = a.proton_session.as_ref().filter(|_| self.list.is_some()) else {
+            let own = p.configured_countries(a);
+            let none = || {
+                let text =
+                    format!("This {} config doesn't name its country. Leave --country out for its server", p.name());
+                Reply::fail(FAILED, text)
+            };
+            return if own.is_empty() { Err(none()) } else { Ok(own) };
+        };
+        if refresh {
+            proton_directory::read_again(ui.store(), p);
+        }
+        until(WAIT, || p.direct_countries(a).is_some() || proton_directory::failed(&session.uid));
+        let here = p.direct_countries(a).map(|all| all.to_vec());
+        here.ok_or_else(|| Reply::fail(FAILED, "Proton's server list isn't available right now. Try again"))
+    }
 }
 
 pub(super) fn same(a: &str, b: &str) -> bool {
@@ -142,11 +208,12 @@ pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
     if !nord && p.group.is_some() {
         return Err(Reply::fail(USAGE, "--group is NordVPN's"));
     }
-    let group = p.group.as_deref().map(nord_group).transpose()?.flatten();
+    let source = Source::of(pr, &account, p.list.as_deref())?;
+    let group = p.group.as_deref().map(nord_group).transpose()?.flatten().or_else(|| source.group.clone());
     let protocol = p.protocol.as_deref().map(|w| self::protocol(pr, w)).transpose()?.flatten();
     let at = |l: Location| Location { group: group.clone(), protocol: protocol.clone(), ..l };
     let Some(cw) = &p.country else { return Ok(Target::Loc(at(Location::of(pr.id())))) };
-    let list = countries(ui, pr.id(), false)?;
+    let list = source.countries(ui, pr.id(), false)?;
     let Some(c) = list.iter().find(|c| same(&c.code, cw) || same(&c.name, cw)) else {
         return Err(Reply::fail(
             NOT_FOUND,
@@ -182,6 +249,79 @@ pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
 mod tests {
     use super::*;
     use crate::providers;
+
+    /// Proton's places name the list they come from: the config's server, gluetun's list once it is on, or Proton's own.
+    /// Without --list it is the one the picker opens on, and an account saved before there was a choice goes on as it did.
+    #[test]
+    fn protons_places_come_from_a_list() {
+        use crate::cli::serve::tests::ask;
+        use crate::providers::proton::tests::{conf, legacy, row, signed, with_uid};
+        use crate::providers::proton_auth::tests::{self as fake, Proton};
+        use crate::ui::tests::{base, world};
+        use proton::{CATALOGUE, CONFIGURED, DIRECT, PROTON};
+        let file = conf("1.1.1.1:51820", "DE#1");
+        let nl = fake::logical("NL#1", 0, &[fake::peer("one", "8.8.8.8", fake::KEY_A, "nl-1.invalid")]);
+        let answers = Proton::new(&[("/vpn/v2", fake::PLAN), (fake::LOGICALS, &fake::listed(&[nl]))]);
+        answers.serve(|| proton_directory::load(&PROTON, &fake::session("place"))).unwrap();
+        let at = |blob: &str, country: Option<&str>, list: Option<&str>| {
+            let w = world(base(), &[("proton", blob)]);
+            until(Duration::from_secs(5), || *w.ui.catalogs_read.borrow());
+            let norway = crate::catalog::countries(&[row("Norway", "NO#1", "1.1.1.2")]);
+            w.ui.countries.send_modify(|c| {
+                c.insert("proton".into(), norway);
+            });
+            let p = Place {
+                provider: Some("proton".into()),
+                country: country.map(String::from),
+                list: list.map(String::from),
+                ..Place::default()
+            };
+            match place(&w.ui, &p) {
+                Ok(Target::Loc(l)) => Ok((l.group.clone().unwrap_or_default(), l.country_code.unwrap_or_default())),
+                Ok(_) => panic!("not a provider's place"),
+                Err(r) => Err((r.code, r.text)),
+            }
+        };
+        let is = |list: &str, code: &str| Ok((list.to_string(), code.to_string()));
+        let config = signed(&PROTON, &file, false);
+        assert_eq!(is(CONFIGURED, ""), at(&config, None, None));
+        assert_eq!(is(CONFIGURED, "DE"), at(&config, Some("de"), Some("config")));
+        assert_eq!(NOT_FOUND, at(&config, Some("NO"), None).unwrap_err().0);
+        for (list, how) in
+            [("proton", "provider sign-in proton --field username="), ("third-party", "set proton third-party-list on")]
+        {
+            let (code, text) = at(&config, None, Some(list)).unwrap_err();
+            assert!(code == FAILED && text.contains(how), "{text}");
+        }
+        let both = with_uid(&signed(&PROTON, &file, true), "place");
+        assert_eq!(is(DIRECT, "NL"), at(&both, Some("Netherlands"), None));
+        assert_eq!(is(CATALOGUE, "NO"), at(&both, Some("NO"), Some("third-party")));
+        assert_eq!(is(CONFIGURED, ""), at(&both, None, Some("config")));
+        assert_eq!(
+            (USAGE, "No list mine: proton, third-party or config".into()),
+            at(&both, None, Some("mine")).unwrap_err()
+        );
+        assert_eq!([is("", ""), is("", "NO")], [None, Some("NO")].map(|c| at(&legacy(), c, None)));
+
+        let w = world(base(), &[("nord", "{}"), ("proton", &both)]);
+        let locations = |provider: &str, list: &str| {
+            ask(
+                &w,
+                Cmd::Locations(LocationsArgs {
+                    provider: provider.into(),
+                    country: None,
+                    servers: false,
+                    group: None,
+                    list: Some(list.into()),
+                    refresh: false,
+                }),
+            )
+        };
+        let refused = locations("nord", "proton");
+        assert_eq!((USAGE, "--list is Proton VPN's"), (refused.code, refused.text.as_str()));
+        assert_eq!("NL", locations("proton", "proton").data[0]["code"]);
+        assert_eq!("DE", locations("proton", "config").data[0]["code"]);
+    }
 
     /// By key or label, as each provider offers them; the default is "wireguard" everywhere.
     #[test]
