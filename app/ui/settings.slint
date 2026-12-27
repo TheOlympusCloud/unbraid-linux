@@ -14,7 +14,7 @@ export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
-    delete-stats, limit, port, sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report
+    delete-stats, limit, port, sign-out, proton-sign-in, proton-sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report
 }
 
 // What ends a row.
@@ -226,6 +226,9 @@ export global SettingsPage {
     // The user's own limit for [provider], as typed ("" for the provider's).
     callback set-limit(provider: string, text: string);
     callback sign-out(provider: string);
+    // [provider]'s account signs in to Proton for Proton's own server list, or ends that.
+    callback proton-sign-in(provider: string);
+    callback proton-sign-out(provider: string);
     callback rename-server(id: string, name: string);
     callback remove-server(id: string);
     // Local names: what's typed for the rule for [editing] ("" a new one), checked and saved, saying why it can't be.
@@ -344,6 +347,10 @@ export global SettingsPage {
             self.set-opt(r.arg, "port", a);
         } else if r.act == SettingsAct.sign-out {
             self.sign-out(r.arg);
+        } else if r.act == SettingsAct.proton-sign-in {
+            self.proton-sign-in(r.arg);
+        } else if r.act == SettingsAct.proton-sign-out {
+            self.proton-sign-out(r.arg);
         } else if r.act == SettingsAct.rename-server {
             self.rename-server(r.arg, a);
         } else if r.act == SettingsAct.remove-server {

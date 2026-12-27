@@ -45,6 +45,7 @@ pub fn init(rt: &Handle, dir: &Path) {
     auto_switch::watch(vpn::live(), store.clone());
     vpn::home_pause::watch(store.clone());
     updates::watch(store.clone());
+    providers::proton_directory::watch(store.clone());
     // Statistics follow the connection while they're on: sessions from the phase, traffic from the running engine.
     stats::init(dir);
     let (mut state, mut setup) = (vpn::live().state.subscribe(), store.setup());

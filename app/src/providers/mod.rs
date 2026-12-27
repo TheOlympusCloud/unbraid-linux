@@ -10,6 +10,7 @@ pub mod nord_api;
 pub mod pia;
 pub mod proton;
 pub mod proton_auth;
+pub mod proton_directory;
 pub mod surfshark;
 pub mod windscribe;
 
@@ -122,7 +123,8 @@ pub(crate) fn encode(account: &impl Serialize) -> Result<String> {
     serde_json::to_string(account).map_err(|e| Error::State(e.to_string()))
 }
 
-/// One sign-in form field. `file` = can hold a whole config file; `qr` = can be filled by scanning a QR code.
+/// One sign-in form field. `file` = can hold a whole config file; `qr` = can be filled by scanning a QR code;
+/// `optional` = the form can be sent without it; `switch` = off, or "on", instead of text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub key: String,
@@ -131,11 +133,22 @@ pub struct Field {
     pub hint: String,
     pub file: bool,
     pub qr: bool,
+    pub optional: bool,
+    pub switch: bool,
 }
 
 impl Field {
     pub fn new(key: &str, label: &str) -> Self {
-        Field { key: key.into(), label: label.into(), secret: true, hint: String::new(), file: false, qr: false }
+        Field {
+            key: key.into(),
+            label: label.into(),
+            secret: true,
+            hint: String::new(),
+            file: false,
+            qr: false,
+            optional: false,
+            switch: false,
+        }
     }
 }
 
@@ -183,6 +196,10 @@ pub trait Provider: Send + Sync {
     fn help(&self) -> String;
     /// Validates credentials (talking to the provider) and returns what `connect` needs later.
     fn sign_in(&self, input: &IndexMap<String, String>) -> Result<String>;
+    /// Where a new install's first route goes once signed in.
+    fn first(&self, _account: &str) -> Location {
+        Location::of(self.id())
+    }
     /// Countries with cities, sorted by name.
     fn countries(&self, account: &str) -> Result<Vec<Country>>;
     /// Picks the best server for `loc` and returns a ready tunnel.
@@ -236,6 +253,11 @@ pub trait Provider: Send + Sync {
     fn trusts(&self, _link: &Link, _account: &str) -> bool {
         true
     }
+    /// Whether `account` allows `link`, made earlier, as the tunnel of a route to `loc`: Proton's servers come from lists the
+    /// user can take back.
+    fn allows(&self, _link: &Link, _account: &str, _loc: &Location) -> bool {
+        true
+    }
     /// Why no tunnel of `account` can work, one made earlier included; none when nothing is known against it.
     fn blocked(&self, _account: &str) -> Option<Error> {
         None
@@ -253,7 +275,7 @@ pub trait Provider: Send + Sync {
     fn config_help(&self) -> Option<(String, String)> {
         None
     }
-    fn list_source(&self) -> Option<String> {
+    fn list_source(&self, _account: &str) -> Option<String> {
         None
     }
     fn blocking_note(&self) -> String {

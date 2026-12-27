@@ -142,6 +142,9 @@ pub enum Act {
     Port,
     /// Signs out of provider `arg`.
     SignOut,
+    /// Signs provider `arg`'s account in to Proton for its own server list, or ends that sign-in.
+    ProtonSignIn,
+    ProtonSignOut,
     RenameServer,
     RemoveServer,
     /// Saves the local names typed, in place of those of `arg` ("" for new ones).

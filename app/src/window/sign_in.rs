@@ -11,6 +11,8 @@ use std::rc::Rc;
 pub struct Glue {
     /// The provider whose form is open; none lists the providers.
     step: Option<String>,
+    /// It is for Proton's own server list, for the account that provider has: opened from its page in Settings.
+    list: bool,
     last: Option<logic::SignInView>,
     fields: Rc<VecModel<FormField>>,
 }
@@ -39,6 +41,9 @@ fn field(x: &logic::FormField) -> FormField {
         qr: x.qr,
         file: x.file,
         file_note: text(&x.file_note),
+        switch: x.switch,
+        on: x.on,
+        note: text(&x.note),
         last: x.last,
         asked: x.asked,
     }
@@ -60,13 +65,14 @@ fn view(win: &Win, adding: bool) -> logic::SignInView {
     let forms = ui.forms.borrow().clone();
     let signing = ui.signing.borrow().clone();
     let import_error = super::settings::import_error(win);
-    let step = win.sign_in.borrow().step.clone();
+    let (step, list) = (win.sign_in.borrow().step.clone(), win.sign_in.borrow().list);
     logic::view(&logic::Inputs {
         adding,
         accounts: &accounts,
         notice: notice.as_deref(),
         import_error: import_error.as_deref(),
         step: step.as_deref(),
+        list,
         form: &forms.form,
         signing: &signing,
         errors: &forms.errors,
@@ -74,6 +80,15 @@ fn view(win: &Win, adding: bool) -> logic::SignInView {
         challenges: &forms.challenges,
         full: &forms.full,
     })
+}
+
+/// Add provider opens: on `list`'s form for Proton's own server list, or without one on the step it was left on, unless
+/// that was such a form.
+pub(super) fn opens(win: &Win, list: Option<&str>) {
+    let mut g = win.sign_in.borrow_mut();
+    if g.list || list.is_some() {
+        (g.step, g.list) = (list.map(String::from), list.is_some());
+    }
 }
 
 /// Sends the open form, once it is filled; `agreed`: the account's other devices may be signed out for it.
@@ -89,6 +104,7 @@ fn submit(id: &str, agreed: bool) {
             notice: None,
             import_error: None,
             step: Some(id),
+            list: win.sign_in.borrow().list,
             form: &forms.form,
             signing: &signing,
             errors: &forms.errors,
@@ -133,6 +149,10 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| {
             win.ui.discard_form(&id);
             win.sign_in.borrow_mut().step = None;
+            // Back to the provider's page, which is under it.
+            if std::mem::take(&mut win.sign_in.borrow_mut().list) {
+                win.s.borrow_mut().adding = false;
+            }
             win.refresh();
         });
     });
@@ -175,7 +195,9 @@ pub(super) fn show(win: &Win, adding: bool) {
     let v = view(win, adding);
     // The sign-in landed: Add provider closes, and the form starts afresh next time.
     if v.form.done {
-        win.sign_in.borrow_mut().step = None;
+        let mut g = win.sign_in.borrow_mut();
+        (g.step, g.list) = (None, false);
+        drop(g);
         if adding {
             win.s.borrow_mut().adding = false;
             super::poke();

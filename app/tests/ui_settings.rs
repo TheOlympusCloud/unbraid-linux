@@ -75,7 +75,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -482,6 +482,41 @@ fn ivpns_page() {
     let ask = world.view().dialogs.into_iter().find(|d| d.key == "port:ivpn").unwrap();
     page.invoke_run(row(&ask.confirm), "30000".into());
     assert_eq!(["ivpn port 30000"], saved.borrow()[..]);
+}
+
+/// Proton's page: its own list to sign in for, and the third-party one, which is turned on only after its question.
+#[test]
+fn protons_page() {
+    headless();
+    let conf = format!(
+        "[Interface]\nPrivateKey = {KEY}\nAddress = 10.2.0.2/32\n\n[Peer]\n# DE#1\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.9:51820"
+    );
+    let account = providers::get("proton").unwrap().sign_in(&[("key".to_string(), conf)].into()).unwrap();
+    let mut world = World::new().at(&["providers", "provider:proton"]);
+    world.setup.routes[1].loc = Location::of("proton");
+    world.accounts.insert("proton".into(), account);
+    let shot = world.shot(false, true);
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let page = SettingsPage::get(&shot);
+    let (a, b, c) = (calls.clone(), calls.clone(), calls.clone());
+    page.on_proton_sign_in(move |p| a.borrow_mut().push(format!("sign-in {p}")));
+    page.on_proton_sign_out(move |p| b.borrow_mut().push(format!("sign-out {p}")));
+    page.on_set_opt(move |p, k, v| c.borrow_mut().push(format!("{p} {k} {v}")));
+    render(&shot, 1280, 800, &shots_dir().join("settings-proton.png"));
+    let v = world.view();
+    let lists = v.groups.iter().find(|g| g.label == "Server lists").unwrap();
+    page.invoke_run(row(&lists.rows[0]), "".into());
+    page.invoke_run(row(&lists.rows[1]), "".into());
+    assert_eq!(["sign-in proton"], calls.borrow()[..], "the list isn't on before its question is answered");
+    assert_eq!("trust:proton", page.get_dialog().as_str());
+    render(&shot, 1280, 800, &shots_dir().join("settings-proton-trust.png"));
+    let ask = v.dialogs.into_iter().find(|d| d.key == "trust:proton").unwrap();
+    page.invoke_run(row(&ask.confirm), "".into());
+    page.invoke_run(
+        SettingsRow { act: SettingsAct::ProtonSignOut, arg: "proton".into(), ..Default::default() },
+        "".into(),
+    );
+    assert_eq!(["sign-in proton", "proton third-party-list on", "sign-out proton"], calls.borrow()[..]);
 }
 
 /// Local & home access: Advanced settings opens in place, and closes again.

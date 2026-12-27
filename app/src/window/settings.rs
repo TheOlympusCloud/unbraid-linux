@@ -61,7 +61,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -360,6 +360,12 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_set_subnets(|t| {
         app::store().edit(|s| logic::set_subnets(s, &t).unwrap_or_else(|| s.clone()));
+    });
+    p.on_proton_sign_in(|provider| {
+        with(|win| win.add(Some(&provider)));
+    });
+    p.on_proton_sign_out(|provider| {
+        with(|win| win.ui.drop_list(&provider));
     });
     p.on_sign_out(|provider| {
         with(|win| win.ui.sign_out(&provider));

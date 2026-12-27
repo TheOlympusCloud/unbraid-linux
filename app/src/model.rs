@@ -2,7 +2,7 @@
 //! earlier (JVM) app wrote, field for field, so an existing setup opens unchanged: defaults and empty values are left
 //! out, unknown keys are ignored.
 
-use crate::providers::Provider;
+use crate::providers::{Provider, proton};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::de::Error as _;
@@ -112,7 +112,16 @@ impl Location {
         match (&self.city, &self.country) {
             (Some(city), country) => format!("{} · {}", country.as_deref().unwrap_or("null"), city),
             (None, Some(country)) => country.clone(),
-            (None, None) => "Fastest".into(),
+            (None, None) => self.anywhere().into(),
+        }
+    }
+
+    /// What a place without a country is called: one of Proton's says which of its servers it is.
+    pub fn anywhere(&self) -> &'static str {
+        match self.group.as_deref() {
+            Some(proton::CONFIGURED) => proton::CONFIGURED_NAME,
+            Some(proton::CATALOGUE | proton::DIRECT) => "Automatic",
+            _ => "Fastest",
         }
     }
 
@@ -141,9 +150,16 @@ impl Location {
         }
     }
 
-    /// How a location is remembered as a favourite: its [`Location::ident`], without server type or protocol.
+    /// How a location is remembered as a favourite: its [`Location::ident`], as [`Location::favorite`] saves it.
     pub fn fav_key(&self) -> Location {
-        Location { group: None, protocol: None, ..self.ident() }
+        self.ident().favorite()
+    }
+
+    /// This location as a favourite: whole (a pinned server keeps its address and key, to connect to it later), without
+    /// server type or protocol. Proton's keeps the list it is on.
+    pub fn favorite(&self) -> Location {
+        let group = self.group.clone().filter(|_| proton::of(&self.provider).is_some());
+        Location { group, protocol: None, ..self.clone() }
     }
 }
 
@@ -436,7 +452,7 @@ impl Route {
             .clone()
             .or_else(|| self.ts_exit.clone())
             .or_else(|| self.loc.country.clone())
-            .unwrap_or_else(|| "Fastest".into())
+            .unwrap_or_else(|| self.loc.anywhere().into())
     }
 
     pub fn code(&self) -> String {
@@ -1226,18 +1242,19 @@ impl Setup {
         (live || !profiles.is_empty()).then(|| CarriesDefault { name: name.into(), live, profiles })
     }
 
-    /// After signing in to `provider` (`before`: the providers signed in until then). A new install's
-    /// [`Setup::untouched`] placeholder is pointed at it unless its own provider can carry it. Any other setup stays as
-    /// it is: a sign-in never rewrites a route the user set up, nor the default.
-    pub fn signed_in(&self, provider: &str, before: &[String]) -> Setup {
+    /// After signing in to the provider of `first`, where its first route goes ([`Provider::first`]); `before`: the
+    /// providers signed in until then. A new install's [`Setup::untouched`] placeholder is pointed there unless its own
+    /// provider can carry it. Any other setup stays as it is: a sign-in never rewrites a route the user set up, nor the
+    /// default.
+    pub fn signed_in(&self, first: &Location, before: &[String]) -> Setup {
         if !self.untouched() {
             return self.clone();
         }
         // In use from now on: a later sign-in elsewhere leaves it where it is.
         let mut s = Setup { pristine: false, ..self.clone() };
         for r in &mut s.routes {
-            if r.loc.provider != provider && !before.contains(&r.loc.provider) {
-                r.loc = Location { provider: provider.into(), ..Location::default() };
+            if r.loc.provider != first.provider && !before.contains(&r.loc.provider) {
+                r.loc = first.clone();
             }
         }
         s
@@ -2302,21 +2319,21 @@ mod tests {
             ..Location::default()
         };
         let mullvad = Setup { routes: vec![Route::new("nl", at("mullvad", "NL"))], ..Setup::default() };
-        assert_eq!(mullvad, mullvad.signed_in("proton", &[])); // signed out of Mullvad, then into Proton
-        assert_eq!(base(), base().signed_in("proton", &strs(&["nord"])));
-        let fresh = Setup::fresh().signed_in("proton", &[]);
+        assert_eq!(mullvad, mullvad.signed_in(&Location::of("proton"), &[])); // signed out of Mullvad, then into Proton
+        assert_eq!(base(), base().signed_in(&Location::of("proton"), &strs(&["nord"])));
+        let fresh = Setup::fresh().signed_in(&Location::of("proton"), &[]);
         assert_eq!(vec![Route::new("nl", at("proton", ""))], fresh.routes);
         assert_eq!("nl", fresh.default_route);
-        assert_eq!(fresh, fresh.signed_in("mullvad", &[])); // signed out of Proton, then into Mullvad: it stays
+        assert_eq!(fresh, fresh.signed_in(&Location::of("mullvad"), &[])); // signed out of Proton, then into Mullvad: it stays
         // The starting Netherlands route used with NordVPN, signed out of, then another provider: it stays where it was.
-        let used = Setup::fresh().signed_in("nord", &[]);
+        let used = Setup::fresh().signed_in(&Location::of("nord"), &[]);
         assert_eq!(Setup { pristine: false, ..Setup::fresh() }, used);
-        assert_eq!(used, used.signed_in("proton", &[]));
-        assert_eq!(used, Setup::fresh().signed_in("proton", &strs(&["nord"])));
-        assert_eq!(Setup::default(), Setup::default().signed_in("proton", &[])); // the same shape from an older file
+        assert_eq!(used, used.signed_in(&Location::of("proton"), &[]));
+        assert_eq!(used, Setup::fresh().signed_in(&Location::of("proton"), &strs(&["nord"])));
+        assert_eq!(Setup::default(), Setup::default().signed_in(&Location::of("proton"), &[])); // the same shape from an older file
         // Tailscale only (no route, Direct the default), then a provider: Direct stays the default, no route appears.
         let none = Setup { routes: vec![], default_route: DIRECT.into(), ..Setup::default() };
-        assert_eq!(none, none.signed_in("ivpn", &[]));
+        assert_eq!(none, none.signed_in(&Location::of("ivpn"), &[]));
     }
 
     fn peer() -> WgPeer {
@@ -2339,7 +2356,7 @@ mod tests {
         let added = Setup::fresh().imported(r1.clone(), true);
         assert_eq!((vec![r1.clone()], "r1"), (added.routes.clone(), added.default_route.as_str()));
         // Signed in to Nord once, an own server saved, signed out: replacing "nl" keeps it, and the default with it.
-        let used = Setup { servers: vec![own_server("s1")], ..Setup::fresh().signed_in("nord", &[]) };
+        let used = Setup { servers: vec![own_server("s1")], ..Setup::fresh().signed_in(&Location::of("nord"), &[]) };
         let replaced = used.imported(nl_own.clone(), true);
         assert_eq!((vec![nl_own], "nl"), (replaced.routes.clone(), replaced.default_route.as_str()));
         let beside = used.imported(r1.clone(), true);

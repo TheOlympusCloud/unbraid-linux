@@ -225,6 +225,7 @@ fn row(r: &logic::PickRow) -> PickRow {
             logic::PickKind::Typed => PickKind::Typed,
             logic::PickKind::Server => PickKind::Server,
             logic::PickKind::Settings => PickKind::Settings,
+            logic::PickKind::Source => PickKind::Source,
         },
         key: text(&r.key),
         title: text(&r.title),
@@ -340,6 +341,7 @@ fn wire(shot: &Shot, state: &Rc<RefCell<Picker>>) {
         let r = p.setup.routes.iter_mut().find(|r| r.id == p.target).unwrap();
         (r.via, r.via_native) = (via.map(str::to_string), one);
     });
+    on!(on_choose_list, |p, list| p.picks.list(Some(&list)));
     on!(on_toggle_all, |p| p.picks.all_open = !p.picks.all_open);
     on!(on_open_country, |p, key| {
         let l = p.view.places[key.as_str()].clone();
@@ -597,12 +599,43 @@ fn my_servers() {
     );
 }
 
+/// An account of Proton's with a config that names its country, and gluetun's list on; `signed_in` to Proton too.
+fn proton_account(signed_in: bool) -> String {
+    use unbraid::providers::{get, proton};
+    let conf = format!(
+        "[Interface]\nPrivateKey = {KEY}\nAddress = 10.2.0.2/32\n\n[Peer]\n# DE#1\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.9:51820"
+    );
+    let form = [("key".to_string(), conf), (proton::SWITCH.to_string(), "on".to_string())];
+    let account = get("proton").unwrap().sign_in(&IndexMap::from(form)).expect("the config alone signs in");
+    let session = r#"{"uid":"picker","token":"","refresh":"","scope":"vpn"}"#;
+    let session = signed_in.then(|| serde_json::from_str(session).expect("a session"));
+    proton::with_session(&account, session).unwrap()
+}
+
+/// Signed in to Proton, the picker's first row goes from one of its server lists to the other.
+#[test]
+fn protons_two_lists() {
+    headless();
+    let mut p = Picker::new("");
+    p.accounts = IndexMap::from([("proton".to_string(), proton_account(true))]);
+    p.catalogs = IndexMap::from([("proton".to_string(), nord_countries())]);
+    p.picks = logic::Picks::open(&p.setup, "", &p.accounts);
+    let (shot, state) = open(p, false, true);
+    let first = || state.borrow().view.rows[0].title.clone();
+    render(&shot, 1280, 800, &shots_dir().join("picker-proton.png"));
+    assert_eq!("Proton's server list", first());
+    click(shot.window(), 440.0, 429.0);
+    render(&shot, 1280, 800, &shots_dir().join("picker-proton-gluetun.png"));
+    assert_eq!("Gluetun's server list", first());
+}
+
 /// What the window keeps for the sign-in, and the view model's forms.
 #[derive(Default)]
 struct SignIn {
     adding: bool,
     accounts: IndexMap<String, String>,
     step: Option<String>,
+    list: bool,
     form: IndexMap<String, String>,
     signing: IndexSet<String>,
     errors: IndexMap<String, String>,
@@ -621,6 +654,7 @@ impl SignIn {
             notice: None,
             import_error: None,
             step: self.step.as_deref(),
+            list: self.list,
             form: &self.form,
             signing: &self.signing,
             errors: &self.errors,
@@ -677,6 +711,9 @@ fn show_sign_in(c: &Card, s: &SignIn) {
             qr: x.qr,
             file: x.file,
             file_note: text(&x.file_note),
+            switch: x.switch,
+            on: x.on,
+            note: text(&x.note),
             last: x.last,
             asked: x.asked,
         })
@@ -812,6 +849,43 @@ fn a_providers_form() {
     );
     let px = shoot(&c, 1280, 800, Duration::from_secs(1));
     assert_eq!(SURFACE, at(&px, 1280, 640, 190), "the list again");
+}
+
+/// Proton's form: only the config is needed; Enter goes on to the optional account and sends from its password; the
+/// third-party list is a switch, off until it is turned on.
+#[test]
+fn protons_form() {
+    headless();
+    let (c, state) = sign_in_card(SignIn { step: Some("proton".into()), ..SignIn::default() }, false);
+    let window = c.window();
+    let typed_in = |key: &str| state.borrow().form.get(&format!("proton:{key}")).cloned().unwrap_or_default();
+    render(&c, 1280, 800, &shots_dir().join("sign-in-proton.png"));
+    click(window, 640.0, 261.0);
+    typed(window, "key");
+    for field in ["username", "password"] {
+        press(window, Key::Return);
+        shoot(&c, 1280, 800, Duration::from_secs(1));
+        typed(window, field);
+        assert_eq!(field, typed_in(field));
+    }
+    let switch = (888.0, 578.0);
+    click(window, switch.0, switch.1);
+    render(&c, 1280, 800, &shots_dir().join("sign-in-proton-filled.png"));
+    assert_eq!("on", typed_in("third-party-list"));
+    click(window, switch.0, switch.1);
+    assert_eq!("off", typed_in("third-party-list"));
+    assert!(state.borrow().asked.is_empty(), "nothing is sent yet");
+}
+
+/// The form that adds Proton's own list to an account: its username and password, and what becomes of them.
+#[test]
+fn protons_list_form() {
+    headless();
+    let accounts = IndexMap::from([("proton".to_string(), proton_account(false))]);
+    let s = SignIn { adding: true, step: Some("proton".into()), list: true, accounts, ..SignIn::default() };
+    let (c, state) = sign_in_card(s, true);
+    render(&c, 880, 600, &shots_dir().join("sign-in-proton-list.png"));
+    assert_eq!(2, state.borrow().fields.row_count());
 }
 
 /// A provider's question with its picture (IVPN's captcha): one more field under it, the question in the text's ink.

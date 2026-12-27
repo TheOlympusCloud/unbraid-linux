@@ -5,7 +5,7 @@
 use crate::error::{Error, Result};
 use crate::keyring::Ask;
 use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
-use crate::providers::{Provider, encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, windscribe};
+use crate::providers::{Provider, encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, proton, windscribe};
 use crate::ts_login::SignIn;
 use crate::updates::Updates;
 use aes_gcm::aead::{Aead, KeyInit};
@@ -42,7 +42,8 @@ fn fingerprint(provider: &str, blob: &str) -> String {
 
 /// `blob` as the account it stands for: without what a provider notes of a new key before it has it
 /// ([`Provider::rotate`]), AirVPN's that it was asked for and IVPN's the key itself. Until then the tunnels are still
-/// that account's.
+/// that account's. Proton's goes without what it may take its servers from: each route is checked against that
+/// ([`Provider::allows`]).
 fn without_intent<'b>(provider: &str, blob: &'b str) -> Cow<'b, str> {
     let plain = match provider {
         "airvpn" => key_provider::account(blob)
@@ -53,6 +54,7 @@ fn without_intent<'b>(provider: &str, blob: &'b str) -> Cow<'b, str> {
             .ok()
             .filter(|a| a.pending.is_some())
             .and_then(|a| encode(&ivpn::Account { pending: None, ..a }).ok()),
+        "proton" | "proton-free" => proton::without_lists(blob),
         _ => None,
     };
     plain.map_or(Cow::Borrowed(blob), Cow::Owned)
@@ -628,6 +630,19 @@ impl Store {
             self.accounts.send_replace(next);
         }
         ok
+    }
+
+    /// Changes `provider`'s account in place, to what `f` makes of the one it is by now; false when there is none or `f`
+    /// has nothing for it. Applies in memory even if it couldn't be written, as [`Store::account`] does: what the old one
+    /// held may already be spent.
+    pub fn edit_account(&self, provider: &str, f: impl FnOnce(&str) -> Option<String>) -> bool {
+        if self.locked() {
+            return false;
+        }
+        let _g = self.sync.lock().unwrap();
+        let Some(blob) = self.current_accounts().get(provider).and_then(|b| f(b)) else { return false };
+        self.account_locked(provider, Some(&blob));
+        true
     }
 
     /// Preview builds kept the Nord token and key in their own files.

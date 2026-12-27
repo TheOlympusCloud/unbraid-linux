@@ -41,6 +41,7 @@ fn row(r: &logic::PickRow) -> PickRow {
             logic::PickKind::Typed => PickKind::Typed,
             logic::PickKind::Server => PickKind::Server,
             logic::PickKind::Settings => PickKind::Settings,
+            logic::PickKind::Source => PickKind::Source,
         },
         key: text(&r.key),
         title: text(&r.title),
@@ -136,6 +137,15 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_choose(|key| {
         with(|win| {
             let Some(l) = place(win, &key).map(|l| logic::picked(&l)) else { return };
+            // Proton's list may have changed since it was shown: it is shown again, as it is now.
+            let Some(l) = logic::still_listed(&l, &win.ui.accounts().borrow()) else {
+                {
+                    let picks = &mut win.picker.borrow_mut().picks;
+                    picks.show(Sheet::None);
+                    picks.list_changed = true;
+                }
+                return win.refresh();
+            };
             let (target, pending) = {
                 let g = win.picker.borrow();
                 (g.target.clone(), g.picks.blocking)
@@ -168,6 +178,7 @@ pub(super) fn wire(w: &AppWindow) {
             win.close_picker();
         });
     });
+    p.on_choose_list(|list| page(|g| g.picks.list(Some(&list))));
     p.on_toggle_all(|| page(|g| g.picks.all_open = !g.picks.all_open));
     p.on_open_country(|key| {
         with(|win| {

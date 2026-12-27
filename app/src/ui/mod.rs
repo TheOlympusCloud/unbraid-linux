@@ -32,7 +32,8 @@ use crate::model::{
     Prefs, Profile, Route, Setup, SsProfile, WgPeer,
 };
 use crate::prefs::SharedPreferences;
-use crate::providers::{self, Field, PROTECT, Provider, nord};
+use crate::providers::proton::{self, ProtonVpn};
+use crate::providers::{self, Field, PROTECT, Provider, nord, proton_auth, proton_directory};
 use crate::store::Store;
 use crate::ts_login::{self, SignIn};
 use crate::ui::apps::AppInfo;
@@ -189,7 +190,9 @@ impl Forms {
     pub fn forget_answer(&mut self, id: &str) {
         self.errors.shift_remove(id);
         self.links.shift_remove(id);
-        self.challenges.shift_remove(id);
+        if let Some(c) = self.challenges.shift_remove(id) {
+            proton::abandon(&c.keep);
+        }
         self.full.shift_remove(id);
         self.agreed.shift_remove(id);
     }
@@ -202,7 +205,8 @@ impl Forms {
         if let Some(offer) = self.full.shift_remove(id).filter(|_| agreed) {
             self.agreed.insert(id.into(), offer);
         }
-        let mut hidden = self.challenges.get(id).map(|c| c.keep.clone()).unwrap_or_default();
+        // They go with this sign-in from now on: its next question brings new ones.
+        let mut hidden = self.challenges.get_mut(id).map(|c| std::mem::take(&mut c.keep)).unwrap_or_default();
         hidden.extend(self.agreed.get(id).map(|o| o.retry.clone()).unwrap_or_default());
         hidden
     }
@@ -751,7 +755,7 @@ impl Ui {
         if self.signing.borrow().contains(id) {
             return;
         }
-        if self.store.accounts().borrow().contains_key(id) {
+        if self.store.accounts().borrow().get(id).is_some_and(|blob| !proton::lacks_list(id, blob)) {
             self.forms.send_modify(|f| {
                 f.errors.insert(id.into(), format!("Already signed in to {}", p.name()));
             });
@@ -785,6 +789,8 @@ impl Ui {
                 }
                 if !pending.dismissed.remove(id) {
                     f.end(id, failure.as_ref(), error.as_ref());
+                } else if let Some(Error::Challenge(c)) = &failure {
+                    proton::abandon(&c.keep);
                 } else if let (Some(Error::DeviceLeft(_)), Some(e)) = (&failure, &error) {
                     ui.warn(e); // no form to show it in, but the device still has to be removed by hand
                 }
@@ -815,24 +821,67 @@ impl Ui {
             })
             .collect();
         clean.extend(hidden);
+        if let Some((p, blob)) = proton::of(id).zip(self.store.current_accounts().get(id)) {
+            self.add_list(p, blob, &clean)?;
+            input.values().for_each(|v| clear_clip_if(v));
+            return Ok(());
+        }
         // No release of this provider runs meanwhile: it could remove the device this sign-in uses.
         let turn = crate::rotation::turn(id);
-        let saved = {
+        let (saved, first) = {
             let _turn = held(&turn);
             let blob = p.sign_in(&clean)?;
-            self.slots.list.sign_in(id, &blob)
+            (self.slots.list.sign_in(id, &blob), p.first(&blob))
         };
         self.slots.ask();
         held(&providers::SIGNED_IN_AT).insert(id.into(), now_ms());
         // First provider on a fresh install: its placeholder route goes there. Nothing else moves.
         let before: Vec<String> = self.store.current_accounts().into_keys().filter(|k| k != id).collect();
-        self.store.update(|s| s.signed_in(id, &before));
+        self.store.update(|s| s.signed_in(&first, &before));
         self.signed_in.send_replace(true);
         if saved {
             input.values().for_each(|v| clear_clip_if(v));
         }
         self.refresh_countries(id);
         Ok(())
+    }
+
+    /// Signs the account `blob` of `p` in to Proton, for Proton's own server list. Its config stays as it is.
+    fn add_list(&self, p: &ProtonVpn, blob: &str, input: &IndexMap<String, String>) -> Result<(), Error> {
+        let session = p.signs_in(input)?;
+        let session = session.ok_or_else(|| Error::Fail("Enter the Proton account's username and password.".into()))?;
+        // Only into the account it was asked for: that one may be signed out, or another signed in, by now.
+        let with = proton::with_session(blob, Some(session.clone()));
+        if with.is_some_and(|with| self.store.edit_account(p.id(), |now| (now == blob).then_some(with))) {
+            return Ok(());
+        }
+        proton_directory::forget(&session.uid);
+        proton_auth::revoke(&session);
+        Err(Error::Fail("Couldn't save the Proton session. Open Proton's settings and try again.".into()))
+    }
+
+    /// Ends `provider`'s sign-in to Proton: its own server list goes, the account stays.
+    pub fn drop_list(&self, provider: &str) {
+        let mut ended = None;
+        self.store.edit_account(provider, |blob| {
+            ended = proton::session(blob);
+            proton::with_session(blob, None).filter(|_| ended.is_some())
+        });
+        if let Some(session) = ended {
+            proton_directory::forget(&session.uid);
+            self.rt.spawn_blocking(move || proton_auth::revoke(&session));
+        }
+    }
+
+    /// `provider`'s third-party server list ([`proton::SWITCH`]), on or off. The countries read until now were the other choice's.
+    fn set_third_party_list(self: &Arc<Self>, provider: &str, on: bool) {
+        let change = |blob: &str| proton::with_catalogue(blob, on).filter(|_| proton::third_party(blob) != on);
+        if self.store.edit_account(provider, change) {
+            self.countries.send_modify(|all| {
+                all.shift_remove(provider);
+            });
+            self.refresh_countries(provider);
+        }
     }
 
     /// A config file picked in a sign-in form, read off the window's thread, into `form_key`.
@@ -1107,6 +1156,7 @@ impl Ui {
             }
             // Nothing a provider asked or linked to outlives signing out of everything.
             ui.forms.send_modify(|f| {
+                f.challenges.values().for_each(|c| proton::abandon(&c.keep));
                 *f = Forms::default();
             });
             ui.import_draft.send_modify(Draft::clear);
@@ -2142,6 +2192,10 @@ impl Ui {
     /// One setting on `provider`'s page. A page setting can change which servers a provider lists (Mullvad-owned only),
     /// so its countries are read again.
     pub fn set_opt(self: &Arc<Self>, provider: &str, key: &str, value: &str) {
+        // Part of the account: signing out takes it along.
+        if key == proton::SWITCH {
+            return self.set_third_party_list(provider, value == "on");
+        }
         self.store.edit(|s| {
             let mut n = s.clone();
             n.opts.entry(provider.into()).or_default().insert(key.into(), value.into());
@@ -2158,8 +2212,7 @@ impl Ui {
             if n.favorites.iter().any(|f| f.fav_key() == l) {
                 n.favorites.retain(|f| f.fav_key() != l);
             } else {
-                // Saved whole (a pinned server keeps its address and key, to connect to it later), matched by identity only.
-                n.favorites.push(Location { group: None, protocol: None, ..loc.clone() });
+                n.favorites.push(loc.favorite());
             }
             n
         });
@@ -3220,6 +3273,132 @@ pub(crate) mod tests {
         let p = providers::get("ivpn").unwrap();
         let full = http::fake::served(answer, || w.ui.signed_in_to(p, &typed, None, hidden));
         assert!(matches!(full, Err(Error::Auth { .. })), "still full: nothing more to offer");
+    }
+
+    /// A Proton that wants a two-factor code, for the sign-ins of other threads; what each request said is kept.
+    pub(crate) fn proton<T>(f: impl FnOnce(&dyn Fn() -> Vec<String>) -> T) -> T {
+        use crate::providers::proton_auth::tests as fake;
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (seen, answers) = (asked.clone(), asked);
+        let answer = move |url: &str, body: &str| {
+            let path = url.trim_start_matches("https://vpn-api.proton.me").to_string();
+            let reply = match path.as_str() {
+                "/auth/info" => fake::INFO.into(),
+                "/auth" => fake::needs_code(1),
+                "/auth/2fa" if body.contains("123456") => fake::CODE_ACCEPTED.into(),
+                "/auth/2fa" => r#"{"Code":8002}"#.into(),
+                "/vpn/v2" => fake::PLAN.into(),
+                fake::LOGICALS => fake::listed(&[fake::logical(
+                    "NL#1",
+                    0,
+                    &[fake::peer("one", "8.8.8.8", fake::KEY_A, "nl-1.invalid")],
+                )]),
+                _ => fake::DONE.into(),
+            };
+            held(&answers).push(path);
+            (200, reply)
+        };
+        http::fake::elsewhere("https://vpn-api.proton.me", answer, || f(&|| std::mem::take(&mut *held(&seen))))
+    }
+
+    fn typed(all: &[(&str, &str)]) -> IndexMap<String, String> {
+        all.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// Signing in to Proton for its own list goes to the account that is there: its config stays, a wrong code is asked
+    /// for again on the same sign-in, and disconnecting takes the list and gives the session back.
+    #[test]
+    fn protons_list_is_added_to_the_account_and_taken_away_again() {
+        let _turn = signing_out();
+        let blob = proton::tests::legacy();
+        let w = world(base(), &[("proton", &blob)]);
+        let session = || proton::session(&w.ui.store.current_accounts()["proton"]);
+        let ends = |input: &[(&str, &str)]| {
+            w.ui.sign_in("proton", typed(input), false);
+            until("over", || !w.ui.signing.borrow().contains("proton"));
+        };
+        proton(|asked| {
+            ends(&[("username", "someone"), ("password", "hunter2")]);
+            let f = w.ui.forms.borrow().clone();
+            assert_eq!("code", f.challenges["proton"].field.key);
+            assert_eq!(vec!["/auth/info", "/auth"], asked());
+            ends(&[("username", "someone"), ("password", "hunter2"), ("code", "000000")]);
+            assert!(w.ui.forms.borrow().errors["proton"].starts_with("That code didn't work"));
+            assert!(session().is_none());
+            ends(&[("code", "123456")]);
+            assert_eq!("uid-2", session().unwrap().uid);
+            assert_eq!(vec!["/auth/2fa", "/auth/2fa", "/vpn/v2", "/vpn/v1/logicals?WithIpV6=1"], asked());
+            assert_eq!(blob, proton::without_lists(&w.ui.store.current_accounts()["proton"]).unwrap());
+            assert!(w.ui.forms.borrow().errors.is_empty() && w.ui.forms.borrow().form.is_empty());
+            // With its list, another sign-in is one too many.
+            ends(&[("username", "someone"), ("password", "hunter2")]);
+            assert_eq!("Already signed in to Proton VPN", w.ui.forms.borrow().errors["proton"]);
+            assert!(asked().is_empty());
+
+            assert!(proton_directory::entries("uid-2").is_some());
+            w.ui.drop_list("proton");
+            until("given back", || asked() == ["/auth/v4"]);
+            assert_eq!(&blob, &w.ui.store.current_accounts()["proton"]);
+            assert!(proton_directory::entries("uid-2").is_none());
+            w.ui.drop_list("proton");
+            // Its third-party list is on already: saying so again doesn't make it a new account with new rules.
+            w.ui.set_opt("proton", proton::SWITCH, "on");
+            assert_eq!(&blob, &w.ui.store.current_accounts()["proton"]);
+        });
+    }
+
+    /// A code nobody will type any more: the sign-in it was for is given back at once, whether the form was closed,
+    /// something else in it was changed, or everything was signed out of.
+    #[test]
+    fn a_sign_in_that_is_left_is_given_back() {
+        let _turn = signing_out();
+        let w = world(base(), &[]);
+        let answers =
+            typed(&[("key", &proton::tests::conf("1.1.1.1:51820", "NL#1")), ("username", "a"), ("password", "b")]);
+        proton(|asked| {
+            let leaves: [fn(&Arc<Ui>); 3] = [
+                |ui| ui.discard_form("proton"),
+                |ui| ui.forms.send_modify(|f| f.forget_answer("proton")),
+                |ui| drop(ui.sign_out_all()),
+            ];
+            for leave in leaves {
+                w.ui.sign_in("proton", answers.clone(), false);
+                until("asked", || w.ui.forms.borrow().challenges.contains_key("proton"));
+                until("over", || w.ui.signing.borrow().is_empty());
+                asked();
+                leave(&w.ui);
+                until("given back", || asked() == ["/auth/v4"]);
+            }
+            // Closed while it was under way: the question that comes then has no form.
+            w.ui.sign_in("proton", answers.clone(), false);
+            w.ui.discard_form("proton");
+            until("given back", || asked().contains(&"/auth/v4".to_string()));
+            until("over", || w.ui.signing.borrow().is_empty());
+            assert!(w.ui.forms.borrow().challenges.is_empty() && w.ui.store.current_accounts().is_empty());
+        });
+    }
+
+    /// An account that changed while Proton was asked gets no session: it is given back, and the form says so.
+    #[test]
+    fn a_session_goes_only_into_the_account_it_was_for() {
+        let blob = proton::tests::legacy();
+        let w = world(base(), &[("proton", &blob)]);
+        let (p, fake) = (proton::of("proton").unwrap(), crate::providers::proton_auth::tests::Proton::default());
+        use crate::providers::proton_auth::tests as answers;
+        fake.answer("/auth/info", 200, answers::INFO);
+        fake.answer("/auth", 200, &answers::accepted());
+        fake.answer("/vpn/v2", 200, answers::PLAN);
+        let row = answers::logical("NL#1", 0, &[answers::peer("one", "8.8.8.8", answers::KEY_A, "nl-1.invalid")]);
+        fake.answer(answers::LOGICALS, 200, &answers::listed(&[row]));
+        fake.answer("/auth/v4", 200, answers::DONE);
+        let store = w.ui.store.clone();
+        fake.on(answers::LOGICALS, move || assert!(store.account("proton", Some(&proton::tests::bare()))));
+        let input = typed(&[("username", "someone"), ("password", "hunter2")]);
+        let e = fake.serve(|| w.ui.add_list(p, &blob, &input)).unwrap_err().to_string();
+        assert_eq!("Couldn't save the Proton session. Open Proton's settings and try again.", e);
+        assert_eq!(Some("/auth/v4"), fake.seen().last().map(String::as_str));
+        assert_eq!(proton::tests::bare(), w.ui.store.current_accounts()["proton"]);
+        assert!(proton_directory::entries("uid-1").is_none());
     }
 
     /// While a profile not in use is shown, a route it shares gets a copy of its own before it changes, so the live
