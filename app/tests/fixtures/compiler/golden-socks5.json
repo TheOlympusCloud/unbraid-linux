@@ -285,6 +285,26 @@
         "outbound": "r-nl"
       },
       {
+        "action": "reject",
+        "mode": "and",
+        "no_drop": true,
+        "rules": [
+          {
+            "ip_cidr": [
+              "10.20.0.0/16"
+            ],
+            "network": "udp"
+          },
+          {
+            "invert": true,
+            "process_path": [
+              "/usr/bin/ssh"
+            ]
+          }
+        ],
+        "type": "logical"
+      },
+      {
         "mode": "and",
         "outbound": "r-s5",
         "rules": [
@@ -378,6 +398,26 @@
         "server": "local"
       },
       {
+        "action": "reject",
+        "mode": "and",
+        "no_drop": true,
+        "rules": [
+          {
+            "ip_cidr": [
+              "10.20.0.0/16"
+            ],
+            "network": "udp"
+          },
+          {
+            "invert": true,
+            "process_path": [
+              "/usr/bin/ssh"
+            ]
+          }
+        ],
+        "type": "logical"
+      },
+      {
         "mode": "and",
         "outbound": "r-s5",
         "rules": [
@@ -428,6 +468,26 @@
           }
         ],
         "server": "dns-r-nl",
+        "type": "logical"
+      },
+      {
+        "action": "reject",
+        "mode": "and",
+        "no_drop": true,
+        "rules": [
+          {
+            "ip_cidr": [
+              "10.20.0.0/16"
+            ],
+            "network": "udp"
+          },
+          {
+            "invert": true,
+            "process_path": [
+              "/usr/bin/ssh"
+            ]
+          }
+        ],
         "type": "logical"
       },
       {
@@ -507,6 +567,26 @@
       {
         "action": "resolve",
         "server": "dns-r-s5"
+      },
+      {
+        "action": "reject",
+        "mode": "and",
+        "no_drop": true,
+        "rules": [
+          {
+            "ip_cidr": [
+              "10.20.0.0/16"
+            ],
+            "network": "udp"
+          },
+          {
+            "invert": true,
+            "process_path": [
+              "/usr/bin/ssh"
+            ]
+          }
+        ],
+        "type": "logical"
       },
       {
         "mode": "and",

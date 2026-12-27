@@ -231,7 +231,9 @@ pub fn compile(i: &Input) -> Result<String> {
         Some(Link::Ss { profile, .. }) => profile.plugin.is_some(),
         _ => socks5(id).is_some(),
     };
-    let no_udp = |id: &str| socks5(id).is_some_and(|p| !p.allow_udp);
+    // Refused at once, an app's UDP goes over to TCP; the engine would only drop it.
+    let udpless: IndexSet<String> =
+        active.iter().filter(|r| socks5(&r.id).is_some_and(|p| !p.allow_udp)).map(|r| tag(&r.id)).collect();
     let proxies: IndexSet<String> = active.iter().filter(|r| socks5(&r.id).is_some()).map(|r| tag(&r.id)).collect();
     // The programs that run the proxies: what they send would come back if it went into one.
     let programs: BTreeSet<&String> = active.iter().filter_map(|r| socks5(&r.id)?.program.as_ref()).collect();
@@ -373,6 +375,9 @@ pub fn compile(i: &Input) -> Result<String> {
     for (cidrs, Carried { out, .. }) in
         most_specific(&carried, |c| &c.cidrs, |c| ipv4(c).map_or(0, |(_, l)| l as usize))
     {
+        if let Some(t) = out.as_ref().filter(|t| udpless.contains(*t)) {
+            network.push(spare(json!({"ip_cidr": cidrs, "network": "udp", "action": "reject", "no_drop": true}), t));
+        }
         network.push(match out {
             Some(t) => spare(json!({"ip_cidr": cidrs, "outbound": t}), t),
             None => json!({"ip_cidr": cidrs, "action": "reject", "no_drop": true}),
@@ -757,8 +762,6 @@ pub fn compile(i: &Input) -> Result<String> {
             o
         })
     };
-    // Refused at once, an app's UDP goes over to TCP; the engine would only drop it.
-    let udpless: IndexSet<String> = active.iter().filter(|r| no_udp(&r.id)).map(|r| tag(&r.id)).collect();
     // The user's domains and websites beat any app's route: looked up on their route's DNS, then out through it.
     for (domains, Carried { dns, out, site, .. }) in &by_domain {
         let Some(t) = out else {
@@ -3828,6 +3831,27 @@ PersistentKeepalive = 25
                 let lan = rules[..no].iter().rposition(|r| r["outbound"] == TS_TAG && r.get("ip_cidr").is_some());
                 assert!(no + 1 == out && lan.is_some(), "the home network answers first");
             }
+        }
+    }
+
+    /// UDP to a network behind a proxy that carries none is refused, so that it goes over to TCP; the proxy's program and
+    /// other addresses are left alone.
+    #[test]
+    fn udp_to_a_network_behind_a_proxy() {
+        use crate::sites::tests::{Asked, Compiled};
+        for allow_udp in [false, true] {
+            let mut p = proxy("s", Socks5Profile { allow_udp, ..socks5() });
+            p.destinations = strs(&["10.20.0.0/16"]);
+            let mut s = plus(example(), vec![p], &[("com.x", "us"), ("com.y", DIRECT), ("/usr/bin/ssh", DIRECT)]);
+            s.added = strs(&["s"]);
+            let c = Compiled::new(&s);
+            let to = |app: &str, kind: &str, ip: &'static str| c.dial(Asked { app, name: None, kind, ip }, "");
+            for app in ["com.x", "com.y", "com.other"] {
+                let udp = if allow_udp { "r-s" } else { "reject" };
+                assert_eq!([udp, "r-s"], ["udp", "tcp"].map(|kind| to(app, kind, "10.20.1.1")), "{app}");
+            }
+            assert_eq!("direct", to("/usr/bin/ssh", "udp", "10.20.1.1"));
+            assert_eq!("direct", to("com.y", "udp", "93.184.215.14"));
         }
     }
 
