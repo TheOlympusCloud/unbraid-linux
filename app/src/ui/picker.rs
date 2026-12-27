@@ -181,7 +181,7 @@ fn no_locations(narrowed: bool, fetch: Option<&Fetch>, group: &str) -> (String, 
 }
 
 /// What the picker says in place of Proton's places on `list`: that it needs a sign-in to Proton or a config, or that
-/// Proton's own list isn't here (`any`: it is).
+/// Proton's own list isn't here (`own`: its countries, once it is).
 fn no_places(a: &key_provider::Account, list: Option<&str>, own: Option<&[Country]>) -> Option<PickRow> {
     let settings = |text: &str| PickRow {
         kind: PickKind::Settings,
