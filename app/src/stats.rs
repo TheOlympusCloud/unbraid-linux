@@ -923,6 +923,10 @@ impl Worker {
         let engine = std::mem::take(&mut self.c.engine);
         let (setup, tags, servers) = &engine;
         let (engine_no, mut app_labels) = (self.c.engine_no, std::mem::take(&mut self.app_labels));
+        // What a proxy's program sends on for others was counted as theirs already. Its own connections can't be told apart:
+        // with `ssh` named, its other sessions on Direct aren't counted either.
+        let relays: HashSet<&str> =
+            setup.active_routes().into_iter().filter_map(|r| r.socks5.as_ref()?.program.as_deref()).collect();
         let mut ids = HashMap::<String, String>::new(); // the recorded id of each exit, worked out once per batch (a replay lists hundreds)
         let mut open = |e: &Ev, ids: &mut HashMap<String, String>| {
             let tag = e.tag.as_deref();
@@ -1007,7 +1011,9 @@ impl Worker {
                 }
                 _ => continue,
             };
-            self.add(now, &c.app, &c.exit, c.server.as_deref(), up, down);
+            if c.exit != DIRECT || !relays.contains(c.app.as_str()) {
+                self.add(now, &c.app, &c.exit, c.server.as_deref(), up, down);
+            }
             // The live window takes only what flowed just now: never a replay's catch-up or a New's backlog.
             // unbraid's own traffic (speed tests, health checks) is drawn but counted apart: the live chart is your apps'.
             if self.fast() && !reset && c.exit != DIRECT {
@@ -1403,6 +1409,54 @@ mod tests {
             seen.sort();
             seen
         });
+    }
+
+    /// What goes through a proxy counts once, for the app that sent it: not again as its program sends it on.
+    #[test]
+    fn what_a_proxy_sends_on_is_not_counted_again() {
+        let ssh = "/usr/bin/ssh";
+        let p = Socks5Profile { port: 1080, program: Some(ssh.into()), ..Default::default() };
+        let proxy = Route { socks5: Some(p), ..Route::new("r8", Location::default()) };
+        let mut setup = Setup { routes: vec![nl(), proxy.clone()], default_route: "r1".into(), ..Setup::default() };
+        setup.apps = [("/usr/bin/curl", "r8"), ("/usr/bin/wget", DIRECT), (ssh, DIRECT)]
+            .map(|(app, to)| (app.to_string(), to.to_string()))
+            .into();
+        let tags: IndexMap<String, String> = [("r1", "r-nl"), ("r8", "r-s5")].map(|(k, v)| (k.into(), v.into())).into();
+        let sent = |id: &str, app: &str, tag: &str| Ev {
+            kind: NEW,
+            id: id.into(),
+            total: Some((1, 10)),
+            delta: (0, 0),
+            tag: Some(tag.into()),
+            closed: false,
+            created: 2_000,
+            own: false,
+            path: Some(app.into()),
+            uid: 1000,
+            rule: String::new(),
+            host: String::new(),
+        };
+        let counted = |setup: &Setup| {
+            let mut w = Worker::new(None);
+            w.c.engine = (setup.clone(), tags.clone(), IndexMap::new());
+            w.c.started_at = 1_000;
+            let on = [
+                sent("a", "/usr/bin/curl", "r-s5"),
+                sent("b", ssh, "direct"),
+                sent("c", "/usr/bin/wget", "direct"),
+                sent("d", ssh, "r-nl"),
+            ];
+            w.apply(on.into(), false);
+            let mut rows: Vec<_> = w.daily.keys().map(|(_, app, exit)| (app.clone(), exit.clone())).collect();
+            rows.sort();
+            rows
+        };
+        let row = |app: &str, exit: &str| (app.to_string(), exit.to_string());
+        let once = vec![row("/usr/bin/curl", &id_of(&proxy)), row(ssh, &id_of(&nl())), row("/usr/bin/wget", DIRECT)];
+        assert_eq!(once, counted(&setup));
+        // No route in use goes through it: its program is an app like any other.
+        setup.apps.shift_remove("/usr/bin/curl");
+        assert!(counted(&setup).contains(&row(ssh, DIRECT)));
     }
 
     /// A history the earlier app kept opens unchanged: its ids, its database (made at an older version and upgraded in
