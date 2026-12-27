@@ -4,7 +4,7 @@ use super::place::{Source, signed_in};
 use super::serve::{signed_out, table, until};
 use super::*;
 use crate::limits::LIMIT_OPT;
-use crate::providers::{Opt, PORT_OPT, Provider, proton, proton_directory};
+use crate::providers::{Field, Opt, PORT_OPT, Provider, proton, proton_directory};
 use crate::ui::{Ui, settings as logic};
 use indexmap::IndexMap;
 use serde_json::json;
@@ -106,7 +106,7 @@ pub(super) fn no_provider(id: &str) -> Reply {
 }
 
 fn fields_json(p: &dyn Provider) -> Vec<Value> {
-    p.fields().iter().map(|f| json!({ "key": f.key, "label": f.label, "secret": f.secret, "file": f.file, "qr": f.qr, "optional": f.optional, "hint": f.hint })).collect()
+    p.fields().iter().map(|f| json!({ "key": f.key, "label": f.label, "secret": f.secret, "file": f.file, "qr": f.qr, "optional": f.optional, "switch": f.switch, "hint": f.hint })).collect()
 }
 
 /// `p`'s settings with `account`, as its page has them; Proton's list switch too, which the page shows apart.
@@ -174,11 +174,10 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 p.id(),
                 p.fields()
                     .iter()
-                    .map(|f| match (f.secret, f.optional) {
-                        (true, true) => format!("{} (secret, optional)", f.key),
-                        (true, false) => format!("{} (secret)", f.key),
-                        (false, true) => format!("{} (optional)", f.key),
-                        _ => f.key.clone(),
+                    .map(|f| {
+                        let all = [(f.secret, "secret"), (f.switch, "on or off"), (f.optional, "optional")];
+                        let notes: Vec<_> = all.into_iter().filter_map(|(is, note)| is.then_some(note)).collect();
+                        if notes.is_empty() { f.key.clone() } else { format!("{} ({})", f.key, notes.join(", ")) }
                     })
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -339,6 +338,10 @@ fn sign_in(ui: &Arc<Ui>, id: &str, typed_in: &[String], input: &[(String, String
     }
     let asked = ui.forms.borrow().challenges.get(id).map(|c| c.field.clone());
     let fields = adds.map_or_else(|| p.fields(), |p| p.list_fields());
+    let on_or_off = |f: &&Field| f.switch && typed.get(&f.key).is_some_and(|v| v != "on" && v != "off");
+    if let Some(f) = fields.iter().find(on_or_off) {
+        return Reply::fail(USAGE, format!("{} takes on or off", f.key));
+    }
     let known: Vec<String> = fields.into_iter().chain(asked.clone()).map(|f| f.key).collect();
     if let Some(k) = typed.keys().find(|k| !known.contains(k)) {
         return Reply::fail(USAGE, format!("{} asks for {}, not {k}", p.name(), known.join(", ")));
@@ -700,14 +703,22 @@ mod tests {
             })
         };
         let show = || run(ProviderCmd::Show { provider: proton() });
+        let switches =
+            |fields: &Value| -> Vec<Value> { fields.as_array().unwrap().iter().map(|f| f["switch"].clone()).collect() };
         let set =
             |v: &str| run(ProviderCmd::Set { provider: proton(), key: "third-party-list".into(), value: v.into() });
         let switch = || show().data["settings"].as_array().unwrap().last().unwrap()["value"].clone();
-        let fields = "key (secret), username (optional), password (secret, optional), third-party-list (optional)";
+        let fields =
+            "key (secret), username (optional), password (secret, optional), third-party-list (on or off, optional)";
         assert!(show().text.contains(fields), "{}", show().text);
+        assert_eq!(json!([false, false, false, true]), json!(switches(&show().data["fields"])));
         crate::ui::tests::proton(|_| {
             // Everything at once: the config, the Proton account and then its code.
             let conf = proton::tests::conf("1.1.1.1:51820", "NL#1");
+            for v in ["yes", "On", ""] {
+                let r = said(sign_in(&[("key", &conf), ("third-party-list", v)]));
+                assert_eq!((USAGE, "third-party-list takes on or off".into()), r);
+            }
             let all = [("key", conf.as_str()), ("username", "someone"), ("password", "hunter2")];
             let r = sign_in(&all);
             assert_eq!(
