@@ -494,6 +494,7 @@ mod tests {
     /// A full IVPN account: what signing the others out does is said, and done only with the option that agrees to it.
     #[test]
     fn a_full_account_signs_the_others_out_only_when_told_to() {
+        let _turn = signing_out();
         let answered = |others: bool, code: &str| {
             let mut input = vec![("account".to_string(), "i-ABCD-EFGH-IJKL".to_string())];
             input.extend((!code.is_empty()).then(|| ("confirmation".to_string(), code.to_string())));
@@ -569,7 +570,8 @@ mod tests {
             let r = ask(&w, answered(true, "123456"));
             assert_eq!((OK, "Signed in to IVPN", vec![true]), (r.code, r.text.as_str(), asked()));
             w.ui.sign_out("ivpn");
-            assert!(until(Duration::from_secs(10), || !w.ui.store().current_accounts().contains_key("ivpn")));
+            // The last provider: that resets the app, which clears the forms last of all.
+            assert!(until(Duration::from_secs(10), || !*w.ui.signed_in.borrow()));
             two_factor.store(false, Ordering::Relaxed);
             let r = ask(&w, sign_in(true));
             assert_eq!((OK, "Signed in to IVPN", vec![false, true]), (r.code, r.text.as_str(), asked()));
