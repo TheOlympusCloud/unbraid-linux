@@ -720,6 +720,9 @@ impl Provider for ProtonVpn {
 
     fn connect(&self, loc: &Location, account: &str) -> Result<Link> {
         let a = key_provider::account(account)?;
+        if on(loc, DIRECT) && directory(&a).is_err() {
+            proton_directory::ask();
+        }
         self.link(loc, &a, || self.entries(&a))
     }
 

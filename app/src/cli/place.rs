@@ -111,8 +111,8 @@ impl Source {
             None => proton.browsing(&a, None),
             Some("proton") if a.proton_session.is_some() => Some(proton::DIRECT),
             Some("proton") => {
-                let how = format!("unbraid provider sign-in {id} --field username=NAME --stdin password");
-                return Err(Reply::fail(FAILED, format!("Sign in to Proton for its own server list first: {how}")));
+                let text = format!("Sign in to Proton for its own server list first: {}", list_sign_in(id));
+                return Err(Reply::fail(FAILED, text));
             }
             Some("third-party") if proton::uses_catalogue(&a) => Some(proton::CATALOGUE),
             Some("third-party") => {
@@ -140,12 +140,25 @@ impl Source {
             return if own.is_empty() { Err(none()) } else { Ok(own) };
         };
         if refresh {
-            proton_directory::read_again(ui.store(), p);
+            let read = proton_directory::read_again(ui.store(), p);
+            if !ui.store().current_accounts().get(p.id()).is_some_and(|a| proton::session(a).is_some()) {
+                let text = format!("Proton ended the sign-in for its server list. Sign in again: {}", list_sign_in(id));
+                return Err(Reply::fail(FAILED, text));
+            }
+            if read.is_err() {
+                let old = if p.direct_countries(a).is_some() { " The one from before is still used." } else { "" };
+                return Err(Reply::fail(FAILED, format!("Proton's server list couldn't be read again.{old}")));
+            }
         }
         until(WAIT, || p.direct_countries(a).is_some() || proton_directory::failed(&session.uid));
         let here = p.direct_countries(a).map(|all| all.to_vec());
         here.ok_or_else(|| Reply::fail(FAILED, "Proton's server list isn't available right now. Try again"))
     }
+}
+
+/// The command that signs provider `id`'s account in to Proton, for its own server list.
+fn list_sign_in(id: &str) -> String {
+    format!("unbraid provider sign-in {id} --field username=NAME --stdin password")
 }
 
 pub(super) fn same(a: &str, b: &str) -> bool {
@@ -321,6 +334,35 @@ mod tests {
         assert_eq!((USAGE, "--list is Proton VPN's"), (refused.code, refused.text.as_str()));
         assert_eq!("NL", locations("proton", "proton").data[0]["code"]);
         assert_eq!("DE", locations("proton", "config").data[0]["code"]);
+    }
+
+    /// A list that couldn't be read again is a failure that says so, also while the one from before is still used, and so
+    /// is a sign-in to Proton that ended.
+    #[test]
+    fn protons_list_that_cannot_be_read_again_is_told() {
+        use crate::providers::proton::tests::{conf, signed, with_uid};
+        use crate::providers::proton_auth::tests::{self as fake, Proton};
+        use crate::ui::tests::{base, world};
+        use proton::PROTON;
+        let blob = with_uid(&signed(&PROTON, &conf("1.1.1.1:51820", "DE#1"), false), "again");
+        let w = world(base(), &[("proton", &blob)]);
+        let nl = fake::logical("NL#1", 0, &[fake::peer("one", "8.8.8.8", fake::KEY_A, "nl-1.invalid")]);
+        let read = |status: u16| {
+            let p = Proton::new(&[(fake::LOGICALS, &fake::listed(std::slice::from_ref(&nl)))]);
+            p.answer("/vpn/v2", status, fake::PLAN);
+            p.answer("/auth/v4/refresh", 422, r#"{"Code":10013}"#);
+            let source = Source::of(&PROTON, &blob, None).ok().unwrap();
+            p.serve(|| source.countries(&w.ui, "proton", true)).map(|all| all.len()).map_err(|r| (r.code, r.text))
+        };
+        let failed = |text: &str| Err((FAILED, text.to_string()));
+        assert_eq!(failed("Proton's server list couldn't be read again."), read(503));
+        assert_eq!(Ok(1), read(200));
+        assert_eq!(
+            failed("Proton's server list couldn't be read again. The one from before is still used."),
+            read(503)
+        );
+        let ended = read(401).unwrap_err().1;
+        assert!(ended.starts_with("Proton ended the sign-in for its server list. Sign in again: unbraid"), "{ended}");
     }
 
     /// By key or label, as each provider offers them; the default is "wireguard" everywhere.

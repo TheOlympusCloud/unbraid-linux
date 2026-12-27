@@ -9,18 +9,19 @@ use crate::error::{Error, Result};
 use crate::model::Country;
 use crate::store::Store;
 use crate::{clock, log, redact};
+use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 const MINUTE: i64 = 60_000;
 /// How old a list may be, and at what age it is asked for again.
 const MAX_AGE: i64 = 120 * MINUTE;
 const REFRESH: i64 = 30 * MINUTE;
-/// The wait after a list that couldn't be had, and the least of it, however often it is asked for.
-const RETRY: Duration = Duration::from_secs(60);
-const PAUSE: Duration = Duration::from_secs(5);
+/// The wait after a list that couldn't be had, in minutes: longer with each failure in a row.
+const RETRY: [u64; 5] = [1, 2, 5, 15, 30];
 
 struct List {
     rows: Arc<Vec<Entry>>,
@@ -41,17 +42,14 @@ fn lists() -> MutexGuard<'static, HashMap<String, Option<List>>> {
     LISTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `f` of the list of the session `uid`; none while there is none young enough, which asks for it.
+/// `f` of the list of the session `uid`; none while there is none young enough. It never asks for one: a page is drawn
+/// often.
 fn listed<T>(uid: &str, f: impl FnOnce(&List) -> T) -> Option<T> {
     let now = clock::uptime_millis();
-    let got = lists().get(uid).and_then(Option::as_ref).filter(|l| now - l.at < MAX_AGE).map(f);
-    if got.is_none() {
-        ask();
-    }
-    got
+    lists().get(uid).and_then(Option::as_ref).filter(|l| now - l.at < MAX_AGE).map(f)
 }
 
-/// The servers on the list of the session `uid`; none while there is no list young enough, which asks for it.
+/// The servers on the list of the session `uid`; none while there is no list young enough.
 pub fn entries(uid: &str) -> Option<Arc<Vec<Entry>>> {
     listed(uid, |l| l.rows.clone())
 }
@@ -71,7 +69,7 @@ pub fn changes() -> watch::Receiver<()> {
     CHANGES.subscribe()
 }
 
-/// Has a list that is missing or late asked for now.
+/// Has a list that is missing or late asked for sooner, for a route that waits for it ([`keep_asking`]).
 pub fn ask() {
     ASKED.notify_one();
 }
@@ -108,27 +106,30 @@ fn keep(uid: &str, rows: Vec<Entry>, at: i64) {
     }
 }
 
-/// Asks for each account's list that is missing or late; false when one couldn't be had, to try again soon.
-fn refresh(store: &Store, now: i64) -> bool {
+/// Asks for each account's list that is missing or late; why one couldn't be had, to try again.
+fn refresh(store: &Store, now: i64) -> Result<()> {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     // Both, also when the first one fails.
-    let read = [&PROTON, &PROTON_FREE].map(|p| refreshed(store, p, now, REFRESH));
-    !read.contains(&false)
+    match [&PROTON, &PROTON_FREE].map(|p| refreshed(store, p, now, REFRESH)) {
+        // What Proton answered counts for more than a lost network.
+        [Err(Error::Io(_)), Err(e)] => Err(e),
+        [a, b] => a.and(b),
+    }
 }
 
-/// Asks for the list of `p`'s account now, however young the one here is; false when it couldn't be had.
-pub fn read_again(store: &Store, p: &'static ProtonVpn) -> bool {
+/// Asks for the list of `p`'s account now, however young the one here is.
+pub fn read_again(store: &Store, p: &'static ProtonVpn) -> Result<()> {
     let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     refreshed(store, p, clock::uptime_millis(), 0)
 }
 
-fn refreshed(store: &Store, p: &'static ProtonVpn, now: i64, every: i64) -> bool {
+fn refreshed(store: &Store, p: &'static ProtonVpn, now: i64, every: i64) -> Result<()> {
     let saved = || store.current_accounts().get(p.id()).and_then(|blob| proton::session(blob));
-    let Some(session) = saved() else { return true };
+    let Some(session) = saved() else { return Ok(()) };
     let uid = session.uid.clone();
     let older = |age: i64| lists().get(&uid).and_then(Option::as_ref).is_none_or(|l| now - l.at >= age);
     if !older(every) {
-        return true;
+        return Ok(());
     }
     // Only while the account is still signed in to Proton with this session.
     let save = |new: Option<Session>| {
@@ -163,31 +164,70 @@ fn refreshed(store: &Store, p: &'static ProtonVpn, now: i64, every: i64) -> bool
                 lists().insert(uid, None);
                 CHANGES.send_replace(());
             }
-            return false;
+            return Err(e);
         }
     }
-    true
+    Ok(())
 }
 
 /// Keeps the lists of the accounts signed in to Proton for as long as the app runs. On the app's runtime.
 pub fn watch(store: Arc<Store>) {
-    tokio::spawn(async move {
-        let mut accounts = store.accounts();
-        loop {
-            accounts.borrow_and_update();
-            let s = store.clone();
-            let all = tokio::task::spawn_blocking(move || refresh(&s, clock::uptime_millis())).await.unwrap_or(false);
-            if !all {
-                tokio::time::sleep(PAUSE).await;
-            }
-            let wait = if all { Duration::from_millis(REFRESH as u64) } else { RETRY };
-            tokio::select! {
-                _ = accounts.changed() => {}
-                _ = ASKED.notified() => {}
-                _ = tokio::time::sleep(wait) => {}
-            }
+    tokio::spawn(keep_asking(store, &ASKED, |s| refresh(s, clock::uptime_millis())));
+}
+
+/// The sessions that `accounts` keeps with Proton.
+fn sessions(accounts: &IndexMap<String, String>) -> [Option<String>; 2] {
+    [&PROTON, &PROTON_FREE].map(|p| Some(proton::session(accounts.get(p.id())?)?.uid))
+}
+
+/// How long until the first of the lists of the sessions `uids` is too old; none when none is in use.
+fn lasts(uids: &[Option<String>], now: i64) -> Option<Duration> {
+    let all = lists();
+    let left = uids.iter().flatten().filter_map(|uid| Some(all.get(uid)?.as_ref()?.at + MAX_AGE - now));
+    left.filter(|ms| *ms > 0).min().map(|ms| Duration::from_millis(ms as u64))
+}
+
+/// Has `refresh` ask when a list is due, at once after another sign-in to Proton, and after failures ever later. A route
+/// that waits for a list (`asked`) shortens that to a minute while Proton can't be reached, not once it has refused.
+/// The try when a list gets too old comes on time: it is what stops the list's tunnels.
+async fn keep_asking(
+    store: Arc<Store>,
+    asked: &Notify,
+    refresh: impl Fn(&Store) -> Result<()> + Clone + Send + 'static,
+) {
+    let minutes = |n: u64| Duration::from_secs(60 * n);
+    let mut accounts = store.accounts();
+    let (mut known, mut failures) = (Default::default(), 0);
+    loop {
+        let now = sessions(&accounts.borrow_and_update());
+        if now != known {
+            (known, failures) = (now, 0);
         }
-    });
+        let (s, ask) = (store.clone(), refresh.clone());
+        let got = tokio::task::spawn_blocking(move || ask(&s)).await;
+        let got = got.unwrap_or_else(|e| Err(Error::State(e.to_string())));
+        let tried = Instant::now();
+        let (least, wait) = match got {
+            Ok(()) => {
+                failures = 0;
+                (Duration::ZERO, Duration::from_millis(REFRESH as u64))
+            }
+            Err(e) => {
+                let wait = minutes(RETRY[failures.min(RETRY.len() - 1)]);
+                let wait = lasts(&known, clock::uptime_millis()).map_or(wait, |left| left.min(wait));
+                failures += 1;
+                (if matches!(e, Error::Io(_)) { minutes(1) } else { wait }, wait)
+            }
+        };
+        tokio::select! {
+            _ = accounts.wait_for(|all| sessions(all) != known) => {}
+            _ = async {
+                asked.notified().await;
+                tokio::time::sleep_until(tried + least).await;
+            } => {}
+            _ = tokio::time::sleep_until(tried + wait) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -246,20 +286,20 @@ pub(crate) mod tests {
         let mut ticks = changes();
         ticks.borrow_and_update();
         p.serve(|| {
-            assert!(!refresh(&store, now()));
+            assert!(refresh(&store, now()).is_err());
             assert_eq!((vec!["/vpn/v2".to_string()], None), (p.seen(), hosts("uid-start")));
             assert!(failed("uid-start") && ticks.has_changed().unwrap());
-            assert!(refresh(&store, now()));
+            refresh(&store, now()).unwrap();
             assert_eq!(Some(vec!["nl-1.proton.invalid".to_string()]), hosts("uid-start"));
             assert_eq!("Netherlands", countries("uid-start").unwrap()[0].name);
             assert_eq!(vec!["/vpn/v2", fake::LOGICALS], p.seen());
-            assert!(refresh(&store, now() + REFRESH - MINUTE) && p.seen().is_empty());
-            assert!(refresh(&store, now() + REFRESH) && !p.seen().is_empty());
+            assert!(refresh(&store, now() + REFRESH - MINUTE).is_ok() && p.seen().is_empty());
+            assert!(refresh(&store, now() + REFRESH).is_ok() && !p.seen().is_empty());
             // Signed out, or never signed in to Proton: nothing is asked.
             assert!(store.edit_account("proton", |blob| proton::with_session(blob, None)));
-            assert!(refresh(&store, now() + MAX_AGE) && p.seen().is_empty());
+            assert!(refresh(&store, now() + MAX_AGE).is_ok() && p.seen().is_empty());
         });
-        assert!(refresh(&open(tempfile::tempdir().unwrap().path()), now()));
+        refresh(&open(tempfile::tempdir().unwrap().path()), now()).unwrap();
     }
 
     /// An access token that ran out is renewed once. The new tokens are on disk before the list is asked for, so they
@@ -280,9 +320,9 @@ pub(crate) mod tests {
         p.answer(fake::LOGICALS, 200, &list(KEY_A, 1));
         let renewed = |store: &Store| serde_json::to_string(&saved(store)).unwrap().contains("refresh-new");
         p.serve(|| {
-            assert!(!refresh(&store, now()));
+            assert!(refresh(&store, now()).is_err());
             assert!(renewed(&store) && renewed(&open(dir.path())));
-            assert!(refresh(&store, now()) && hosts("uid-cold").is_some());
+            assert!(refresh(&store, now()).is_ok() && hosts("uid-cold").is_some());
         });
         let list = [fake::LOGICALS, "/vpn/v2", fake::LOGICALS];
         assert_eq!([&["/vpn/v2", "/auth/v4/refresh", "/vpn/v2"][..], &list].concat(), p.seen());
@@ -292,7 +332,7 @@ pub(crate) mod tests {
         p.answer("/auth/v4/refresh", 422, r#"{"Code":10013}"#);
         let mut ticks = changes();
         ticks.borrow_and_update();
-        p.serve(|| assert!(refresh(&store, now() + REFRESH), "there is nothing left to try"));
+        p.serve(|| refresh(&store, now() + REFRESH).expect("there is nothing left to try"));
         assert!(saved(&store).is_none() && saved(&open(dir.path())).is_none() && hosts("uid-cold").is_none());
         assert!(ticks.has_changed().unwrap());
         let blob = &store.current_accounts()["proton"];
@@ -308,11 +348,11 @@ pub(crate) mod tests {
         let p = Proton::default();
         let (young, old) = (now() - MAX_AGE + MINUTE, now() - MAX_AGE);
         keep("uid-old", rows(), young);
-        p.serve(|| assert!(!refresh(&store, now())));
+        assert!(p.serve(|| refresh(&store, now())).is_err());
         assert!(hosts("uid-old").is_some());
         keep("uid-old", rows(), old);
         assert!(hosts("uid-old").is_none());
-        p.serve(|| assert!(!refresh(&store, now())));
+        assert!(p.serve(|| refresh(&store, now())).is_err());
         assert!(failed("uid-old") && saved(&store).is_some());
     }
 
@@ -335,7 +375,81 @@ pub(crate) mod tests {
         let signed_out = store.clone();
         let p = Proton::new(&[("/vpn/v2", fake::PLAN), (fake::LOGICALS, &list(KEY_A, 1))]);
         p.on(fake::LOGICALS, move || assert!(signed_out.account("proton", None)));
-        p.serve(|| assert!(refresh(&store, now())));
+        p.serve(|| refresh(&store, now())).unwrap();
         assert!(hosts("uid-out").is_none() && store.current_accounts().is_empty());
+    }
+
+    /// Each failure in a row makes the wait longer, and a list that came starts over. A route that waits for one is worth
+    /// a try each minute while the network is gone; a Proton that refuses is left alone, however often it is wanted.
+    /// Another sign-in to Proton is asked for at once, a change of the account that isn't one is nothing new.
+    #[tokio::test(start_paused = true)]
+    async fn failures_in_a_row_are_asked_again_ever_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = signed_in(dir.path(), "wait");
+        let answer = Arc::new(Mutex::new(Err(Error::Status { code: 429 })));
+        let (tries, mut tried) = tokio::sync::mpsc::unbounded_channel();
+        let (wanted, reply) = (Arc::new(Notify::new()), answer.clone());
+        let (s, w) = (store.clone(), wanted.clone());
+        let refresh = move |_: &Store| {
+            tries.send(()).unwrap();
+            reply.lock().unwrap().clone()
+        };
+        tokio::spawn(async move { keep_asking(s, &w, refresh).await });
+        let mut last = Instant::now();
+        let mut next = async || {
+            tried.recv().await.unwrap();
+            let minutes = last.elapsed().as_secs_f64() / 60.0;
+            last = Instant::now();
+            minutes.round() as i64
+        };
+        for minutes in [0, 1, 2, 5, 15, 30, 30] {
+            assert_eq!(minutes, next().await);
+            wanted.notify_one();
+        }
+        *answer.lock().unwrap() = Ok(());
+        assert_eq!(30, next().await);
+        *answer.lock().unwrap() = Err(Error::Io("no network".into()));
+        assert_eq!([30, 1, 2], [next().await, next().await, next().await]);
+        wanted.notify_one();
+        assert_eq!([1, 15], [next().await, next().await], "a route waits, then none does");
+
+        let edit = |uid: &str, key: &str| {
+            let blob = format!(r#"{{"privateKey":"{key}","address":[],"dns":[],"port":51820,"mtu":1280}}"#);
+            assert!(store.account("proton", proton::with_session(&blob, Some(fake::session(uid))).as_deref()));
+        };
+        edit("wait", "another");
+        assert_eq!(30, next().await);
+        edit("next", "another");
+        assert_eq!([0, 1], [next().await, next().await]);
+        keep("uid-next", vec![], clock::uptime_millis() - MAX_AGE + 10 * MINUTE);
+        assert_eq!([2, 5, 10], [next().await, next().await, next().await], "its list is too old then");
+    }
+
+    /// The picker and Proton's page read the list each time they are drawn: only a route that connects asks for one.
+    #[test]
+    fn drawing_a_page_asks_for_nothing() {
+        let blob = proton::tests::with_uid(&proton::tests::legacy(), "drawn");
+        let a = key_provider::account(&blob).unwrap();
+        let loc = crate::model::Location { group: Some(proton::DIRECT.into()), ..crate::model::Location::of("proton") };
+        // Other tests' routes ask too, so an answer that must be "no" is taken as soon as one is.
+        let asks = |f: &dyn Fn()| {
+            (0..50).all(|_| {
+                ASKED.notify_one();
+                was_asked();
+                f();
+                was_asked()
+            })
+        };
+        assert!(!asks(&|| {
+            assert!(countries("uid-drawn").is_none() && PROTON.current_direct(&loc, &a).is_none());
+        }));
+        assert!(asks(&|| assert!(PROTON.connect(&loc, &blob).is_err())));
+    }
+
+    /// Whether a list was asked for since the last call.
+    fn was_asked() -> bool {
+        use std::future::Future;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::pin!(ASKED.notified()).poll(&mut cx).is_ready()
     }
 }
