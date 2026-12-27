@@ -1417,11 +1417,14 @@ mod tests {
         let ssh = "/usr/bin/ssh";
         let p = Socks5Profile { port: 1080, program: Some(ssh.into()), ..Default::default() };
         let proxy = Route { socks5: Some(p), ..Route::new("r8", Location::default()) };
-        let mut setup = Setup { routes: vec![nl(), proxy.clone()], default_route: "r1".into(), ..Setup::default() };
+        // Its own route id: labels are the whole process's.
+        let other = Route { id: "r6".into(), ..nl() };
+        let mut setup =
+            Setup { routes: vec![other.clone(), proxy.clone()], default_route: "r6".into(), ..Setup::default() };
         setup.apps = [("/usr/bin/curl", "r8"), ("/usr/bin/wget", DIRECT), (ssh, DIRECT)]
             .map(|(app, to)| (app.to_string(), to.to_string()))
             .into();
-        let tags: IndexMap<String, String> = [("r1", "r-nl"), ("r8", "r-s5")].map(|(k, v)| (k.into(), v.into())).into();
+        let tags: IndexMap<String, String> = [("r6", "r-nl"), ("r8", "r-s5")].map(|(k, v)| (k.into(), v.into())).into();
         let sent = |id: &str, app: &str, tag: &str| Ev {
             kind: NEW,
             id: id.into(),
@@ -1452,7 +1455,7 @@ mod tests {
             rows
         };
         let row = |app: &str, exit: &str| (app.to_string(), exit.to_string());
-        let once = vec![row("/usr/bin/curl", &id_of(&proxy)), row(ssh, &id_of(&nl())), row("/usr/bin/wget", DIRECT)];
+        let once = vec![row("/usr/bin/curl", &id_of(&proxy)), row(ssh, &id_of(&other)), row("/usr/bin/wget", DIRECT)];
         assert_eq!(once, counted(&setup));
         // No route in use goes through it: its program is an app like any other.
         setup.apps.shift_remove("/usr/bin/curl");
