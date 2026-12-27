@@ -174,6 +174,15 @@ fn problems(s: &Setup, ports: &mut Ports) -> IndexMap<String, String> {
     proxies.filter_map(|(r, port)| Some((r.id.clone(), problem(s, r, &ports.held(port))?))).collect()
 }
 
+/// Every active proxy of the setup that runs, as [`problems`] when who holds the ports couldn't be found out.
+fn unchecked(s: &Setup) -> IndexMap<String, String> {
+    let says = |port: i32| format!("unbraid couldn't check who listens on port {port}, so nothing is sent there.");
+    s.active_routes().into_iter().filter_map(|r| Some((r.id.clone(), says(r.socks5.as_ref()?.port)))).collect()
+}
+
+/// Shown while the engine doesn't take the call that opens a proxy's switch.
+const NOT_OPENED: &str = "unbraid couldn't open the way to this proxy, so nothing is sent there. It keeps trying.";
+
 /// Follows the proxies' ports for as long as the app runs. Call it inside the async runtime.
 pub(crate) fn watch(store: &Store) {
     let ports = Mutex::<Ports>::default();
@@ -195,6 +204,8 @@ async fn follow(
     let mut state = live.state.subscribe();
     // What the engine of that number was told last of each switch: open, or not.
     let mut told: (i32, HashMap<String, bool>) = Default::default();
+    // The check, or a switch, failed last time: logged once until it works again.
+    let (mut broken, mut failing) = (false, false);
     loop {
         let (on, engine) = {
             let v = state.borrow_and_update();
@@ -207,10 +218,17 @@ async fn follow(
         let (tags, running) = (live.tags(), live.running().filter(|_| on));
         let proxy = |r: &&Route| r.socks5.is_some() && tags.contains_key(&r.id);
         let any = running.as_ref().is_some_and(|s| s.active_routes().iter().any(proxy));
-        let (mut why, mut failing) = (IndexMap::new(), false);
+        let (mut why, mut failed) = (IndexMap::new(), false);
         if let Some(s) = running.filter(|_| any) {
             let (check, now) = (check.clone(), s.clone());
-            why = tokio::task::spawn_blocking(move || check(&now)).await.unwrap_or_default();
+            let checked = tokio::task::spawn_blocking(move || check(&now)).await;
+            if let Err(e) = &checked
+                && !broken
+            {
+                log::w(TAG, &format!("proxies not checked: {}", redact::log(e)));
+            }
+            broken = checked.is_err();
+            why = checked.unwrap_or_else(|_| unchecked(&s));
             let mut open: IndexMap<&String, bool> = IndexMap::new();
             for r in s.active_routes().into_iter().filter(proxy) {
                 *open.entry(&tags[&r.id]).or_insert(true) &= !why.contains_key(&r.id);
@@ -225,15 +243,20 @@ async fn follow(
                         told.1.insert(tag.clone(), open);
                     }
                     Err(e) => {
-                        failing = true;
-                        // Said once: it is tried again until the engine takes it.
-                        if told.1.remove(tag).is_some() {
+                        told.1.remove(tag);
+                        if !failing && !failed {
                             log::w(TAG, &format!("proxy not switched: {}", redact::log(&e)));
+                        }
+                        failed = true;
+                        if open {
+                            let shut = s.active_routes().into_iter().filter(|r| tags.get(&r.id) == Some(tag));
+                            why.extend(shut.map(|r| (r.id.clone(), NOT_OPENED.to_string())));
                         }
                     }
                 }
             }
         }
+        failing = failed;
         live.state.send_if_modified(|v| {
             let same = v.proxies == why;
             if !same {
@@ -427,6 +450,7 @@ mod tests {
         why: Arc<Mutex<IndexMap<String, String>>>,
         told: Arc<Mutex<Vec<(String, String)>>>,
         refuses: Arc<AtomicBool>,
+        breaks: Arc<AtomicBool>,
     }
 
     impl Following {
@@ -437,20 +461,25 @@ mod tests {
                 why: Arc::default(),
                 told: Arc::default(),
                 refuses: Arc::default(),
+                breaks: Arc::default(),
             };
             *f.live.tags.write().unwrap() = tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             *f.live.running.write().unwrap() = Some(running);
             f.live.state.send_modify(|v| v.phase = Phase::On);
             f.starts(1);
-            let (live, edits, why, told, refuses) =
-                (f.live, f.edits.subscribe(), f.why.clone(), f.told.clone(), f.refuses.clone());
+            let (live, edits, why, told) = (f.live, f.edits.subscribe(), f.why.clone(), f.told.clone());
+            let (refuses, breaks) = (f.refuses.clone(), f.breaks.clone());
             tokio::spawn(async move {
                 let turn = move |tag: String, to: String| {
                     told.lock().unwrap().push((tag, to));
                     let no = refuses.load(Ordering::Relaxed);
                     std::future::ready(if no { Err(tonic::Status::unavailable("no engine")) } else { Ok(()) })
                 };
-                follow(edits, live, Arc::new(move |_: &Setup| why.lock().unwrap().clone()), turn).await
+                let check = move |_: &Setup| {
+                    assert!(!breaks.load(Ordering::Relaxed), "the check fails");
+                    why.lock().unwrap().clone()
+                };
+                follow(edits, live, Arc::new(check), turn).await
             });
             f
         }
@@ -499,6 +528,34 @@ mod tests {
         f.live.state.send_modify(|v| v.phase = Phase::Off);
         assert_eq!(Vec::<(String, String)>::new(), f.within(10).await);
         assert!(f.live.state().proxies.is_empty(), "nothing runs");
+    }
+
+    /// A check that fails says nothing for the proxy: its switch closes, or never opens, until one works.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_that_fails_closes_the_switch() {
+        let f = Following::new(on(proxy(), &[("mail", "s")]), &[("nl", "r-nl"), ("s", "r-s")]);
+        assert_eq!(vec![told("r-s", "s5-40001-r-s")], f.within(1).await);
+        f.breaks.store(true, Ordering::Relaxed);
+        assert_eq!(vec![told("r-s", compiler::CLOSED)], f.within(4).await);
+        let why = "unbraid couldn't check who listens on port 1080, so nothing is sent there.";
+        assert_eq!(IndexMap::from([("s".to_string(), why.to_string())]), f.live.state().proxies);
+        f.starts(2);
+        assert_eq!(vec![told("r-s", compiler::CLOSED)], f.within(10).await, "never open in a new engine");
+        f.breaks.store(false, Ordering::Relaxed);
+        assert_eq!(vec![told("r-s", "s5-40002-r-s")], f.within(4).await);
+        assert!(f.live.state().proxies.is_empty());
+    }
+
+    /// A switch the engine doesn't open, from the first call on: its routes say so until it does.
+    #[tokio::test(start_paused = true)]
+    async fn a_switch_that_never_opened_is_said() {
+        let f = Following::new(on(proxy(), &[("mail", "s")]), &[("nl", "r-nl"), ("s", "r-s")]);
+        f.refuses.store(true, Ordering::Relaxed);
+        assert!(f.within(5).await.len() >= 4);
+        assert_eq!(IndexMap::from([("s".to_string(), NOT_OPENED.to_string())]), f.live.state().proxies);
+        f.refuses.store(false, Ordering::Relaxed);
+        assert_eq!(vec![told("r-s", "s5-40001-r-s")], f.within(2).await);
+        assert!(f.live.state().proxies.is_empty());
     }
 
     /// An engine that can't be told is told again every second; no other route is touched, and routes that share a proxy
