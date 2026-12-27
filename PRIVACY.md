@@ -56,6 +56,8 @@ connects to, and why.
     (never the password) and your two-factor code; unbraid keeps only the session, sealed with your logins.
   - ExpressVPN, Surfshark, AirVPN, and Proton VPN while you let it use the third-party list: the server lists that the
     gluetun project publishes on GitHub (`raw.githubusercontent.com`). Nothing about you is sent with these requests.
+    With Proton VPN's list off, an account from an earlier version of unbraid still reads it to find the address of the
+    server in its own config, until you sign in again with the whole file.
 - **Tailscale**, when you turn it on: its control server (Tailscale's own, or your Headscale server), the relay servers
   that the control server names, and your own devices. The engine is built without Tailscale's log upload.
 - **Connection checks**, while connected. Through each tunnel, a small STUN query to `stun.l.google.com` or
