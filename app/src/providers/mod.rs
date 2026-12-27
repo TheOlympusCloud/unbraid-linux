@@ -9,6 +9,7 @@ pub mod nord;
 pub mod nord_api;
 pub mod pia;
 pub mod proton;
+pub mod proton_auth;
 pub mod surfshark;
 pub mod windscribe;
 

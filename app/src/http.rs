@@ -4,9 +4,10 @@
 
 use crate::error::{Error, Result};
 use crate::redact;
+pub use reqwest::Method;
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Method, redirect};
+use reqwest::redirect;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -122,6 +123,28 @@ pub fn post_json_at(at: Option<Ipv4Addr>, url: &str, body: &str, headers: &[(&st
     let mut b = Vec::new();
     reply.take(1 << 20).read_to_end(&mut b)?;
     Ok((code, String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// Status and body whatever they are, as [`post_json`], for an API that says what is wrong in the body of any request;
+/// `max` is the longest body it may send.
+pub fn answer(
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<String>,
+    max: usize,
+) -> Result<(u16, String)> {
+    let (code, reply) = exchange(method, None, url, headers, body.map(|b| (b, "application/json")), None)?;
+    Ok((code, read(reply, max)?))
+}
+
+fn read(reply: Box<dyn Read>, max: usize) -> Result<String> {
+    let mut b = Vec::new();
+    reply.take(max as u64 + 1).read_to_end(&mut b)?;
+    if b.len() > max {
+        return Err(Error::Io("Response too large".into()));
+    }
+    Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
 pub fn post_form(url: &str, form: &[(&str, &str)], headers: &[(&str, &str)]) -> Result<String> {
@@ -321,12 +344,7 @@ fn call(
     if !(200..=299).contains(&code) {
         return Err(Error::Status { code });
     }
-    let mut b = Vec::new();
-    reply.take(MAX_BODY as u64 + 1).read_to_end(&mut b)?;
-    if b.len() > MAX_BODY {
-        return Err(Error::Io("Response too large".into()));
-    }
-    Ok(String::from_utf8_lossy(&b).into_owned())
+    read(reply, MAX_BODY)
 }
 
 /// Sends a request once and answers with its status and its body, not read yet. `at` is where to connect ([`get_at`]).
