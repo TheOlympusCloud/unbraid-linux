@@ -59,8 +59,9 @@ fn listener(port: u16, user: u32, tcp: &str, tcp6: &str) -> std::result::Result<
         })
         .collect();
     // The kernel's own order: this very address, every IPv4 one, every address.
-    let mapped = [&[0; 10][..], &[0xff, 0xff, 127, 0, 0, 1]].concat();
-    let tiers: [&[&[u8]]; 3] = [&[&[127, 0, 0, 1], &mapped], &[&[0; 4]], &[&[0; 16]]];
+    let mapped = |v4: [u8; 4]| [&[0; 10][..], &[0xff, 0xff], &v4].concat();
+    let (this, every) = (mapped([127, 0, 0, 1]), mapped([0; 4]));
+    let tiers: [&[&[u8]]; 3] = [&[&[127, 0, 0, 1], &this], &[&[0; 4], &every], &[&[0; 16]]];
     for tier in tiers {
         let mut there = sockets.iter().filter(|(at, ..)| tier.contains(&at.as_slice())).peekable();
         if let Some((_, _, inode)) = there.peek().copied() {
@@ -358,6 +359,10 @@ mod tests {
         let two = line(&lo, 1080, "0A", me, 7) + &line(&lo, 1080, "0A", 1001, 8);
         assert_eq!(Err(()), ask(&two, ""));
         assert_eq!(Ok(Some(7)), ask(&line(&any, 1080, "0A", me, 7), &line(&zero, 1080, "0A", 1001, 8)));
+        // Every IPv4 address, held through IPv6: with that taken, `ssh -D '*:1080'` still gets IPv6's, and runs on.
+        let every = format!("{}{}{}", "0".repeat(16), v4([0, 0, 0xff, 0xff]), any);
+        assert_eq!(Ok(Some(7)), ask("", &line(&every, 1080, "0A", me, 7)));
+        assert_eq!(Err(()), ask("", &(line(&zero, 1080, "0A", me, 7) + &line(&every, 1080, "0A", 1001, 8))));
         assert_eq!(Ok(None), ask("nonsense\n   0: zz:0438 x 0A\n", "short"));
     }
 
