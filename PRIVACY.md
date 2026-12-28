@@ -20,7 +20,9 @@ connects to, and why.
   Wi-Fi you're on is read from NetworkManager on this computer: it is not kept unless you add it, not written to a log,
   and never sent anywhere.
 - Statistics, when you turn them on, and speed test results are kept only on your computer. They hold how much data
-  each app moved, and each website you gave a route of its own; nothing else of where you browse.
+  each app moved, and each website you gave a route of its own; nothing else of where you browse. If you turned them on
+  in version 2.8.2, which left websites out, none is recorded until you answer yes when Stats asks. *Websites* in
+  Settings, Statistics, turns that off or on.
 - A backup file (Settings, Backup and restore, or `unbraid backup`) is written only where you choose, locked with your
   passphrase, and unbraid sends it nowhere. It holds your setup, with the apps and the websites you gave a route and the
   Wi-Fi names that have a profile of their own; your own servers' keys and passwords only if you include them. Provider

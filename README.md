@@ -1,12 +1,13 @@
 # unbraid for Linux
 
-unbraid is a split tunneling VPN client that lets every app take its own exit. Your banking app can skip the VPN while
-a streaming app leaves from the US, a second app from Italy and everything else from the Netherlands, all at the same
-time. If you use Tailscale, your home network stays reachable too.
+unbraid is a split tunneling VPN client that gives every app its own route, and any website too. Your banking app can
+skip the VPN while a streaming app leaves from the US, a second app from Italy and everything else from the Netherlands,
+all at the same time. If you use Tailscale, your home network stays reachable too.
 
-This is the Linux version of [unbraid for Android](https://github.com/Quiet-Crafts/unbraid) 2.8.2, made by Quiet
-Crafts: the same features, the same look laid out for a computer, and the same code where Linux allows it. It runs on
-Debian 13 and later, Ubuntu 24.04 and later, Arch Linux, and the distributions built on them, on x86-64.
+This is the Linux version of [unbraid for Android](https://github.com/Quiet-Crafts/unbraid) 3.7.4, made by Quiet
+Crafts: the same look laid out for a computer, the same code where Linux allows it, and the same features but for
+[a few](#differences-from-the-android-app). It runs on Debian 13 and later, Ubuntu 24.04 and later, Arch Linux, and the
+distributions built on them, on x86-64.
 
 It is an unofficial community port, not affiliated with or endorsed by Quiet Crafts: please report its problems here,
 not to them.
@@ -156,7 +157,7 @@ seconds later; until then apps use your normal connection.
 Open unbraid from your launcher. The first start plays a 16-second introduction, which a click or Esc skips. It plays
 through GStreamer's good plug-ins, which the package recommends (`gst-plugins-good` on Arch); without them, the window
 simply opens. Then a short welcome, which asks whether to check for new versions, leads to signing in. After that, give
-apps their exits on the Apps page, and connect on Routes.
+apps their routes on the Apps page, and connect on Routes.
 
 The window is laid out for a computer. The sidebar keeps the connection and its power button in view, with the pages:
 Routes, Apps, Stats and Settings; in a narrow window it folds to icons. Apps is a table to search and sort, with the
@@ -170,7 +171,7 @@ yourself. Dismissing that notice ends the tries.
 
 | | |
 |---|---|
-| ![Apps: the table, the selected app's routes and a right-click menu](docs/screenshots/apps.png) | ![Stats: the week's data by exit, and the apps and exits that carried it](docs/screenshots/stats.png) |
+| ![Apps: the table, the selected app's routes and a right-click menu](docs/screenshots/apps.png) | ![Stats: the week's data by route, and the apps and routes that carried it](docs/screenshots/stats.png) |
 | ![Choosing a location: countries, then a country's cities and servers](docs/screenshots/location-picker.png) | ![Settings, Desktop: login, the tray, the window and the theme](docs/screenshots/settings-desktop.png) |
 | ![The light theme](docs/screenshots/apps-light.png) | ![The smallest window, its sidebar folded to icons](docs/screenshots/smallest-window.png) |
 
@@ -241,6 +242,8 @@ unbraid home trusted-wifi add                             # trust the Wi-Fi you'
 unbraid home trusted-wifi on                              # reach home directly on the Wi-Fi you trust
 unbraid settings direct-ping on                           # ping over your normal connection
 unbraid settings updates on                               # tell you when a new version is out; off until you say so
+unbraid stats on                                          # record statistics, on this computer only; off again: off
+unbraid stats websites off                                # the same without the websites
 unbraid report                                            # a text for a bug report: no names, keys or addresses
 unbraid tailscale server --url https://headscale.example.com --auth-key-file ~/.ts-key
 unbraid tailscale devices                                 # everything on your tailnet, by the name the console gives it
@@ -470,6 +473,8 @@ give the option again with it.
 
 ### Websites and Block
 
+![Websites: each with the route it takes, Direct or Block](docs/screenshots/websites.png)
+
 A website can have a route of its own, Direct or Block, which beats the route of the app that opens it. They are on
 Apps, under Websites, or on the command line:
 
@@ -545,6 +550,16 @@ names and those of a work VPN. One in your tailnet is asked through Tailscale, a
 and the names are refused while that is Direct, Block or without a tunnel. The switch is on in a new setup and off in one
 that comes from an earlier version, so nothing changes until you turn it on.
 
+### Statistics
+
+Off until you turn them on, on Stats, in Settings or with `unbraid stats on`, and kept on this computer only: the data
+each app, route and server carried and when you were connected. They count each website you gave a route of its own too,
+and no other site.
+
+Statistics from version 2.8.2 left websites out. If you turned them on there, Stats asks once whether to record these
+websites as well. Until you answer, and after a no, their data counts under the app that opened them and no website is
+recorded. *Websites* in Settings, Statistics, or `unbraid stats websites on`, changes it at any time.
+
 ### Backup and restore
 
 Settings, Backup and restore saves your setup to a file locked with a passphrase you choose, and puts one back, on this
@@ -555,7 +570,8 @@ Tailscale sign-in, trusted Wi-Fi and statistics never do. A lost passphrase can'
 
 Before a restore, unbraid says what the file holds and what would be less protected with it: apps, websites, domains
 and networks that would go from a VPN to Direct, stop being blocked or lose the DNS filter, and lookups that would go
-out Direct. It also names the DNS rules and own servers that change. The setups that switching by network would run,
+out Direct. It says when the default route would go to a proxy on this computer instead of a VPN, and when a route would
+no longer go through another one first (*Via*). It also names the DNS rules and own servers that change. The setups that switching by network would run,
 and the profiles both setups have, are compared too. Then it asks. If it is connected, it reconnects with the restored
 setup.
 With *Keep my current setup* on, the setup in use stays as one more profile; your other profiles are replaced. Provider
@@ -654,15 +670,27 @@ and an X display (an `Xvfb :99` is fine), and no root.
 - Direct apps pass through the engine and leave directly; Android leaves them out of the VPN.
 - Backup files use the Android app's format and encryption, but hold Linux's own app choices, so neither app restores the
   other's.
-- There are no quick-settings tiles or home-screen widget: the launcher's actions, the tray and the command line do
-  their jobs.
+- *Block* has no switch to block the local network too: Linux reaches the networks the computer is directly on around the
+  engine, so such a switch couldn't do what it says.
+- With Direct as the default route, connections from containers and virtual machines are not refused, though no program
+  here is behind them: they keep the default route, or they would lose the internet.
+- Profiles switch by themselves on Wi-Fi and on a cable; there are none for mobile data.
+- The list of apps holds what your launcher lists and the programs you add, so it has no hidden system apps to count.
+- A restore doesn't check who signed an app: Linux programs have no such signature.
+- Updates are looked for on this project's GitHub releases, and only after you say yes.
+- What came with a version after 2.8.2 and would change a setup saved by it is off there until you turn it on: your
+  tailnet's DNS rules, and websites in the statistics. Proton VPN's third-party server list is on there instead, as such
+  a setup already uses it.
+- There are no quick-settings tiles, home-screen widget or Share menu: the launcher's actions, the tray and the command
+  line do their jobs. What only a phone has, such as its lock screen, permissions and nearby devices, is left out.
 - Android's Always-on and "Block connections without VPN" have no Linux counterpart. unbraid can start at login.
 - QR codes are read from a picture or screenshot (there is no camera app to take one).
 - Files sent to this computer over your tailnet (Taildrop) are also accepted from devices your tailnet's access rules
   allow, a tagged server for example; the Android app takes them from your own devices only.
 - Some apps' DNS lookups other than addresses (HTTPS, SVCB, TXT records) go through systemd-resolved, so they follow the
   default route rather than the app's, and a blocked app's names may still be looked up.
-- The optional Google Play tip jar is not part of this version.
+- The *Support unbraid* card and the Google Play tip jar are not part of this unofficial version; the link to support its
+  creator is in About & support and [below](#credits).
 
 ## Privacy
 
@@ -695,8 +723,9 @@ unbraid was created by [Quiet Crafts](https://unbraid.app). This Linux version i
 [Android app](https://github.com/Quiet-Crafts/unbraid): its design, its features and most of its code are theirs. If you
 find it useful, you can support its creator at [unbraid.app/donate](https://unbraid.app/donate/).
 
-It is a modified version of [unbraid](https://github.com/Quiet-Crafts/unbraid) 2.8.2, changed in November 2026 to run
-on Linux, and keeps the original's licence and its notice below: the GNU General Public License, version 3 or later.
+It is a modified version of [unbraid](https://github.com/Quiet-Crafts/unbraid) 3.7.4, changed in November and December
+2026 to run on Linux, and keeps the original's licence and its notice below: the GNU General Public License, version 3
+or later.
 
 ## Licence
 
