@@ -58,9 +58,14 @@ pub fn config(json: &str, apps: impl Fn(&str) -> Matchers, own: Option<&str>, us
     // the network: the engine would dial them over the default connection, which doesn't reach a work VPN's networks.
     let connections = c["route"]["rules"].as_array().expect("a rule list");
     let is_direct = |d: &Value| connections.iter().any(|r| r["outbound"] == "direct" && r["domain_suffix"] == *d);
-    let named =
-        dns_rules[fake..].iter().filter(|r| r.get("query_type").is_none()).filter_map(|r| r.get("domain_suffix"));
-    let (direct, routed): (Vec<&Value>, Vec<&Value>) = named.partition(|d| is_direct(d));
+    // Those on a proxy are in a rule of rules, which leaves out the program that runs it.
+    let suffixes = |r: &Value| {
+        let inner = || r.get("rules")?.as_array()?.iter().find_map(|r| r.get("domain_suffix")).cloned();
+        r.get("domain_suffix").cloned().or_else(inner)
+    };
+    let named: Vec<Value> =
+        dns_rules[fake..].iter().filter(|r| r.get("query_type").is_none()).filter_map(suffixes).collect();
+    let (direct, routed): (Vec<&Value>, Vec<&Value>) = named.iter().partition(|d| is_direct(d));
     let names = |d| Value::as_array(d).expect("a domain list").iter().filter_map(Value::as_str);
     let routed: IndexSet<&str> = routed.into_iter().flat_map(names).collect();
     let below = |d: &str, any: &IndexSet<&str>| d.match_indices('.').any(|(i, _)| any.contains(&d[i + 1..]));
@@ -376,6 +381,37 @@ mod tests {
             ]}),
             dns[fake - 1]
         );
+    }
+
+    /// So does a website on a proxy, whose rules leave out the program that runs it.
+    #[test]
+    fn a_proxys_websites_stay_off_network_lookups() {
+        use crate::model::{OwnServer, Socks5Profile};
+        let proxy = Socks5Profile {
+            name: "Proxy".into(),
+            port: 1080,
+            program: Some("/usr/bin/gost".into()),
+            ..Socks5Profile::default()
+        };
+        let v = OwnServer {
+            id: "p".into(),
+            wg: None,
+            ovpn: None,
+            ss: None,
+            forti: None,
+            socks5: Some(proxy.clone()),
+            keyless: false,
+        };
+        let mut s = Setup { sites: pairs(&[("shop.example", "p1"), ("corp.example", DIRECT)]), ..setup() };
+        s.routes.push(v.on(Route::new("p1", Location::default())));
+        s.servers.push(v);
+        let mut links = links(&s);
+        links.insert("p1".into(), Link::Socks5 { server: sv("p1"), profile: proxy });
+        let text = compile(&Input::new(s, links, "app.unbraid", false, "/x/ts", "/x/cache.db")).unwrap();
+        let c: Value = serde_json::from_str(&config(&text, apps, Some(OWN), 1000)).unwrap();
+        let dns = c["dns"]["rules"].as_array().unwrap();
+        let fake = dns.iter().position(|r| r["server"] == "fake").unwrap();
+        assert_eq!(json!({"domain_suffix": ["shop.example"], "invert": true}), dns[fake - 1]["rules"][1]);
     }
 
     /// A website on Direct stays with a network that gives its name (a work VPN's): dialed by the engine, it would leave

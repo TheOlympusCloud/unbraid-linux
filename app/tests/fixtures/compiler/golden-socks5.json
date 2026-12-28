@@ -17,10 +17,22 @@
         "server": "local"
       },
       {
-        "preferred_by": [
-          "local"
+        "mode": "and",
+        "rules": [
+          {
+            "preferred_by": [
+              "local"
+            ]
+          },
+          {
+            "domain_suffix": [
+              "corp.example"
+            ],
+            "invert": true
+          }
         ],
-        "server": "local"
+        "server": "local",
+        "type": "logical"
       },
       {
         "query_type": [
