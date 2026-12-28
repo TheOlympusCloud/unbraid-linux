@@ -137,7 +137,8 @@ impl Cost {
             return false;
         }
         let blocks = u64::from(r) << log_n;
-        blocks * 128 <= 128 << 20 && u64::from(p) * blocks <= 1 << 21
+        // scrypt itself takes no higher N than its block size allows (RFC 7914).
+        u32::from(log_n) < 16 * u32::from(r) && blocks * 128 <= 128 << 20 && u64::from(p) * blocks <= 1 << 21
     }
 }
 
