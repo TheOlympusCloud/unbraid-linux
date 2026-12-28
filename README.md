@@ -142,7 +142,7 @@ A VPN that reaches a work or school network, such as FortiClient, openfortivpn o
 beside unbraid: names under its domain are looked up on its DNS server. If it routes only the work networks (a split
 tunnel), they are reached through it. If it carries all traffic, unbraid's exits leave through it too, but a work server
 is reached through it only from apps set to Direct, or on a private address while Local network bypasses the VPN is on;
-other apps reach it through their own exit, like any other server. Turn off your VPN provider's own app, and a VPN that
+other apps reach it through their own route, like any other server. Turn off your VPN provider's own app, and a VPN that
 takes all traffic with two half routes (OpenVPN's `redirect-gateway def1`, openfortivpn's `--half-internet-routes`):
 those routes come before unbraid's, so no app would reach its exit.
 
@@ -568,12 +568,12 @@ website choices, favourites, profiles, own servers and settings. Your own server
 WireGuard, go in only with *Include server keys and passwords*, which needs a strong passphrase. Provider sign-ins, your
 Tailscale sign-in, trusted Wi-Fi and statistics never do. A lost passphrase can't be recovered.
 
-Before a restore, unbraid says what the file holds and what would be less protected with it: apps, websites, domains
-and networks that would go from a VPN to Direct, stop being blocked or lose the DNS filter, and lookups that would go
-out Direct. It says when the default route would go to a proxy on this computer instead of a VPN, and when a route would
-no longer go through another one first (*Via*). It also names the DNS rules and own servers that change. The setups that switching by network would run,
-and the profiles both setups have, are compared too. Then it asks. If it is connected, it reconnects with the restored
-setup.
+Before a restore, unbraid says what the file holds and what would be less protected with it: apps, websites, domains and
+networks that would go from a VPN to Direct, stop being blocked or lose the DNS filter, and lookups that would go out
+Direct. It says when the default route would go to a proxy on this computer instead of a VPN, and when a route would no
+longer go through another one first (*Via*). It also names the DNS rules and own servers that change. The setups that
+switching by network would run, and the profiles both setups have, are compared too. Then it asks. If it is connected,
+it reconnects with the restored setup.
 With *Keep my current setup* on, the setup in use stays as one more profile; your other profiles are replaced. Provider
 sign-ins on this computer stay; on a new one, sign in to each provider again. A server restored without its keys keeps
 its routes' apps offline until you give it its config again, in Settings, Providers & servers, or with `--for` as above.
