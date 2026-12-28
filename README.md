@@ -553,10 +553,11 @@ website choices, favourites, profiles, own servers and settings. Your own server
 WireGuard, go in only with *Include server keys and passwords*, which needs a strong passphrase. Provider sign-ins, your
 Tailscale sign-in, trusted Wi-Fi and statistics never do. A lost passphrase can't be recovered.
 
-Before a restore, unbraid says what the file holds, and what would be less protected with it: which apps, websites,
-domains and networks would go from a VPN to Direct, stop being blocked, send lookups Direct or lose the DNS filter, what
-your DNS rules and own servers change, and the same for the setups that switching profiles by network would run. Then it
-asks. If it is connected, it reconnects with the restored setup.
+Before a restore, unbraid says what the file holds and what would be less protected with it: apps, websites, domains
+and networks that would go from a VPN to Direct, stop being blocked or lose the DNS filter, and lookups that would go
+out Direct. It also names the DNS rules and own servers that change. The setups that switching by network would run,
+and the profiles both setups have, are compared too. Then it asks. If it is connected, it reconnects with the restored
+setup.
 With *Keep my current setup* on, the setup in use stays as one more profile; your other profiles are replaced. Provider
 sign-ins on this computer stay; on a new one, sign in to each provider again. A server restored without its keys keeps
 its routes' apps offline until you give it its config again, in Settings, Providers & servers, or with `--for` as above.
