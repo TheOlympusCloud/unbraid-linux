@@ -399,6 +399,8 @@ pub fn watch(live: &'static Live, store: Arc<Store>) {
 /// all, decided afresh.
 fn keep_card(live: &Live, store: &Store, s: &Setup, m: &State) {
     let Some(card) = live.auto.not_switched.borrow().clone() else { return };
+    // A provider that no longer answers doesn't make room.
+    live.counts.hold(&counted(s, &card.profile, store.current_accounts()));
     let now = card.holds(s, m).then(|| decide(s, &card.profile, over(live, store)));
     let next = match &now {
         Some(Step::Blocked(why)) => Some(NotSwitched { why: why.clone(), ..card.clone() }),
@@ -1107,7 +1109,10 @@ mod tests {
         let (n, sessions) = (asked.clone(), open.clone());
         *airvpn::API_CALL.write().unwrap() = Arc::new(move |_, _, _| {
             n.fetch_add(1, Ordering::SeqCst);
-            let sessions = vec![json!({}); sessions.load(Ordering::SeqCst)];
+            let sessions = match sessions.load(Ordering::SeqCst) {
+                usize::MAX => return Err(crate::error::Error::Io("no answer".into())),
+                n => vec![json!({}); n],
+            };
             Ok(json!({ "user": { "login": "x" }, "sessions": sessions }).to_string())
         });
         let account = json!({ "privateKey": "k", "address": ["10.0.0.2/32"], "dns": ["10.0.0.1"], "port": 1637,
@@ -1141,6 +1146,10 @@ mod tests {
                 assert_eq!(is("Home"), app.after(45).await);
             }
             assert_eq!((2, true), (asked(), app.held_back()));
+            // No answer for longer than a count lasts: still held back.
+            open.store(usize::MAX, Ordering::SeqCst);
+            app.live.counts.age(31 * 60_000);
+            assert_eq!((is("Home"), true), (app.after(130).await, app.held_back()));
             // One signs out, and nothing else changes: seen within a minute, and made once the network lasted from there.
             open.store(4, Ordering::SeqCst);
             assert_eq!(is("Trip"), app.after(66).await);

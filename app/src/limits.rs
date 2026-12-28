@@ -142,6 +142,13 @@ impl Counts {
         self.held().insert(provider.into(), count);
     }
 
+    /// The counts of `accounts` don't run out yet: what they hold back stays so until their providers answer again.
+    pub fn hold(&self, accounts: &IndexMap<String, String>) {
+        let now = elapsed_realtime();
+        let ours = |p: &String, c: &Count| accounts.get(p) == Some(&c.account);
+        self.held().iter_mut().filter(|(p, c)| ours(p, c)).for_each(|(_, c)| c.at = now);
+    }
+
     /// Every count as it would be `ms` later.
     #[cfg(test)]
     pub fn age(&self, ms: i64) {
