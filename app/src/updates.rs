@@ -193,8 +193,8 @@ impl Updates {
             if s.enabled {
                 (s.latest, s.failed) = (release.unwrap_or(s.latest), release.is_none());
             } else {
-                // Turned off meanwhile: the answer goes, with the attempt's mark.
-                s.failed = before.failed;
+                // Turned off meanwhile: the answer goes, and the attempt with it, so that checks turned on again ask at once.
+                (s.last_attempt_ms, s.failed) = (before.last_attempt_ms, before.failed);
             }
         });
     }
@@ -387,6 +387,9 @@ mod tests {
         });
         let s = u.state();
         assert_eq!((false, release("1.0.0-3"), false), (s.enabled, s.latest, s.failed));
+        // On again, it asks at once, not in a day.
+        u.edit(|s| s.answer(true));
+        assert!(due(&u.state(), NOW));
     }
 
     /// The app stopped while it was asking: the attempt was already saved as one without an answer.
