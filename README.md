@@ -68,15 +68,15 @@ Some apps leave part of their networking to a desktop service (KDE's file worker
 accounts); that part follows the default route.
 
 An app follows the default route until you choose one for it, and what you choose stays when the default changes, also
-when it is the default's own route. A route that carries a default can't be removed until another is chosen; if a route
-an app was on is gone, the app is blocked rather than moved, and without its default route unbraid doesn't connect.
-While an app is on Block, or on a VPN route other than the default, a connection the engine knows is yours but can't tie
-to a program is refused rather than sent through the default route. That isn't every one: a program that sends one UDP
-packet and quits can leave no trace of whose it was, and that packet follows the default route, with your real address
-if that is Direct. Connections from containers, virtual machines and other users have no program of yours behind them
-and keep the default route too. Ping never says which program sent it: with Direct as the default route and apps on a
-VPN it is refused, unless you turn on *Ping over your normal connection* (Settings, VPN behaviour). While an app is on
-Block it is refused whatever that says.
+when it is the default's own route. A route that carries a default can't be removed until another is chosen. When you
+remove another route, its apps follow the default route again. An app whose route is missing for any other reason is
+blocked, and without its default route unbraid doesn't connect. While an app is on Block, or on a VPN route other than
+the default, a connection the engine knows is yours but can't tie to a program is refused rather than sent through the
+default route. That isn't every one: a program that sends one UDP packet and quits can leave no trace of whose it was,
+and that packet follows the default route, with your real address if that is Direct. Connections from containers,
+virtual machines and other users have no program of yours behind them and keep the default route too. Ping never says
+which program sent it: with Direct as the default route and apps on a VPN it is refused, unless you turn on *Ping over
+your normal connection* (Settings, VPN behaviour). While an app is on Block it is refused whatever that says.
 
 DNS is answered with fake addresses and looked up again on the exit the app really uses, so a site sees the country you
 picked for that app, and the lookups your router would have seen go through the engine too. A name under a domain one of
@@ -122,13 +122,15 @@ sudo apt install ./unbraid_3.7.4-1_amd64.deb
 
 The engine service is enabled and started for you.
 
-Arch Linux, EndeavourOS, Manjaro and their derivatives: `packaging/build.sh` writes a `PKGBUILD` and the tree it
-packages to `dist/arch/`.
+Arch Linux, EndeavourOS, Manjaro and their derivatives:
 
 ```bash
-cd dist/arch && makepkg -si
+sudo pacman -U unbraid-3.7.4-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now unbraid-engine
 ```
+
+To build that package yourself, run `packaging/build.sh`, which writes a `PKGBUILD` and the tree it packages to
+`dist/arch/`, then `makepkg -si` there.
 
 A FortiGate SSL VPN can also run inside unbraid, as a server of your own: Settings, Providers & servers, Add connection,
 FortiGate SSL VPN, or import your openfortivpn config file there (its host, port, username, password, realm and
@@ -150,7 +152,8 @@ unbraid can tell you when a new version is out: turn on *Check for updates* in S
 installs one by itself: download the new package and install it over the old one. Your settings stay.
 
 Upgrading the package restarts the engine, which ends the connection. unbraid, if it is open, connects again a few
-seconds later; until then apps use your normal connection.
+seconds later; until then apps use your normal connection. Coming from 2.8.2, quit unbraid and open it again instead:
+the open window is still the old version.
 
 ## Use
 
