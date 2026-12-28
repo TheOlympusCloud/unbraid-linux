@@ -67,6 +67,13 @@ tokio = { version = "1.54.1", features = ["test-util"] }
 rcgen = "0.14"
 flate2 = "1"
 
+# A backup's key takes scrypt half a second of work by design, and a minute unoptimised: the tests derive real ones.
+[profile.dev.package]
+scrypt = { opt-level = 3 }
+salsa20 = { opt-level = 3 }
+pbkdf2 = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+
 [profile.release]
 strip = true
 lto = "thin"

@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use zbus::Variant;
 
 /// How long a desktop setting may take to read.
 const SETTING: Duration = Duration::from_secs(3);
@@ -122,15 +123,44 @@ pub async fn pick_files(title: &str) -> Vec<PathBuf> {
     pick(title, false, true).await
 }
 
+/// The desktop's chooser for where to save a new file, called `name` unless the user says otherwise; none when
+/// cancelled. Nothing is written: the file may be there already.
+pub async fn save_file(title: &str, name: &str) -> Option<PathBuf> {
+    let at = paths::home().join(name).to_string_lossy().into_owned();
+    let zenity =
+        vec!["--file-selection".into(), "--save".into(), format!("--title={title}"), format!("--filename={at}")];
+    let kdialog = vec!["--title".into(), title.into(), "--getsavefilename".into(), at];
+    choose("SaveFile", title, HashMap::from([("current_name", Variant::from(name))]), zenity, kdialog)
+        .await
+        .into_iter()
+        .next()
+}
+
 async fn pick(title: &str, images: bool, multiple: bool) -> Vec<PathBuf> {
-    match portal_pick(title, images, multiple).await {
+    let mut options = HashMap::from([("multiple", Variant::from(multiple))]);
+    if images {
+        options.insert(
+            "filters",
+            Variant::from(vec![("Pictures", PICTURES.iter().map(|m| (1u32, *m)).collect::<Vec<_>>())]),
+        );
+    }
+    let zenity = zenity_args(title, images, multiple);
+    choose("OpenFile", title, options, zenity, kdialog_args(title, images, paths::home(), multiple)).await
+}
+
+/// The portal's chooser by its `method`, or the desktop's own program where there is no portal.
+async fn choose(
+    method: &str,
+    title: &str,
+    options: HashMap<&str, Variant<'_>>,
+    zenity: Vec<String>,
+    kdialog: Vec<String>,
+) -> Vec<PathBuf> {
+    match portal_pick(method, title, options).await {
         Ok(picked) => return picked,
         Err(e) => crate::log::i("Unbraid", &format!("file chooser: no portal ({e})")),
     }
-    for (prog, args) in [
-        ("zenity", zenity_args(title, images, multiple)),
-        ("kdialog", kdialog_args(title, images, paths::home(), multiple)),
-    ] {
+    for (prog, args) in [("zenity", zenity), ("kdialog", kdialog)] {
         // Plain arguments, never a shell: the title is ours, but a path is the user's.
         let run = tokio::process::Command::new(prog)
             .args(&args)
@@ -147,9 +177,9 @@ async fn pick(title: &str, images: bool, multiple: bool) -> Vec<PathBuf> {
 
 /// What the portal's chooser answers on the request it made for `token` (made before it is asked, so the answer can't
 /// come first).
-async fn portal_pick(title: &str, images: bool, multiple: bool) -> zbus::Result<Vec<PathBuf>> {
+async fn portal_pick(method: &str, title: &str, mut options: HashMap<&str, Variant<'_>>) -> zbus::Result<Vec<PathBuf>> {
     use tokio_stream::StreamExt;
-    use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant};
+    use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant};
     const PORTAL: &str = "org.freedesktop.portal.Desktop";
     // The request's Response, on the handle it answers on.
     async fn responses(conn: &Connection, handle: &str) -> zbus::Result<MessageStream> {
@@ -166,23 +196,14 @@ async fn portal_pick(title: &str, images: bool, multiple: bool) -> zbus::Result<
     let sender = conn.unique_name().map(|n| n.as_str().to_string()).unwrap_or_default();
     let path = request_path(&sender, &token);
     let mut answers = responses(&conn, &path).await?;
-    let mut options: HashMap<&str, Variant> = HashMap::from([
-        ("handle_token", Variant::from(token.as_str())),
-        ("modal", Variant::from(true)),
-        ("multiple", Variant::from(multiple)),
-    ]);
-    if images {
-        options.insert(
-            "filters",
-            Variant::from(vec![("Pictures", PICTURES.iter().map(|m| (1u32, *m)).collect::<Vec<_>>())]),
-        );
-    }
+    options.insert("handle_token", Variant::from(token.as_str()));
+    options.insert("modal", Variant::from(true));
     let reply = conn
         .call_method(
             Some(PORTAL),
             "/org/freedesktop/portal/desktop",
             Some("org.freedesktop.portal.FileChooser"),
-            "OpenFile",
+            method,
             &("", title, options),
         )
         .await?;
