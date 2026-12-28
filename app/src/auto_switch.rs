@@ -157,6 +157,12 @@ impl State {
         self.stay += 1;
     }
 
+    /// Another setup is in place: its rules are decided afresh, whatever was done under the old ones.
+    fn replaced(&mut self) {
+        (self.acted, self.pending) = (None, None);
+        self.stay += 1;
+    }
+
     /// Profile `name` was deleted: what was acted on doesn't carry over to another made under that name.
     fn deleted(&mut self, name: &str) {
         self.acted.iter_mut().for_each(|(_, r)| r.retain(|_, p| p != name));
@@ -286,6 +292,12 @@ impl Auto {
     /// The user set, changed or removed the rule `key`.
     pub fn rule_edited(&self, key: &str) {
         self.step(|m| m.rule_edited(key));
+    }
+
+    /// A backup was restored: what wasn't switched, and what was picked, belong to the setup that is gone.
+    pub fn replaced(&self) {
+        self.not_switched.send_replace(None);
+        self.step(State::replaced);
     }
 
     /// A dialog shows: each says so every second while it is open.
@@ -552,6 +564,11 @@ mod tests {
             self.m.deleted(profile);
             self.refresh();
         }
+        fn restore(&mut self, setup: Setup) {
+            self.setup = setup;
+            self.m.replaced();
+            self.refresh();
+        }
         fn rename(&mut self, old: &str, new: &str) {
             self.setup = self.setup.rename(old, new);
             self.m.renamed(old, new);
@@ -644,6 +661,17 @@ mod tests {
         pc.pick("Work");
         pc.on(cable("4"));
         assert_eq!(Some("Home".into()), pc.switches_to());
+    }
+
+    /// A restored setup's rules apply on the network the computer is on, whatever was picked before.
+    #[test]
+    fn a_restored_setup_is_decided_afresh() {
+        let mut pc = Pc::new(base());
+        pc.on(cable("1"));
+        pc.pick("Work");
+        assert_eq!(None, pc.settle());
+        pc.restore(Setup { profile: Some("Home".into()), ..base() });
+        assert_eq!(Some("Trip".into()), pc.switches_to());
     }
 
     /// The rule for the network the computer is on, removed and set again as it was: decided afresh.

@@ -28,8 +28,8 @@ use crate::error::{Challenge, Error, SlotsFull};
 use crate::exit_check::{self, ExitReport};
 use crate::manual::clean_name;
 use crate::model::{
-    CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OwnServer, PREVIOUS, Prefs, Profile,
-    Route, Setup, Socks5Profile, WgPeer, name_all, new_server_id,
+    CarriesDefault, Country, DIRECT, Home, Location, MAX_PROFILES, OwnServer, PREVIOUS, Prefs, Profile, Route, Setup,
+    Socks5Profile, name_all, new_server_id,
 };
 use crate::prefs::SharedPreferences;
 use crate::providers::proton::{self, ProtonVpn};
@@ -323,6 +323,8 @@ pub struct Ui {
     pub signing: watch::Sender<IndexSet<String>>,
     /// Import prompts waiting for input; same lifetime as [`Ui::forms`].
     pub import_draft: watch::Sender<Draft>,
+    /// The backup dialog; same lifetime, and as secret.
+    pub backup: watch::Sender<settings::backup::Flow>,
     group_countries: Mutex<HashMap<String, IndexSet<String>>>,
     /// Whether the window is on screen; it says so itself.
     pub shown: watch::Sender<bool>,
@@ -472,6 +474,7 @@ impl Ui {
             pending: Mutex::default(),
             signing: watch::Sender::new(IndexSet::new()),
             import_draft: watch::Sender::new(Draft::default()),
+            backup: watch::Sender::default(),
             group_countries: Mutex::default(),
             shown: watch::Sender::new(false),
             apps_asked: Mutex::new(0),
@@ -1294,20 +1297,30 @@ impl Ui {
             // script or an AppImage), which would show on a route its traffic never takes; nor, of apps that run as one
             // program, a route after the group's first (it takes that one). Saved profiles too: one used later must not
             // bring such an exception back.
-            let keep = |apps: &IndexMap<String, String>| -> IndexMap<String, String> {
+            // One a restored backup chose waits a while to be installed.
+            let listed_keys: HashSet<&str> = listed.iter().map(|a| a.pkg.as_str()).collect();
+            let time = now_ms();
+            let waits = |s: &Setup| -> IndexMap<String, i64> {
+                let mut s = s.clone();
+                crate::backup::waited(&mut s, |k| listed_keys.contains(k), time);
+                s.waiting
+            };
+            let keep = |apps: &IndexMap<String, String>, waiting: &IndexMap<String, i64>| -> IndexMap<String, String> {
+                let there = |k: &String| installed.contains(k.as_str()) || waiting.contains_key(k);
                 apps.iter()
-                    .filter(|(k, _)| installed.contains(k.as_str()) && lead(k, apps).is_none_or(|l| l == **k))
+                    .filter(|(k, _)| there(k) && lead(k, apps).is_none_or(|l| l == **k))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             };
             let now = ui.store.current();
+            let waiting = waits(&now);
             // A route that loses to another of its group's is said, never dropped silently.
             let label: HashMap<&str, &str> = listed.iter().map(|a| (a.pkg.as_str(), a.label.as_str())).collect();
             let mut lost = vec![];
             for (profile, a) in
                 std::iter::once((None, &now.apps)).chain(now.profiles.iter().map(|p| (Some(p.name.as_str()), &p.apps)))
             {
-                let kept = keep(a);
+                let kept = keep(a, &waiting);
                 for k in a.keys().filter(|k| installed.contains(k.as_str()) && !kept.contains_key(*k)) {
                     let (k, l) = (
                         label.get(k.as_str()).copied().unwrap_or_default(),
@@ -1322,13 +1335,18 @@ impl Ui {
             if !lost.is_empty() {
                 ui.warn(&lost.join(" "));
             }
-            let gone = |s: &Setup| s.apps != keep(&s.apps) || s.profiles.iter().any(|p| p.apps != keep(&p.apps));
-            if gone(&now) {
-                ui.store.edit(|s| Setup {
-                    apps: keep(&s.apps),
-                    profiles: s.profiles.iter().map(|p| Profile { apps: keep(&p.apps), ..p.clone() }).collect(),
+            let left = |s: &Setup| {
+                let waiting = waits(s);
+                let profile = |p: &Profile| Profile { apps: keep(&p.apps, &waiting), ..p.clone() };
+                Setup {
+                    apps: keep(&s.apps, &waiting),
+                    profiles: s.profiles.iter().map(profile).collect(),
+                    waiting,
                     ..s.clone()
-                });
+                }
+            };
+            if left(&now) != now {
+                ui.store.edit(left);
             }
             drop(asked);
         });
@@ -1626,8 +1644,25 @@ impl Ui {
         self.saved()
     }
 
+    /// Gives saved server `id`, restored without its keys, its config again: `server`'s, on its routes too. Why it can't,
+    /// or as [`Ui::import_server`].
+    pub fn refill_server(
+        &self,
+        id: &str,
+        server: &OwnServer,
+    ) -> Result<impl Future<Output = bool> + Send + use<>, String> {
+        let mut said = Ok(());
+        self.store.edit(|s| {
+            s.refilled(id, server).unwrap_or_else(|why| {
+                said = Err(why);
+                s.clone()
+            })
+        });
+        said.map(|()| self.saved())
+    }
+
     /// Writes the setup as it stands now, off the window's thread: true once it is on disk.
-    fn saved(&self) -> impl Future<Output = bool> + Send + 'static {
+    fn saved(&self) -> impl Future<Output = bool> + Send + use<> {
         let store = self.store.clone();
         let written = self.rt.spawn_blocking(move || store.update(Setup::clone));
         async move { written.await.unwrap_or(false) }
@@ -2228,6 +2263,7 @@ impl Ui {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::model::{FortiProfile, WgPeer};
 
     /// The connection, as these tests have it: commands do nothing, work that needs the VPN off runs unless
     /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says and goes unless [`ctl::KEEPS_NODE`] or

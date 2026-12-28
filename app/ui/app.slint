@@ -16,13 +16,14 @@ import { VpnDisclosure, AppsDisclosure } from "disclosures.slint";
 import { StatsScreen, StatsPage, StatsConsent } from "stats.slint";
 import { SettingsScreen, SettingsPage, SettingsDialogs } from "settings.slint";
 import { ImportDialogs, ImporterPage } from "importer.slint";
+import { BackupDialog, BackupPage } from "backup.slint";
 import { RecoveryScreen, RecoveryPage } from "recovery.slint";
 import { WelcomeScreen, WelcomePage } from "welcome.slint";
 import { TourOverlay, TourPage } from "tour.slint";
 import { PickerDialog, PickerPage } from "picker.slint";
 import { SignInScreen, SignInPage, SignInDialogs } from "sign_in.slint";
 
-export { Ink, Motion, Desk, RoutesPage, ProfilesPage, LimitSheetPage, AppsPage, WebsitesPage, StatsPage, SettingsPage, ImporterPage }
+export { Ink, Motion, Desk, RoutesPage, ProfilesPage, LimitSheetPage, AppsPage, WebsitesPage, StatsPage, SettingsPage, ImporterPage, BackupPage }
 export { RecoveryPage, WelcomePage, TourPage, PickerPage, SignInPage, Dialogs }
 export { ProfileChip, Phase, NavPage, Shortcut } from "shell.slint";
 export { Act, Question, RouteAction, Sheet, ExitLine, AppMark, RouteCard, ExitRow, HomeRow } from "routes.slint";
@@ -34,6 +35,7 @@ export { ChartPart, ChartSeries, DaySpan, MonthMark } from "charts.slint";
 export { Choice as SpeedChoice, SpeedCard, Gauge, GoButton, ServerCard, LegBar, LegResult, LegPick, Decision, Together, SpeedView } from "stats.slint";
 export { SettingsAct, SettingsEnd, SettingsGlyph, SettingsTone, SettingsRow, SettingsGroup, SettingsSubject, SettingsLicence, SettingsInput, SettingsDialog } from "settings.slint";
 export { ImportPrompt } from "importer.slint";
+export { BackupLine, BackupChoice } from "backup.slint";
 export { WelcomeStep, Strand } from "welcome.slint";
 export { PickRow, PickKind, Lead, Choice, Blocking } from "picker.slint";
 export { ProviderRow, OtherRow, Other, FormField, FormView } from "sign_in.slint";
@@ -367,6 +369,7 @@ export component AppWindow inherits Window {
             }
         }
         if root.stage >= 1: ImportDialogs { }
+        if root.stage >= 1 && BackupPage.open: BackupDialog { }
         if root.stage == 1 || root.stage == 3: SignInDialogs { }
         if root.stage == -1 && RecoveryPage.asking: Prompt {
             title: "Start fresh?";

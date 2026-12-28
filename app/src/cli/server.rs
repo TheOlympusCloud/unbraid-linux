@@ -30,6 +30,9 @@ pub enum ServerCmd {
         /// Import it although its cipher is weak
         #[arg(long)]
         accept_weak: bool,
+        /// Give this saved server, restored from a backup without its keys, its config again
+        #[arg(long = "for", value_name = "SERVER")]
+        server: Option<String>,
         #[arg(skip)]
         text: String,
         #[arg(skip)]
@@ -46,6 +49,9 @@ pub enum ServerCmd {
         /// Import it although its cipher is weak
         #[arg(long)]
         accept_weak: bool,
+        /// Give this saved server, restored from a backup without its keys, its config again
+        #[arg(long = "for", value_name = "SERVER")]
+        server: Option<String>,
         #[arg(skip)]
         key: String,
     },
@@ -65,6 +71,9 @@ pub enum ServerCmd {
         trusted_certs: Vec<String>,
         #[arg(long)]
         name: Option<String>,
+        /// Give this saved server, restored from a backup without its keys, its config again
+        #[arg(long = "for", value_name = "SERVER")]
+        server: Option<String>,
     },
     /// Save a SOCKS5 proxy that a program of yours runs on this computer (ssh -D, a proxy client)
     ///
@@ -133,6 +142,9 @@ fn server_json(s: &Setup, v: &OwnServer) -> Value {
             .or_else(|| v.ovpn.as_ref().map(|o| crate::manual::ovpn_servers(o).join(", ")));
     let mut j = json!({ "id": v.id, "name": v.name(), "kind": v.kind(), "endpoint": endpoint,
         "routes": s.routes.iter().filter(|r| r.own.as_deref() == Some(v.id.as_str())).map(|r| &r.id).collect::<Vec<_>>() });
+    if v.keyless {
+        j["needs_config"] = json!(true);
+    }
     if let Some(p) = &v.socks5 {
         (j["program"], j["udp"]) = (json!(p.program), json!(p.allow_udp));
     }
@@ -202,8 +214,26 @@ fn change_proxy(ui: &Arc<Ui>, v: &OwnServer, to: Socks5Profile, udp: Option<bool
     Reply::ok(text).with(server_json(&ui.store().current(), &v))
 }
 
-/// Saves `server`, as the importer's prompt does.
-fn save(ui: &Arc<Ui>, server: OwnServer) -> Reply {
+/// The saved server `--for` names, which waits for its config.
+fn waiting(s: &Setup, key: Option<&str>) -> Result<Option<OwnServer>, Reply> {
+    let Some(key) = key else { return Ok(None) };
+    let v = find_server(s, key)?;
+    if v.keyless { Ok(Some(v.clone())) } else { Err(Reply::fail(FAILED, format!("{} has its config", v.name()))) }
+}
+
+/// Saves `server`, as the importer's prompt does: a new one, or the config of `target`.
+fn save(ui: &Arc<Ui>, server: OwnServer, target: Option<OwnServer>) -> Reply {
+    if let Some(was) = target {
+        let written = match ui.refill_server(&was.id, &server) {
+            Ok(saving) => ui.rt().block_on(saving),
+            Err(why) => return Reply::fail(FAILED, why),
+        };
+        let s = ui.store().current();
+        return match s.servers.iter().find(|v| v.id == was.id).filter(|_| written) {
+            Some(v) => Reply::ok(format!("{}  {}", v.id, v.name())).with(server_json(&s, v)),
+            None => Reply::fail(FAILED, "Couldn't save the server"),
+        };
+    }
     let before: Vec<String> = ui.store().current().servers.iter().map(|v| v.id.clone()).collect();
     if !ui.rt().block_on(ui.import_server(None, server)) {
         return Reply::fail(FAILED, "Couldn't save the server");
@@ -229,11 +259,22 @@ fn import(ui: &Arc<Ui>, mut d: Draft, accept_weak: bool) -> Reply {
             (None, None) => Reply::fail(FAILED, "Nothing to import"),
         };
     };
-    save(ui, server)
+    let target = d.target.take();
+    save(ui, server, target)
 }
 
 pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
     let s = ui.store().current();
+    let key = match c {
+        ServerCmd::Import { server, .. }
+        | ServerCmd::Shadowsocks { server, .. }
+        | ServerCmd::Fortigate { server, .. } => server.as_deref(),
+        _ => None,
+    };
+    let was = match waiting(&s, key) {
+        Ok(w) => w,
+        Err(e) => return e,
+    };
     match c {
         ServerCmd::List => {
             let rows: Vec<Vec<String>> = s
@@ -241,7 +282,9 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
                 .iter()
                 .map(|v| {
                     let j = server_json(&s, v);
-                    vec![v.id.clone(), v.name(), v.kind().into(), j["endpoint"].as_str().unwrap_or_default().into()]
+                    let at = j["endpoint"].as_str().unwrap_or_default();
+                    let at = if v.keyless { format!("{at} (needs its config again)") } else { at.into() };
+                    vec![v.id.clone(), v.name(), v.kind().into(), at.trim().into()]
                 })
                 .collect();
             Reply::ok(table(&["ID", "NAME", "KIND", "ADDRESS"], &rows))
@@ -252,6 +295,9 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
             d.file("any", None);
             if let Some(e) = d.picked(Some(text), file_name) {
                 return Reply::fail(FAILED, e);
+            }
+            if let Some(was) = &was {
+                d.renews(was);
             }
             let forti = d.forti.clone().unwrap_or_default();
             let user = username.clone().unwrap_or_else(|| d.user.clone());
@@ -264,21 +310,22 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
         ServerCmd::Shadowsocks { key, name, accept_weak, .. } => {
             let mut d = Draft::default();
             d.shadowsocks();
-            d.edited(name.as_deref().unwrap_or(""), "", "", key, "", "");
+            if let Some(was) = &was {
+                d.renews(was);
+            }
+            let name = name.clone().unwrap_or_else(|| d.name.clone());
+            d.edited(&name, "", "", key, "", "");
             import(ui, d, *accept_weak)
         }
-        ServerCmd::Fortigate { gateway, username, secret, realm, trusted_certs, name } => {
+        ServerCmd::Fortigate { gateway, username, secret, realm, trusted_certs, name, .. } => {
             let mut d = Draft::default();
             d.fortinet();
+            if let Some(was) = &was {
+                d.renews(was);
+            }
+            let name = name.clone().unwrap_or_else(|| d.name.clone());
             let pass = secret.password.clone().unwrap_or_default();
-            d.edited(
-                name.as_deref().unwrap_or(""),
-                username,
-                &pass,
-                gateway,
-                realm.as_deref().unwrap_or(""),
-                &trusted_certs.join(", "),
-            );
+            d.edited(&name, username, &pass, gateway, realm.as_deref().unwrap_or(""), &trusted_certs.join(", "));
             import(ui, d, false)
         }
         ServerCmd::AddProxy { port, name, username, secret, program: named, udp } => {
@@ -311,7 +358,7 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
                 socks5: Some(p),
                 keyless: false,
             };
-            let mut r = save(ui, server);
+            let mut r = save(ui, server, None);
             if r.code == OK && !says.is_empty() {
                 r.text += &format!("\n{says}");
             }
@@ -382,6 +429,7 @@ mod tests {
             username: None,
             secret: Secret::default(),
             accept_weak: false,
+            server: None,
             text: conf,
             file_name: "home".into(),
         });
@@ -401,6 +449,31 @@ mod tests {
         let r = ask(&w, Cmd::Server(ServerCmd::Remove { server: id }));
         assert_eq!((OK, "The route through it is removed. No app chose it."), (r.code, r.text.as_str()));
         assert!(w.setup().servers.is_empty() && !w.setup().routes.iter().any(|r| r.wg.is_some()));
+    }
+
+    /// `--for` gives a server restored without its keys its config again, under the name it has; its routes with it. Any
+    /// other server is refused, and another kind of config.
+    #[test]
+    fn a_servers_config_comes_back() {
+        let bare = crate::backup::tests::keyless();
+        let w = nord(bare);
+        let link = format!("ss://{}@198.51.100.4:8388", "Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwdw");
+        let give = |server: &str| {
+            let (key, server) = (link.clone(), Some(server.to_string()));
+            ask(&w, Cmd::Server(ServerCmd::Shadowsocks { key_file: None, name: None, accept_weak: false, server, key }))
+        };
+        assert!(ask(&w, Cmd::Server(ServerCmd::List)).text.contains("(needs its config again)"));
+        let r = give("Office");
+        assert!(r.code == FAILED && r.text.contains("needs its OpenVPN config"), "{r:?}");
+        assert_eq!(NOT_FOUND, give("Nowhere").code);
+        let n = w.setup().servers.len();
+        let r = give("Outline é");
+        assert_eq!((OK, "s3  Outline é", None), (r.code, r.text.as_str(), r.data.get("needs_config")));
+        let s = w.setup();
+        assert_eq!(n, s.servers.len());
+        let route = s.route(Some("x1")).unwrap();
+        assert_eq!((None, Some("pw")), (s.needs_config(route), route.ss.as_ref().map(|x| x.password.as_str())));
+        assert!(give("Outline é").text.contains("has its config"));
     }
 
     /// A proxy on this computer: saved with the program that listens on its port kept on Direct, or without one, when it

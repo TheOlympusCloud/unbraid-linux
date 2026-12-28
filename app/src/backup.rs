@@ -30,6 +30,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
 use std::sync::LazyLock;
 
 mod strength;
@@ -225,6 +229,33 @@ pub fn make(s: &Setup, keys: bool, pass: &str) -> Result<Vec<u8>> {
 /// What backup file `b` holds, all of it checked ([`valid`]). As slow as [`make`].
 pub fn open(b: &[u8], pass: &str) -> Result<Contents> {
     read(&unseal(b, pass)?)
+}
+
+/// Why [`write`] didn't write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unwritten {
+    /// Something of that name is there: it is left as it was.
+    Taken,
+    Failed,
+}
+
+/// Writes backup `sealed` to `path`, only as a new file and only for this user. One that couldn't be written whole is
+/// removed again.
+pub fn write(path: &Path, sealed: &[u8]) -> std::result::Result<(), Unwritten> {
+    let new = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+    let mut f = new.map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => Unwritten::Taken,
+        _ => Unwritten::Failed,
+    })?;
+    f.write_all(sealed).and_then(|()| f.sync_all()).map_err(|_| {
+        let _ = fs::remove_file(path);
+        Unwritten::Failed
+    })
+}
+
+/// The name a backup made now is offered under.
+pub fn file_name() -> String {
+    format!("unbraid-backup-{}.unbraid", chrono::Local::now().format("%Y-%m-%d-%H%M"))
 }
 
 // ---- what it holds -----------------------------------------------------------------------------------------------

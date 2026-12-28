@@ -2,6 +2,7 @@
 //! dialogs and sheets those rows open.
 
 mod about;
+pub mod backup;
 mod behaviour;
 mod desktop;
 mod devices;
@@ -31,6 +32,7 @@ pub use tailscale::{
 };
 
 use about::{about_page, legal_page, notices};
+use backup::backup_page;
 use behaviour::behaviour_page;
 use desktop::desktop_page;
 use devices::{device_sheet, devices_page};
@@ -113,6 +115,8 @@ pub enum Act {
     /// Imports a config file: `arg` "wg", "ovpn" or "any", `value` the name it's prefixed with.
     ImportFile,
     Shadowsocks,
+    /// Gives saved server `arg`, restored without its keys, its config again.
+    Refill,
     /// Opens the FortiGate SSL VPN prompt.
     Fortinet,
     /// Opens the prompt for a proxy on this computer: a new one, or saved server `arg`.
@@ -163,6 +167,9 @@ pub enum Act {
     Updates,
     /// Copies the report for a bug report.
     Report,
+    /// Opens the dialog that saves a backup; picks a backup to restore.
+    BackUp,
+    Restore,
 }
 
 /// What ends a row.
@@ -338,7 +345,7 @@ pub struct Subject {
     pub group: String,
 }
 
-const SUBJECTS: [(&str, &str, &str, Glyph); 10] = [
+const SUBJECTS: [(&str, &str, &str, Glyph); 11] = [
     ("Connections", "providers", "Providers & servers", Glyph::VpnKey),
     ("", "tailscale", "Tailscale", Glyph::Hub),
     ("", "local", "Local & home access", Glyph::Home),
@@ -348,6 +355,7 @@ const SUBJECTS: [(&str, &str, &str, Glyph); 10] = [
     ("", "stats", "Statistics", Glyph::Stats),
     ("", "shortcuts", "Keyboard shortcuts", Glyph::Bolt),
     ("", "about", "About & support", Glyph::Info),
+    ("", "backup", "Backup and restore", Glyph::Lock),
     ("", "legal", "Legal", Glyph::File),
 ];
 
@@ -552,6 +560,7 @@ pub fn view(i: &Inputs) -> SettingsView {
         "behaviour" => behaviour_page(i),
         "dns" => dns_page(i),
         "names" => local_names_page(i),
+        "backup" => (backup_page(), vec![]),
         "stats" => stats_page(i),
         "legal" => (legal_page(), vec![]),
         "desktop" => (desktop_page(i), vec![]),

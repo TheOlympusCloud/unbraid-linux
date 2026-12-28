@@ -5,6 +5,7 @@
 slint::include_modules!();
 
 mod apps;
+mod backup;
 mod intro;
 mod keys;
 mod picker;
@@ -23,6 +24,7 @@ use crate::instance::{self, Args};
 use crate::model::Setup;
 use crate::ts_login::SignIn;
 use crate::ui::settings::AwaitedLink;
+use crate::ui::settings::backup::Step;
 use crate::ui::{Ui, tour};
 use crate::vpn::{self, VpnState};
 use crate::{APP, VERSION_NAME, app, cli, desktop, stats as recorded, tray};
@@ -84,6 +86,7 @@ pub struct Win {
     websites: RefCell<websites::Glue>,
     stats: RefCell<stats::Glue>,
     settings: RefCell<settings::Glue>,
+    backup: RefCell<backup::Glue>,
     picker: RefCell<picker::Glue>,
     sign_in: RefCell<sign_in::Glue>,
     start: RefCell<start::Glue>,
@@ -183,6 +186,7 @@ pub fn open() -> Rc<Win> {
         websites: RefCell::default(),
         stats: RefCell::default(),
         settings: RefCell::default(),
+        backup: RefCell::default(),
         picker: RefCell::default(),
         sign_in: RefCell::default(),
         start: RefCell::default(),
@@ -198,6 +202,7 @@ pub fn open() -> Rc<Win> {
     websites::wire(&win.w);
     stats::wire(&win.w);
     settings::wire(&win.w);
+    backup::wire(&win.w);
     picker::wire(&win.w);
     sign_in::wire(&win.w);
     start::wire(&win.w);
@@ -507,6 +512,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(ui.forms.subscribe());
     follow(ui.signing.subscribe());
     follow(ui.import_draft.subscribe());
+    follow(ui.backup.subscribe());
     follow(ui.limit_ask.subscribe());
     follow(ui.switch_ask.subscribe());
     follow(ui.viewing.subscribe());
@@ -1009,8 +1015,16 @@ impl Win {
         w.set_unsaved(*app::store().unsaved.borrow());
         let (tab, picker_open, touring) = (s.tab, s.picker.is_some(), s.tour.is_some());
         let ts = s.ts.clone();
-        let layer =
-            (stage, tab, picker_open, s.sheet, s.shortcuts || s.stats_consent, ts.is_some(), websites::layer(self));
+        let backing_up = ui.backup.borrow().step != Step::Closed;
+        let layer = (
+            stage,
+            tab,
+            picker_open,
+            s.sheet,
+            s.shortcuts || s.stats_consent || backing_up,
+            ts.is_some(),
+            websites::layer(self),
+        );
         drop(s);
         // What had the focus may be gone with what closed: the window's keys take it back, before what opens takes it.
         if std::mem::replace(&mut self.s.borrow_mut().layer, layer) != layer {
@@ -1070,6 +1084,7 @@ impl Win {
         }
         if stage >= 1 {
             settings::show_importer(self);
+            backup::show(self);
         }
     }
 

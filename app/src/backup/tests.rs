@@ -169,12 +169,17 @@ pub(crate) fn full() -> Setup {
     .proxies_direct()
 }
 
+/// [`full`] as a backup without keys brings it to a new computer.
+pub(crate) fn keyless() -> Setup {
+    restore(&Setup::fresh(), &through_file(&full(), false), false)
+}
+
 fn small() -> Setup {
     Setup { routes: vec![nl()], favorites: vec![], version: VERSION, ..Setup::default() }
 }
 
 /// `s` through a backup, as [`read`] gives it.
-fn through_file(s: &Setup, keys: bool) -> Contents {
+pub(crate) fn through_file(s: &Setup, keys: bool) -> Contents {
     read(&export(s, "2.8.2", 0, keys)).unwrap()
 }
 
@@ -724,13 +729,13 @@ fn a_server_saved_without_keys_waits_for_its_config() {
     let c = through_file(&full(), false);
     let r = restore(&Setup::fresh(), &c, false);
     assert_eq!(5, review(&Setup::fresh(), &c, true, 0).missing);
-    let back = r.refilled("s1", &own("", wg("A file"))).unwrap();
-    assert_eq!((Some(wg("Home box")), false), (back.servers[0].wg.clone(), back.servers[0].keyless));
-    assert_eq!((Some(wg("Home box")), false), (back.routes[1].wg.clone(), back.routes[1].keyless));
+    let back = r.refilled("s1", &own("", wg("A name"))).unwrap();
+    assert_eq!((Some(wg("A name")), false), (back.servers[0].wg.clone(), back.servers[0].keyless));
+    assert_eq!((Some(wg("A name")), false), (back.routes[1].wg.clone(), back.routes[1].keyless));
     assert_eq!((None, true), (back.needs_config(&back.routes[1]), back.needs_config(&back.routes[2]).is_some()));
     assert!(back.refilled("s1", &own("", wg("A file"))).is_err(), "it has one now");
     assert!(back.refilled("gone", &own("", wg("A file"))).is_err());
-    assert!(r.refilled("s2", &own("", wg("A file"))).unwrap_err().contains("Office needs a OpenVPN config"));
+    assert!(r.refilled("s2", &own("", wg("A file"))).unwrap_err().contains("Office needs its OpenVPN config"));
     let back = r.refilled("s4", &OwnServer { forti: Some(forti()), ..none("") }).unwrap();
     assert_eq!(full().routes[4], back.routes[4]);
     // A proxy gets its login typed again on its own page.

@@ -427,6 +427,21 @@ impl Store {
         }
     }
 
+    /// Puts `target`, a restored setup, in place of the one here, only while that is still `here`: whether it was
+    /// written, or none when it changed meanwhile and nothing was done.
+    pub fn restore(&self, here: &Setup, target: Setup) -> Option<bool> {
+        if self.locked() {
+            return None;
+        }
+        let _g = self.sync.lock().unwrap();
+        let mut same = false;
+        let applied = self.change(|s| {
+            same = s == here;
+            if same { target } else { s.clone() }
+        });
+        (same && applied).then(|| self.save_setup())
+    }
+
     /// Waits for the writes [`Store::edit`] queued so far.
     pub fn flush(&self) {
         let (ack, done) = mpsc::channel();

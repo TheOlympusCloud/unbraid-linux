@@ -24,9 +24,15 @@ pub fn read_capped(path: &Path) -> Option<String> {
 
 /// The text in `path`, or none when it can't be read or is over `cap` bytes; never reads more than that and one byte.
 pub fn read_up_to(path: &Path, cap: usize) -> Option<String> {
+    let bytes = read_bytes(path, cap).filter(|b| b.len() <= cap)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The start of file `path`, one byte more than `cap` at most, so a longer one shows; none when it can't be read.
+pub fn read_bytes(path: &Path, cap: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path).ok()?.take(cap as u64 + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() <= cap).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    Some(bytes)
 }
 
 /// A server's name as typed, or taken from a file's name, is at most this many characters. A Shadowsocks link's own
@@ -71,6 +77,8 @@ pub struct Draft {
     /// read the same way.
     pub kind: String,
     pub prefix: Option<String>,
+    /// The saved server this gives its config again ([`Draft::refill`]); none for a new one.
+    pub target: Option<OwnServer>,
 }
 
 /// The FortiGate prompt's own fields, as typed.
@@ -110,6 +118,24 @@ impl Draft {
     pub fn fortinet(&mut self) {
         self.clear();
         self.forti = Some(Forti::default());
+    }
+
+    /// The import is for saved server `was`, restored without its keys: the prompt for a link or a gateway opens with
+    /// what the backup kept; a file's is open already ([`Draft::picked`]).
+    pub fn refill(&mut self, was: &OwnServer) {
+        if was.ss.is_some() {
+            self.shadowsocks();
+        } else if let Some(f) = &was.forti {
+            self.fortinet();
+            let certs = f.trusted_cert.join(", ");
+            self.forti = Some(Forti { gateway: f.gateway.clone(), realm: f.realm.clone(), certs });
+        }
+        self.renews(was);
+    }
+
+    /// What the open prompt holds is the config of saved server `was`, under its name.
+    pub fn renews(&mut self, was: &OwnServer) {
+        (self.name, self.target) = (was.name(), Some(was.clone()));
     }
 
     /// The proxy prompt, empty or, for a saved one (`was`), with what it has.

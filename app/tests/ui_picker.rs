@@ -698,6 +698,7 @@ fn show_sign_in(c: &Card, s: &SignIn) {
         signin::Other::Fortinet => Other::Fortinet,
         signin::Other::Socks5 => Other::Socks5,
         signin::Other::Tailscale => Other::Tailscale,
+        signin::Other::Restore => Other::Restore,
     };
     page.set_others(ModelRc::new(VecModel::from(
         v.others

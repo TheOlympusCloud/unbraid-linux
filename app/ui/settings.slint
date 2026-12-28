@@ -14,7 +14,7 @@ export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, socks5, proxy-udp, proxy-forget, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
-    delete-stats, limit, port, sign-out, proton-sign-in, proton-sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report
+    delete-stats, limit, port, sign-out, proton-sign-in, proton-sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report, refill, back-up, restore
 }
 
 // What ends a row.
@@ -196,6 +196,11 @@ export global SettingsPage {
     callback tour();
     callback set-updates(on: bool);
     callback copy-report();
+    // Saves a backup; picks one to restore.
+    callback back-up();
+    callback restore();
+    // Saved server [id], restored without its keys, gets its config again: its file or its prompt opens.
+    callback refill-server(id: string);
     // Add connection opened: the importer's last error goes.
     callback adding();
     callback add-provider();
@@ -374,6 +379,12 @@ export global SettingsPage {
             self.set-updates(!r.checked);
         } else if r.act == SettingsAct.report {
             self.copy-report();
+        } else if r.act == SettingsAct.refill {
+            self.refill-server(r.arg);
+        } else if r.act == SettingsAct.back-up {
+            self.back-up();
+        } else if r.act == SettingsAct.restore {
+            self.restore();
         }
     }
 }

@@ -6,6 +6,10 @@ use crate::model::OwnServer;
 use crate::providers::{self, IMPORTS, proton};
 use crate::ui::status::{OLD_LIST_MS, provider_status, published_on};
 
+fn used_by(n: usize) -> String {
+    if n == 0 { "not used".into() } else { format!("used by {}", routes_word(n)) }
+}
+
 pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let s = i.setup;
     let on_phase = i.vpn.phase == Phase::On;
@@ -64,10 +68,11 @@ pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
                 Some(p) => format!("{} · port {}", sv.kind(), p.port),
                 None => sv.kind().into(),
             };
-            let used = if n == 0 { "not used".into() } else { format!("used by {}", routes_word(n)) };
+            let used = if sv.keyless { format!("needs its config again, {}", used_by(n)) } else { used_by(n) };
             let row = row(sv.name(), format!("{kind} · {used}")).end(End::Chevron);
             match sv.socks5 {
                 Some(_) => row.act(Act::Open, format!("proxy:{}", sv.id)),
+                None if sv.keyless => row.act(Act::Dialog, format!("config:{}", sv.id)),
                 None => row.act(Act::Dialog, format!("server:{}", sv.id)),
             }
         })
@@ -126,7 +131,30 @@ fn providers_dialogs(i: &Inputs) -> Vec<Dialog> {
         ..sheet(format!("guide:{}", g.id), g.name, format!("{}\n\n{}", g.r#where, g.note).trim_end(), vec![])
     }));
     d.extend(s.servers.iter().flat_map(|sv| server_dialogs(s, sv)));
+    d.extend(s.servers.iter().filter(|sv| sv.keyless && sv.socks5.is_none()).map(config_sheet));
     d
+}
+
+/// Saved server `sv`, restored from a backup without its keys: its config again, and what any server's prompt does.
+fn config_sheet(sv: &OwnServer) -> Dialog {
+    let add = match () {
+        _ if sv.ss.is_some() => row("Paste its link", "The same ss:// access key as before, or a new one"),
+        _ if sv.forti.is_some() => row("Type its login", "The gateway is filled in"),
+        _ => row("Import its config file", format!("A {} config, from your provider or your own server", sv.kind())),
+    };
+    Dialog {
+        stays: true,
+        ..sheet(
+            format!("config:{}", sv.id),
+            sv.name(),
+            "The backup it came from was saved without server keys. Its apps stay offline until it has its config again.",
+            vec![
+                add.act(Act::Refill, &sv.id).end(End::Chevron),
+                row("Rename", "").act(Act::Dialog, format!("server:{}", sv.id)).end(End::Chevron),
+                row("Remove server", "Its routes go too").act(Act::Dialog, format!("remove:{}", sv.id)).danger(),
+            ],
+        )
+    }
 }
 
 /// Saved server `sv`'s: its name with Remove server, and what removing it takes along.
@@ -171,7 +199,11 @@ pub(super) fn proxy_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
         Some(app) => row("Program", format!("{app} · stays on Direct")).act(Act::Dialog, format!("program:{id}")),
         None => row("Program", "Not named: only the apps you choose can use this proxy").act(Act::Socks5, id),
     };
-    let login = if p.username.is_empty() { "no login" } else { "with a login" };
+    let login = match () {
+        _ if sv.keyless => "type its login again",
+        _ if p.username.is_empty() => "no login",
+        _ => "with a login",
+    };
     let udp =
         if p.allow_udp { "On · another program could interfere" } else { "Off · websites and messages still work" };
     let udp = row("Calls and video (UDP)", udp).icon(Glyph::Phone).switch(p.allow_udp);

@@ -177,7 +177,7 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| pick_for(win, &id, &key, false));
     });
     p.on_import_file(|| {
-        with(|win| super::settings::import_file(win, "any", None));
+        with(|win| super::settings::import_file(win, "any", None, None));
     });
     p.on_shadowsocks(|| {
         with(|win| win.ui.import_draft.send_modify(crate::ui::importer::Draft::shadowsocks));
@@ -190,6 +190,9 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_tailscale_only(|| {
         with(|win| win.ui.use_tailscale_only());
+    });
+    p.on_restore(|| {
+        with(super::backup::restore);
     });
     p.on_open_link(|url| desktop::open(&url));
 }
@@ -231,6 +234,7 @@ pub(super) fn show(win: &Win, adding: bool) {
         logic::Other::Fortinet => Other::Fortinet,
         logic::Other::Socks5 => Other::Socks5,
         logic::Other::Tailscale => Other::Tailscale,
+        logic::Other::Restore => Other::Restore,
     };
     if old.is_none_or(|o| o.others != v.others) {
         page.set_others(list(

@@ -4,6 +4,7 @@
 //! the background when none runs, and prints the answer as text or JSON with an exit code scripts can test.
 
 mod app;
+mod backup;
 pub mod connection;
 mod consent;
 mod dns;
@@ -26,6 +27,7 @@ mod tailscale;
 mod website;
 
 pub use app::AppCmd;
+pub use backup::{BackupArgs, RestoreArgs};
 pub use consent::{APPS_DISCLOSURE, ConsentCmd, VPN_DISCLOSURE};
 pub use dns::{DnsCmd, NamesCmd, Tunnel};
 pub use favorite::FavoriteCmd;
@@ -73,7 +75,8 @@ Exit codes:
   2  the command line is wrong
   3  unbraid isn't running and wasn't started (--no-start), or couldn't start
   4  it needs your answer first: a provider's connection limit (--over-limit), a sign-in question, a weak cipher
-     (--accept-weak), a consent (unbraid consent), a confirmation (--yes) or settings it can't open (unbraid recovery)
+     or server (--accept-weak), a consent (unbraid consent), a confirmation (--yes) or settings it can't open
+     (unbraid recovery)
   5  no such route, app, website, profile, provider, server, place or device";
 
 #[derive(Parser, Debug)]
@@ -243,6 +246,15 @@ pub enum Cmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Save your setup to a new file locked with a passphrase, read from stdin (its first line)
+    ///
+    /// It holds your routes, app and website choices, favourites, profiles, own servers and settings. Provider sign-ins
+    /// and your Tailscale sign-in are never in it.
+    Backup(BackupArgs),
+    /// Replace your setup with the one in a backup file; its passphrase is read from stdin (its first line)
+    ///
+    /// Without --yes it says what would change. Apps that aren't installed here keep their route for 30 days.
+    Restore(RestoreArgs),
     /// When unbraid can't open your saved settings: try again, or start fresh
     #[command(subcommand)]
     Recovery(RecoveryCmd),
@@ -518,6 +530,13 @@ fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
                 }
             }
         }
+        Cmd::Backup(BackupArgs { file, passphrase, .. }) | Cmd::Restore(RestoreArgs { file, passphrase, .. }) => {
+            *file = absolute(file)?;
+            *passphrase = first_line(&stdin_text()?);
+            if passphrase.is_empty() {
+                return Err("give the passphrase on stdin".into());
+            }
+        }
         Cmd::Home(HomeCmd::Import { file, text }) => *text = file_text(file)?,
         Cmd::Website(WebsiteCmd::Import { file, text }) => {
             *text = importer::read_up_to(file, site_import::CAP)
@@ -615,6 +634,7 @@ mod tests {
                 realm: None,
                 trusted_certs: vec![],
                 name: None,
+                server: None,
             }),
             profile: Some("Work".into()),
             over_limit: None,

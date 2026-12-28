@@ -20,10 +20,10 @@ use unbraid::limits::LIMIT_OPT;
 use unbraid::model::{BLOCK, City, Country, DIRECT, Location, Profile, Route, Setup, VERSION, WgPeer};
 use unbraid::store::Trouble;
 use unbraid::window::{
-    self, AppWindow, AppsPage, ImporterPage, Ink, PickerPage, RecoveryPage, SettingsPage, SignInPage, StatsPage,
-    WebsitesPage, Win,
+    self, AppWindow, AppsPage, BackupPage, ImporterPage, Ink, PickerPage, RecoveryPage, SettingsPage, SignInPage,
+    StatsPage, WebsitesPage, Win,
 };
-use unbraid::{app, paths, stats, tray, ui};
+use unbraid::{app, backup, paths, stats, tray, ui};
 
 const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 /// The welcome's Get started, on its last page at 1280 × 800.
@@ -139,7 +139,7 @@ fn executable(p: &Path) {
 
 /// The flows share one app, as the approved ones did, in their order: each waits for the ones before it that this run
 /// started (one left out by a filter never starts, and isn't waited for).
-static TURNS: Mutex<([bool; 8], [bool; 8])> = Mutex::new(([false; 8], [false; 8]));
+static TURNS: Mutex<([bool; 9], [bool; 9])> = Mutex::new(([false; 9], [false; 9]));
 static TURNED: Condvar = Condvar::new();
 
 struct Turn(usize);
@@ -934,10 +934,79 @@ fn g_a_proxy_on_this_computer() {
     win.ui.set_default(&default);
 }
 
+/// A backup from Settings and back: the dialog asks a passphrase twice, a file its own, and Restore waits for the review.
+/// In the smallest window its button is still in reach.
+#[test]
+fn h_backup_and_restore() {
+    let _turn = turn(7);
+    let win = open();
+    let w = &win.w;
+    let (page, dialog) = (SettingsPage::get(w), BackupPage::get(w));
+    w.invoke_page_clicked(3);
+    page.invoke_pick("backup".into());
+    wait_until(&win, "the page", |_| page.get_title() == "Backup and restore");
+    shot(&win, "16-backup-page", 1280, 800);
+    click(w, 900.0, 140.0);
+    wait_until(&win, "the dialog", |_| dialog.get_open() && dialog.get_fields() == 2);
+    // The focus is in the dialog: typed, it lands in the first field.
+    dialog.invoke_typed("12345678".into(), "1234567".into());
+    wait_until(&win, "what is wrong", |_| dialog.get_under().iter().any(|l| l.text.contains("different") && l.bad));
+    assert!(!dialog.get_ready());
+    shot(&win, "16-backup", 1280, 800);
+    shot(&win, "16-backup-smallest", 880, 600);
+    SettingsPage::get(w).invoke_set_theme("Light".into());
+    shot(&win, "16-backup-light", 1280, 800);
+    SettingsPage::get(w).invoke_set_theme("Dark".into());
+    press(w, Key::Escape);
+    wait_until(&win, "it closed", |_| !dialog.get_open());
+
+    let before = app::store().current();
+    let pass = "correct horse battery staple";
+    let file = folders().join("a.unbraid");
+    backup::write(&file, &backup::make(&before, false, pass).unwrap()).unwrap();
+    edit(|s| {
+        s.sites.insert("later.example".into(), BLOCK.into());
+    });
+    runtime().block_on(win.ui.open_backup(file));
+    wait_until(&win, "its passphrase", |_| dialog.get_open() && dialog.get_fields() == 1);
+    shot(&win, "17-restore-open", 1280, 800);
+    dialog.invoke_typed(pass.into(), "".into());
+    dialog.invoke_confirmed();
+    wait_until(&win, "the review", |_| dialog.get_confirm() == "Restore" && dialog.get_ready());
+    assert!(app::store().current().sites.contains_key("later.example"), "nothing changed yet");
+    // The dialog is as tall as what it holds: its padding shows under the button, whose fill is the accent.
+    let pixels = shot(&win, "17-restore", 1280, 800);
+    let column: Vec<_> = pixels.iter().skip(840).step_by(1280).collect();
+    let button = column.iter().rposition(|p| p.r > 200 && p.b < 150).expect("the button");
+    let under = column[button + 3..].iter().take_while(|p| **p == column[button + 3]).count();
+    assert!((15..30).contains(&under), "{under} px under the button");
+    shot(&win, "17-restore-smallest", 880, 600);
+    dialog.invoke_set("keep".into(), false);
+    wait_until(&win, "another review", |_| dialog.get_ready() && !dialog.get_choices().iter().any(|c| c.on));
+    dialog.invoke_confirmed();
+    wait_until(&win, "it is done", |_| dialog.get_title() == "Done");
+    shot(&win, "17-restore-done", 1280, 800);
+    let now = app::store().current();
+    assert!(!now.sites.contains_key("later.example"));
+    assert_eq!(before.profiles.len(), now.profiles.len());
+    // The server saved without its key: its row says so, and its sheet leads to its config.
+    let lab = now.servers.iter().find(|v| v.wg.is_some()).unwrap();
+    assert!(lab.keyless);
+    dialog.invoke_close();
+    page.invoke_pick("providers".into());
+    page.set_dialog(format!("config:{}", lab.id).into());
+    wait_until(&win, "its sheet", |_| {
+        page.get_dialogs().iter().any(|d| d.key == format!("config:{}", lab.id).as_str())
+    });
+    shot(&win, "18-server-config", 1280, 800);
+    page.set_dialog("".into());
+    app::store().update(|_| before.clone());
+}
+
 /// Settings that can't be opened: their page stands in front of everything until they open, or are reset.
 #[test]
-fn h_settings_that_cant_be_opened() {
-    let _turn = turn(7);
+fn i_settings_that_cant_be_opened() {
+    let _turn = turn(8);
     let win = open();
     let page = RecoveryPage::get(&win.w);
     let store = app::store();

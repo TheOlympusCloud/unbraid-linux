@@ -8,14 +8,14 @@ use super::{
 use crate::autostart::Autostart;
 use crate::desktop_settings::{self as ds, Theme};
 use crate::limits::LIMIT_OPT;
-use crate::model::{Setup, Socks5Profile};
+use crate::model::{OwnServer, Setup, Socks5Profile};
 use crate::providers::{self, Device, Opt};
 use crate::ts_devices::TsDevice;
 use crate::ui::importer::{self, PromptView};
 use crate::ui::settings::{self as logic, Act, End, Glyph};
 use crate::ui::status::Tone;
 use crate::vpn::VpnState;
-use crate::{app, desktop, keyring, paths, stats, taildrop, ts_ping, vpn};
+use crate::{app, backup, desktop, keyring, paths, stats, taildrop, ts_ping, vpn};
 use indexmap::IndexMap;
 use slint::Global;
 use std::collections::HashSet;
@@ -61,7 +61,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -177,11 +177,19 @@ fn login(on: bool, connect: Option<bool>, minimised: Option<bool>) {
 
 /// A config file picked for the importer ([`importer::Draft::file`]): read off the window's thread, then its prompt
 /// opens, or the importer says why it can't.
-pub(super) fn import_file(win: &Win, kind: &str, prefix: Option<&str>) {
+/// With a `target`, the file is that saved server's config ([`importer::Draft::refill`]). A backup picked here is
+/// restored, not imported.
+pub(super) fn import_file(win: &Win, kind: &str, prefix: Option<&str>, target: Option<OwnServer>) {
     win.settings.borrow_mut().import_error = None;
     win.ui.import_draft.send_modify(|d| d.file(kind, prefix));
-    app::runtime().spawn(async {
+    let ui = win.ui.clone();
+    app::runtime().spawn(async move {
         let Some(file) = desktop::pick_file(importer::PICK_TITLE, false).await else { return };
+        let at = file.clone();
+        let starts = tokio::task::spawn_blocking(move || importer::read_bytes(&at, 32)).await.ok().flatten();
+        if starts.is_some_and(|b| backup::looks_like(&b)) {
+            return ui.open_backup(file).await;
+        }
         let Ok((read, name)) =
             tokio::task::spawn_blocking(move || (importer::read_capped(&file), importer::file_name(&file))).await
         else {
@@ -189,7 +197,12 @@ pub(super) fn import_file(win: &Win, kind: &str, prefix: Option<&str>) {
         };
         post(move |win| {
             let mut error = None;
-            win.ui.import_draft.send_modify(|d| error = d.picked(read.as_deref(), &name));
+            win.ui.import_draft.send_modify(|d| {
+                error = d.picked(read.as_deref(), &name);
+                if let Some(was) = target.as_ref().filter(|_| error.is_none()) {
+                    d.renews(was);
+                }
+            });
             win.settings.borrow_mut().import_error = error;
         });
     });
@@ -300,13 +313,32 @@ pub(super) fn wire(w: &AppWindow) {
         with(Win::add_provider);
     });
     p.on_import_file(|kind, prefix| {
-        with(|win| import_file(win, &kind, Some(prefix.as_str()).filter(|p| !p.is_empty())));
+        with(|win| import_file(win, &kind, Some(prefix.as_str()).filter(|p| !p.is_empty()), None));
     });
     p.on_import_fortinet(|| {
         with(|win| {
             win.settings.borrow_mut().import_error = None;
             win.ui.import_draft.send_modify(importer::Draft::fortinet);
         });
+    });
+    p.on_refill_server(|id| {
+        with(|win| {
+            win.settings.borrow_mut().import_error = None;
+            let Some(was) = win.ui.setup().borrow().servers.iter().find(|v| v.id == id.as_str()).cloned() else {
+                return;
+            };
+            if was.wg.is_some() || was.ovpn.is_some() {
+                import_file(win, if was.wg.is_some() { "wg" } else { "ovpn" }, None, Some(was));
+            } else {
+                win.ui.import_draft.send_modify(|d| d.refill(&was));
+            }
+        });
+    });
+    p.on_back_up(|| {
+        with(|win| win.ui.start_backup());
+    });
+    p.on_restore(|| {
+        with(super::backup::restore);
     });
     p.on_import_socks5(|id| {
         with(|win| {
@@ -424,11 +456,12 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| {
             let mut made = None;
             let mut secrets = vec![];
-            let mut was = None;
+            let (mut was, mut target) = (None, None);
             win.ui.import_draft.send_modify(|d| {
                 made = d.import();
                 secrets = d.secrets();
                 was = d.proxy.as_ref().and_then(|p| p.was.clone());
+                target = d.target.clone();
             });
             let Some(server) = made else { return };
             // A saved proxy changed: one that can't be stays in its prompt, with why.
@@ -440,7 +473,12 @@ pub(super) fn wire(w: &AppWindow) {
                 });
                 return;
             }
-            let saving = win.ui.import_server(None, server);
+            let saving: std::pin::Pin<Box<dyn Future<Output = bool> + Send>> =
+                match target.map(|t| win.ui.refill_server(&t.id, &server)) {
+                    None => Box::pin(win.ui.import_server(None, server)),
+                    Some(Ok(saving)) => Box::pin(saving),
+                    Some(Err(why)) => return win.ui.import_draft.send_modify(|d| d.error = Some(why)),
+                };
             app::runtime().spawn(async move {
                 if saving.await {
                     tokio::task::spawn_blocking(move || {

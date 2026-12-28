@@ -150,6 +150,8 @@ fn run(ui: &Arc<Ui>, req: &Request) -> Reply {
         Cmd::Report => report::report(ui),
         Cmd::SignOutAll { yes } => sign_out_all::sign_out_all(ui, *yes),
         Cmd::Recovery(c) => recovery::recovery(ui, c),
+        Cmd::Backup(a) => backup::save(ui, a),
+        Cmd::Restore(a) => backup::restore(ui, a),
     }
 }
 

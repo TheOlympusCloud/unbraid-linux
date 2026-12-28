@@ -1584,16 +1584,15 @@ impl Setup {
         Some(s)
     }
 
-    /// Saved server `id`, which waits for its config ([`OwnServer::keyless`]), given `server`'s, on its routes too. It
-    /// keeps its name. Why it can't be.
+    /// Saved server `id`, which waits for its config ([`OwnServer::keyless`]), given `server`'s with the name typed
+    /// for it, on its routes too. Why it can't be.
     pub fn refilled(&self, id: &str, server: &OwnServer) -> Result<Setup, String> {
         let gone = || "This server has changed meanwhile. Try again.".to_string();
         let was = self.servers.iter().find(|v| v.id == id && v.keyless).ok_or_else(gone)?;
         if server.keyless || was.kind() != server.kind() {
-            return Err(format!("{} needs a {} config, and this one isn't.", was.name(), was.kind()));
+            return Err(format!("{} needs its {} config, and this is another kind.", was.name(), was.kind()));
         }
-        let mut new = OwnServer { id: id.into(), ..server.clone() };
-        name_all(&was.name(), &mut new.wg, &mut new.ovpn, &mut new.ss, &mut new.forti, &mut new.socks5);
+        let new = OwnServer { id: id.into(), ..server.clone() };
         let mut s = self.clone();
         s.routes = s.routes.into_iter().map(|r| if r.own.as_deref() == Some(id) { new.on(r) } else { r }).collect();
         s.servers.iter_mut().filter(|v| v.id == id).for_each(|v| *v = new.clone());
