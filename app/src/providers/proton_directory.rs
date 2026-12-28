@@ -407,8 +407,10 @@ pub(crate) mod tests {
         let (wanted, reply) = (Arc::new(Notify::new()), answer.clone());
         let (s, w) = (store.clone(), wanted.clone());
         let refresh = move |_: &Store| {
+            // Read first: once told of the try, the test may already set the next answer.
+            let said = reply.lock().unwrap().clone();
             tries.send(()).unwrap();
-            reply.lock().unwrap().clone()
+            said
         };
         tokio::spawn(async move { keep_asking(s, &w, refresh).await });
         let mut last = Instant::now();
