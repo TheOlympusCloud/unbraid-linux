@@ -33,7 +33,7 @@ slint::slint! {
             Sidebar {
                 wide: root.wide;
                 current: 3;
-                version: "2.8.2";
+                version: "3.7.4";
                 profiles: [{ name: "Work" }, { name: "Home" }];
             }
             Rectangle { }

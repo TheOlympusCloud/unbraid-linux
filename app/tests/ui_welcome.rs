@@ -58,7 +58,7 @@ slint::slint! {
             Sidebar {
                 wide: root.wide;
                 current: 0;
-                version: "2.8.2";
+                version: "3.7.4";
                 profiles: [{ name: "Work" }, { name: "Home" }];
                 page-clicked(i) => {
                     root.page-clicked = i;

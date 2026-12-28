@@ -40,7 +40,7 @@ slint::slint! {
                 wide: root.wide;
                 current: 1;
                 profiles: [{ name: "Work" }, { name: "Home" }];
-                version: "2.8.2";
+                version: "3.7.4";
             }
             screen := AppsScreen { }
         }

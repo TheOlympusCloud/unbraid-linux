@@ -45,7 +45,7 @@ slint::slint! {
                 lost: root.lost;
                 exit: root.exit;
                 summary: root.summary;
-                version: "2.8.2";
+                version: "3.7.4";
                 profiles: root.chips;
             }
             RoutesScreen { }
