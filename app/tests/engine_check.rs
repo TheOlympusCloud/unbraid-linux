@@ -5,7 +5,7 @@
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,10 @@ use unbraid::model::{
     SsHop, SsProfile, TailnetDns, TsDnsRoute, TsDnsServer, Vmess, WgPeer,
 };
 use unbraid::socks5::{Held, Ports};
+
+#[path = "common/port.rs"]
+mod ports;
+use ports::port;
 
 /// A WireGuard key, for tunnels never brought up.
 const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
@@ -101,10 +105,6 @@ async fn engine_accepts_every_linux_config() {
     eprintln!("the engine accepted {} configs", android.len() + linux.len());
     // And it really checks: an unknown option is refused.
     assert!(e.check(&linux[0].1.replace("\"find_process\"", "\"find_processes\"")).await.is_err());
-}
-
-fn port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// A web server that answers with the address it saw.
@@ -472,10 +472,18 @@ async fn an_unknown_program_is_refused_and_a_forwarded_connection_is_not() {
             assert!(Instant::now() < end, "the engine doesn't stop");
             std::thread::sleep(Duration::from_millis(1));
         }
-        UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"hello", ("127.0.0.1", udp)).unwrap();
+        // From a program that has ended: a program another test starts at this moment holds a copy of every socket open
+        // here, so one closed here can still be found for a moment, as nobody's, and be refused.
+        let send = format!("printf hello >/dev/udp/127.0.0.1/{udp}");
+        assert!(Command::new("bash").arg("-c").arg(send).status().unwrap().success());
         signal(libc::SIGCONT);
         let mut b = [0; 16];
-        let (n, seen) = far.recv_from(&mut b).expect("the forwarded datagram");
+        let (n, seen) = loop {
+            match far.recv_from(&mut b) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                got => break got.expect("the forwarded datagram"),
+            }
+        };
         assert_eq!((&b"hello"[..], from), (&b[..n], seen.ip().to_string().as_str()), "default {default}");
     }
 }

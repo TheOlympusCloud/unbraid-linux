@@ -19,6 +19,9 @@ use unbraid::providers::ivpn::kyber;
 use unbraid::store::Store;
 use unbraid::vpn;
 
+#[path = "common/port.rs"]
+mod ports;
+
 /// Where the app of this process keeps its data and finds the engine, instead of the user's own.
 fn folder() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -198,7 +201,7 @@ async fn a_used_up_block_gives_no_address_twice() {
     let Some(bin) = engine() else { return };
     let tmp = tempfile::tempdir().unwrap();
     let (_daemon, e) = daemon(&bin, tmp.path());
-    let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = ports::port();
     // Lookups as the TUN hands them over, answered from `range` as the app's are.
     let config = |range: &str| {
         format!(
