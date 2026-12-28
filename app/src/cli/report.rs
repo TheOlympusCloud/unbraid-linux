@@ -45,7 +45,8 @@ mod tests {
         let r = ask(&w, Cmd::Report);
         assert_eq!((OK, r.text.as_str()), (r.code, r.data["report"].as_str().unwrap()));
         let n = w.setup().routes.len();
-        assert!(r.text.starts_with("unbraid report\nApp: 2.") && r.text.contains("VPN: off"), "{}", r.text);
+        let app = format!("unbraid report\nApp: {}\n", crate::updates::INSTALLED);
+        assert!(r.text.starts_with(&app) && r.text.contains("VPN: off"), "{}", r.text);
         assert!(r.text.contains(&format!("\n{n}. Own FortiGate, n/a, unused, 0 apps")), "{}", r.text);
         assert!(!r.text.to_lowercase().contains("secret"), "{}", r.text);
     }
