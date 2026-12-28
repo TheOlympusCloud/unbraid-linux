@@ -21,6 +21,10 @@ connects to, and why.
   and never sent anywhere.
 - Statistics, when you turn them on, and speed test results are kept only on your computer. They hold how much data
   each app moved, and each website you gave a route of its own; nothing else of where you browse.
+- A backup file (Settings, Backup and restore, or `unbraid backup`) is written only where you choose, locked with your
+  passphrase, and unbraid sends it nowhere. It holds your setup, with the websites you gave a route and the Wi-Fi names
+  that have a profile of their own; your own servers' keys and passwords only if you include them. Provider and Tailscale
+  sign-ins, trusted Wi-Fi names and statistics are never in it.
 - *Copy a report* (Settings, About & support) and `unbraid report` only give you a text to paste where you choose;
   unbraid sends it nowhere. It names the versions of unbraid and your system, your desktop, the providers and countries
   of your routes, a few settings and counts. It holds no keys, accounts, addresses, app names, websites or names you

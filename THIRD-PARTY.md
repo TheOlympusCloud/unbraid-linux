@@ -31,6 +31,8 @@ regenerates that file after an engine build.
 | [tokio](https://tokio.rs), [tonic](https://github.com/hyperium/tonic), [prost](https://github.com/tokio-rs/prost) | The app's line to its engine | MIT; prost Apache-2.0 |
 | [rustls](https://github.com/rustls/rustls) with [ring](https://github.com/briansmith/ring), and [reqwest](https://github.com/seanmonstar/reqwest) | TLS, always checking the certificate's name, and the providers' APIs | Apache-2.0, ISC and MIT |
 | [rusqlite](https://github.com/rusqlite/rusqlite), with SQLite | Local statistics | MIT; SQLite is in the public domain |
+| [RustCrypto](https://github.com/RustCrypto)'s aes-gcm, scrypt, hmac and sha2 | Sealing the setup, and backup files | Apache-2.0 or MIT |
+| [icu_normalizer](https://github.com/unicode-org/icu4x) | Reading a backup's passphrase the same however its accents were typed | Unicode-3.0 |
 | [rqrr](https://github.com/WanzenBug/rqrr) | Reads QR codes from a picture at sign-in | MIT or Apache-2.0, and ISC |
 | [ksni](https://github.com/iovxw/ksni) and [zbus](https://github.com/dbus2/zbus) | The tray icon, and the desktop's portals and notifications | Unlicense; MIT |
 | [resvg](https://github.com/linebender/resvg) | Drawing SVG icons | Apache-2.0 or MIT |

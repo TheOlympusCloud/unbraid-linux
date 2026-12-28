@@ -250,6 +250,9 @@ unbraid tailscale receive off                             # refuse files other d
 unbraid dns set adguard                                   # your first filter covers VPN routes at once
 unbraid dns set own --value "https://dns.example.com/dns-query, 9.9.9.9"  # up to three, asked in this order
 unbraid dns names set lan 192.168.1.1 --through tailscale  # printer.lan and the like, answered at home
+unbraid backup ~/setup.unbraid < ~/.passphrase            # your setup in a locked file; --include-keys for keys too
+unbraid restore ~/setup.unbraid --yes < ~/.passphrase     # what is here is kept as a profile, unless --no-keep
+unbraid server import ~/work.conf --for Work              # give a server restored without its keys its config again
 unbraid route list --json                                 # every command: --json, --help
 ```
 
@@ -542,6 +545,22 @@ names and those of a work VPN. One in your tailnet is asked through Tailscale, a
 and the names are refused while that is Direct, Block or without a tunnel. The switch is on in a new setup and off in one
 that comes from an earlier version, so nothing changes until you turn it on.
 
+### Backup and restore
+
+Settings, Backup and restore saves your setup to a file locked with a passphrase you choose, and puts one back, on this
+computer or a new one; signing in for the first time offers *Restore a backup* too. The file holds your routes, app and
+website choices, favourites, profiles, own servers and settings. Your own servers' keys and passwords, and home
+WireGuard, go in only with *Include server keys and passwords*, which needs a strong passphrase. Provider sign-ins, your
+Tailscale sign-in, trusted Wi-Fi and statistics never do. A lost passphrase can't be recovered.
+
+Before a restore, unbraid says what the file holds and asks. It ends the connection, and keeps the setup it replaces as
+profiles beside the restored one if you leave that on. Afterwards, sign in to each provider again. A server restored
+without its keys keeps its routes' apps offline until you give it its config again, on its provider's page in Settings
+or with `--for` as above. Choices for apps that aren't installed yet are kept for 30 days.
+
+Backups made by the Android and Mac apps can't be restored here, nor this version's there: each names apps in its own
+way. [SECURITY.md](SECURITY.md#backup-files) describes the file.
+
 ### If your saved settings can't be opened
 
 A locked keyring, a damaged file or settings saved by a newer unbraid don't cost you your setup: unbraid says why it
@@ -628,6 +647,8 @@ and an X display (an `Xvfb :99` is fine), and no root.
   AppImages and apps on a shared runtime (Wine, Java, Mono, .NET, a shared Electron) follow the default route, and apps
   that run as one program share its route.
 - Direct apps pass through the engine and leave directly; Android leaves them out of the VPN.
+- Backup files use the Android app's format and encryption, but hold Linux's own app choices, so neither app restores the
+  other's.
 - There are no quick-settings tiles or home-screen widget: the launcher's actions, the tray and the command line do
   their jobs.
 - Android's Always-on and "Block connections without VPN" have no Linux counterpart. unbraid can start at login.
