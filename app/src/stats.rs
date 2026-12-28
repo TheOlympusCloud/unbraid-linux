@@ -170,6 +170,8 @@ struct Sum {
 pub struct Worker {
     /// None = the app's folder ([`init`]).
     dir: Option<PathBuf>,
+    /// Whether statistics are on: [`recording`], but for the tests, whose process may have no store.
+    recording: fn() -> bool,
     helper: Option<SqliteOpenHelper<Tables>>,
     hourly: HashMap<(i64, String), Sum>,
     daily: HashMap<(i64, String, String), Sum>,
@@ -206,6 +208,7 @@ impl Worker {
     fn new(dir: Option<PathBuf>) -> Worker {
         Worker {
             dir,
+            recording,
             helper: None,
             hourly: HashMap::new(),
             daily: HashMap::new(),
@@ -247,7 +250,7 @@ impl Worker {
 
     /// Pending sums and the exits' labels in one transaction (explicit conflict targets, as older SQLite needs).
     pub(crate) fn flush_now(&mut self, force: bool) -> Result<()> {
-        if (!force && !recording()) || (self.hourly.is_empty() && self.daily.is_empty()) {
+        if (!force && !(self.recording)()) || (self.hourly.is_empty() && self.daily.is_empty()) {
             return Ok(());
         }
         let file = self.file();
@@ -322,7 +325,7 @@ impl Worker {
     /// Keeps the open span's end current, so a killed process loses at most half a minute.
     pub(crate) fn checkpoint_now(&mut self) -> Result<()> {
         match self.open {
-            Some((start, paused)) if recording() => self.write_span(start, now_ms(), paused),
+            Some((start, paused)) if (self.recording)() => self.write_span(start, now_ms(), paused),
             _ => Ok(()),
         }
     }
@@ -1623,7 +1626,8 @@ mod tests {
     #[test]
     fn a_failed_write_still_shows_what_was_saved_and_a_failed_read_is_said() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut w = Worker::new(Some(tmp.path().to_path_buf()));
+        let open = || Worker { recording: || true, ..Worker::new(Some(tmp.path().to_path_buf())) };
+        let mut w = open();
         let (now, d) = (now_ms(), day_of(now_ms()));
         assert_eq!(Some(vec![]), w.read_now(|w| w.apps(d, d)), "nothing recorded yet");
         w.add(now, "firefox", "nl", None, 5, 50);
@@ -1642,7 +1646,7 @@ mod tests {
         assert_eq!(None, w.read_now(|w| (w.apps(d, d), w.tests())));
         assert!(w.read_now(|w| w.apps(d, d)).is_some(), "the failure is that read's alone");
         fs::write(tmp.path().join(FILE), "not a database ".repeat(100)).unwrap();
-        let mut w = Worker::new(Some(tmp.path().to_path_buf()));
+        let mut w = open();
         assert_eq!(None, w.read_now(|w| w.apps(d, d)));
     }
 
