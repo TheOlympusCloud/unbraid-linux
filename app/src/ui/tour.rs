@@ -1,4 +1,4 @@
-//! The tour of the app: eight stops, each a note beside the element it is about, on the page it is on. And the
+//! The tour of the app: nine stops, each a note beside the element it is about, on the page it is on. And the
 //! first-run state the window keeps in `unbraid_ui.properties`: the introduction, the welcome, the VPN disclosure, the
 //! tour still to show and the leak-proof reminder.
 
@@ -205,6 +205,7 @@ pub enum TourStop {
     DefaultRoute,
     AddRoute,
     AppsList,
+    Websites,
     StatsIntro,
     Connections,
     LocalHome,
@@ -212,11 +213,12 @@ pub enum TourStop {
 }
 
 impl TourStop {
-    pub const ALL: [TourStop; 8] = [
+    pub const ALL: [TourStop; 9] = [
         TourStop::Power,
         TourStop::DefaultRoute,
         TourStop::AddRoute,
         TourStop::AppsList,
+        TourStop::Websites,
         TourStop::StatsIntro,
         TourStop::Connections,
         TourStop::LocalHome,
@@ -227,7 +229,7 @@ impl TourStop {
     pub fn tab(self) -> usize {
         match self {
             TourStop::Power | TourStop::DefaultRoute | TourStop::AddRoute => 0,
-            TourStop::AppsList => 1,
+            TourStop::AppsList | TourStop::Websites => 1,
             TourStop::StatsIntro => 2,
             TourStop::Connections | TourStop::LocalHome | TourStop::About => 3,
         }
@@ -236,9 +238,10 @@ impl TourStop {
     pub fn title(self) -> &'static str {
         match self {
             TourStop::Power => "Connect, pause, stop",
-            TourStop::DefaultRoute => "The default exit",
-            TourStop::AddRoute => "Add an exit",
+            TourStop::DefaultRoute => "The default route",
+            TourStop::AddRoute => "Add a route",
             TourStop::AppsList => "Choose per app",
+            TourStop::Websites => "Websites too",
             TourStop::StatsIntro => "Your numbers, if you want them",
             TourStop::Connections => "Add connections",
             TourStop::LocalHome => "Home and local",
@@ -249,10 +252,11 @@ impl TourStop {
     pub fn body(self) -> String {
         match self {
             TourStop::Power => "Click to connect. Click again to pause or disconnect. Green is protected, orange paused, red off.".into(),
-            TourStop::DefaultRoute => "Every app goes here unless you give it an exception. Click it to change the location.".into(),
-            TourStop::AddRoute => "The + button adds a route: your provider's countries, or your own servers and Tailscale. It saves profiles too.".into(),
-            TourStop::AppsList => "Click any app to pick its exit; Direct skips the VPN. Moved apps show on Routes as exceptions.".into(),
-            TourStop::StatsIntro => "Data per app and exit, flows and speed tests. Off until you turn it on. Statistics stay on this computer; M-Lab publishes speed test results.".into(),
+            TourStop::DefaultRoute => "Every app goes here unless you give it its own route. Click it to change the location.".into(),
+            TourStop::AddRoute => "The + button adds a route: your provider's countries, or your own servers and Tailscale. It saves profiles too, and a profile can switch by itself on Wi-Fi or cable.".into(),
+            TourStop::AppsList => "Click any app to pick its route. Direct skips the VPN, Block gives it no connection at all. Apps you move show on Routes.".into(),
+            TourStop::Websites => "Give a website its own route, in any browser. Its route beats the app's. Block works here too.".into(),
+            TourStop::StatsIntro => "Data per app, website and route, flows and speed tests. Off until you turn it on. Statistics stay on this computer; M-Lab publishes speed test results.".into(),
             TourStop::Connections => "Sign in to more providers, or import WireGuard, OpenVPN and Shadowsocks servers.".into(),
             TourStop::LocalHome => "Printers and casting stay reachable. Reach home through Tailscale or your router's WireGuard.".into(),
             TourStop::About => format!("The tray icon works without opening {APP}. Replay this tour here, in About & support."),
@@ -263,7 +267,7 @@ impl TourStop {
 /// One stop's note.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TourView {
-    /// "ROUTES · 1 / 8": its page, then where it is in the tour.
+    /// "ROUTES · 1 / 9": its page, then where it is in the tour.
     pub overline: String,
     pub title: String,
     pub body: String,
@@ -288,7 +292,7 @@ pub fn view(step: usize, apps_shown: bool) -> TourView {
         overline: format!("{} · {} / {n}", PAGES[stop.tab()].to_uppercase(), step + 1),
         title: stop.title().into(),
         body: if stop == TourStop::AppsList && !apps_shown {
-            "Show my apps lists them here. Click any app to pick its exit; Direct skips the VPN.".into()
+            "Show my apps lists them here. Click any app to pick its route. Direct skips the VPN, Block gives it no connection at all.".into()
         } else {
             stop.body()
         },
@@ -416,25 +420,26 @@ mod tests {
     fn notes() {
         let first = view(0, true);
         assert_eq!(
-            ("ROUTES · 1 / 8", "Connect, pause, stop", "Next"),
+            ("ROUTES · 1 / 9", "Connect, pause, stop", "Next"),
             (first.overline.as_str(), first.title.as_str(), first.next_label.as_str())
         );
         assert!(first.round && !first.has_back);
-        let last = view(7, true);
-        assert_eq!(("SETTINGS · 8 / 8", "Done"), (last.overline.as_str(), last.next_label.as_str()));
+        let last = view(8, true);
+        assert_eq!(("SETTINGS · 9 / 9", "Done"), (last.overline.as_str(), last.next_label.as_str()));
         assert_eq!(
             "The tray icon works without opening unbraid. Replay this tour here, in About & support.",
             last.body
         );
-        assert!(last.has_back && !last.round && last.stops == 8);
+        assert!(last.has_back && !last.round && last.stops == 9);
         assert_eq!(last, view(99, true));
-        assert_eq!("APPS · 4 / 8", view(3, true).overline);
+        assert_eq!("APPS · 4 / 9", view(3, true).overline);
         assert_eq!(
-            "Show my apps lists them here. Click any app to pick its exit; Direct skips the VPN.",
+            "Show my apps lists them here. Click any app to pick its route. Direct skips the VPN, Block gives it no connection at all.",
             view(3, false).body
         );
         assert_eq!(TourStop::AppsList.body(), view(3, true).body);
+        assert_eq!(("APPS · 5 / 9", "Websites too"), (&*view(4, false).overline, &*view(4, false).title));
         let pages: Vec<_> = TourStop::ALL.iter().map(|s| s.tab()).collect();
-        assert_eq!(vec![0, 0, 0, 1, 2, 3, 3, 3], pages);
+        assert_eq!(vec![0, 0, 0, 1, 1, 2, 3, 3, 3], pages);
     }
 }

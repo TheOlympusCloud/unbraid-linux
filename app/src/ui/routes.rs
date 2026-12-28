@@ -1061,7 +1061,7 @@ pub fn view(i: &Inputs) -> RoutesView {
         }
         _ => match vpn.phase {
             Phase::On if !mullvad.is_empty() => mullvad.into(),
-            Phase::On => "Every app leaves through its own exit. Click to pause or disconnect.".into(),
+            Phase::On => "Every app leaves through its own route. Click to pause or disconnect.".into(),
             Phase::Paused if vpn.lockdown => {
                 "Apps are offline (Block connections without VPN) · click to resume".into()
             }
@@ -1076,7 +1076,7 @@ pub fn view(i: &Inputs) -> RoutesView {
         overline: match (draft, &s.profile) {
             (Some(d), _) => format!("Profile {d} · not in use"),
             (None, Some(p)) => format!("Profile {p} · in use"),
-            (None, None) => "Every app, its own exit".into(),
+            (None, None) => "Every app, its own route".into(),
         },
         phase: vpn.phase,
         switching: i.switching.is_some(),
@@ -1304,7 +1304,7 @@ mod tests {
     #[test]
     fn set_up_app_as_approved() {
         let v = Fixture::new(set_up()).view(None);
-        assert_eq!("Every app, its own exit", v.overline);
+        assert_eq!("Every app, its own route", v.overline);
         assert_eq!(
             ("NOT CONNECTED".to_string(), "Unprotected", "Click to connect", "Connect"),
             (v.status.to_uppercase(), v.title.as_str(), v.sub.as_str(), v.label.as_str())

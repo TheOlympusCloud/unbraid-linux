@@ -2,7 +2,7 @@
 pkgname=unbraid
 pkgver=@VERSION@
 pkgrel=@PKGREL@
-pkgdesc='Split tunneling VPN client: every app its own exit'
+pkgdesc='Split tunneling VPN client: every app its own route'
 arch=('x86_64')
 url='https://github.com/TheOlympusCloud/unbraid-linux'
 license=('GPL-3.0-or-later')

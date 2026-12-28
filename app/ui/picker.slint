@@ -1,5 +1,5 @@
 // The location picker, a dialog over the page it came from: two tabs, Providers (the provider and protocol fields, then
-// their locations) and My servers (Tailscale devices and the servers saved in Settings); a country's cities and servers
+// their locations) and Own servers (Tailscale devices and the servers saved in Settings); a country's cities and servers
 // beside the list; Route options in a sheet.
 
 import { Ink, Overline, Code, Title, Body, Sub, Caption } from "theme.slint";
@@ -222,7 +222,7 @@ component Tabs inherits VerticalLayout {
             Tab {
                 min-width: 0;
                 preferred-width: 0;
-                text: "My servers";
+                text: "Own servers";
                 on: root.mine;
                 clicked => {
                     PickerPage.tab(true);
@@ -826,7 +826,7 @@ component PickItem inherits VerticalLayout {
             tint: root.tint;
         }
     }
-    // Setting servers up happens in Settings; My servers only picks among them.
+    // Setting servers up happens in Settings; Own servers only picks among them.
     if root.item.kind == PickKind.settings: HorizontalLayout {
         padding-left: Metrics.gutter;
         padding-right: Metrics.gutter;

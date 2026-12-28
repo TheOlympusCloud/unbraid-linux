@@ -1,6 +1,6 @@
 //! Renders the location picker headless as the window shows it, a dialog over a page beside the sidebar, and signing
 //! in as a card in the middle of the window, with the data of the approved screenshots: the picker as it opens and
-//! with a country's cities beside the list (both themes, the smallest window), Route options and My servers; then the
+//! with a country's cities beside the list (both themes, the smallest window), Route options and Own servers; then the
 //! provider list, a provider's form and a provider's question. Shots go to `target/screenshots/picker-*.png` and
 //! `sign-in-*.png`. The tests play the window: each callback changes its state, and the page is shown again.
 
@@ -570,7 +570,7 @@ fn a_long_via_menu_scrolls() {
     assert_eq!(Some("r21"), state.borrow().setup.routes[1].via.as_deref());
 }
 
-/// My servers, for a route through a saved server: the tailnet's devices, online first, and the servers saved in
+/// Own servers, for a route through a saved server: the tailnet's devices, online first, and the servers saved in
 /// Settings, the route's own checked; a device picks it as the route's exit.
 #[test]
 fn my_servers() {
@@ -592,7 +592,7 @@ fn my_servers() {
         TsNode { name: "pi".into(), ip: "100.101.1.3".into(), online: true, ..TsNode::default() },
     ];
     let (shot, state) = open(p, false, true);
-    assert!(state.borrow().view.mine, "a route through a saved server opens on My servers");
+    assert!(state.borrow().view.mine, "a route through a saved server opens on Own servers");
     let px = render(&shot, 1280, 800, &shots_dir().join("picker-mine.png"));
     assert!(
         near(at(&px, 1280, 600, 232), [0x2b, 0x3f, 0x35]),

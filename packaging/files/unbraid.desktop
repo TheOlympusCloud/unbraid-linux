@@ -2,7 +2,7 @@
 Type=Application
 Name=Unbraid by TheOlympus
 GenericName=Per-app VPN
-Comment=Give every app its own VPN exit
+Comment=Give every app its own route
 Exec=unbraid
 Icon=unbraid
 Terminal=false

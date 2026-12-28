@@ -83,7 +83,7 @@ Exit codes:
 #[command(
     name = "unbraid",
     version = crate::VERSION_NAME,
-    about = "Every app its own VPN exit. Without a command, opens the window (or brings it to the front).",
+    about = "Every app its own route. Without a command, opens the window (or brings it to the front).",
     after_help = AFTER_HELP,
     max_term_width = 100
 )]

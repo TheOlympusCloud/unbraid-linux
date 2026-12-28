@@ -38,7 +38,7 @@ pub fn view() -> WelcomeView {
     };
     WelcomeView {
         steps: vec![
-            step("Welcome", "Every app, its own exit", "Your bank direct, streaming through another country, everything else private. All at once, from one switch.".into()),
+            step("Welcome", "Every app, its own route", "Your bank direct, streaming through another country, everything else private. Per app and per website, all at once, from one switch.".into()),
             step("Four places", "Find your way", format!("Everything {APP} does lives in one of four places.")),
             step("Updates", "Stay up to date", format!("{APP} doesn't install updates by itself. It can check for new versions and tell you when one is out.")),
             step("Good to know", "Before you start", String::new()),
@@ -47,7 +47,7 @@ pub fn view() -> WelcomeView {
     }
 }
 
-/// Three strands braided together leave the computer, then part for their exits: the name, drawn. In a 342 × 230 box:
+/// Three strands braided together leave the computer, then part for their routes: the name, drawn. In a 342 × 230 box:
 /// the three whole strands first, then a front piece at every crossing.
 pub fn braid() -> Vec<Strand> {
     fn smooth(a: f32, b: f32, x: f32) -> f32 {
@@ -113,7 +113,7 @@ mod tests {
         let heads: Vec<_> = v.steps.iter().map(|s| (s.overline.as_str(), s.title.as_str())).collect();
         assert_eq!(
             vec![
-                ("Welcome", "Every app, its own exit"),
+                ("Welcome", "Every app, its own route"),
                 ("Four places", "Find your way"),
                 ("Updates", "Stay up to date"),
                 ("Good to know", "Before you start")
@@ -135,10 +135,10 @@ mod tests {
             .collect()
     }
 
-    /// The three strands leave the computer together at (22, 115) and end at their exits, the accent on top, then
+    /// The three strands leave the computer together at (22, 115) and end at their routes, the accent on top, then
     /// the second route colour, then Direct; the crossings are short front pieces, after the strands they cover.
     #[test]
-    fn braid_leaves_together_and_parts_for_three_exits() {
+    fn braid_leaves_together_and_parts_for_three_routes() {
         let strands = braid();
         let whole: Vec<_> = strands.iter().take_while(|s| !s.front).collect();
         assert_eq!(3, whole.len());

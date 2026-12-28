@@ -107,7 +107,7 @@ export struct HomeRow {
 }
 
 export global RoutesPage {
-    in property <string> overline: "Every app, its own exit";
+    in property <string> overline: "Every app, its own route";
     in property <Phase> phase;
     // A profile switch is under way: shown as a connect.
     in property <bool> switching;
@@ -1450,7 +1450,7 @@ export component RoutesScreen inherits Rectangle {
                         padding-right: Metrics.gutter;
                         padding-top: 12px;
                         Sub {
-                            text: "All apps use the default route. Send some through another exit with New route, or from Apps.";
+                            text: "All apps use the default route. Send some through another route with New route, or from Apps.";
                             wrap: word-wrap;
                         }
                     }

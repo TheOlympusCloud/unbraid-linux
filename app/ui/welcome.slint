@@ -129,8 +129,8 @@ component Dot inherits Rectangle {
     border-radius: self.width / 2;
 }
 
-// Three strands braided together leave the computer, then part for their exits: the name, drawn. It draws in once,
-// from the left; the exits' names come in at the end.
+// Three strands braided together leave the computer, then part for their routes: the name, drawn. It draws in once,
+// from the left; the routes' names come in at the end.
 component Braid inherits Rectangle {
     private property <float> scale: self.width / 342px;
     private property <float> reveal;
@@ -145,7 +145,7 @@ component Braid inherits Rectangle {
     private property <float> at: Motion.reduced ? 1 : self.reveal;
     height: 230px;
     accessible-role: image;
-    accessible-label: "Three braided strands leave the computer and part into three exits: the Netherlands for everything else, the United States for streaming, Direct for the bank.";
+    accessible-label: "Three braided strands leave the computer and part into three routes: the Netherlands for everything else, the United States for streaming, Direct for the bank.";
     Rectangle {
         x: 0;
         y: 0;
@@ -207,7 +207,7 @@ component Braid inherits Rectangle {
 
 // The four pages, each with what lives there, above the bar they live in.
 component Places inherits VerticalLayout {
-    private property <[string]> what: ["Your exits and the power switch", "Which app goes where", "Data, flows and speed, if you want", "Providers, servers, home, protection"];
+    private property <[string]> what: ["Your routes and the power switch", "Which app or website goes where", "Data, flows and speed, if you want", "Providers, servers, home, protection"];
     // Each place a quarter of the width, whatever its words.
     columns := HorizontalLayout {
         height: 260px;

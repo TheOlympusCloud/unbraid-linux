@@ -1,6 +1,6 @@
 //! The location picker: providers, countries, cities and servers to route through.
 //!
-//! Two tabs: Providers (the provider and protocol fields, then their locations) and My servers (Tailscale devices and
+//! Two tabs: Providers (the provider and protocol fields, then their locations) and Own servers (Tailscale devices and
 //! the servers saved in Settings). The country list starts collapsed; a country's cities and servers open beside it.
 
 use super::Fetch;
@@ -261,7 +261,7 @@ pub struct Picks {
     pub list_changed: bool,
     pub protocol: Option<(String, Option<String>)>,
     pub blocking: Option<bool>,
-    /// My servers is open, not Providers.
+    /// Own servers is open, not Providers.
     pub mine: bool,
     pub all_open: bool,
     pub sheet: Sheet,
@@ -273,7 +273,7 @@ pub struct Picks {
 
 impl Picks {
     /// The picker opening for `target`: on the route's server type. A route that already uses a Tailscale exit or a
-    /// saved server opens on My servers, as does a setup with servers of its own and no provider signed in.
+    /// saved server opens on Own servers, as does a setup with servers of its own and no provider signed in.
     pub fn open(s: &Setup, target: &str, accounts: &IndexMap<String, String>) -> Picks {
         let route = s.route(Some(target));
         let current = route.filter(|r| !r.imported()).map(|r| &r.loc);
@@ -1471,7 +1471,7 @@ mod tests {
         assert_eq!(
             ("WG route · location", "Home lab", "Your own server", true),
             (v.overline.as_str(), v.title.as_str(), v.sub.as_str(), v.mine),
-            "a saved server opens on My servers"
+            "a saved server opens on Own servers"
         );
         let v = w.view("default", &w.open("default"));
         assert_eq!(
@@ -1666,7 +1666,7 @@ mod tests {
         assert_eq!(named, picked(&named), "no address yet: Nord's list finds it");
     }
 
-    /// My servers: the tailnet's devices, online first, the saved servers, and where both are set up.
+    /// Own servers: the tailnet's devices, online first, the saved servers, and where both are set up.
     #[test]
     fn my_servers() {
         let mut w = World::new();
@@ -1755,7 +1755,7 @@ mod tests {
         assert_eq!("why not", w.view("ts", &p).rows[0].title);
     }
 
-    /// No provider signed in: Add a provider, or Direct for a default; servers of your own open My servers.
+    /// No provider signed in: Add a provider, or Direct for a default; servers of your own open Own servers.
     #[test]
     fn no_provider_signed_in() {
         let mut w = World::new();

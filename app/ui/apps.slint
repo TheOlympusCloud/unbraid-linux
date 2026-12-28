@@ -95,6 +95,8 @@ export struct AppDetail {
 export global AppsPage {
     // The websites show in place of the apps ([WebsitesScreen]).
     in property <bool> websites;
+    // Where the switch between the two lists is, in the window: the tour's Websites stop points at it.
+    in-out property <{x: length, y: length, width: length, height: length}> switch-spot;
     in property <string> counts;
     in property <bool> disclosed;
     in property <string> editing;
@@ -273,6 +275,13 @@ export component ListSwitch inherits Rectangle {
     background: Ink.surface-high;
     accessible-role: tab-list;
     accessible-label: "Lists";
+    property <{x: length, y: length, width: length, height: length}> spot: { x: self.absolute-position.x, y: self.absolute-position.y, width: self.width, height: self.height };
+    init => {
+        AppsPage.switch-spot = self.spot;
+    }
+    changed spot => {
+        AppsPage.switch-spot = self.spot;
+    }
     HorizontalLayout {
         padding: 4px;
         spacing: 2px;

@@ -646,6 +646,9 @@ fn d_tray_profile_switch() {
     unbraid::window::TourPage::get(&win.w).invoke_next();
     unbraid::window::TourPage::get(&win.w).invoke_next();
     unbraid::window::TourPage::get(&win.w).invoke_next();
+    assert_eq!(1, win.w.get_tab(), "Websites is on Apps");
+    shot(&win, "tour-websites", 1280, 800);
+    unbraid::window::TourPage::get(&win.w).invoke_next();
     unbraid::window::TourPage::get(&win.w).invoke_next();
     assert_eq!(3, win.w.get_tab(), "Connections is in Settings");
     shot(&win, "tour-connections", 1280, 800);

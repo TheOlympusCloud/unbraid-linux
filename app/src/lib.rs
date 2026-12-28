@@ -1,4 +1,4 @@
-//! Unbraid by TheOlympus: every app its own VPN exit, on Linux. The app around the engine (sing-box's Linux daemon,
+//! Unbraid by TheOlympus: every app its own route, on Linux. The app around the engine (sing-box's Linux daemon,
 //! `unbraid-engine`): the setup and its store, providers, the engine's config, statistics and the window.
 
 pub mod addr;

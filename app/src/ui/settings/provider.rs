@@ -87,7 +87,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
     // The same line for every provider: its limit (the user's own first), and what unbraid uses of it.
     let lim = pr.limit(acc);
     let counted = row(
-        if lim.unit == "device" { "Devices" } else { "Connections" },
+        if lim.unit == "device" { "Devices" } else { "Connections at once" },
         limits::line(
             name,
             limits::effective(&lim, s.opt(id, LIMIT_OPT).as_deref()),
@@ -322,7 +322,7 @@ mod tests {
             ("Providers & servers", "NordVPN", true, "nord"),
             (v.over.as_str(), v.title.as_str(), v.back, v.provider.as_str())
         );
-        assert_eq!(["Account", "Connections"], titles(&v.groups[0])[..]);
+        assert_eq!(["Account", "Connections at once"], titles(&v.groups[0])[..]);
         assert_eq!("Signed in", v.groups[0].rows[0].sub);
         assert!(v.groups[0].rows[1].sub.starts_with("NordVPN allows 10 connections."), "{}", v.groups[0].rows[1].sub);
         assert_eq!("NordVPN settings", v.groups[1].label);

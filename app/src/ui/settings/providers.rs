@@ -80,7 +80,7 @@ pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let mine = Group {
         button: "Add connection".into(),
         caption: "A provider sign-in, a WireGuard or OpenVPN file, a Shadowsocks link, a FortiGate gateway, or a SOCKS5 proxy on this computer. Tailscale exit nodes are under Tailscale.".into(),
-        ..group(if servers.is_empty() { "" } else { "My servers" }, servers)
+        ..group(if servers.is_empty() { "" } else { "Own servers" }, servers)
     };
     (vec![group("VPN providers", rows), mine], providers_dialogs(i))
 }
@@ -273,7 +273,7 @@ mod tests {
             (v.page.as_str(), v.subject.as_str(), v.over.as_str(), v.title.as_str(), v.back)
         );
         assert_eq!("Version 2.8.2", v.version);
-        assert_eq!(["VPN providers", "My servers"], [v.groups[0].label.as_str(), v.groups[1].label.as_str()]);
+        assert_eq!(["VPN providers", "Own servers"], [v.groups[0].label.as_str(), v.groups[1].label.as_str()]);
         let nord = &v.groups[0].rows[0];
         assert_eq!(
             ("NordVPN", "Server list up to date · used by 3 routes", Tone::Good, Act::Open, "provider:nord"),

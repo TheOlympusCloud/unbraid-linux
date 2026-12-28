@@ -334,10 +334,11 @@ export component AppWindow inherits Window {
             spot: TourPage.step == 0 ? root.power-spot
                 : TourPage.step == 1 && !RoutesPage.not-set ? root.default-spot
                 : TourPage.step == 3 ? root.list-spot
-                : TourPage.step == 4 && !StatsPage.recording ? root.intro-spot
-                : TourPage.step == 5 ? root.providers-spot
-                : TourPage.step == 6 ? root.local-spot
-                : TourPage.step == 7 ? root.about-spot
+                : TourPage.step == 4 ? AppsPage.switch-spot
+                : TourPage.step == 5 && !StatsPage.recording ? root.intro-spot
+                : TourPage.step == 6 ? root.providers-spot
+                : TourPage.step == 7 ? root.local-spot
+                : TourPage.step == 8 ? root.about-spot
                 : { x: 0, y: 0, width: 0, height: 0 };
         }
         if root.stage >= 2: LimitSheet { }

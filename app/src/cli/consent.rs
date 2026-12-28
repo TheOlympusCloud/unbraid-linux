@@ -20,15 +20,15 @@ pub enum ConsentCmd {
 
 /// The window's disclosures, word for word (`ui/disclosures.slint`).
 pub const VPN_DISCLOSURE: [&str; 5] = [
-    "unbraid creates a VPN on this computer to route each app through the exit you chose.",
-    "Traffic goes to the exits you chose: VPN providers, your own servers or Tailscale.",
+    "unbraid creates a VPN on this computer to route each app through the route you chose.",
+    "Traffic goes through the routes you chose: VPN providers, your own servers or Tailscale.",
     "Apps set to Direct and your local network use your normal connection.",
     "unbraid has no servers and collects nothing.",
     "Apps use your normal connection whenever unbraid is off: before you log in, while paused and if it stops.",
 ];
 pub const APPS_DISCLOSURE: [&str; 3] = [
     "unbraid reads the list of installed apps, only on this computer.",
-    "It needs the list to let you give each app its own exit.",
+    "It needs the list to let you give each app its own route.",
     "The list never leaves this computer and is not uploaded.",
 ];
 

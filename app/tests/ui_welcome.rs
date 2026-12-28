@@ -69,7 +69,7 @@ slint::slint! {
                     x: 30px;
                     y: 24px;
                     width: parent.width - 60px;
-                    overline: "Every app, its own exit";
+                    overline: "Every app, its own route";
                     title: "Routes";
                     PillButton {
                         text: "New route";

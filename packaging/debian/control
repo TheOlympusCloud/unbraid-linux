@@ -9,8 +9,8 @@ Suggests: network-manager
 Section: net
 Priority: optional
 Homepage: https://github.com/TheOlympusCloud/unbraid-linux
-Description: split tunneling VPN client: every app its own exit
- unbraid routes each app through its own exit, several at once and across
+Description: split tunneling VPN client: every app its own route
+ unbraid gives each app its own route, several at once and across
  providers: a banking app can skip the VPN while a streaming app leaves from
  one country, another app from a second and everything else from a third.
  Tailscale is built in. You bring the VPN: NordVPN, Mullvad, PIA, IVPN,
