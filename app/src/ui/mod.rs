@@ -2249,9 +2249,18 @@ impl Ui {
         self.store.edit(|s| Setup { prefs: f(&s.prefs), ..s.clone() });
     }
 
-    /// Statistics on or off; while off nothing is recorded ([`app::init`] starts and stops the collector).
+    /// Statistics on or off; while off nothing is recorded ([`app::init`] starts and stops the collector). What turning
+    /// them on says covers websites too, but a no to those stays a no.
     pub fn set_stats(&self, on: bool) {
-        self.set_prefs(|p| Prefs { stats: on, ..p.clone() });
+        self.set_prefs(|p| {
+            let sites = if on && !p.stats { p.stats_sites.or(Some(true)) } else { p.stats_sites };
+            Prefs { stats: on, stats_sites: sites, ..p.clone() }
+        });
+    }
+
+    /// Whether statistics hold the websites with a route of their own.
+    pub fn set_stats_sites(&self, on: bool) {
+        self.set_prefs(|p| Prefs { stats_sites: Some(on), ..p.clone() });
     }
 
     /// Erases all statistics and the engine's record of looked-up domains. Recording, if on, carries on from now.

@@ -16,10 +16,12 @@ pub enum StatsCmd {
         #[arg(long, default_value_t = 0)]
         days: u32,
     },
-    /// Record statistics
+    /// Record statistics: data per app and route, and per website with a route of its own
     On,
     /// Stop recording (what's recorded stays)
     Off,
+    /// Also record how much data goes to each website with a route of its own, under its name
+    Websites { switch: Switch },
     /// Erase every statistic and the record of looked-up domains
     Delete {
         #[arg(long)]
@@ -31,6 +33,10 @@ pub(super) fn statistics(ui: &Arc<Ui>, c: &StatsCmd) -> Reply {
     match c {
         StatsCmd::On | StatsCmd::Off => {
             ui.set_stats(matches!(c, StatsCmd::On));
+            Reply::ok("")
+        }
+        StatsCmd::Websites { switch } => {
+            ui.set_stats_sites(*switch == Switch::On);
             Reply::ok("")
         }
         StatsCmd::Delete { yes: false } => Reply::fail(ASK, "This erases every statistic: again with --yes"),
@@ -61,10 +67,50 @@ pub(super) fn statistics(ui: &Arc<Ui>, c: &StatsCmd) -> Reply {
                     ]
                 })
                 .collect();
-            let note = if s.prefs.stats { "" } else { "\nStatistics are off: unbraid stats on" };
+            let note = match (s.prefs.stats, s.prefs.stats_sites) {
+                (false, _) => "\nStatistics are off: unbraid stats on",
+                (true, None) => {
+                    "\nWebsites with a route of their own aren't recorded: unbraid stats websites on (or off)"
+                }
+                _ => "",
+            };
             let data: Vec<Value> = apps.iter().map(|(app, exit, bytes)| json!({ "app": app, "exit": exit, "exit_name": exit_name(exit), "bytes": bytes })).collect();
             Reply::ok(format!("{}{note}", table(&["APP", "ROUTE", "DATA"], &rows)))
-                .with(json!({ "from_day": from, "to_day": today, "recording": s.prefs.stats, "apps": data }))
+                .with(json!({ "from_day": from, "to_day": today, "recording": s.prefs.stats, "websites": s.prefs.stats_sites == Some(true), "apps": data }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::serve::tests::{ask, nord};
+    use crate::model::{Prefs, Setup};
+    use crate::ui::tests::base;
+
+    /// Turning statistics on is a yes to websites too, but for those who had them on before websites were in them: they
+    /// are asked. A no stays one when statistics are turned off and on.
+    #[test]
+    fn websites_are_recorded_once_agreed_to() {
+        let w = nord(base());
+        let run = |c: StatsCmd| assert_eq!(0, ask(&w, Cmd::Stats(c)).code);
+        let set = |stats, sites| {
+            w.ui.store()
+                .update(|s| Setup { prefs: Prefs { stats, stats_sites: sites, ..s.prefs.clone() }, ..s.clone() })
+        };
+        let now = || w.ui.store().current().prefs.stats_sites;
+        set(false, None);
+        run(StatsCmd::On);
+        assert_eq!(Some(true), now());
+        // On since before: turning them on once more is no answer.
+        set(true, None);
+        run(StatsCmd::On);
+        assert_eq!(None, now());
+        run(StatsCmd::Websites { switch: Switch::Off });
+        run(StatsCmd::Off);
+        run(StatsCmd::On);
+        assert_eq!(Some(false), now());
+        run(StatsCmd::Websites { switch: Switch::On });
+        assert_eq!(Some(true), now());
     }
 }

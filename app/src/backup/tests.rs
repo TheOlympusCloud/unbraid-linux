@@ -143,6 +143,7 @@ pub(crate) fn full() -> Setup {
         },
         prefs: Prefs {
             stats: true,
+            stats_sites: Some(true),
             lan: false,
             filter: Filter {
                 id: Some("own".into()),
@@ -397,7 +398,7 @@ fn a_full_setup_round_trips_to_the_same_config() {
     let r = restore(&Setup::fresh(), &c, false);
     let mut new =
         Setup { home: Home { domains: s.home.domains.clone(), wg: s.home.wg.clone(), ..Home::default() }, ..s };
-    new.prefs.stats = false;
+    (new.prefs.stats, new.prefs.stats_sites) = (false, None);
     new.servers[4].socks5.as_mut().unwrap().allow_udp = false;
     new.routes[5].socks5.as_mut().unwrap().allow_udp = false;
     assert_eq!(Setup { waiting: r.waiting.clone(), ..new.clone() }, r);
@@ -407,9 +408,16 @@ fn a_full_setup_round_trips_to_the_same_config() {
 #[test]
 fn no_sign_in_or_tailscale_secret_gets_in() {
     let text = String::from_utf8(export(&full(), "", 0, true)).unwrap();
-    for left in
-        ["tskey-auth-SECRET", "hs.example", "192.168.77.0/24", "\"tailscale\"", "\"stats\"", "Home Wi-Fi", "pristine"]
-    {
+    for left in [
+        "tskey-auth-SECRET",
+        "hs.example",
+        "192.168.77.0/24",
+        "\"tailscale\"",
+        "\"stats\"",
+        "statsSites",
+        "Home Wi-Fi",
+        "pristine",
+    ] {
         assert!(!text.contains(left), "{left}");
     }
     // Own servers are what the file is for, so their keys and passwords are in it (sealed).

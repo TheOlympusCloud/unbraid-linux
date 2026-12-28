@@ -4485,6 +4485,7 @@ PersistentKeepalive = 25
         assert_eq!(["nord", "mullvad"], store.current_accounts().keys().collect::<Vec<_>>()[..]);
         let s = store.current();
         assert_eq!((8, 4, 2), (s.routes.len(), s.servers.len(), s.profiles.len()));
+        assert_eq!(None, s.prefs.stats_sites, "that version's statistics left websites out: it is still to be asked");
         for (name, s) in [("saved-work", s.clone()), ("saved-home", s.view_as(Some("Home")))] {
             golden(name, Golden { ts_suffix: Some("tail1234.ts.net"), login: true, ..g(s) });
         }

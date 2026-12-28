@@ -12,7 +12,7 @@ import { ImporterPage } from "importer.slint";
 // What a row, or a dialog's button, does when clicked; the row's [arg] says what it acts on.
 export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
-    filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
+    filter-direct, outside, through, stats, stats-sites, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, socks5, proxy-udp, proxy-forget, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, receive, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
     delete-stats, limit, port, sign-out, proton-sign-in, proton-sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report, refill, back-up, restore
 }
@@ -184,6 +184,7 @@ export global SettingsPage {
     callback set-filter-direct-apps(on: bool);
     // Recording off; on asks first, in the Stats screen's consent sheet.
     callback set-stats(on: bool);
+    callback set-stats-sites(on: bool);
     callback stats-consent();
     callback delete-stats();
     callback set-login(on: bool);
@@ -302,6 +303,8 @@ export global SettingsPage {
             } else {
                 self.stats-consent();
             }
+        } else if r.act == SettingsAct.stats-sites {
+            self.set-stats-sites(!r.checked);
         } else if r.act == SettingsAct.login {
             self.set-login(!r.checked);
         } else if r.act == SettingsAct.connect {

@@ -1,6 +1,7 @@
 //! Local traffic statistics. Off until the user agrees; then the engine's per-connection byte counts are summed per
 //! hour, day, app and exit into an app-private SQLite file. Never uploaded; no destinations kept, but for the websites
-//! the user gave a route of their own: what goes there counts under the website, not under the app that opened it.
+//! the user gave a route of their own, once they agreed to that too: what goes there counts under the website, not under
+//! the app that opened it.
 //!
 //! One ordered worker thread owns all state and every write ([`Worker`]): engine callbacks, lifecycle (start, stop,
 //! delete) and sessions are queued to it, so nothing needs a lock, and a callback from a stopped or deleted recording (an
@@ -603,6 +604,14 @@ pub fn start() {
     });
 }
 
+/// Whether websites with a route of their own are recorded; without it their data counts under the app that opened them.
+pub fn record_sites(on: bool) {
+    post(move |w| {
+        w.sites_now(on);
+        Ok(())
+    });
+}
+
 /// Bytes accepted while recording are kept even if recording was just turned off.
 pub fn stop() {
     post(|w| {
@@ -791,6 +800,8 @@ struct Collector {
     engine_no: i32,
     interval: i64,
     seen: HashMap<String, Conn>,
+    /// The user agreed to websites being recorded ([`record_sites`]).
+    sites: bool,
     /// Elapsed-realtime ms, so a clock set back can't stall saving.
     last_flush: i64,
     last_tick: i64,
@@ -909,6 +920,16 @@ impl Worker {
         self.c.retries = 0;
     }
 
+    /// Off, the websites' open connections aren't counted any further.
+    fn sites_now(&mut self, on: bool) {
+        self.c.sites = on;
+        if !on {
+            for (id, _) in self.c.seen.extract_if(|_, c| c.app.starts_with(SITE)) {
+                done_add(&mut self.c.done, &id);
+            }
+        }
+    }
+
     /// A new sampling rate needs a new subscription. The ledger stays: its replay reconciles, nothing is lost.
     pub(crate) fn retime_now(&mut self) {
         if self.c.client.is_some() {
@@ -922,7 +943,7 @@ impl Worker {
         let now = now_ms();
         let engine = std::mem::take(&mut self.c.engine);
         let (setup, tags, servers) = &engine;
-        let (engine_no, mut app_labels) = (self.c.engine_no, std::mem::take(&mut self.app_labels));
+        let (engine_no, sites, mut app_labels) = (self.c.engine_no, self.c.sites, std::mem::take(&mut self.app_labels));
         // What a proxy's program sends on for others was counted as theirs already. Its own connections can't be told apart:
         // with `ssh` named, its other sessions on Direct aren't counted either.
         let relays: HashSet<&str> =
@@ -932,7 +953,7 @@ impl Worker {
             let tag = e.tag.as_deref();
             // What went home shares its tunnel with a Tailscale exit, but belongs to no website on that exit.
             let home = tag == Some(TS_TAG) && home_rule(&e.rule, setup);
-            let site = if e.own || home { None } else { site_of(&e.host, tag, setup, tags) };
+            let site = if e.own || home || !sites { None } else { site_of(&e.host, tag, setup, tags) };
             let app = match site {
                 _ if e.own => SELF.to_string(),
                 Some((name, _)) => format!("{SITE}{name}"),
@@ -1784,15 +1805,29 @@ mod tests {
         };
         let mut w = Worker::new(None);
         w.c.engine = (setup.clone(), tags.clone(), IndexMap::new());
-        w.apply(vec![ev("a", "www.example.com", "r-r9"), ev("b", "other.example", "r-r8")], false);
-        let seen: HashSet<(&str, &str)> = w.daily.keys().map(|(_, app, exit)| (app.as_str(), exit.as_str())).collect();
         let (r8, r9) = (id_of(&setup.routes[0]), id_of(&setup.routes[1]));
+        // Not until the user agreed to it: until then it counts under the app, on the route that carried it.
+        w.apply(vec![ev("a", "www.example.com", "r-r9")], false);
+        assert_eq!(vec![("/opt/none/such", r9.as_str())], w.daily.keys().map(|k| (&*k.1, &*k.2)).collect::<Vec<_>>());
+        w.clear_pending();
+        w.sites_now(true);
+        w.apply(vec![ev("c", "www.example.com", "r-r9"), ev("b", "other.example", "r-r8")], false);
+        let seen: HashSet<(&str, &str)> = w.daily.keys().map(|(_, app, exit)| (app.as_str(), exit.as_str())).collect();
         assert_eq!(HashSet::from([("site:example.com", r9.as_str()), ("/opt/none/such", r8.as_str())]), seen);
+        // No longer agreed to: what its open connections still carry isn't recorded, the app's are.
+        w.clear_pending();
+        w.sites_now(false);
+        let more = |id: &str| Ev { kind: UPDATE, total: None, delta: (1, 10), ..ev(id, "", "") };
+        w.apply(vec![more("a"), more("b"), more("c")], false);
+        w.apply(vec![Ev { kind: CLOSED, total: Some((9, 90)), ..ev("c", "www.example.com", "r-r9") }], false);
+        assert!(w.daily.keys().all(|k| k.1 == "/opt/none/such"));
+        assert_eq!(22, w.daily.values().map(|s| s.up + s.down).sum::<i64>());
 
         // A name of the home network's under the website, whose Tailscale exit shares the home network's tunnel.
         let home =
             crate::model::Home { tailscale: true, domains: vec!["git.example.com".into()], ..setup.home.clone() };
         let mut w = Worker::new(None);
+        w.sites_now(true);
         w.c.engine = (Setup { home, ..setup.clone() }, on(&[("r9", TS_TAG)]), IndexMap::new());
         let by = |rule: &str, e: Ev| Ev { rule: format!("domain_suffix={rule}"), ..e };
         w.apply(

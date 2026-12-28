@@ -223,6 +223,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
 fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
     let changed = |f: &dyn Fn(&logic::StatsView) -> bool| old.is_none_or(|o| !f(o));
     page.set_recording(v.recording);
+    page.set_ask_sites(text(&v.ask_sites));
     page.set_off(OffView {
         overline: text(&v.off.overline),
         title: text(&v.off.title),
@@ -551,6 +552,9 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_pick_day(|day| page(|g| g.journal_day = Some(i64::from(day))));
     p.on_turn_on(|| {
         with(|win| win.ui.set_stats(true));
+    });
+    p.on_sites_answered(|on| {
+        with(|win| win.ui.set_stats_sites(on));
     });
     p.on_choose(|id| {
         page(|g| g.chosen = Some(id.into()));

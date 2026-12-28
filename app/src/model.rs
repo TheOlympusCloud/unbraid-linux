@@ -672,6 +672,10 @@ pub struct Prefs {
     /// Local statistics; off until the user agrees, and nothing is recorded while off.
     #[serde(skip_serializing_if = "is_default")]
     pub stats: bool,
+    /// Whether they also hold the websites with a route of their own; none until the user is asked, as 2.8.2's consent
+    /// left them out. Until a yes they aren't recorded.
+    #[serde(skip_serializing_if = "is_default")]
+    pub stats_sites: Option<bool>,
     /// unbraid's own DNS filter and where it applies.
     #[serde(skip_serializing_if = "is_default")]
     pub filter: Filter,
@@ -701,6 +705,7 @@ impl Default for Prefs {
             custom_dns: vec![],
             lan: true,
             stats: false,
+            stats_sites: None,
             filter: Filter::default(),
             dns_rules: vec![],
             tailnet_dns: true,

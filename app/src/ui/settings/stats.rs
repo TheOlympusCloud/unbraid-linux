@@ -10,6 +10,17 @@ pub(super) fn stats_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             .icon(Glyph::Stats)
             .switch(on),
     ];
+    if on {
+        rows.push(
+            row(
+                "Websites",
+                "How much data goes to each website you gave a route of its own. Off, it counts under the app that opened it.",
+            )
+            .act(Act::StatsSites, "")
+            .icon(Glyph::Dns)
+            .switch(i.setup.prefs.stats_sites == Some(true)),
+        );
+    }
     if i.stats_size > 0 {
         rows.push(row(
             "Saved history",

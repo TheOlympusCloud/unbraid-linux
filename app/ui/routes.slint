@@ -644,8 +644,8 @@ component RouteRow {
 
 // A card on Routes or Websites that asks for one thing: its action does it, the close button puts it away. One that
 // [stays] has no close button: it goes once it is settled.
-// Vertical at the root: a horizontal one that is an `if` row itself, with the `if` of its close button inside, is
-// measured too wide, and a long text runs over its lower edge.
+// The card is as high as its text really is: as an `if` row itself, it would be measured too wide, and a long text would
+// run over its lower edge.
 export component Notice inherits VerticalLayout {
     in property <bool> stays;
     in property <string> icon;
@@ -659,6 +659,7 @@ export component Notice inherits VerticalLayout {
     padding-top: 8px;
     padding-bottom: 8px;
     Rectangle {
+        height: max(56px, words.preferred-height + 24px);
         border-radius: 20px;
         background: Ink.surface;
         border-width: 1px;
@@ -685,7 +686,7 @@ export component Notice inherits VerticalLayout {
                 padding-top: 8px;
                 padding-bottom: 8px;
                 alignment: center;
-                Sub {
+                words := Sub {
                     text: root.text;
                     color: Ink.text;
                     wrap: word-wrap;

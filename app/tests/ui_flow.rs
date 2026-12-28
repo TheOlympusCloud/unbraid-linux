@@ -483,6 +483,11 @@ fn b_screens_of_a_set_up_app() {
     wait_until(&win, "the hub", |w| {
         StatsPage::get(&w.w).get_loaded() && StatsPage::get(&w.w).get_hub().apps.row_count() > 0
     });
+    // Its statistics are from before they held websites: it asks, and the answer is kept.
+    assert!(!StatsPage::get(w).get_ask_sites().is_empty());
+    StatsPage::get(w).invoke_sites_answered(false);
+    wait_until(&win, "the question gone", |w| StatsPage::get(&w.w).get_ask_sites().is_empty());
+    assert_eq!((true, Some(false)), (app::store().current().prefs.stats, app::store().current().prefs.stats_sites));
     shot(&win, "7-stats", 1280, 800);
     // A tile opens its section, at a reading width; Back returns to the overview.
     StatsPage::get(w).invoke_go("usage".into());

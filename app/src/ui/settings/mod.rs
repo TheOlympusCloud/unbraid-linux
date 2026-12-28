@@ -103,6 +103,8 @@ pub enum Act {
     /// Apps set to Direct pass through unbraid for the filter.
     Through,
     Stats,
+    /// Statistics record websites too.
+    StatsSites,
     Login,
     Connect,
     Minimised,

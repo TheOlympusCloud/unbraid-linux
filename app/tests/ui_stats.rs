@@ -214,6 +214,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
 fn show(shot: &Shot, v: &logic::StatsView) {
     let page = StatsPage::get(shot);
     page.set_recording(v.recording);
+    page.set_ask_sites(s(&v.ask_sites));
     page.set_off(OffView {
         overline: s(&v.off.overline),
         title: s(&v.off.title),
@@ -462,7 +463,7 @@ fn set_up() -> Setup {
             Route { wg: Some(lab), hue: 3, ..Route::new("lab", Location::default()) },
         ],
         default_route: "nl".into(),
-        prefs: Prefs { stats: true, ..Prefs::default() },
+        prefs: Prefs { stats: true, stats_sites: Some(true), ..Prefs::default() },
         ..Setup::default()
     }
 }
@@ -888,6 +889,37 @@ fn off_and_consent() {
     shot.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Escape.into() });
     let px = common::shoot(&shot, 1280, 800, std::time::Duration::from_secs(1));
     assert_eq!(GROUND, at(&px, 1280, 640, 780), "Esc closed the sheet");
+}
+
+/// Who had statistics on before they held websites is asked about those, once, on the hub; the rest stays as it was.
+#[test]
+fn websites_are_asked_about() {
+    headless();
+    let dir = shots_dir();
+    let mut s = set_up();
+    s.prefs.stats_sites = None;
+    let data = week_of_traffic(&s, Period::Week);
+    assert_ne!("", stats_view(&s, &data, Period::Week, "").ask_sites);
+    let v = stats_view(&s, &data, Period::Week, "");
+    render(&shot_of(&v, true, true), 1280, 800, &dir.join("stats-websites-light.png"));
+    render(&shot_of(&v, false, false), 880, 600, &dir.join("stats-websites-small.png"));
+    let longer = logic::StatsView { ask_sites: v.ask_sites.repeat(2), ..v.clone() };
+    let px = render(&shot_of(&longer, false, true), 1280, 800, &dir.join("stats-websites-long.png"));
+    assert_eq!((SURFACE, GROUND), (at(&px, 1280, 640, 230), at(&px, 1280, 640, 239)), "five lines");
+    let shot = shot_of(&v, false, true);
+    let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let heard = answers.clone();
+    StatsPage::get(&shot).on_sites_answered(move |yes| heard.borrow_mut().push(yes));
+    let px = render(&shot, 1280, 800, &dir.join("stats-websites.png"));
+    // The tiles start under the card, however many lines it has.
+    assert_eq!(GROUND, at(&px, 1280, 640, 185));
+    click(&shot, 1134.0, 151.0);
+    click(&shot, 1210.0, 151.0);
+    assert_eq!(vec![true, false], *answers.borrow());
+    for (on, sites) in [(true, Some(true)), (true, Some(false)), (false, None)] {
+        (s.prefs.stats, s.prefs.stats_sites) = (on, sites);
+        assert_eq!("", stats_view(&s, &data, Period::Week, "").ask_sites);
+    }
 }
 
 /// A sheet's last row, its buttons, and the 24 px under them are in the window, however many lines its texts wrap to.

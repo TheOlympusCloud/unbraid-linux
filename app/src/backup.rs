@@ -298,7 +298,7 @@ const CONTENTS: i32 = 1;
 fn contents(s: &Setup, keys: bool) -> Setup {
     let mut c = s.with_saved_servers();
     c.home = Home { wg: s.home.wg.clone().filter(|_| keys), domains: s.home.domains.clone(), ..Home::default() };
-    c.prefs.stats = false;
+    (c.prefs.stats, c.prefs.stats_sites) = (false, None);
     c.pristine = false;
     c.waiting.clear();
     c.testing.clear();
@@ -736,7 +736,7 @@ pub fn restored(here: &Setup, c: &Contents, keep: bool, now: i64) -> Option<Setu
 
     let wg = if c.keys { b.home.wg.take() } else { here.home.wg.clone() };
     b.home = Home { wg, domains: std::mem::take(&mut b.home.domains), ..here.home.clone() }.trust_following(&here.home);
-    b.prefs.stats = here.prefs.stats;
+    (b.prefs.stats, b.prefs.stats_sites) = (here.prefs.stats, here.prefs.stats_sites);
     b.pristine = false;
     b.waiting = all_apps(&b).map(|k| (k.clone(), now + WAIT_MS)).collect();
     if keep && !here.untouched() {

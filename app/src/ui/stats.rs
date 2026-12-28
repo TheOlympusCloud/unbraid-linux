@@ -4,7 +4,7 @@
 //! and its History hang off Live and Routes. Everything is read from the local stats file ([`read`]); nothing exists
 //! while statistics are off.
 
-use crate::model::{DIRECT, Route, Setup};
+use crate::model::{DIRECT, Prefs, Route, Setup};
 use crate::providers::Quality;
 use crate::sites;
 use crate::speed_test::{self, ALL, All, Leg, Phase as Stage, Run};
@@ -934,6 +934,8 @@ pub struct OffView {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatsView {
     pub recording: bool,
+    /// Asks whether to record websites too, once, of who agreed to statistics before they held any; "" when not.
+    pub ask_sites: String,
     pub off: OffView,
     /// The first read is in: the sections have something to show, if only that the file can't be read (`unread`).
     pub loaded: bool,
@@ -1012,6 +1014,7 @@ pub fn view(i: &Inputs) -> StatsView {
     };
     StatsView {
         recording: i.setup.prefs.stats,
+        ask_sites: ask_sites(&i.setup.prefs),
         off: off(i.has_data),
         loaded: i.data.is_some(),
         unread: d.unread,
@@ -1035,6 +1038,14 @@ pub fn view(i: &Inputs) -> StatsView {
         tunnel: tunnel(i, &v),
         history: history(d, &v),
         speed: speed(i, &v),
+    }
+}
+
+fn ask_sites(p: &Prefs) -> String {
+    if p.stats && p.stats_sites.is_none() {
+        "Statistics can now also show the data of each website you gave a route of its own, by name. Like the rest, it stays on this computer, for 400 days. Until you turn it on, it counts under the app that opened the website.".into()
+    } else {
+        String::new()
     }
 }
 

@@ -9,6 +9,7 @@ import { PageHeader, PillButton, PillKind } from "shell.slint";
 import { CaptionRow, Prompt } from "inputs.slint";
 import { ChartPart, ChartSeries, DaySpan, MonthMark, Charts, Meter, StackedBars, LiveArea, Spark, Heatmap, Timeline, Dial, WeekMarks } from "charts.slint";
 import { BottomSheet } from "limit_sheet.slint";
+import { Notice } from "routes.slint";
 
 export { ChartPart, ChartSeries, DaySpan, MonthMark }
 
@@ -450,6 +451,8 @@ export struct SpeedView {
 export global StatsPage {
     // Statistics are recorded; off, the page offers them, unless the saved ones are opened.
     in property <bool> recording;
+    // The question whether to record websites too; "" when it isn't to be asked.
+    in property <string> ask-sites;
     in property <OffView> off;
     // The first read is in: the sections have something to show, if only that the file can't be read ([unread]).
     in property <bool> loaded;
@@ -499,6 +502,8 @@ export global StatsPage {
     callback pick-day(day: int);
     // The consent sheet's Turn on.
     callback turn-on();
+    // The answer to [ask-sites].
+    callback sites-answered(on: bool);
     // The speed test: an exit's chip (a route's id, a node's, or "all"), a test of [exit], M-Lab's terms agreed.
     callback choose(id: string);
     callback start-test(exit: string, anywhere: bool);
@@ -1038,6 +1043,18 @@ component Hub inherits Rectangle {
                             StatsPage.go("speed");
                         }
                     }
+                }
+            }
+            if StatsPage.ask-sites != "": Notice {
+                icon: Icons.stats;
+                tint: Ink.accent;
+                text: StatsPage.ask-sites;
+                action: "Turn on";
+                acted => {
+                    StatsPage.sites-answered(true);
+                }
+                dismissed => {
+                    StatsPage.sites-answered(false);
                 }
             }
             // Tiles in a row share the tallest one's height.

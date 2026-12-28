@@ -51,9 +51,15 @@ pub fn init(rt: &Handle, dir: &Path) {
     stats::init(dir);
     let (mut state, mut setup) = (vpn::live().state.subscribe(), store.setup());
     tokio::spawn(async move {
-        let mut last = None;
+        let (mut last, mut sites) = (None, false);
         loop {
-            let now = (state.borrow_and_update().phase, setup.borrow_and_update().prefs.stats);
+            let prefs = setup.borrow_and_update().prefs.clone();
+            // Told before recording starts.
+            let yes = prefs.stats_sites == Some(true);
+            if std::mem::replace(&mut sites, yes) != yes {
+                stats::record_sites(yes);
+            }
+            let now = (state.borrow_and_update().phase, prefs.stats);
             if last != Some(now) {
                 last = Some(now);
                 let (phase, on) = now;
