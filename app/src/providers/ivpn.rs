@@ -288,7 +288,8 @@ impl ServerList {
 
 const API: &str = "https://api.ivpn.net";
 const PORT: i32 = 2049;
-/// Automatic port: the default first, then the ones restrictive networks most often let through. Only those IVPN lists.
+/// Automatic port: the default first, then the ones restrictive networks most often let through, of those IVPN lists. Also
+/// the ports to choose from while its server list has none.
 const FALLBACK: [i32; 9] = [PORT, 443, 53, 80, 123, 2050, 1194, 500, 4500];
 const DNS: &str = "172.16.0.1";
 // AntiTracker's block list until one is picked: OISD Big, the one IVPN's plain AntiTracker uses.
@@ -643,7 +644,7 @@ fn session_body(token: &str) -> String {
 pub(crate) fn options(l: &ServerList) -> Vec<Opt> {
     let lists: Vec<(String, String)> =
         l.config.antitracker.lists.iter().map(|b| (format!("{}|{}", b.normal, b.hardcore), b.name.clone())).collect();
-    let mut ports = l.ports();
+    let mut ports = Some(l.ports()).filter(|p| !p.is_empty()).unwrap_or_else(|| FALLBACK.into());
     ports.sort();
     let ports = std::iter::once((AUTO.to_string(), "Automatic".to_string()))
         .chain(ports.into_iter().map(|p| (p.to_string(), format!("UDP {p}"))))
@@ -1825,6 +1826,10 @@ mod tests {
         for no in ["", "53", "5499", "20000", "29999", "65001", "abc", "-1", "+12345", "012345"] {
             assert!(!takes_port(&Ivpn, no), "{no}");
         }
+        // Without a list to say which, the ports it usually lists can be picked all the same.
+        let offered = options(&ServerList::default()).into_iter().find(|o| o.key == PORT_OPT).unwrap().choices;
+        let keys: Vec<&str> = offered.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(vec![AUTO, "53", "80", "123", "443", "500", "1194", "2049", "2050", "4500"], keys);
         let nl = Route::new("nl", by_code("ivpn", "NL"));
         let made = IndexMap::from([("nl".to_string(), link(Some(&list()), &nl.loc, &acct()).unwrap())]);
         let l = &ported(&setup(&[nl], &[(PORT_OPT, "12345")]), &made, &IndexMap::new())["nl"];
