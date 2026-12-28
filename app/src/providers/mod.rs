@@ -634,9 +634,9 @@ pub(crate) mod tests {
         f
     }
 
-    /// `sing-box check` on `f`, when a sing-box binary is at hand ($SING_BOX_CLI, else the one engine/build.sh
-    /// built, else sing-box-cli in $WORK or ~/.cache/unbraid-libbox); without one the check is skipped.
-    pub(crate) fn sing_box_check(f: &Path) {
+    /// A sing-box binary, when one is at hand: $SING_BOX_CLI, else the one engine/build.sh built, else sing-box-cli in
+    /// $WORK or ~/.cache/unbraid-libbox.
+    pub(crate) fn sing_box_cli() -> Option<PathBuf> {
         let home = std::env::var("HOME").unwrap_or_default();
         let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/out/sing-box-cli");
         let bin = std::env::var_os("SING_BOX_CLI")
@@ -646,10 +646,15 @@ pub(crate) mod tests {
                 PathBuf::from(std::env::var("WORK").unwrap_or_else(|_| format!("{home}/.cache/unbraid-libbox")))
                     .join("sing-box-cli")
             });
-        if !bin.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        bin.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).then_some(bin)
+    }
+
+    /// `sing-box check` on `f`; without a binary ([`sing_box_cli`]) the check is skipped.
+    pub(crate) fn sing_box_check(f: &Path) {
+        let Some(bin) = sing_box_cli() else {
             eprintln!("sing-box-cli not found: {} not checked", f.display());
             return;
-        }
+        };
         let mut child = Command::new(&bin)
             .args(["check", "-c"])
             .arg(f)

@@ -285,7 +285,7 @@ fn read(text: &str) -> Result<Cfg> {
 /// The PEM sections of `block`, each from its BEGIN line to the first END line of the same label, none overlapping. The
 /// END lines are found once and each BEGIN only moves forward through them, so a hostile block of thousands of BEGIN
 /// lines that never close costs no more than an ordinary one.
-fn pem_sections(block: &str) -> Vec<&str> {
+pub(crate) fn pem_sections(block: &str) -> Vec<&str> {
     let mut begins = Vec::new();
     let mut ends: HashMap<&str, VecDeque<regex::Match>> = HashMap::new();
     let mut at = 0;

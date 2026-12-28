@@ -40,6 +40,7 @@ pub mod providers;
 pub mod redact;
 pub mod releases;
 pub mod report;
+pub mod restore_traffic;
 pub mod rotation;
 pub mod site_import;
 pub mod sites;

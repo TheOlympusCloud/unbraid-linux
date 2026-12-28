@@ -214,6 +214,21 @@ pub fn matchers(key: &str, routed: &[&str]) -> Matchers {
     }
 }
 
+/// The keys the engine can't tell from `key` ([`matchers`]), the one that leads first: its group's, or for a program an app
+/// runs, that app's group and then the program. Empty when it is one of its own.
+pub fn sharing(key: &str) -> Vec<String> {
+    let unscanned = cache().at.is_none();
+    if unscanned {
+        scan();
+    }
+    if !key.starts_with('/') {
+        return cached(key).map(|a| a.group).unwrap_or_default();
+    }
+    let owner = cache().apps.iter().find(|a| matches(&a.matchers, key)).cloned();
+    let group = |a: DesktopApp| if a.group.is_empty() { vec![a.key] } else { a.group };
+    owner.map(|a| [group(a), vec![key.into()]].concat()).unwrap_or_default()
+}
+
 /// The program `key` runs as, to show or copy: itself for a program, an entry's first program file.
 pub fn program_of(key: &str) -> Option<String> {
     if key.starts_with('/') { Some(key.into()) } else { cached(key)?.matchers.paths.into_iter().next() }
@@ -1111,6 +1126,11 @@ mod tests {
         assert_eq!(Matchers::default(), matchers(&program, &["chrome", &program]));
         let lone = s(&tmp.path().join("elsewhere/tool"));
         assert_eq!(vec![lone.clone()], matchers(&lone, &[]).paths);
+        // The same, for the restore check: who goes together, the one that leads first.
+        assert_eq!(vec!["office", "calc", "writer", "helper"], sharing("writer"));
+        assert_eq!(vec!["chrome", "chrome-yt", "chrome-flatpak", &*program], sharing(&program));
+        assert_eq!(vec!["other".to_string(), canonical(&other)], sharing(&canonical(&other)));
+        assert!(["other", "gone", &*lone].iter().all(|k| sharing(k).is_empty()));
     }
 
     /// A new entry for a routed app's program (a menu editor's "Browser" running firefox, whose label sorts first) leads the
