@@ -24,12 +24,12 @@
 
 use crate::apps::Matchers;
 use crate::auto_switch::{self, Step as Switch};
-use crate::backup::{count, label, list};
+use crate::backup::{count, label, list, safe};
 use crate::compiler::{self, HOME_SWITCH, HOME_WG, Input, LOCAL_NAMES, TS_TAG, ipv4};
 use crate::dns_rules::TAILNET_DNS;
 use crate::error::Error;
 use crate::model::{
-    CABLE, DIRECT, Dns, DnsRule, Link, OWN, OvpnProfile, OwnServer, PREVIOUS, Route, Server, Setup, WIFI, WgPeer,
+    BLOCK, CABLE, DIRECT, Dns, DnsRule, Link, OWN, OvpnProfile, OwnServer, PREVIOUS, Route, Server, Setup, WIFI, WgPeer,
 };
 use crate::providers::{self, Provider};
 use crate::sites::{self, under};
@@ -586,27 +586,44 @@ struct Kin(HashMap<String, Rc<Vec<String>>>);
 
 impl Kin {
     /// Of every app `setups` route, `one` giving the keys that run as one program with a key, first the one that leads.
-    fn of(setups: [&Setup; 2], one: &dyn Fn(&str) -> Vec<String>) -> Kin {
+    /// None for more than [`MAX_APPS`]: `one` compares each with every app installed.
+    fn of(setups: [&Setup; 2], one: &dyn Fn(&str) -> Vec<String>) -> Option<Kin> {
         let live = setups.into_iter().flat_map(|s| s.apps.keys());
         let saved = setups.into_iter().flat_map(|s| s.profiles.iter().flat_map(|p| p.apps.keys()));
+        let all: BTreeSet<&String> = live.chain(saved).collect();
+        if all.len() > MAX_APPS {
+            return None;
+        }
         let mut groups: BTreeMap<String, IndexSet<String>> = BTreeMap::new();
-        for k in live.chain(saved).collect::<BTreeSet<_>>() {
+        for k in all {
             let group = one(k);
             if let Some(first) = group.first() {
                 groups.entry(first.clone()).or_default().extend(group);
             }
         }
         let shared = groups.into_values().filter(|g| g.len() > 1).map(|g| Rc::new(g.into_iter().collect::<Vec<_>>()));
-        Kin(shared.flat_map(|g| (*g).clone().into_iter().map(move |k| (k, g.clone()))).collect())
+        Some(Kin(shared.flat_map(|g| (*g).clone().into_iter().map(move |k| (k, g.clone()))).collect()))
     }
 
     fn group(&self, key: &str) -> Vec<String> {
         self.0.get(key).map_or_else(|| vec![key.into()], |g| (**g).clone())
     }
 
-    /// The first app of `keys`' program that `s` routes.
+    /// The app of `keys`' program whose route `s` gives it: the first routed one, else, of programs added by their file,
+    /// the one whose rule the engine meets first (each has the whole app's matchers).
     fn lead<'a>(&self, keys: &'a [String], s: &Setup) -> Option<&'a String> {
-        keys.iter().find(|k| s.apps.contains_key(*k))
+        let mut routed = keys.iter().filter(|k| s.apps.contains_key(*k));
+        let filter = &s.prefs.filter;
+        // As the compiler orders its app rules: Block, then by route. The default route has none, unless it is Direct
+        // with the filter.
+        let turn = |k: &String| match s.apps[k].as_str() {
+            BLOCK => (0, ""),
+            DIRECT if filter.through(k) => (1, compiler::FILTERED),
+            r if r == s.default_route && !(r == DIRECT && filter.direct && !filter.servers().is_empty()) => (2, r),
+            r => (1, r),
+        };
+        let programs = routed.clone().filter(|k| k.starts_with('/'));
+        routed.find(|k| !k.starts_with('/')).or_else(|| programs.min_by_key(|k| turn(k)))
     }
 }
 
@@ -1552,12 +1569,15 @@ fn check(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, budge
         return first.into_iter().chain(out).chain(wifi).collect();
     }
     let kin = Kin::of([current, next], one);
-    let own = found(current, next, &kin, budget);
-    let others: Vec<_> =
-        pairs(current, next).into_iter().map(|(when, a, b)| (when, found(&a, &b, &kin, budget), a)).collect();
+    let mut found = |a: &Setup, b: &Setup| match &kin {
+        Some(kin) => found(a, b, kin, budget),
+        None => Some(Found { cut: true, ..Found::default() }),
+    };
+    let own = found(current, next);
+    let others: Vec<_> = pairs(current, next).into_iter().map(|(when, a, b)| (when, found(&a, &b), a, b)).collect();
     // A provider's blocking is said where it answered traffic, in any of the setups compared.
     let mut answered: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
-    let every = || [&own].into_iter().chain(others.iter().map(|(_, f, _)| f)).flatten();
+    let every = || [&own].into_iter().chain(others.iter().map(|(_, f, ..)| f)).flatten();
     for (p, gone) in every().flat_map(|f| &f.answered) {
         answered.entry(p.clone()).or_default().extend(gone);
     }
@@ -1569,9 +1589,10 @@ fn check(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, budge
     };
     let (is_off, said): (Vec<Note>, Vec<Note>) = traffic(&own, current).into_iter().partition(|n| n.text == FILTER_OFF);
     first.extend(is_off);
-    out.extend(said);
-    for (when, f, a) in &others {
-        let said: Vec<Note> = traffic(f, a).into_iter().filter(|n| n.text != FILTER_OFF).collect();
+    out.extend(said.into_iter().chain(way_changes(current, next)));
+    for (when, f, a, b) in &others {
+        let said = traffic(f, a).into_iter().filter(|n| n.text != FILTER_OFF);
+        let said: Vec<Note> = said.chain(way_changes(a, b)).collect();
         if !said.is_empty() {
             out.push(note(when));
             out.extend(said);
@@ -1580,6 +1601,30 @@ fn check(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, budge
     out.extend(wifi);
     out.extend(cut.then(|| note(CUT)));
     first.into_iter().chain(out).collect()
+}
+
+/// What stays a VPN route by the exits, but hides less: a default that a proxy on this computer carries now, and routes in
+/// use that no longer go through another one first.
+fn way_changes(current: &Setup, next: &Setup) -> Vec<Note> {
+    let proxy = |s: &Setup| s.route(Some(&s.default_route)).map(|r| r.socks5.is_some());
+    let to_proxy = proxy(current) == Some(false) && proxy(next) == Some(true);
+    let mut out: Vec<Note> = to_proxy
+        .then(|| note("The default route goes to a proxy on this computer instead of a VPN."))
+        .into_iter()
+        .collect();
+    let hopped = |id: &str| current.route(Some(id)).is_some_and(|r| r.via.is_some());
+    let straight: Vec<String> = next
+        .active_routes()
+        .into_iter()
+        .filter(|r| r.via.is_none() && hopped(&r.id))
+        .map(|r| label(&r.name(), "a route with no visible name"))
+        .collect();
+    if !straight.is_empty() {
+        let (go, its) = if straight.len() == 1 { ("goes", "its server sees") } else { ("go", "their servers see") };
+        let names = list(&straight);
+        out.push(note(format!("{names} no longer {go} through another route first (Via), so {its} your own address.")));
+    }
+    out
 }
 
 /// What a restore does to the rules by Wi-Fi name: how many it sets, or that they stop; never a network's name, as no
@@ -1603,8 +1648,10 @@ fn host_of(remote: &str) -> &str {
     r.rsplit_once(':').map_or(r, |(host, _)| host).trim_matches(['[', ']'])
 }
 
-/// A host or name as a sentence shows it: at most 60 characters, its end kept (where names differ most).
+/// A host or name as a sentence shows it: without invisible characters, and at most 60, its end kept (where names differ
+/// most).
 fn shown(s: &str) -> String {
+    let s = &safe(s, usize::MAX);
     let n = s.chars().count();
     if n <= 60 { s.into() } else { format!("…{}", s.chars().skip(n - 59).collect::<String>()) }
 }
@@ -1837,7 +1884,7 @@ fn exit_changes(current: &Setup, next: &Setup) -> IndexSet<String> {
             _ => {}
         }
         if n.dns != c.dns {
-            let servers: Vec<String> = n.dns.iter().map(|d| shown(d)).collect();
+            let servers: Vec<String> = n.dns.iter().map(|d| label(&shown(d), "one with no visible name")).collect();
             out.insert(if servers.is_empty() {
                 format!("{who} no longer sets its own DNS servers.")
             } else {

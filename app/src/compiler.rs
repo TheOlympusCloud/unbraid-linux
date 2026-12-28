@@ -34,7 +34,7 @@ pub const TS_TAG: &str = "home-ts";
 pub const PROBE: &str = "probe";
 pub const CLASH: &str = "Another of your WireGuard connections uses this key on the same server with other settings. Use one config for both.";
 /// Apps set to Direct that pass through unbraid for its filter, as one group of app rules.
-const FILTERED: &str = "direct+filter";
+pub(crate) const FILTERED: &str = "direct+filter";
 const LAN: [&str; 6] =
     ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32"];
 pub const TAILNET: &str = "100.64.0.0/10";

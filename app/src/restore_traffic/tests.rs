@@ -711,6 +711,65 @@ fn apps_that_run_as_one_program_are_judged_together() {
     );
 }
 
+/// Two programs of one app without a route of its own: the engine meets the rule of the lowest route id first, whichever
+/// program it was set for, and a program on the default route has none.
+#[test]
+fn of_two_programs_the_first_rule_leads() {
+    let one = |_: &str| strs(&["org.b", "/opt/b/a", "/opt/b/b"]);
+    let on = |a: &[(&str, &str)]| Setup { apps: pairs(a), ..base() };
+    let check = |was: &[(&str, &str)], now: &[(&str, &str)]| notes(&on(was), &on(now), &one);
+    let direct = vec!["1 app goes from a VPN route to Direct."];
+    assert!(DIRECT < "w" && base().default_route.as_str() < "w");
+    // Both go Direct already.
+    assert_eq!(none(), check(&[("/opt/b/a", "w"), ("/opt/b/b", DIRECT)], &[("/opt/b/b", DIRECT)]));
+    assert_eq!(direct, check(&[("/opt/b/a", "w")], &[("/opt/b/a", "w"), ("/opt/b/b", DIRECT)]));
+    // The first rule was a VPN's: without it the program goes Direct.
+    let ch = |a: &[(&str, &str)]| {
+        let mut s = on(a);
+        s.routes.push(Route { id: "ch".into(), ..s.routes[0].clone() });
+        s
+    };
+    let both = ch(&[("/opt/b/a", DIRECT), ("/opt/b/b", "ch")]);
+    assert_eq!(direct, notes(&both, &ch(&[("/opt/b/a", DIRECT)]), &one));
+    let default = base().default_route;
+    assert_eq!(none(), check(&[("/opt/b/a", &default), ("/opt/b/b", DIRECT)], &[("/opt/b/b", DIRECT)]));
+}
+
+/// Grouping looks at every app installed for each routed one: more than are checked aren't grouped at all.
+#[test]
+fn too_many_apps_are_not_grouped() {
+    let apps = |n: usize| (0..n).map(|n| (format!("/opt/a{n}"), DIRECT.to_string())).collect::<IndexMap<_, _>>();
+    let profile = |n: usize| Profile { apps: apps(n), ..Profile::new("P", "nl") };
+    let never = |_: &str| -> Vec<String> { panic!("grouped") };
+    for s in [Setup { apps: apps(MAX_APPS + 1), ..base() }, Setup { profiles: vec![profile(MAX_APPS + 1)], ..base() }] {
+        assert_eq!(vec![CUT], notes(&base(), &s, &never));
+    }
+}
+
+/// The exits stay VPN routes, but what they hide changes.
+#[test]
+fn a_default_moved_to_a_proxy_and_a_dropped_hop_are_said() {
+    let mut s = with(base(), "p", OwnServer { socks5: Some(proxy(true)), ..server("sp") });
+    s.routes.iter_mut().find(|r| r.id == "w").unwrap().via = Some("nl".into());
+    s.apps = pairs(&[("org.a", "w")]);
+    let moved = "The default route goes to a proxy on this computer instead of a VPN.";
+    let to_proxy = Setup { default_route: "p".into(), ..s.clone() };
+    assert!(said(&s, &to_proxy).iter().any(|n| n == moved));
+    assert!(!said(&to_proxy, &to_proxy).iter().any(|n| n == moved));
+    assert!(!said(&Setup { default_route: DIRECT.into(), ..s.clone() }, &to_proxy).iter().any(|n| n == moved));
+    let mut straight = s.clone();
+    straight.routes.iter_mut().for_each(|r| r.via = None);
+    let dropped = said(&s, &straight);
+    assert_eq!(1, dropped.len(), "{dropped:?}");
+    assert!(
+        dropped[0].ends_with(" no longer goes through another route first (Via), so its server sees your own address.")
+    );
+    assert_eq!(none(), said(&straight, &s));
+    // In no use, it says nothing.
+    let idle = |s: &Setup| Setup { apps: IndexMap::new(), ..s.clone() };
+    assert_eq!(none(), said(&idle(&s), &idle(&straight)));
+}
+
 #[test]
 fn traffic_refused_now_that_would_go_out_is_said() {
     let on = |r: &str| Setup { apps: pairs(&[("org.a", r)]), sites: pairs(&[("example.com", r)]), ..base() };
@@ -1018,6 +1077,9 @@ fn a_filter_server_asked_directly_is_said() {
     let gone = Setup { home: Home::default(), ..here.clone() };
     assert!(said(&here, &gone).contains(&direct.to_string()));
     assert_eq!(vec!["The DNS filter changes to 10.20.0.53."], said(&here, &own("10.20.0.53")));
+    // Nothing in the file turns the sentence around.
+    let turned = said(&here, &own("10.20.0.53, \u{202E}9.9.9.9\u{202C}")).join(" ");
+    assert!(turned.contains("The DNS filter") && !turned.contains(['\u{202E}', '\u{202C}']), "{turned:?}");
     // On VPN routes, a failover taken away is the filter taken away.
     let routes =
         Setup { prefs: filtered(Filter { value: "10.20.0.53, 9.9.9.9".into(), ..on_routes(OWN).filter }), ..base() };

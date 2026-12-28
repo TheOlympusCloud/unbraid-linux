@@ -762,7 +762,7 @@ fn agree(a: &Setup, b: &Setup, at: &str) -> bool {
         )
     };
     let at = format!("{at}: {}\n -> {}", shown(a), shown(b));
-    let found = found(a, b, &Kin::of([a, b], &kin), &mut Budget::new(u64::MAX)).expect(&at);
+    let found = found(a, b, &Kin::of([a, b], &kin).unwrap(), &mut Budget::new(u64::MAX)).expect(&at);
     let [now, later, given] = expected(a, b);
     assert_eq!(now, found.losses, "now, {at}");
     assert_eq!(later, found.later, "later, {at}");
