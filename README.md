@@ -251,7 +251,7 @@ unbraid dns set adguard                                   # your first filter co
 unbraid dns set own --value "https://dns.example.com/dns-query, 9.9.9.9"  # up to three, asked in this order
 unbraid dns names set lan 192.168.1.1 --through tailscale  # printer.lan and the like, answered at home
 unbraid backup ~/setup.unbraid < ~/.passphrase            # your setup in a locked file; --include-keys for keys too
-unbraid restore ~/setup.unbraid --yes < ~/.passphrase     # what is here is kept as a profile, unless --no-keep
+unbraid restore ~/setup.unbraid --yes < ~/.passphrase     # the setup in use is kept as a profile; --no-keep
 unbraid server import ~/work.conf --for Work              # give a server restored without its keys its config again
 unbraid route list --json                                 # every command: --json, --help
 ```
@@ -553,9 +553,9 @@ website choices, favourites, profiles, own servers and settings. Your own server
 WireGuard, go in only with *Include server keys and passwords*, which needs a strong passphrase. Provider sign-ins, your
 Tailscale sign-in, trusted Wi-Fi and statistics never do. A lost passphrase can't be recovered.
 
-Before a restore, unbraid says what the file holds and asks. It ends the connection, and keeps the setup it replaces as
-profiles beside the restored one if you leave that on. Afterwards, sign in to each provider again. A server restored
-without its keys keeps its routes' apps offline until you give it its config again, on its provider's page in Settings
+Before a restore, unbraid says what the file holds and asks. If it is connected, it reconnects with the restored setup.
+With *Keep my current setup* on, the setup in use stays as one more profile; your other profiles are replaced. Provider
+sign-ins on this computer stay; on a new one, sign in to each provider again. A server restored without its keys keeps its routes' apps offline until you give it its config again, on its provider's page in Settings
 or with `--for` as above. Choices for apps that aren't installed yet are kept for 30 days.
 
 Backups made by the Android and Mac apps can't be restored here, nor this version's there: each names apps in its own
