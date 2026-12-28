@@ -18,7 +18,12 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| win.ui.set_backup(&key, on));
     });
     p.on_confirmed(|| {
-        with(|win| app::runtime().spawn(win.ui.clone().confirm_backup()));
+        with(|win| {
+            // At once: what is typed after the click wouldn't count.
+            BackupPage::get(&win.w).set_editable(false);
+            win.backup.borrow_mut().iter_mut().for_each(|v| v.editable = false);
+            app::runtime().spawn(win.ui.clone().confirm_backup());
+        });
     });
     p.on_close(|| {
         with(|win| win.ui.close_backup());
@@ -66,6 +71,7 @@ pub(super) fn show(win: &Win) {
     p.set_confirm(text(&v.confirm));
     p.set_ready(v.ready);
     p.set_busy(v.busy);
+    p.set_editable(v.editable);
     p.set_open(v.open);
     *last = Some(v);
 }

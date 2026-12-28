@@ -957,11 +957,29 @@ fn h_backup_and_restore() {
     SettingsPage::get(w).invoke_set_theme("Light".into());
     shot(&win, "16-backup-light", 1280, 800);
     SettingsPage::get(w).invoke_set_theme("Dark".into());
+    // Typed for real: the fields take text only while it counts, so none shows a passphrase the backup isn't locked with.
+    let pass = "correct horse battery staple";
+    let field = |y| {
+        click(w, 640.0, y);
+        pass.chars().for_each(|c| press(w, c));
+    };
+    dialog.invoke_typed("".into(), "".into());
+    shoot(w, 1280, 800, Duration::from_millis(300));
+    field(464.0);
+    shoot(w, 1280, 800, Duration::from_millis(300));
+    field(520.0);
+    assert!(dialog.get_ready() && dialog.get_editable());
+    dialog.set_editable(false);
+    press(w, 'x');
+    dialog.set_editable(true);
+    press(w, Key::End);
+    press(w, 'x');
+    press(w, Key::Backspace);
+    assert!(dialog.get_ready(), "the field took text while it was off");
     press(w, Key::Escape);
     wait_until(&win, "it closed", |_| !dialog.get_open());
 
     let before = app::store().current();
-    let pass = "correct horse battery staple";
     let file = folders().join("a.unbraid");
     backup::write(&file, &backup::make(&before, false, pass).unwrap()).unwrap();
     edit(|s| {
@@ -972,6 +990,7 @@ fn h_backup_and_restore() {
     shot(&win, "17-restore-open", 1280, 800);
     dialog.invoke_typed(pass.into(), "".into());
     dialog.invoke_confirmed();
+    assert!(!dialog.get_editable(), "from the click on");
     wait_until(&win, "the review", |_| dialog.get_confirm() == "Restore" && dialog.get_ready());
     assert!(app::store().current().sites.contains_key("later.example"), "nothing changed yet");
     // The dialog is as tall as what it holds: its padding shows under the button, whose fill is the accent.

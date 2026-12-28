@@ -99,6 +99,8 @@ export component DialogField inherits Rectangle {
     in property <string> placeholder;
     in property <bool> secret;
     in property <bool> single-line: true;
+    // Off, what it holds still shows but can't change.
+    in property <bool> enabled: true;
     // The surface the field sits on: the floating label cuts the outline with it.
     in property <color> ground: Ink.surface;
     callback changed(text: string);
@@ -138,7 +140,8 @@ export component DialogField inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 text <=> root.value;
-                color: Ink.text;
+                read-only: !root.enabled;
+                color: root.enabled ? Ink.text : Ink.dim;
                 font-family: Type.mono;
                 font-size: 13px;
                 input-type: root.secret && !root.shown ? InputType.password : InputType.text;

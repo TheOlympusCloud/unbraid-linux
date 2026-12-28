@@ -34,6 +34,8 @@ export global BackupPage {
     in property <string> confirm;
     in property <bool> ready;
     in property <bool> busy;
+    // The fields can change: not while what was typed is in use.
+    in property <bool> editable;
     callback typed(pass: string, again: string);
     callback set(key: string, on: bool);
     callback confirmed();
@@ -144,6 +146,7 @@ export component BackupDialog inherits Modal {
                 if BackupPage.fields > 0: DialogField {
                     label: "Passphrase";
                     secret: true;
+                    enabled: BackupPage.editable;
                     value <=> root.pass;
                     changed => {
                         BackupPage.typed(root.pass, root.again);
@@ -157,6 +160,7 @@ export component BackupDialog inherits Modal {
                 if BackupPage.fields > 1: DialogField {
                     label: "Passphrase again";
                     secret: true;
+                    enabled: BackupPage.editable;
                     value <=> root.again;
                     changed => {
                         BackupPage.typed(root.pass, root.again);
