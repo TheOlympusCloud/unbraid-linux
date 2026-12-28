@@ -2,7 +2,7 @@
 //! What it holds is in memory only: the passphrase, the file and what it opens to never reach the disk or the log.
 
 use super::*;
-use crate::backup::{self, Contents, Reason, Review, Unwritten};
+use crate::backup::{self, Contents, Reason, Review, Unwritten, count};
 use crate::ui::Ui;
 use crate::ui::importer;
 use std::path::PathBuf;
@@ -59,10 +59,6 @@ pub(super) fn backup_page() -> Vec<Group> {
 }
 
 // ---- what a restore says -----------------------------------------------------------------------------------------------
-
-fn count(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
-}
 
 /// What setup `s` holds, counted.
 fn held(s: &Setup) -> String {

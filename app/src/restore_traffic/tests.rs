@@ -1217,6 +1217,8 @@ fn a_changed_openvpn_identity_is_shown() {
         ("remote-cert-ku a0", "remote-cert-ku 80", true),
         ("remote-cert-eku \"TLS Web Server Authentication\"", "remote-cert-eku 1.3.6.1.5.5.7.3.1", false),
         ("remote-cert-eku 1.3.6.1.5.5.7.3.1", "remote-cert-tls server", true),
+        ("remote-cert-eku \"Microsoft Commercial Code Signing\"", "remote-cert-eku 1.3.6.1.4.1.311.2.1.22", false),
+        ("remote-cert-eku \"Microsoft Individual Code Signing\"", "remote-cert-eku 1.3.6.1.4.1.311.2.1.21", false),
     ] {
         check(&config(&a, &format!("{was}\n")), &config(&a, &format!("{now}\n")), changed);
     }

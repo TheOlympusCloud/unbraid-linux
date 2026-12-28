@@ -112,13 +112,9 @@ pub fn server_change_text(s: &Setup, node: Option<SignIn>, vpn: &VpnState) -> Op
             _ => Some("the routes through the old server's exit nodes are removed".into()),
         },
     ];
-    let goes = match &goes.into_iter().flatten().collect::<Vec<String>>()[..] {
-        [] => None,
-        [one] => Some(one.clone()),
-        [first @ .., last] => Some(format!("{} and {last}", first.join(", "))),
-    };
+    let goes: Vec<String> = goes.into_iter().flatten().collect();
     let text = [
-        goes.map(|g| format!("If you change the server, {g}.")),
+        (!goes.is_empty()).then(|| format!("If you change the server, {}.", crate::backup::list(&goes))),
         (!gone.is_empty()).then(|| routes::affected(s, &gone)),
         (joined && !connected).then(|| {
             let connect = if s.tailscale() { "Connect" } else { "Turn Tailscale on and connect" };

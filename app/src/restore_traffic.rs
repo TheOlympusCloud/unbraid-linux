@@ -24,7 +24,7 @@
 
 use crate::apps::Matchers;
 use crate::auto_switch::{self, Step as Switch};
-use crate::backup::label;
+use crate::backup::{count, label, list};
 use crate::compiler::{self, HOME_SWITCH, HOME_WG, Input, LOCAL_NAMES, TS_TAG, ipv4};
 use crate::dns_rules::TAILNET_DNS;
 use crate::error::Error;
@@ -397,7 +397,7 @@ fn resolvers(list: &[Value], s: &Setup) -> Option<HashMap<String, Rc<Resolves>>>
     by_tag.iter().map(read).collect()
 }
 
-/// What a rule does and what may hold it: everything a rule inside it takes from it.
+/// Reads a config's rules into [`Rule`]s. `dns`: its DNS rules, not the route's.
 struct Reader<'a> {
     lists: &'a mut Lists,
     servers: &'a HashMap<String, Rc<Resolves>>,
@@ -1450,7 +1450,7 @@ fn found(current: &Setup, next: &Setup, kin: &Kin, budget: &mut Budget) -> Optio
 
 // ---- in sentences ----------------------------------------------------------------------------------------------------
 
-/// A sentence, with the loss and what it is said for when it comes from the walk.
+/// A sentence, and what it is said for when it comes from the walk.
 #[derive(Clone, Debug, PartialEq)]
 struct Note {
     text: String,
@@ -1597,19 +1597,6 @@ fn wifi_note(current: &Setup, next: &Setup) -> Option<String> {
     ))
 }
 
-fn count(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
-}
-
-fn list<S: AsRef<str>>(parts: &[S]) -> String {
-    let parts: Vec<&str> = parts.iter().map(S::as_ref).collect();
-    match &parts[..] {
-        [] => String::new(),
-        [one] => one.to_string(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
-    }
-}
-
 /// The host of "host:port" or "host:port/network".
 fn host_of(remote: &str) -> &str {
     let r = remote.split('/').next().unwrap_or(remote);
@@ -1666,7 +1653,7 @@ struct Exit {
 }
 
 /// The names of extended key usages that the verifier takes for their number.
-const USAGES: [(&str, &str); 14] = [
+const USAGES: [(&str, &str); 16] = [
     ("server", "1.3.6.1.5.5.7.3.1"),
     ("TLS Web Server Authentication", "1.3.6.1.5.5.7.3.1"),
     ("client", "1.3.6.1.5.5.7.3.2"),
@@ -1679,6 +1666,8 @@ const USAGES: [(&str, &str); 14] = [
     ("Time Stamping", "1.3.6.1.5.5.7.3.8"),
     ("OCSP Signing", "1.3.6.1.5.5.7.3.9"),
     ("Any Extended Key Usage", "2.5.29.37.0"),
+    ("Microsoft Individual Code Signing", "1.3.6.1.4.1.311.2.1.21"),
+    ("Microsoft Commercial Code Signing", "1.3.6.1.4.1.311.2.1.22"),
     ("Microsoft Server Gated Crypto", "1.3.6.1.4.1.311.10.3.3"),
     ("Netscape Server Gated Crypto", "2.16.840.1.113730.4.1"),
 ];

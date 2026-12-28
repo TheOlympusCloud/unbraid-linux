@@ -447,6 +447,21 @@ pub fn label(name: &str, or: &str) -> String {
     if BLANK.is_match(&n) { or.into() } else { n.trim().into() }
 }
 
+/// "1 route", "2 routes".
+pub(crate) fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "a, b and c".
+pub(crate) fn list<S: AsRef<str>>(parts: &[S]) -> String {
+    let parts: Vec<&str> = parts.iter().map(S::as_ref).collect();
+    match &parts[..] {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
 // ---- its checks --------------------------------------------------------------------------------------------------
 
 fn bad(what: &str) -> Failed {
