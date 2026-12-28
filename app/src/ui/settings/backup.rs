@@ -152,6 +152,7 @@ pub fn summary(c: &Contents, here: &Setup, r: &Review, keep: bool, accounts: &In
             (true, false) => small("Your home WireGuard on this computer is removed: this backup has none.", true),
         });
     }
+    out.extend(r.notes.iter().map(|n| small(n.as_str(), true)));
     out
 }
 
@@ -652,7 +653,7 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::backup::tests::{full, through_file};
-    use crate::model::{DIRECT, Location, OwnServer, Profile};
+    use crate::model::{BLOCK, DIRECT, Location, OwnServer, Profile};
     use crate::ui::tests::{World, base, until, world};
 
     fn check(a: &Ask) -> Review {
@@ -762,7 +763,11 @@ mod tests {
         assert_eq!(0o600, std::fs::metadata(&file).unwrap().permissions().mode() & 0o777);
 
         // Another setup here by now.
-        let here = Setup { apps: IndexMap::from([("mail".into(), "us".into())]), ..base() };
+        let here = Setup {
+            apps: IndexMap::from([("mail".into(), "us".into())]),
+            sites: IndexMap::from([("ads.example".into(), BLOCK.into())]),
+            ..base()
+        };
         w.ui.store().update(|_| here.clone());
         w.ui.rt().block_on(w.ui.open_backup(file));
         assert_eq!(Step::Open, step(&w));
@@ -780,6 +785,8 @@ mod tests {
         let v = view(&w);
         assert!(all(&v).contains("7 routes, 6 app choices, 2 websites, 2 profiles, 5 own servers"), "{}", all(&v));
         assert!(all(&v).contains("Routes on Mullvad stay blocked until you sign in."), "{}", all(&v));
+        let lost = "1 website that is blocked now goes Direct.";
+        assert!(v.lines.iter().any(|l| l.text == lost && l.small && l.bad), "{}", all(&v));
         assert_eq!(vec!["keep"], v.choices.iter().map(|c| c.key.as_str()).collect::<Vec<_>>());
         w.ui.viewing.send_replace(Some("gone".into()));
         go();

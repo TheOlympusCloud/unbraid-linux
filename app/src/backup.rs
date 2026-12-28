@@ -17,7 +17,9 @@ use crate::model::{
     BLOCK, CABLE, DIRECT, Home, Location, MAX_PROFILES, MAX_WIFI_RULES, OwnServer, Route, Server, Setup, Socks5Profile,
     SsProfile, VERSION, WIFI, WgPeer, is_ipv4, take_graphemes, wifi_name,
 };
-use crate::{compiler, dns_rules, fortinet, link_picker, manual, providers, sites, socks5, wg_conf};
+use crate::{
+    apps, compiler, dns_rules, fortinet, link_picker, manual, providers, restore_traffic, sites, socks5, wg_conf,
+};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
@@ -856,12 +858,17 @@ pub struct Review {
     pub keep_as: Option<String>,
     /// How many own servers are left without their config.
     pub missing: usize,
+    /// What it makes weaker for each app and website, in sentences ([`restore_traffic::notes`]).
+    pub notes: Vec<String>,
 }
 
+/// Slow for a large setup: never on the window's thread.
 pub fn review(here: &Setup, c: &Contents, keep: bool, now: i64) -> Review {
     let plain = restored(here, c, false, now).expect("only keeping can lack room");
     let kept = restored(here, c, true, now).filter(|_| !here.untouched());
+    let target = kept.as_ref().filter(|_| keep).unwrap_or(&plain);
     Review {
+        notes: restore_traffic::notes(here, target, &apps::sharing),
         here: here.clone(),
         weak: weak(&plain, here),
         keep_as: kept.as_ref().and_then(|s| Some(s.profiles.last()?.name.clone())),

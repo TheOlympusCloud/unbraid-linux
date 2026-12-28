@@ -130,6 +130,9 @@ mod tests {
         assert_eq!(FAILED, put(true, false, false, "wrong").code);
         let r = put(false, false, false, pass);
         assert!(r.code == ASK && r.text.contains("Again with --yes") && r.text.contains("Old setup"), "{}", r.text);
+        // What would be less protected is said before it is asked.
+        let notes = backup::review(&base(), &backup::open(&sealed, pass).unwrap(), true, 0).notes;
+        assert!(!notes.is_empty() && notes.iter().all(|n| r.text.contains(n)), "{notes:?} in {}", r.text);
         assert_eq!(base(), to.setup());
         let r = put(true, false, false, pass);
         assert_eq!(OK, r.code, "{}", r.text);
