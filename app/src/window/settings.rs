@@ -170,7 +170,7 @@ fn change_proxy(id: &str, f: impl FnOnce(&mut Socks5Profile)) {
 /// Starting at login changed: written, then read back as the page shows it.
 fn login(on: bool, connect: Option<bool>, minimised: Option<bool>) {
     if let Err(e) = Autostart::user().set(on, connect, minimised) {
-        crate::log::w("Unbraid", &format!("autostart: {e}"));
+        crate::log::w("Unbraid", &format!("autostart: {}", crate::redact::log(&e)));
     }
     page(|g| g.login = None);
 }

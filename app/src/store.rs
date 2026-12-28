@@ -227,7 +227,7 @@ impl Store {
         let trouble = if self.sealed()
             && let Err(e) = self.key()
         {
-            crate::log::e("Unbraid", &format!("store: no key: {e}"));
+            crate::log::e("Unbraid", &format!("store: no key: {}", crate::redact::log(&e)));
             self.setup.send_replace(Setup::fresh());
             self.accounts.send_replace(IndexMap::new());
             Some(Trouble::Key)

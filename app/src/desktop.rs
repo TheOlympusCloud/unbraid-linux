@@ -158,7 +158,7 @@ async fn choose(
 ) -> Vec<PathBuf> {
     match portal_pick(method, title, options).await {
         Ok(picked) => return picked,
-        Err(e) => crate::log::i("Unbraid", &format!("file chooser: no portal ({e})")),
+        Err(e) => crate::log::i("Unbraid", &format!("file chooser: no portal ({})", crate::redact::log(&e))),
     }
     for (prog, args) in [("zenity", zenity), ("kdialog", kdialog)] {
         // Plain arguments, never a shell: the title is ours, but a path is the user's.

@@ -268,7 +268,7 @@ impl Tray {
                     }
                     Err(e) => {
                         failed.store(false, Ordering::Relaxed);
-                        crate::log::w("Unbraid", &format!("tray: {e}"));
+                        crate::log::w("Unbraid", &format!("tray: {}", crate::redact::log(&e)));
                     }
                 }
             });
