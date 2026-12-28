@@ -441,6 +441,19 @@ pub struct Route {
 }
 
 impl Route {
+    /// The own server this route goes through, as it holds its config: the reverse of [`OwnServer::on`].
+    pub fn server(&self) -> OwnServer {
+        OwnServer {
+            id: self.own.clone().unwrap_or_default(),
+            wg: self.wg.clone(),
+            ovpn: self.ovpn.clone(),
+            ss: self.ss.clone(),
+            forti: self.forti.clone(),
+            socks5: self.socks5.clone(),
+            keyless: self.keyless,
+        }
+    }
+
     pub fn new(id: &str, loc: Location) -> Self {
         Route {
             id: id.into(),
@@ -796,32 +809,6 @@ impl OwnServer {
         } else {
             "SS"
         }
-    }
-}
-
-/// Gives a server's config, whichever kind it is, the name `n`.
-pub fn name_all(
-    n: &str,
-    wg: &mut Option<WgPeer>,
-    ovpn: &mut Option<OvpnProfile>,
-    ss: &mut Option<SsProfile>,
-    forti: &mut Option<FortiProfile>,
-    socks5: &mut Option<Socks5Profile>,
-) {
-    if let Some(w) = wg {
-        w.name = n.into();
-    }
-    if let Some(o) = ovpn {
-        o.name = n.into();
-    }
-    if let Some(x) = ss {
-        x.name = n.into();
-    }
-    if let Some(f) = forti {
-        f.name = n.into();
-    }
-    if let Some(p) = socks5 {
-        p.name = n.into();
     }
 }
 
@@ -1569,17 +1556,18 @@ impl Setup {
     }
 
     /// The proxy `was` changed to `to`, on its routes too; none when it isn't as it was any more. Its UDP stays allowed
-    /// only for the listener, program and login it was allowed for.
+    /// only for the listener, program and login it was allowed for. One that waits for the login a backup left out
+    /// ([`OwnServer::keyless`]) waits until one is typed.
     pub fn with_proxy(&self, was: &OwnServer, to: Socks5Profile) -> Option<Setup> {
         let old = was.socks5.as_ref()?;
         let same = Socks5Profile { name: old.name.clone(), allow_udp: old.allow_udp, ..to.clone() } == *old;
-        let to = Some(Socks5Profile { allow_udp: to.allow_udp && same, ..to });
+        let keyless = was.keyless && to.username.is_empty();
+        let to = Some(Socks5Profile { allow_udp: to.allow_udp && same && !keyless, ..to });
         let mut s = self.clone();
-        // Typed again, its login is what the user wants, also when it was left out of a backup.
         let v = s.servers.iter_mut().find(|v| *v == was)?;
-        (v.socks5, v.keyless) = (to.clone(), false);
+        (v.socks5, v.keyless) = (to.clone(), keyless);
         for r in s.routes.iter_mut().filter(|r| r.own.as_ref() == Some(&was.id) && r.socks5.is_some()) {
-            (r.socks5, r.keyless) = (to.clone(), false);
+            (r.socks5, r.keyless) = (to.clone(), keyless);
         }
         Some(s)
     }
@@ -1607,15 +1595,7 @@ impl Setup {
             if r.own.as_ref().is_some_and(|own| s.servers.iter().any(|v| v.id == *own)) {
                 continue;
             }
-            let v = OwnServer {
-                id: new_server_id(&s.servers),
-                wg: r.wg.clone(),
-                ovpn: r.ovpn.clone(),
-                ss: r.ss.clone(),
-                forti: r.forti.clone(),
-                socks5: r.socks5.clone(),
-                keyless: r.keyless,
-            };
+            let v = OwnServer { id: new_server_id(&s.servers), ..r.server() };
             let same = |o: &&OwnServer| OwnServer { id: v.id.clone(), ..(*o).clone() } == v;
             r.own = Some(match s.servers.iter().find(same) {
                 Some(o) => o.id.clone(),

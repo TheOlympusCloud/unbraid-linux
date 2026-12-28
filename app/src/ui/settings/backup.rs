@@ -28,6 +28,9 @@ pub const TAKEN: &str =
 pub const UNWRITTEN: &str = "Couldn't save the backup there. Try another place.";
 /// Said when the setup changed while it was being replaced.
 const BUSY: &str = "Couldn't restore: your settings changed meanwhile. Try again.";
+/// Said before a restore while connected.
+pub const RECONNECTS: &str =
+    "unbraid is connected. It reconnects with the restored setup, and apps may be offline for a few seconds.";
 const PICK: &str = "Restore a backup";
 const SAVE: &str = "Save the backup";
 
@@ -417,9 +420,7 @@ pub fn flow_view(f: &Flow, here: &Setup, accounts: &IndexMap<String, String>, co
             };
             v.lines = summary(c, here, r, f.keep, accounts);
             if connected {
-                let text = "unbraid is connected. It reconnects with the restored setup, and apps may be offline for a \
-                            few seconds.";
-                v.lines.push(small(text, false));
+                v.lines.push(small(RECONNECTS, false));
             }
             if !r.weak.is_empty() {
                 v.choices.push(Choice {

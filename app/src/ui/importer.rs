@@ -221,6 +221,9 @@ impl Draft {
             socks5::checked(typed).map(|p| {
                 let held = Ports::default().held(p.port);
                 let (program, says) = socks5::runner(held, p.port, p.program.as_deref());
+                let missing = was.as_ref().is_some_and(|v| v.keyless) && p.username.is_empty();
+                let missing = missing.then(|| "Its login is missing: its apps stay offline until you type it.".into());
+                let says = missing.into_iter().chain(says).reduce(|a: String, b| format!("{a} {b}"));
                 let id = was.map(|v| v.id).unwrap_or_default();
                 let p = Socks5Profile { program, ..p };
                 self.accepted(says).then(|| OwnServer { id, socks5: Some(p), ..server(None, None, None) })
@@ -428,6 +431,13 @@ mod tests {
         let p = prompt(&d);
         assert_eq!((port.as_str(), "ana", "pw"), (p.link.as_str(), p.user.as_str(), p.pass.as_str()));
         d.edited("Tunnel", "", "", &port, "", "");
+        // Restored without its login: that is said while none is typed.
+        let mut bare = d.clone();
+        bare.proxy.as_mut().unwrap().was.as_mut().unwrap().keyless = true;
+        assert!(bare.import().is_none() && prompt(&bare).warning.starts_with("Its login is missing"));
+        assert!(bare.import().is_some(), "said once");
+        bare.edited("Tunnel", "ana", "pw", &port, "", "");
+        assert!(bare.import().is_some(), "nothing to say");
         let to = d.import().expect("saved at once");
         let p = to.socks5.unwrap();
         assert_eq!(("p", "Tunnel", true, Some(&me)), (&*to.id, &*p.name, p.username.is_empty(), p.program.as_ref()));

@@ -28,8 +28,8 @@ use crate::error::{Challenge, Error, SlotsFull};
 use crate::exit_check::{self, ExitReport};
 use crate::manual::clean_name;
 use crate::model::{
-    CarriesDefault, Country, DIRECT, Home, Location, MAX_PROFILES, OwnServer, PREVIOUS, Prefs, Profile, Route, Setup,
-    Socks5Profile, name_all, new_server_id,
+    CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, PREVIOUS,
+    Prefs, Profile, Route, Setup, Socks5Profile, SsProfile, WgPeer, new_server_id,
 };
 use crate::prefs::SharedPreferences;
 use crate::providers::proton::{self, ProtonVpn};
@@ -416,6 +416,32 @@ fn next_hue(s: &Setup) -> i32 {
 /// The viewed profile, if it exists in `s` and isn't the one in use: edits go to it alone.
 fn draft_of(viewing: Option<&str>, s: &Setup) -> Option<String> {
     viewing.filter(|n| Some(*n) != s.profile.as_deref() && s.profiles.iter().any(|p| p.name == *n)).map(str::to_string)
+}
+
+/// Gives a server's config, whichever kind it is, the name `n`.
+fn name_all(
+    n: &str,
+    wg: &mut Option<WgPeer>,
+    ovpn: &mut Option<OvpnProfile>,
+    ss: &mut Option<SsProfile>,
+    forti: &mut Option<FortiProfile>,
+    socks5: &mut Option<Socks5Profile>,
+) {
+    if let Some(w) = wg {
+        w.name = n.into();
+    }
+    if let Some(o) = ovpn {
+        o.name = n.into();
+    }
+    if let Some(x) = ss {
+        x.name = n.into();
+    }
+    if let Some(f) = forti {
+        f.name = n.into();
+    }
+    if let Some(p) = socks5 {
+        p.name = n.into();
+    }
 }
 
 /// `f` as straight RGBA: a PNG at its own size, an SVG drawn to fill 96 px.
@@ -1692,6 +1718,9 @@ impl Ui {
     /// Saved proxy `was` becomes `to`, on its routes too ([`Setup::with_proxy`]); why it can't. Without its program
     /// named it carries the apps on it only, so that is refused while it carries more.
     pub fn change_proxy(&self, was: &OwnServer, to: Socks5Profile) -> Result<(), String> {
+        if was.keyless && to.username.is_empty() && to.allow_udp {
+            return Err(format!("Type {}'s login first: the backup it came from was saved without it.", was.name()));
+        }
         let mut said = Err("This server has changed meanwhile. Try again.".to_string());
         self.store.edit(|s| {
             let Some(n) = s.with_proxy(was, to) else { return s.clone() };
@@ -2263,7 +2292,6 @@ impl Ui {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::{FortiProfile, WgPeer};
 
     /// The connection, as these tests have it: commands do nothing, work that needs the VPN off runs unless
     /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says and goes unless [`ctl::KEEPS_NODE`] or

@@ -4,6 +4,7 @@ use super::*;
 use crate::backup::{self, Unwritten};
 use crate::ui::Ui;
 use crate::ui::settings::backup as logic;
+use crate::vpn::Phase;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -20,6 +21,7 @@ pub struct BackupArgs {
 
 #[derive(Args, Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RestoreArgs {
+    /// The backup file to restore
     pub file: PathBuf,
     /// Yes, replace the setup here
     #[arg(long)]
@@ -72,6 +74,9 @@ pub(super) fn restore(ui: &Arc<Ui>, a: &RestoreArgs) -> Reply {
     said.extend(
         r.keep_as.iter().filter(|_| !a.no_keep).map(|n| format!("Your current setup is kept as the profile {n}.")),
     );
+    if ui.live().state().phase == Phase::On {
+        said.push(logic::RECONNECTS.into());
+    }
     let mut again = vec![];
     if !a.yes {
         again.push("--yes");

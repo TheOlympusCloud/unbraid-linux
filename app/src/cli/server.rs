@@ -193,7 +193,7 @@ fn found(s: &Setup, port: u16) -> Result<(Option<String>, String), Reply> {
 /// `v` changed to `to`, UDP allowed again only when `udp` says so.
 fn change_proxy(ui: &Arc<Ui>, v: &OwnServer, to: Socks5Profile, udp: Option<bool>) -> Reply {
     let to = match socks5::checked(to) {
-        Ok(p) => p,
+        Ok(p) => Socks5Profile { allow_udp: p.allow_udp || udp == Some(true), ..p },
         Err(e) => return Reply::fail(USAGE, e.to_string()),
     };
     let before = v.socks5.as_ref().is_some_and(|p| p.allow_udp);
@@ -210,7 +210,11 @@ fn change_proxy(ui: &Arc<Ui>, v: &OwnServer, to: Socks5Profile, udp: Option<bool
     }
     let Some(v) = now(&v.id) else { return Reply::fail(FAILED, "That server is gone") };
     let off = before && udp.is_none() && v.socks5.as_ref().is_some_and(|p| !p.allow_udp);
-    let text = if off { "UDP is off now: it was allowed for the proxy as it was" } else { "" };
+    let text = match () {
+        _ if v.keyless => "It still needs its login: --username with --password-stdin or --password-file",
+        _ if off => "UDP is off now: it was allowed for the proxy as it was",
+        _ => "",
+    };
     Reply::ok(text).with(server_json(&ui.store().current(), &v))
 }
 
@@ -474,6 +478,23 @@ mod tests {
         let route = s.route(Some("x1")).unwrap();
         assert_eq!((None, Some("pw")), (s.needs_config(route), route.ss.as_ref().map(|x| x.password.as_str())));
         assert!(give("Outline é").text.contains("has its config"));
+
+        // A proxy waits for its login, whatever else changes.
+        let id = "s5";
+        let set = |port, username: Option<&str>, udp| {
+            let password = username.map(|_| "pw".to_string());
+            let secret = Secret { password, ..Secret::default() };
+            let (server, username) = (id.to_string(), username.map(String::from));
+            ask(&w, Cmd::Server(ServerCmd::SetProxy { server, port, username, secret, program: None, udp }))
+        };
+        let proxy = || w.setup().servers.iter().find(|v| v.id == id).cloned().unwrap();
+        let r = set(Some(1081), None, None);
+        assert!(r.code == OK && r.text.contains("still needs its login") && proxy().keyless, "{r:?}");
+        let r = set(Some(1082), None, Some(Switch::On));
+        assert!(r.code == FAILED && r.text.contains("login first"), "{r:?}");
+        assert_eq!((1081, true), (proxy().socks5.unwrap().port, proxy().keyless), "nothing changed");
+        let r = set(None, Some("ana"), Some(Switch::On));
+        assert_eq!((OK, false, true), (r.code, proxy().keyless, proxy().socks5.unwrap().allow_udp), "{r:?}");
     }
 
     /// A proxy on this computer: saved with the program that listens on its port kept on Direct, or without one, when it

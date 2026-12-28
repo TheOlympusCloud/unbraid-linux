@@ -484,7 +484,7 @@ fn valid(mut s: Setup) -> Result<Setup> {
     }
     for r in &s.routes {
         let own = r.own.as_deref().and_then(|id| servers.get(id));
-        let n = configs(&through(r)) + usize::from(r.ts_exit.is_some());
+        let n = configs(&r.server()) + usize::from(r.ts_exit.is_some());
         need(n <= 1, "a route has more than one exit")?;
         let known = n == 1 || providers::get(&r.loc.provider).is_some();
         need(known, "a route uses a provider this unbraid doesn't know")?;
@@ -492,14 +492,17 @@ fn valid(mut s: Setup) -> Result<Setup> {
         // A route saved without keys gets them back only through its own server, saved without them too.
         need(r.keyless == own.is_some_and(|v| v.keyless), "a route and its own server don't match")?;
         need(!r.keyless || own.is_some_and(|v| v.on(r.clone()) == *r), "a route and its own server don't match")?;
+        // A proxy is this computer's own: only its server's page says whose program it is.
+        let proxy = r.socks5.is_none() || own.is_some();
+        need(proxy && own.is_none_or(|v| v.socks5 == r.socks5), "a proxy and its route don't match")?;
         if r.own_server() {
-            server(&through(r))?;
+            server(&r.server())?;
         }
         let places = compiler::destinations(&r.destinations.join(" ")).is_some_and(|d| d == r.destinations);
         need(places, "a route's domains and networks are damaged")?;
     }
     if let Some(w) = &s.home.wg {
-        server(&OwnServer { wg: Some(w.clone()), ..through(&Route::new("home", Location::default())) })?;
+        server(&OwnServer { wg: Some(w.clone()), ..Route::new("home", Location::default()).server() })?;
     }
     need(s.home.domains.iter().all(|d| compiler::is_domain(d)), "a domain reached through Tailscale is damaged")?;
 
@@ -570,19 +573,6 @@ fn runs(s: Setup) -> crate::error::Result<String> {
     );
     let blocked = p.blocked.keys().cloned().collect();
     compiler::compile(&compiler::Input { blocked, ..compiler::Input::new(s, p.links, "app.unbraid", false, "", "") })
-}
-
-/// Route `r`'s config as the own server it is a copy of.
-fn through(r: &Route) -> OwnServer {
-    OwnServer {
-        id: r.own.clone().unwrap_or_default(),
-        wg: r.wg.clone(),
-        ovpn: r.ovpn.clone(),
-        ss: r.ss.clone(),
-        forti: r.forti.clone(),
-        socks5: r.socks5.clone(),
-        keyless: r.keyless,
-    }
 }
 
 fn configs(v: &OwnServer) -> usize {
@@ -676,7 +666,7 @@ fn shadowsocks(x: &SsProfile) -> bool {
 /// Own servers in `s` an import would warn about, unless `accepted` (the setup here, which accepted them at their
 /// import) has the very same config: "name: what is weak", once each.
 pub fn weak(s: &Setup, accepted: &Setup) -> Vec<String> {
-    let all = |s: &Setup| s.servers.iter().cloned().chain(s.routes.iter().map(through)).collect::<Vec<_>>();
+    let all = |s: &Setup| s.servers.iter().cloned().chain(s.routes.iter().map(Route::server)).collect::<Vec<_>>();
     let known = all(accepted);
     let mut out = IndexSet::new();
     for v in all(s).iter().filter(|v| !v.keyless) {

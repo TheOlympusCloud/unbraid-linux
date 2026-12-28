@@ -349,6 +349,24 @@ fn a_route_and_its_own_server_must_match() {
     }
 }
 
+/// A proxy runs on this computer: a route can't bring one that its own server doesn't have.
+#[test]
+fn a_proxys_route_must_be_its_servers() {
+    let other = |f: fn(&mut Route)| {
+        let mut s = full();
+        f(s.routes.iter_mut().find(|r| r.id == "p1").unwrap());
+        refused(s)
+    };
+    for said in [
+        other(|r| r.socks5.as_mut().unwrap().port = 1081),
+        other(|r| r.socks5 = Some(Socks5Profile { program: None, ..socks() })),
+        other(|r| r.own = None),
+        other(|r| r.own = Some("gone".into())),
+    ] {
+        assert!(said.contains("a proxy and its route don't match"), "{said}");
+    }
+}
+
 /// Everything of the app's own is in it, and put back on the same computer it runs as before.
 #[test]
 fn a_full_setup_round_trips_to_the_same_config() {
@@ -749,7 +767,19 @@ fn a_server_saved_without_keys_waits_for_its_config() {
     assert!(r.refilled("s2", &own("", wg("A file"))).unwrap_err().contains("Office needs its OpenVPN config"));
     let back = r.refilled("s4", &OwnServer { forti: Some(forti()), ..none("") }).unwrap();
     assert_eq!(full().routes[4], back.routes[4]);
-    // A proxy gets its login typed again on its own page.
+    // A proxy gets its login typed again on its own page: until then it waits, whatever else changes.
+    let was = r.servers[4].clone();
+    let bare = was.socks5.clone().unwrap();
+    for to in [
+        Socks5Profile { port: 1081, ..bare.clone() },
+        Socks5Profile { program: None, ..bare.clone() },
+        Socks5Profile { allow_udp: true, ..bare.clone() },
+    ] {
+        let still = r.with_proxy(&was, to).unwrap();
+        assert!(still.servers[4].keyless && still.needs_config(&still.routes[5]).is_some());
+        assert!(!still.servers[4].socks5.as_ref().unwrap().allow_udp);
+        valid(Setup { waiting: IndexMap::new(), ..still }).unwrap();
+    }
     let back = r.with_proxy(&r.servers[4], Socks5Profile { allow_udp: false, ..socks() }).unwrap();
     assert!(!back.servers[4].keyless && !back.routes[5].keyless);
 }
