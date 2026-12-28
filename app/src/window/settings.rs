@@ -411,9 +411,7 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_stop_ping(ts_ping::stop);
-    p.on_copy(|t| {
-        desktop::copy(&t);
-    });
+    p.on_copy(|t| desktop::copy(&t));
     p.on_set_subnets(|t| {
         app::store().edit(|s| logic::set_subnets(s, &t).unwrap_or_else(|| s.clone()));
     });

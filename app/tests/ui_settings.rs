@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -822,7 +822,12 @@ fn devices_and_their_sheet() {
         show(&s.unwrap(), &w.borrow().view());
     });
     let c = calls.clone();
-    p.on_copy(move |t| c.borrow_mut().push(format!("copy {t}")));
+    let copied = Rc::new(Cell::new(true));
+    let answer = copied.clone();
+    p.on_copy(move |t| {
+        c.borrow_mut().push(format!("copy {t}"));
+        answer.get()
+    });
     p.on_ping_device(heard("ping"));
     p.on_stop_ping(heard("stop"));
     p.on_close_device(heard("close"));
@@ -856,6 +861,16 @@ fn devices_and_their_sheet() {
         ..Ping::default()
     });
     render(&shot, 1280, 800, &dir.join("settings-device-ping.png"));
+    // The tick says copied: not when it wasn't.
+    let after = |ok: bool| {
+        copied.set(ok);
+        click(&shot, 911.0, 472.0);
+        let px = shoot(&shot, 1280, 800, Duration::from_secs(1));
+        (460..484).flat_map(|y| (899..923).map(move |x| (x, y))).map(|(x, y)| at(&px, 1280, x, y)).collect::<Vec<_>>()
+    };
+    let (failed, ticked) = (after(false), after(true));
+    assert_ne!(failed, ticked);
+    assert_eq!(vec!["copy 100.101.1.9"; 2], said());
     for (x, y) in [(911.0, 472.0), (889.0, 686.0), (580.0, 686.0)] {
         click(&shot, x, y);
     }

@@ -228,7 +228,7 @@ export global SettingsPage {
     callback close-device();
     callback ping-device();
     callback stop-ping();
-    callback copy(text: string);
+    callback copy(text: string) -> bool;
     callback set-subnets(text: string);
     // The home tunnel pauses on trusted Wi-Fi; trusts the Wi-Fi called [name], or stops.
     callback set-pause-on-wifi(on: bool);
@@ -945,8 +945,9 @@ component DeviceSheet inherits BottomSheet {
                         label: (root.copied == a.value ? "Copied " : "Copy ") + a.label;
                         tint: Ink.dim;
                         clicked => {
-                            SettingsPage.copy(a.value);
-                            root.copied = a.value;
+                            if SettingsPage.copy(a.value) {
+                                root.copied = a.value;
+                            }
                         }
                     }
                 }
