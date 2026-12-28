@@ -2548,10 +2548,15 @@ pub mod home_pause {
     use crate::compiler::{HOME_SWITCH, HOME_WG, home_lan};
     use crate::engine;
     use crate::net::NetMonitor;
-    use crate::networks::trusted;
+    use crate::networks::{Net, trusted};
     use crate::store::Store;
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::time::Instant;
+
+    /// How long a Wi-Fi keeps its name after NetworkManager lost sight of its access point, as it can for a moment between
+    /// two of them. Ending the pause closes what is open to home.
+    const UNSEEN: Duration = Duration::from_secs(2);
 
     /// Follows the network for as long as the app runs. Call it inside the async runtime.
     pub(crate) fn watch(store: Arc<Store>) {
@@ -2576,16 +2581,26 @@ pub mod home_pause {
         // What the engine of that number was told last: straight on the network, or not.
         let mut told: Option<(i32, bool)> = None;
         let mut failing = false;
+        // The network before its name went, and until when it stands in for it.
+        let (mut seen, mut until): (Option<Net>, Option<Instant>) = (None, None);
         loop {
             let (on, engine) = {
                 let v = state.borrow_and_update();
                 (v.phase == Phase::On, v.engine)
             };
             let home = setup.borrow_and_update().home.clone();
-            let status = net.borrow_and_update().clone();
+            let now = net.borrow_and_update().net.clone();
+            let unseen =
+                matches!((&seen, &now), (Some(s), Some(n)) if s.id == n.id && s.name.is_some() && n.name.is_none());
+            until = unseen.then(|| until.unwrap_or_else(|| Instant::now() + UNSEEN));
+            if !unseen {
+                seen.clone_from(&now);
+            }
+            let left = until.map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero());
+            let here = if left.is_some() { &seen } else { &now };
             let running = live.running();
             let has = on && running.as_ref().is_some_and(|s| s.home.pause_on_wifi && s.home.wg.is_some());
-            let wifi = trusted(&home, running.as_ref(), status.net.as_ref(), route().as_deref()).filter(|_| has);
+            let wifi = trusted(&home, running.as_ref(), here.as_ref(), route().as_deref()).filter(|_| has);
             let want = (engine, wifi.is_some());
             if has && told != Some(want) {
                 let to = if want.1 { home_lan(live.probe().as_ref()) } else { HOME_WG.into() };
@@ -2603,6 +2618,7 @@ pub mod home_pause {
             let shown = wifi.filter(|_| told == Some(want));
             paused.send_if_modified(|p| std::mem::replace(p, shown.clone()) != shown);
             let wait = Duration::from_secs(if failing { 1 } else { 3 });
+            let wait = left.map_or(wait, |d| d.min(wait));
             tokio::select! {
                 r = state.changed() => if r.is_err() { return },
                 r = setup.changed() => if r.is_err() { return },
@@ -4681,6 +4697,46 @@ mod tests {
         // Disconnected: nothing to tell and nothing paused.
         p.live.state.send_modify(|v| v.phase = Phase::Paused);
         assert_eq!(off(&[]), p.within(10).await);
+    }
+
+    /// NetworkManager losing sight of the access point for a moment changes nothing; for longer, or in another stay, on an
+    /// open network or behind another VPN, the pause ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_outlasts_a_moment_without_the_wifis_name() {
+        let on = |told: &[bool]| (told.to_vec(), Some("My house".to_string()));
+        let off = |told: &[bool]| (told.to_vec(), None);
+        let p = Pausing::new(with_pause());
+        let unnamed = |id: &str| {
+            p.live.network.send_modify(|s| {
+                let n = s.net.as_mut().unwrap();
+                (n.id, n.name, n.secure) = (id.into(), None, false);
+            })
+        };
+        let home = async || {
+            p.joins("My house", true);
+            assert_eq!(Some("My house".into()), p.within(30).await.1);
+        };
+        home().await;
+        for _ in 0..3 {
+            unnamed("My house");
+            assert_eq!(on(&[]), p.within(1).await);
+            p.joins("My house", true);
+            assert_eq!(on(&[]), p.within(10).await);
+        }
+        unnamed("My house");
+        assert_eq!(on(&[]), p.within(1).await);
+        assert_eq!(off(&[false]), p.within(2).await);
+        assert_eq!(off(&[]), p.within(60).await);
+        home().await;
+        unnamed("another stay");
+        assert_eq!(off(&[false]), p.within(1).await);
+        home().await;
+        p.joins("My house", false);
+        assert_eq!(off(&[false]), p.within(1).await);
+        home().await;
+        *p.route.lock().unwrap() = "tun0";
+        unnamed("My house");
+        assert_eq!(off(&[false]), p.within(1).await);
     }
 
     /// An engine that can't be told: the pause isn't claimed before it is one, and either way it is told again until it is.
