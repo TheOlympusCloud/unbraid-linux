@@ -338,6 +338,17 @@ fn a_newer_backup_is_refused_plainly() {
 
 // ---- what it holds
 
+/// A route waits for its config exactly when its own server does.
+#[test]
+fn a_route_and_its_own_server_must_match() {
+    for (mut s, waits) in [(full(), true), (keyless(), false)] {
+        let r = s.routes.iter_mut().find(|r| r.id == "w1").unwrap();
+        assert_eq!(!waits, r.keyless);
+        r.keyless = waits;
+        assert!(refused(s).contains("a route and its own server don't match"), "{waits}");
+    }
+}
+
 /// Everything of the app's own is in it, and put back on the same computer it runs as before.
 #[test]
 fn a_full_setup_round_trips_to_the_same_config() {
