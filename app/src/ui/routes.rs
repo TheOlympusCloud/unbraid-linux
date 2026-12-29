@@ -517,7 +517,7 @@ pub fn place(r: &Route, live: Option<&VpnState>) -> String {
         .find(|(id, _)| nord && id.is_some() && r.loc.group.as_deref() == *id)
         .map(|(_, label)| label.to_string());
     let city =
-        r.loc.pinned.as_ref().map(|p| p.name.clone()).or_else(|| r.loc.city.clone()).or_else(|| {
+        r.loc.pin_name().or_else(|| r.loc.city.clone()).or_else(|| {
             live.and_then(|v| v.servers.get(&r.id)).map(|s| s.city.clone()).filter(|c| !c.trim().is_empty())
         });
     let protocol = if nord { Some(providers::nord::tech(&r.loc)) } else { r.loc.protocol.clone() };
@@ -1686,6 +1686,14 @@ mod tests {
         // Apps that all chose the default leave nothing set apart.
         f.setup.apps.retain(|_, r| r == "nl");
         assert!(f.view(None).all_default);
+    }
+
+    /// PIA's servers in two cities can share a name: the card has the city.
+    #[test]
+    fn a_pia_pins_card_names_its_city() {
+        let pin = Server { name: "shared".into(), city: "East".into(), ..Server::default() };
+        let r = Route::new("pia", Location { pinned: Some(pin), ..Location::of("pia") });
+        assert!(place(&r, None).ends_with(" · East · shared"), "{}", place(&r, None));
     }
 
     /// An own server's card says nothing its route's name doesn't: no made-up server name or load, a FortiGate's too.

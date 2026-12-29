@@ -138,7 +138,8 @@ fn route_json(s: &Setup, r: &Route) -> Value {
     json!({
         "id": r.id, "name": r.name(), "via": r.source(), "code": r.code(), "default": s.default_route == r.id,
         "provider": (!r.imported()).then_some(&l.provider), "country": l.country, "country_code": l.country_code,
-        "city": l.city, "server": l.pinned.as_ref().map(|p| &p.name), "group": l.group, "protocol": l.protocol,
+        "city": l.city.as_deref().or(l.pin_city()), "server": l.pinned.as_ref().map(|p| &p.name), "group": l.group,
+        "protocol": l.protocol,
         "own_server": r.own, "tailscale_exit": r.ts_exit, "destinations": r.destinations,
         "vpn_dns": r.vpn_dns, "protection": r.filter, "protected": s.protects(r), "apps": on(&s.apps, r),
         "websites": on(&s.sites, r),
