@@ -1134,6 +1134,27 @@ pub(crate) mod tests {
             }
         }
 
+        /// A server saved before its type was can be a Double VPN one, which Nord doesn't list as standard: it is looked
+        /// up among all.
+        #[test]
+        fn nord_pin_without_a_type_is_found_in_any() {
+            let pin = Server { name: "Test".into(), host: "us7.nordvpn.com".into(), ..Server::default() };
+            let connect = |group: Option<&str>| {
+                let loc = Location {
+                    pinned: Some(pin.clone()),
+                    group: group.map(String::from),
+                    ..Location::country("nord", 228, "US", "United States")
+                };
+                let answer = |url: &str| {
+                    let all = !url.contains("servers_groups");
+                    (200, if all { format!("[{}]", nord_server(7, "us7", KEY1)) } else { "[]".into() })
+                };
+                fake::answering(answer, || Nord.connect(&loc, &nord_account()))
+            };
+            assert_eq!("us7.nordvpn.com", connect(None).unwrap().server().host);
+            assert!(matches!(connect(Some("legacy_standard")), Err(Error::NoLongerOffered(_))));
+        }
+
         /// A pinned Dedicated IP server the account's own list lacks is gone, as any other pin; one it names with a key
         /// that can't be used is not.
         #[test]

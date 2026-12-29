@@ -115,6 +115,8 @@ impl Provider for Nord {
                 let list = if dedicated_ip {
                     nord_api::dedicated(&a.token, &tech).map(Option::unwrap_or_default)
                 } else {
+                    // One saved without its server type can be of any.
+                    let group = loc.group.as_deref();
                     nord_api::in_place(loc.country_id.or_else(|| country_of(p)), loc.city_id, &tech, group)
                 };
                 match list {

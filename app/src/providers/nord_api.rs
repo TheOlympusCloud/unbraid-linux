@@ -70,16 +70,13 @@ fn query(pairs: &[(&str, Option<&str>)]) -> String {
         .join("&")
 }
 
-/// The `/servers` list of `place` (all of it without one) in server `group` for `tech`, cut down to the given response
-/// `fields`.
-fn servers(place: Option<(&str, &str)>, group: &str, tech: &str, fields: &[&str]) -> Result<String> {
+/// The `/servers` list of `place` (all of it without one) in server `group` (any without one) for `tech`, cut down to
+/// the given response `fields`.
+fn servers(place: Option<(&str, &str)>, group: Option<&str>, tech: &str, fields: &[&str]) -> Result<String> {
     let fields: Vec<String> = fields.iter().map(|f| format!("fields[servers.{f}]")).collect();
     let mut pairs: Vec<(&str, Option<&str>)> = place.iter().map(|(k, v)| (*k, Some(*v))).collect();
-    pairs.extend([
-        ("filters[servers_groups][identifier]", Some(group)),
-        ("filters[servers_technologies][identifier]", Some(tech)),
-        ("limit", Some("20000")),
-    ]);
+    pairs.extend(group.map(|g| ("filters[servers_groups][identifier]", Some(g))));
+    pairs.extend([("filters[servers_technologies][identifier]", Some(tech)), ("limit", Some("20000"))]);
     pairs.extend(fields.iter().map(|f| (f.as_str(), None)));
     get(&format!("/servers?{}", query(&pairs)), None)
 }
@@ -92,10 +89,10 @@ pub struct Place {
     pub named: HashSet<String>,
 }
 
-/// A city's servers in server `group` for `tech`, or a country's without a city (the API can't look one up by host
-/// name), cut down to what a [`Server`] needs: a few hundred at most per city, some thousands for a whole large
-/// country. Without either, every server: only for a pinned server whose country isn't known.
-pub fn in_place(country_id: Option<i32>, city_id: Option<i32>, tech: &str, group: &str) -> Result<Place> {
+/// A city's servers in server `group` (any without one) for `tech`, or a country's without a city (the API can't look
+/// one up by host name), cut down to what a [`Server`] needs: a few hundred at most per city, some thousands for a whole
+/// large country. Without either, every server: only for a pinned server whose country isn't known.
+pub fn in_place(country_id: Option<i32>, city_id: Option<i32>, tech: &str, group: Option<&str>) -> Result<Place> {
     let place = match (city_id, country_id) {
         (Some(city), _) => Some(("filters[country_city_id]", city.to_string())),
         (None, Some(country)) => Some(("filters[country_id]", country.to_string())),
@@ -138,7 +135,12 @@ impl GroupPlaces {
 /// came back as 4 countries); the full `/servers` list with three fields is complete and small. Its host names also
 /// tell the server type of a favourite saved without it.
 pub fn group_places(group: &str, tech: &str) -> Result<GroupPlaces> {
-    parse_group(&servers(None, group, tech, &["locations.country.code", "locations.country.city.name", "hostname"])?)
+    parse_group(&servers(
+        None,
+        Some(group),
+        tech,
+        &["locations.country.code", "locations.country.city.name", "hostname"],
+    )?)
 }
 
 #[derive(Deserialize)]
@@ -200,7 +202,7 @@ pub fn dedicated(token: &str, tech: &str) -> Result<Option<Place>> {
         "technologies.identifier",
         "technologies.metadata",
     ];
-    with_ids(&servers(None, "legacy_dedicated_ip", tech, &fields)?, &ids, tech == "wireguard_udp").map(Some)
+    with_ids(&servers(None, Some("legacy_dedicated_ip"), tech, &fields)?, &ids, tech == "wireguard_udp").map(Some)
 }
 
 pub(crate) fn with_ids(body: &str, ids: &HashSet<i64>, need_key: bool) -> Result<Place> {
