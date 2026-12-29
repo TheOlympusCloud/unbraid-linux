@@ -193,7 +193,9 @@ impl Provider for Surfshark {
     }
 
     fn countries(&self, account: &str) -> Result<Vec<Country>> {
-        key_provider::countries(self, account)
+        // Only places whose servers have an address; a pinned server still connects to its saved one.
+        let all = self.entries(&key_provider::account(account)?)?;
+        Ok(catalog::countries(&self.usable(&all, &Location::of(self.id()))?))
     }
 
     fn connect(&self, loc: &Location, account: &str) -> Result<Link> {
