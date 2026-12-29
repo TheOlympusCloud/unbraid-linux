@@ -373,7 +373,9 @@ server with a plugin. The second must be WireGuard: a provider's route that isn'
 can't, as setting its tunnel up contacts its server directly), or a server of your own given by its IPv4 address. While
 the first route can't connect, the second one's apps have no internet: it never goes around it. If you remove the first
 route, the second says *Entry route removed* and stays blocked until you choose another or *Straight to the server*.
-Both count towards a provider's connection limit, and the second is slower, as its traffic takes both servers.
+A choice that can't work, or that would break a route already going through this one, isn't saved, and unbraid says why.
+Both count towards a provider's connection limit, and the second is slower, as its traffic takes both servers. Its
+packets are as large as the first route leaves room for.
 
 Between two IVPN routes in different countries, the choice marked *one tunnel* uses IVPN's own multi-hop: the first
 server passes the second route's tunnel on.

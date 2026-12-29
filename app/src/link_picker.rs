@@ -6,7 +6,7 @@ use crate::dns_rules::Rules;
 use crate::error::{Error, Result};
 use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, SsHop, Ways, WgPeer};
 use crate::providers::{
-    AUTO_PROTOCOL, ENTRY_OPT, JUNK_COUNT, JUNK_OPT, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord, proton,
+    AUTO_PROTOCOL, ENTRY_OPT, JUNK_COUNT, JUNK_OPT, MTU_MAX, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord, proton,
 };
 use crate::sites::applied;
 use crate::store::same_account;
@@ -461,7 +461,7 @@ pub fn retry_pinned(
 /// port, or with Automatic the `step`-th of the server's ports: a step per server ([`step_of`]), so routes on one server
 /// move on together when they stop answering, and the provider's other servers keep their ports. A port the server takes
 /// on one entry only goes to that entry; a tunnel that doesn't know the entry skips the port. Imported configs keep
-/// their own MTU, at most [`MTU_MIN`]. A tunnel through another route's has room for less ([`VIA_MTU`]); one in a disguise
+/// their own MTU, at most [`MTU_MIN`]. A tunnel through another route's has room for less ([`VIA_OVERHEAD`]); one in a disguise
 /// goes where that takes it, and one forwarded by its provider to the port it is forwarded from, whatever the page says.
 pub fn ported(setup: &Setup, links: &IndexMap<String, Link>, step: &Steps) -> IndexMap<String, Link> {
     let provider = |id: &str| setup.route(Some(id)).filter(|r| !r.imported()).map(|r| r.loc.provider.clone());
@@ -477,24 +477,30 @@ pub fn ported(setup: &Setup, links: &IndexMap<String, Link>, step: &Steps) -> In
             list.entry.extend(port_entry);
         }
     }
-    links
-        .iter()
-        .map(|(id, l)| {
-            let r = setup.route(Some(id));
-            let n = r.map_or(0, |r| step_of(step, r, l, alone(setup, links, id)));
-            let mut l = ported_one(setup, provider(id).as_deref(), l, &lists, n);
-            if let Link::Wg { peer, .. } = &mut l
-                && r.is_some_and(|r| r.via.is_some() && !r.via_native)
-            {
-                peer.mtu = peer.mtu.min(VIA_MTU);
-            }
-            (id.clone(), l)
-        })
-        .collect()
+    let straight = |(id, l): (&String, &Link)| {
+        let n = setup.route(Some(id)).map_or(0, |r| step_of(step, r, l, alone(setup, links, id)));
+        (id.clone(), ported_one(setup, provider(id).as_deref(), l, &lists, n))
+    };
+    let mut out: IndexMap<String, Link> = links.iter().map(straight).collect();
+    // Its packets, wrapped, have to fit in the first route's tunnel. One that isn't WireGuard is taken at the size every
+    // path carries.
+    let size = |(id, l): (&String, &Link)| match l {
+        Link::Wg { peer, .. } => Some((id.clone(), peer.mtu.min(MTU_MAX))),
+        _ => None,
+    };
+    let sizes: IndexMap<String, i32> = out.iter().filter_map(size).collect();
+    for (id, l) in &mut out {
+        if let Link::Wg { peer, .. } = l
+            && let Some(first) = setup.route(Some(id)).filter(|r| !r.via_native).and_then(|r| r.via.as_ref())
+        {
+            peer.mtu = peer.mtu.min(sizes.get(first).copied().unwrap_or(MTU_MIN) - VIA_OVERHEAD);
+        }
+    }
+    out
 }
 
-/// The MTU of a tunnel inside another one: 1280 less WireGuard's own 80.
-pub const VIA_MTU: i32 = 1200;
+/// What WireGuard adds to each packet of a tunnel that goes through another one.
+const VIA_OVERHEAD: i32 = 80;
 
 /// A provider's ports: all its servers take, and those they take on one entry only ([`Link::Wg`]).
 #[derive(Default)]
@@ -2322,7 +2328,7 @@ mod tests {
         let s = Setup { opts: opts("fake", "mtu", "1400"), ..s };
         let links = ["1", "own", "2"].map(|id| (id.to_string(), link(&a()))).into();
         let mtu: Vec<i32> = ported(&s, &links, &none()).values().map(|l| peer(l).mtu).collect();
-        assert_eq!(vec![1400, 1200, 1200], mtu);
+        assert_eq!(vec![1400, 1280, 1320], mtu);
         let auto = Route::new("2", Location { protocol: Some(AUTO_PROTOCOL.into()), ..loc("DE") });
         let p = Fake::new(vec![a()]);
         let falls = |r: &Route| falls_back(r, &acc(), &|_| Some(&p as &dyn Provider));

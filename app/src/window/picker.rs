@@ -141,7 +141,9 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| {
             let target = win.picker.borrow().target.clone();
             let (via, one) = logic::via_picked(&key);
-            win.ui.set_via(&target, via, one);
+            let said = win.ui.set_via(&target, via, one);
+            win.picker.borrow_mut().picks.ts_note = said.err();
+            win.refresh();
         });
     });
     p.on_search(|t| page(|g| g.picks.query = t.into()));
@@ -212,13 +214,12 @@ pub(super) fn wire(w: &AppWindow) {
             if stays_direct(win) {
                 return;
             }
-            if let Some(r) = win.ui.ts_lock(&ip) {
-                let s = win.ui.setup().borrow().clone();
-                win.picker.borrow_mut().picks.ts_note = Some(logic::lock_note(&s, &r));
+            let target = win.picker.borrow().target.clone();
+            if let Some(why) = win.ui.ts_refused(&target, &ip) {
+                win.picker.borrow_mut().picks.ts_note = Some(why);
                 win.refresh();
                 return;
             }
-            let target = win.picker.borrow().target.clone();
             win.ui.add_ts_exit(&target, &ip, Some(name.as_str()).filter(|n| !n.is_empty()));
             win.close_picker();
         });

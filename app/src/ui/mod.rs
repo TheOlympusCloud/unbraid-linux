@@ -409,6 +409,15 @@ fn next_hue(s: &Setup) -> i32 {
     (0..=6).find(|h| s.routes.iter().all(|r| r.hue != *h)).unwrap_or(s.routes.len() as i32)
 }
 
+/// Why a route that goes through another one can't become a Tailscale exit.
+const EXIT_VIA: &str =
+    "A Tailscale exit node can't use Via. To use this node, choose “Straight to the server” under Via first.";
+
+/// Whether `r` is a Tailscale exit that can run: one with a Via stays blocked until that is cleared.
+fn straight_exit(r: &Route) -> bool {
+    r.ts_exit.is_some() && r.via.is_none()
+}
+
 /// The viewed profile, if it exists in `s` and isn't the one in use: edits go to it alone.
 fn draft_of(viewing: Option<&str>, s: &Setup) -> Option<String> {
     viewing.filter(|n| Some(*n) != s.profile.as_deref() && s.profiles.iter().any(|p| p.name == *n)).map(str::to_string)
@@ -1527,20 +1536,14 @@ impl Ui {
     }
 
     /// Route `id` goes through route `via` first (none: straight to its server); `native`: in one tunnel, the provider's
-    /// own multi-hop. The first route may be a tunnel more, so the limit is checked.
-    pub fn set_via(&self, id: &str, via: Option<&str>, native: bool) {
+    /// own multi-hop. The first route may be a tunnel more, so the limit is checked. Why it can't be
+    /// ([`Setup::with_via`]), changing nothing.
+    pub fn set_via(&self, id: &str, via: Option<&str>, native: bool) -> Result<(), String> {
+        self.store.current().with_via(id, via, native)?;
         let (id, via) = (id.to_string(), via.map(str::to_string));
-        self.guarded(
-            || {},
-            move |s| {
-                let mut s = s.clone();
-                for r in s.routes.iter_mut().filter(|r| r.id == id) {
-                    r.via = via.clone();
-                    r.via_native = native && via.is_some();
-                }
-                s
-            },
-        );
+        // Checked again as it is saved: a question about the limit may be answered later.
+        self.guarded(|| {}, move |s| s.with_via(&id, via.as_deref(), native).unwrap_or_else(|_| s.clone()));
+        Ok(())
     }
 
     /// A new route for `loc` (or the one already exiting there) for app `pkg`, as one change; in the profile being
@@ -1811,18 +1814,19 @@ impl Ui {
 
     /// Tailscale runs one exit node at a time: an existing exit route is retargeted instead of adding another. True if
     /// one was. `ip` is the node's tailnet address (what Tailscale is told, unambiguous); `name` is only for display.
+    /// Nothing changes while [`Ui::ts_refused`]. An exit route left with a Via, which can't run, is never the one reused.
     pub fn add_ts_exit(&self, target: &str, ip: &str, name: Option<&str>) -> bool {
-        if self.ts_lock(ip).is_some() {
+        if self.ts_refused(target, ip).is_some() {
             return false;
         }
         if let Some(d) = self.draft() {
             self.draft_ts_exit(&d, target, ip, name);
             return true;
         }
-        let old = self.store.current().routes.into_iter().find(|r| r.ts_exit.is_some());
+        let old = self.store.current().routes.into_iter().find(straight_exit);
         self.store.edit(|s| {
             let mut s = s.clone();
-            for r in s.routes.iter_mut().filter(|r| r.ts_exit.is_some()) {
+            for r in s.routes.iter_mut().filter(|r| straight_exit(r)) {
                 r.ts_exit = Some(ip.into());
                 r.ts_name = name.map(str::to_string);
             }
@@ -2006,9 +2010,9 @@ impl Ui {
         let id = if let Some(r) = s.route(Some(target)) {
             via(&r.id);
             r.id.clone()
-        } else if let Some(r) = s.routes.iter().find(|r| r.ts_exit.as_deref() == Some(ip)) {
+        } else if let Some(r) = s.routes.iter().find(|r| straight_exit(r) && r.ts_exit.as_deref() == Some(ip)) {
             r.id.clone()
-        } else if let Some(r) = s.routes.iter().find(|r| r.ts_exit.is_some() && own.contains(&r.id)) {
+        } else if let Some(r) = s.routes.iter().find(|r| straight_exit(r) && own.contains(&r.id)) {
             let copy = self.own_route(&r.id);
             via(&copy);
             copy
@@ -2021,7 +2025,7 @@ impl Ui {
         let others: Vec<String> = now
             .routes
             .iter()
-            .filter(|r| r.ts_exit.as_ref().is_some_and(|t| t != ip) && mine.contains(&r.id) && r.id != id)
+            .filter(|r| straight_exit(r) && r.ts_exit.as_deref() != Some(ip) && mine.contains(&r.id) && r.id != id)
             .map(|r| r.id.clone())
             .collect();
         for o in others {
@@ -2040,7 +2044,17 @@ impl Ui {
     /// being chosen (Tailscale uses one exit node at a time, and the live one must not change before Use).
     pub fn ts_lock(&self, ip: &str) -> Option<Route> {
         self.draft()?;
-        self.store.current().active_routes().into_iter().find(|r| r.ts_exit.as_ref().is_some_and(|t| t != ip)).cloned()
+        self.store.current().exit_route().filter(|r| straight_exit(r) && r.ts_exit.as_deref() != Some(ip)).cloned()
+    }
+
+    /// Why exit node `ip` can't be what `target` goes out through ([`Ui::add_ts_exit`]): the route goes through another
+    /// one first, which an exit node can't, or [`Ui::ts_lock`].
+    pub fn ts_refused(&self, target: &str, ip: &str) -> Option<String> {
+        let s = self.store.current();
+        if s.route(Some(target)).is_some_and(|r| r.via.is_some()) {
+            return Some(EXIT_VIA.into());
+        }
+        self.ts_lock(ip).map(|r| picker::lock_note(&s, &r))
     }
 
     /// Shows profile `name` without using it: nothing reconnects until [`Ui::use_profile`].
@@ -2654,9 +2668,9 @@ pub(crate) mod tests {
         s.opts.insert("nord".into(), IndexMap::from([(LIMIT_OPT.to_string(), "1".to_string())]));
         let w = world(s, &[("nord", "{}")]);
         let via = |id: &str| w.setup().route(Some(id)).map(|r| (r.via.clone(), r.via_native)).unwrap();
-        w.ui.set_via("us", Some("nl"), false);
+        w.ui.set_via("us", Some("nl"), false).unwrap();
         assert_eq!((Some("nl".to_string()), false), via("us"), "a route nothing uses opens no tunnel");
-        w.ui.set_via("us", None, true);
+        w.ui.set_via("us", None, true).unwrap();
         assert_eq!((None, false), via("us"));
 
         let sv = Server { name: "nl1".into(), host: "nl1.nordvpn.com".into(), ..Server::default() };
@@ -2666,7 +2680,7 @@ pub(crate) mod tests {
             servers: IndexMap::from([("nl".to_string(), sv)]),
             ..VpnState::default()
         });
-        w.ui.set_via("nl", Some("us"), false);
+        w.ui.set_via("nl", Some("us"), false).unwrap();
         let ask = w.ui.limit_ask.borrow().clone().expect("asked");
         assert!(ask.text.contains("This would make it 2."), "{}", ask.text);
         assert!(ask.share.is_none());
@@ -3652,6 +3666,41 @@ pub(crate) mod tests {
         assert!(w.ui.add_ts_exit("app:mpv", "100.64.0.2", None));
         let s = w.setup();
         assert_eq!((Some(&"ts".to_string()), None), (profile(&s, "Travel").apps.get("mpv"), s.apps.get("mpv")));
+    }
+
+    /// An exit left with a Via, which can't run, is never the one another choice reuses or locks out; a route with a Via
+    /// doesn't become an exit until that is cleared. A Via that can't work changes nothing.
+    #[test]
+    fn an_exit_with_a_via_is_not_reused() {
+        let mut s = base();
+        let stuck = Route {
+            ts_exit: Some("100.64.0.1".into()),
+            via: Some("nl".into()),
+            hue: 2,
+            ..Route::new("ts", Location::default())
+        };
+        s.routes.push(stuck.clone());
+        s.apps = apps(&[("firefox", "ts")]);
+        let w = world(s.save_as("Home").add("Travel", false), &[("nord", "{}")]);
+        assert!(!w.ui.add_ts_exit("app:code", "100.64.0.1", None), "a new route");
+        let s = w.setup();
+        let new = s.apps["code"].clone();
+        assert_eq!((Some(&stuck), 4), (s.route(Some("ts")), s.routes.len()));
+        assert_eq!(Some("100.64.0.1"), s.route(Some(&new)).unwrap().ts_exit.as_deref());
+        assert!(w.ui.add_ts_exit("", "100.64.0.2", None));
+        let s = w.setup();
+        assert_eq!((Some(&stuck), 4), (s.route(Some("ts")), s.routes.len()));
+        assert_eq!(Some("100.64.0.2"), s.route(Some(&new)).unwrap().ts_exit.as_deref());
+
+        w.ui.set_via("us", Some("nl"), false).unwrap();
+        let before = w.setup();
+        for id in ["us", "ts"] {
+            assert_eq!(Some(EXIT_VIA), w.ui.ts_refused(id, "100.64.0.2").as_deref());
+            assert!(!w.ui.add_ts_exit(id, "100.64.0.2", None));
+        }
+        assert!(w.ui.set_via("nl", Some(&new), false).unwrap_err().contains("can't go through a Tailscale exit node"));
+        assert!(w.ui.set_via("nl", Some("us"), false).is_err(), "the one it would go through goes through it");
+        assert_eq!(before, w.setup());
     }
 
     /// An engine start's exits are asked at most four times, also when Routes opens again: a fifth ask doesn't go out.

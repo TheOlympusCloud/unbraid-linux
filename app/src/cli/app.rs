@@ -5,7 +5,7 @@ use super::route::exit_id;
 use super::serve::{as_shown, change, table, until};
 use super::*;
 use crate::model::DIRECT;
-use crate::ui::{Ui, apps as apps_logic, picker};
+use crate::ui::{Ui, apps as apps_logic};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -152,8 +152,8 @@ pub(super) fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
                             ui.use_server(&target, &v);
                         }
                         Target::Node { ip, name } => {
-                            if let Some(r) = ui.ts_lock(&ip) {
-                                return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                            if let Some(why) = ui.ts_refused(&target, &ip) {
+                                return Reply::fail(FAILED, why);
                             }
                             ui.add_ts_exit(&target, &ip, name.as_deref());
                         }
