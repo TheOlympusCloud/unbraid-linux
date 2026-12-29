@@ -643,7 +643,10 @@ pub fn compile(i: &Input) -> Result<String> {
                 let pushed = active.iter().any(|a| {
                     tag(&a.id) == t && (ovpn_dns(&a.id) || ovpn_boot(&a.id) || (keeps_dns(a) && pushed_dns(a)))
                 });
-                let pushed = pushed && !manual::ovpn_dns(profile).no_pull;
+                // With route-nopull only the file's own DNS server takes its place: without one, Quad9 would see the
+                // names of a work network and couldn't answer them.
+                let own = manual::ovpn_dns(profile);
+                let pushed = pushed && !(own.no_pull && own.fallback.is_some());
                 endpoints.push(Value::Object(if pushed { open_vpn(e) } else { e }));
             }
             Link::Forti { profile, .. } => endpoints.push(Value::Object(fortinet::endpoint(&t, profile)?)),
@@ -3291,7 +3294,8 @@ PersistentKeepalive = 25
             .collect()
     }
 
-    /// The profile's own DNS server comes before Quad9; with route-nopull, what the server pushes is ignored.
+    /// The profile's own DNS server comes before Quad9; with route-nopull, what the server pushes is ignored for it. A
+    /// file that names none keeps what the server pushes.
     #[test]
     fn open_vpn_routes_use_the_dns_their_file_names() {
         let mut s = ovpn_setup(Prefs::default());
@@ -3300,6 +3304,10 @@ PersistentKeepalive = 25
         let c = json(&Input { links: ovpn_links(&s, &["x"]), ..input(&s) });
         assert_eq!("10.9.0.1", dns_server(&c, "dns-ovpn-r-x")["fallback_server"]);
         assert_eq!(json!(true), c["endpoints"][0]["route_no_pull"]);
+        let mut s = ovpn_setup(Prefs::default());
+        s.routes[0].ovpn.as_mut().unwrap().config += "\nroute-nopull\n";
+        let c = json(&Input { links: ovpn_links(&s, &["x"]), ..input(&s) });
+        assert!(c["endpoints"][0].get("route_no_pull").is_none());
     }
 
     #[test]
@@ -3676,15 +3684,27 @@ PersistentKeepalive = 25
 
         // An OpenVPN server's pushed DNS, kept on the tunnel for it; the engine allows one such server per tunnel, so a
         // filter looked up by name shares it.
-        let ov = work(ovpn_route("ov", "u"), true);
-        for (filter, tag) in [("10.0.0.53", "dns-ovpn-r-ov"), ("tls://dns.example.org", "boot-r-ov")] {
+        // With route-nopull too, unless the file names a DNS server of its own.
+        let with = |lines: &str| {
+            let mut r = work(ovpn_route("ov", "u"), true);
+            r.ovpn.as_mut().unwrap().config += lines;
+            r
+        };
+        let named = "\nroute-nopull\ndhcp-option DNS 10.9.0.1\n";
+        for (lines, filter, tag) in ["", "\nroute-nopull\n", named]
+            .into_iter()
+            .flat_map(|l| [(l, "10.0.0.53", "dns-ovpn-r-ov"), (l, "tls://dns.example.org", "boot-r-ov")])
+        {
+            let ov = with(lines);
             let link = Link::Ovpn { server: sv("ov"), profile: ov.ovpn.clone().unwrap() };
             let c = compiled_with(&ov, Some(link), own(filter));
             assert_eq!(tag, looked_up(&c));
             assert_eq!("openvpn", dns_server(&c, tag)["type"]);
+            let fallback = if lines == named { "10.9.0.1" } else { "9.9.9.9" };
+            assert_eq!(fallback, dns_server(&c, tag)["fallback_server"]);
             assert_eq!(1, servers(&c).iter().filter(|s| s["type"] == "openvpn").count(), "{filter}");
             let tunnel = single(c["endpoints"].as_array().unwrap(), |e| e["tag"] == "r-ov");
-            assert!(tunnel.get("route_no_pull").is_none(), "{filter}");
+            assert_eq!(lines == named, tunnel.get("route_no_pull").is_some(), "{lines} {filter}");
         }
     }
 
