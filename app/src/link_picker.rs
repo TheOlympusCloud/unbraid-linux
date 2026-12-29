@@ -1,7 +1,7 @@
 //! Chooses the tunnel each active route runs. Kept free of the engine and the window so it can be tested.
 
 use crate::addr;
-use crate::compiler::{CLASH, clashes};
+use crate::compiler::{CLASH, clashes, home_subnets};
 use crate::dns_rules::Rules;
 use crate::error::{Error, Result};
 use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, SsHop, Ways, WgPeer};
@@ -11,7 +11,7 @@ use crate::providers::{
 use crate::sites::applied;
 use crate::store::same_account;
 use indexmap::{IndexMap, IndexSet};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// What an offline pick's route that needs its provider for a tunnel fails with; see [`waiting`].
 pub const WAITING: &str = "waiting for a server";
@@ -726,7 +726,9 @@ fn disguised<'p>(
 
 /// True if an app that went Direct under `old` goes to one of `routes` under `new` (explicitly or by default), if a
 /// website that did, or may have with its app, no longer does, or if an app or website is newly blocked. So does any
-/// change to the DNS rules, the user's or the tailnet's: their names may have gone Direct.
+/// change to the DNS rules, the user's or the tailnet's: their names may have gone Direct. And so does what stops letting
+/// traffic past the VPN, or sends it elsewhere, with no route in use: a website's own rule gone from under a blocked one,
+/// the local network or pings no longer let through, and the networks and names that are home's.
 pub fn leaves_direct(old: Option<&Setup>, new: &Setup, routes: &IndexSet<String>) -> bool {
     let Some(old) = old else { return false };
     let blocked = |k: &String| new.apps[k] == BLOCK && old.apps.get(k) != new.apps.get(k);
@@ -736,14 +738,34 @@ pub fn leaves_direct(old: Option<&Setup>, new: &Setup, routes: &IndexSet<String>
         (_, Some(BLOCK)) => true,
         (a, b) => a.is_none_or(|a| a == DIRECT) && b != Some(DIRECT),
     };
+    // The nearest rule above a removed one decides.
+    let above = |k: &str| k.match_indices('.').find_map(|(dot, _)| new.sites.get(&k[dot + 1..]));
+    let uncovered = |(k, to): (&String, &String)| {
+        to != BLOCK && !new.sites.contains_key(k) && above(k).is_some_and(|to| to == BLOCK)
+    };
     let rules = |s: &Setup| Rules::new(s, None, &IndexSet::new()).list;
-    if new.apps.keys().any(blocked) || was.keys().chain(now.keys()).any(site) || rules(old) != rules(new) {
+    if new.apps.keys().any(blocked)
+        || was.keys().chain(now.keys()).any(site)
+        || old.sites.iter().any(uncovered)
+        || rules(old) != rules(new)
+        || home_names(old) != home_names(new)
+        || old.prefs.lan && !new.prefs.lan
+        || old.prefs.direct_ping && !new.prefs.direct_ping
+    {
         return true;
     }
     routes.iter().any(|id| {
         old.apps.keys().chain(new.apps.keys()).any(|k| new.route_of(k) == *id && old.route_of(k) == DIRECT)
             || (new.default_route == *id && old.default_route == DIRECT)
     })
+}
+
+/// The networks and domains Tailscale reaches for home in `s`, and the device names it may answer; whatever their order.
+fn home_names(s: &Setup) -> (BTreeSet<String>, BTreeSet<&String>, Option<&String>) {
+    let h = &s.home;
+    let subnets = if h.tailscale { home_subnets(s) } else { vec![] };
+    let domains = h.domains.iter().filter(|_| h.tailscale).collect();
+    (subnets.into_iter().collect(), domains, h.ts_suffix_allowed.as_ref())
 }
 
 /// Whether route `r` may go on through `l`: a pinned server always, another while it suits the settings on its provider's
@@ -905,7 +927,7 @@ fn again(
 mod tests {
     use super::*;
     use crate::compiler::tests::{opts, pairs, strs};
-    use crate::model::{Country, Disguise, DnsRule, Prefs, Socks5Profile, SsHop, Vmess};
+    use crate::model::{Country, Disguise, DnsRule, Home, Prefs, Socks5Profile, SsHop, Vmess};
     use crate::providers::{Field, encode, key_provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1520,6 +1542,69 @@ mod tests {
         assert!(
             leaves_direct(Some(&one), &off, &IndexSet::new()) && !leaves_direct(Some(&one), &one, &IndexSet::new())
         );
+    }
+
+    /// What stops letting traffic past the VPN, or changes what home is, holds at once with no route in use; the other way
+    /// may wait.
+    #[test]
+    fn what_closes_the_way_out_holds_at_once() {
+        let base = Setup { default_route: DIRECT.into(), ..Setup::default() };
+        let urgent = |old: &Setup, new: &Setup| leaves_direct(Some(old), new, &IndexSet::new());
+        let prefs = |lan, direct_ping| Setup { prefs: Prefs { lan, direct_ping, ..Prefs::default() }, ..base.clone() };
+        let open = prefs(true, true);
+        for closed in [prefs(false, true), prefs(true, false)] {
+            assert!(urgent(&open, &closed) && !urgent(&closed, &open));
+        }
+        let home = |tailscale, subnets: &[&str], domains: &[&str], allowed: Option<&str>| {
+            let ts_suffix_allowed = allowed.map(String::from);
+            let home = Home {
+                tailscale,
+                subnets: strs(subnets),
+                domains: strs(domains),
+                ts_suffix_allowed,
+                ..Home::default()
+            };
+            Setup { home, ..base.clone() }
+        };
+        let before = home(true, &["10.0.0.0/8"], &["a.example"], None);
+        for after in [
+            home(true, &["10.0.0.0/8", "192.168.1.0/24"], &["a.example"], None),
+            home(true, &["10.0.0.0/8"], &[], None),
+            home(true, &["10.0.0.0/8"], &["a.example"], Some("home.example")),
+            home(false, &["10.0.0.0/8"], &["a.example"], None),
+        ] {
+            assert!(urgent(&before, &after) && urgent(&after, &before), "{:?}", after.home);
+        }
+        let two = home(true, &["10.0.0.0/8", "192.168.1.0/24"], &["a.example", "b.example"], None);
+        let same = home(true, &["192.168.1.7/24", "10.0.0.0/8"], &["b.example", "a.example"], None);
+        assert!(!urgent(&two, &same), "in another order");
+        assert!(
+            !urgent(&home(false, &[], &[], None), &home(false, &["10.0.0.0/8"], &["a.example"], None)),
+            "not in use"
+        );
+    }
+
+    /// A website let through under a blocked one is blocked again the moment its own rule goes: the nearest rule above it
+    /// decides.
+    #[test]
+    fn a_removed_exception_under_a_blocked_website_holds_at_once() {
+        let of = |sites: &[(&str, &str)]| Setup {
+            routes: vec![Route::new("v", Location::of("fake"))],
+            default_route: "v".into(),
+            sites: pairs(sites),
+            ..Setup::default()
+        };
+        let removed = |sites: &[(&str, &str)], name: &str| {
+            let old = of(sites);
+            let mut new = old.clone();
+            new.sites.shift_remove(name).unwrap();
+            leaves_direct(Some(&old), &new, &IndexSet::new())
+        };
+        assert!(removed(&[("example.com", BLOCK), ("ok.a.example.com", "v")], "ok.a.example.com"));
+        assert!(!removed(&[("example.com", BLOCK), ("other.net", "v")], "other.net"));
+        let nearer = [("example.com", BLOCK), ("a.example.com", "v"), ("ok.a.example.com", "v")];
+        assert!(!removed(&nearer, "ok.a.example.com"), "the one above it lets it through");
+        assert!(!removed(&[("example.com", BLOCK)], "example.com"), "unblocking may wait");
     }
 
     /// A route on another Tailscale exit node than the one in use is blocked with the reason, not tried again; the others
