@@ -431,6 +431,10 @@ struct Reload {
     avoid: IndexSet<String>,
     keep_from: i32,
     health: bool,
+    /// Dead tunnels whose pinned server is looked up again ([`link_picker::nord_pins_to_refresh`]); each stays until the
+    /// list answers. `pins_only`: nothing else asks for the reload.
+    refresh: IndexSet<String>,
+    pins_only: bool,
 }
 
 /// What a reload asked its providers with.
@@ -439,6 +443,8 @@ struct Pending {
     accounts: IndexMap<String, String>,
     generation: i32,
     health: bool,
+    refresh: IndexSet<String>,
+    pins_only: bool,
 }
 
 /// How a start of what already ran ended ([`Session::run_last`]).
@@ -471,13 +477,14 @@ enum Held {
 const STEADY: i64 = 60_000;
 
 /// Tunnels that stopped answering, to replace: the tunnels to keep, servers to avoid, the install they are about,
-/// their providers, and whether any route can move (or try another port).
+/// their providers, whether any route can move (or try another port), and the pins to look up again.
 struct Move {
     keep: IndexMap<String, Link>,
     avoid: IndexSet<String>,
     generation: i32,
     providers: IndexSet<String>,
     any_movable: bool,
+    nord_pins: IndexSet<String>,
 }
 
 /// What the health checks remember of the running tunnels, by tag.
@@ -819,6 +826,7 @@ impl Session {
         let (owned, direct) = (mullvad::owned_changes(), proton_directory::changes());
         let picked = self.pick_links(&setup, keep, &accounts, IndexSet::new(), again).await;
         self.apply(&setup, &picked, &accounts).await?;
+        self.retry_blocked(&setup, &picked.blocked);
         self.hold = None;
         self.live.state.send_replace(VpnState {
             phase: Phase::On,
@@ -973,7 +981,6 @@ impl Session {
         });
         self.rejected = None;
         self.links = links.clone();
-        self.retry_blocked(&picked.blocked);
         Ok(())
     }
 
@@ -1011,11 +1018,12 @@ impl Session {
     }
 
     /// Routes blocked for a passing reason (no network, provider unreachable) try again after 5 s, 15 s, 30 s, 1 min,
-    /// then every 5 min; signed-out or refused ones wait for a sign-in, which reloads by itself.
-    fn retry_blocked(&mut self, blocked: &IndexMap<String, Error>) {
+    /// then every 5 min; the others ([`retry_needed`]) wait for a sign-in or an edit, which reloads by itself.
+    fn retry_blocked(&mut self, setup: &Setup, blocked: &IndexMap<String, Error>) {
         cancel(&mut self.retry);
         self.retrying = blocked.clone();
-        if blocked.values().all(|e| matches!(e, Error::Auth { .. })) {
+        let removed = |l: &Location| link_picker::gone_key(l).is_some_and(|k| self.gone.contains_key(&k));
+        if !retry_needed(setup, blocked, removed) {
             self.retries = 0;
             self.net.set_on_change(None);
             return;
@@ -1246,19 +1254,36 @@ impl Session {
         let accounts = self.store.current_accounts();
         // `keep` was taken elsewhere: only valid if nothing was installed since (`keep_from`).
         let keep = r.keep.filter(|_| r.keep_from == self.generation).unwrap_or_else(|| self.links.clone());
+        let as_judged = r.keep_from == self.generation
+            && self.applied.as_ref() == Some(&setup)
+            && accounts == self.applied_accounts;
         let ready = self.pick_links(&setup, keep, &accounts, r.avoid.clone(), true).await;
-        if !waits(&ready) {
+        // A pinned tunnel, and what goes through it, stays in place until the list answers.
+        let mut refresh = r.refresh;
+        refresh.retain(|id| as_judged && ready.links.contains_key(id));
+        if refresh.is_empty() && !waits(&ready) {
             self.install(&setup, &ready, &accounts, r.health).await;
             return;
         }
+        // Looking a pin up again must not try other blocked routes, nor ask their providers.
+        let pins_only = !refresh.is_empty() && r.pins_only && self.links.keys().all(|id| ready.links.contains_key(id));
         if self.cant_wait(&setup, &ready) && !self.install(&setup, &ready, &accounts, r.health).await {
             return;
         }
-        let refused = self.refused_for(&setup, &accounts);
+        let mut refused = if pins_only { self.retrying.clone() } else { IndexMap::new() };
+        refused.extend(self.refused_for(&setup, &accounts));
         let mut avoid = r.avoid;
         avoid.extend(self.live.failing());
-        let pending =
-            Pending { setup: setup.clone(), accounts: accounts.clone(), generation: self.generation, health: r.health };
+        let mut keep = ready.links;
+        keep.retain(|id, _| !refresh.contains(id));
+        let pending = Pending {
+            setup: setup.clone(),
+            accounts: accounts.clone(),
+            generation: self.generation,
+            health: r.health,
+            refresh,
+            pins_only,
+        };
         let (applied, applied_accounts, store, me, step) = (
             self.applied.clone(),
             self.applied_accounts.clone(),
@@ -1272,7 +1297,7 @@ impl Session {
             let picked = blocking(move || {
                 link_picker::pick(
                     &setup,
-                    &ready.links,
+                    &keep,
                     applied.as_ref(),
                     &applied_accounts,
                     &accounts,
@@ -1327,10 +1352,18 @@ impl Session {
             let _ = self.me.send(Msg::Reload(Reload::default()));
             return;
         }
+        let peer = |links: &IndexMap<String, Link>, id: &String| match links.get(id) {
+            Some(Link::Wg { peer, .. }) => Some(peer.clone()),
+            _ => None,
+        };
+        // Pins still at the same address and key: nothing restarts, and the other routes' next try stays due.
+        if p.pins_only && p.refresh.iter().all(|id| peer(&picked.links, id) == peer(&self.links, id)) {
+            return;
+        }
         self.note_refusals(&p.setup, &p.accounts, &picked);
         let (store, remember, accounts) = (self.store.clone(), picked.remember.clone(), p.accounts.clone());
         blocking(move || store.remember_links(&remember, &accounts)).await;
-        self.install(&p.setup, &picked, &p.accounts, p.health).await;
+        self.install_picked(&p.setup, &picked, &p.accounts, p.health, p.pins_only).await;
     }
 
     /// What runs lacks a route that ran before ([`Session::run_last`]).
@@ -1356,8 +1389,7 @@ impl Session {
         }
     }
 
-    /// Runs `picked` on the engine and shows it; on failure brings back what ran. False if it didn't apply. `health`: the
-    /// health checks asked for it.
+    /// [`Session::install_picked`], for more than pinned servers looked up again.
     async fn install(
         &mut self,
         setup: &Setup,
@@ -1365,10 +1397,28 @@ impl Session {
         accounts: &IndexMap<String, String>,
         health: bool,
     ) -> bool {
+        self.install_picked(setup, picked, accounts, health, false).await
+    }
+
+    /// Runs `picked` on the engine and shows it; on failure brings back what ran. False if it didn't apply. `health`: the
+    /// health checks asked for it, `pins_only` as in [`Reload`].
+    async fn install_picked(
+        &mut self,
+        setup: &Setup,
+        picked: &Picked,
+        accounts: &IndexMap<String, String>,
+        health: bool,
+        pins_only: bool,
+    ) -> bool {
         let e = match self.apply(setup, picked, accounts).await {
             Ok(()) => {
                 if health {
                     self.health_start = self.starts;
+                }
+                // Blocked as before, by routes that weren't tried: their next try stays due.
+                let due = self.retry.as_ref().is_some_and(|t| !t.is_finished());
+                if renew_blocked_retry(pins_only && due, &self.retrying, &picked.blocked) {
+                    self.retry_blocked(setup, &picked.blocked);
                 }
                 let (servers, on_tcp) = (servers(&picked.links), on_tcp(setup, &picked.links));
                 let (error, stuck) = (blocked_text(setup, &picked.blocked), stuck(setup, &picked.blocked));
@@ -1406,7 +1456,7 @@ impl Session {
             cancel(&mut self.retry);
         } else if self.applied.as_ref() == Some(setup) && *accounts == self.applied_accounts {
             let retrying = self.retrying.clone();
-            self.retry_blocked(&retrying);
+            self.retry_blocked(setup, &retrying);
         }
         let (error, refused) = (redact::message(&e, "Change not applied"), setup_hash(setup));
         self.live.state.send_modify(|v| {
@@ -1743,6 +1793,7 @@ impl Session {
             generation: self.generation,
             providers: dead.iter().filter_map(|id| s.route(Some(id)).map(|r| r.loc.provider.clone())).collect(),
             any_movable: !movable.is_empty() || !stepped.is_empty() || !retried.is_empty(),
+            nord_pins: link_picker::nord_pins_to_refresh(&s, &self.links, &dead),
         })
     }
 
@@ -2255,9 +2306,10 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
             locked(&me, move |s| s.dropped(&d, &accounts)).await;
         }
         // The newest setup, not the running one: a change still waiting to apply must never be undone here.
-        if m.any_movable || !dropped.is_empty() {
-            let (keep, keep_from) = (Some(m.keep), m.generation);
-            let _ = me.send(Msg::Reload(Reload { keep, avoid: m.avoid, keep_from, health: true }));
+        if m.any_movable || !dropped.is_empty() || !m.nord_pins.is_empty() {
+            let (keep, keep_from, pins_only) = (Some(m.keep), m.generation, !m.any_movable && dropped.is_empty());
+            let r = Reload { keep, avoid: m.avoid, keep_from, health: true, refresh: m.nord_pins, pins_only };
+            let _ = me.send(Msg::Reload(r));
         }
     }
 }
@@ -2384,6 +2436,27 @@ fn servers(links: &IndexMap<String, Link>) -> IndexMap<String, Server> {
 fn on_tcp(setup: &Setup, links: &IndexMap<String, Link>) -> IndexSet<String> {
     let auto = |id: &String| setup.route(Some(id)).is_some_and(link_picker::automatic);
     links.iter().filter(|(id, l)| matches!(l, Link::Ovpn { .. }) && auto(id)).map(|(id, _)| id.clone()).collect()
+}
+
+/// Whether any of `blocked` may connect when tried again: not one refused with its account, nor one whose server, or the
+/// server of the route it goes through first, is known to be gone (`removed`).
+fn retry_needed(setup: &Setup, blocked: &IndexMap<String, Error>, removed: impl Fn(&Location) -> bool) -> bool {
+    let gone = |r: Option<&Route>| r.is_some_and(|r| removed(&r.loc));
+    blocked.iter().any(|(id, e)| {
+        let r = setup.route(Some(id));
+        match e {
+            Error::Auth { .. } => false,
+            Error::NoLongerOffered(_) => !gone(r),
+            Error::EntryGone { .. } => !gone(r.and_then(|r| setup.route(r.via.as_deref()))),
+            _ => true,
+        }
+    })
+}
+
+/// Whether the blocked routes' next try is set anew: not when it is still `due` and they are blocked as `before`.
+fn renew_blocked_retry(due: bool, before: &IndexMap<String, Error>, blocked: &IndexMap<String, Error>) -> bool {
+    let same = |(id, e): (&String, &Error)| blocked.get(id).is_some_and(|x| x.to_string() == e.to_string());
+    !due || before.len() != blocked.len() || !before.iter().all(same)
 }
 
 /// A route still waits for its provider to give it a server.
@@ -2764,6 +2837,105 @@ mod tests {
         let accounts = IndexMap::new();
         s.note_refusals(&setup, &accounts, &Picked { links: IndexMap::new(), remember: IndexMap::new(), blocked });
         assert_eq!(vec!["2"], s.refused_for(&setup, &accounts).keys().collect::<Vec<_>>());
+    }
+
+    /// Only routes that may connect when tried again are: a server known to be gone waits for an edit, as a refused
+    /// account does.
+    #[test]
+    fn only_cached_removals_and_account_refusals_wait_for_an_edit() {
+        let pin = Location { pinned: Some(Server::default()), ..Location::of("ivpn") };
+        let exit = Route { via: Some("1".into()), ..Route::new("2", Location::of("ivpn")) };
+        let s = Setup { routes: vec![Route::new("1", pin.clone()), exit], ..Setup::default() };
+        let gone = || ("1".to_string(), Error::NoLongerOffered("a".into()));
+        let entry = || ("2".to_string(), Error::EntryGone { message: "entry".into(), server: "a".into() });
+        let auth = || ("3".to_string(), Error::Auth { message: "sign in".into(), url: None });
+        let down = || ("3".to_string(), Error::Io("timeout".into()));
+        let removed = |l: &Location| *l == pin;
+        assert!(!retry_needed(&s, &[gone(), entry()].into(), removed));
+        assert!(retry_needed(&s, &[gone(), entry()].into(), |_| false));
+        assert!(!retry_needed(&s, &[gone(), entry(), auth()].into(), removed));
+        assert!(retry_needed(&s, &[gone(), entry(), down()].into(), removed));
+        assert!(!retry_needed(&s, &IndexMap::new(), |_| false));
+        // A pin looked up again leaves the others' next try alone, unless something else is blocked now.
+        let (before, now) = (IndexMap::from([down()]), IndexMap::from([gone(), down()]));
+        assert!(!renew_blocked_retry(true, &before, &before));
+        assert!(renew_blocked_retry(false, &before, &before));
+        assert!(renew_blocked_retry(true, &before, &now) && renew_blocked_retry(true, &now, &before));
+        assert!(renew_blocked_retry(true, &before, &[("3".to_string(), Error::Io("other".into()))].into()));
+    }
+
+    /// A dead NordVPN pin is looked up in the public list and stays up until that answers: the same address and key
+    /// change nothing, others are applied. Another route that waits for its next try isn't tried along.
+    #[test]
+    fn a_dead_nord_pin_is_looked_up_again() {
+        use crate::providers::{Provider, nord};
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _in = rt.enter();
+        let engine = Engine::new(&dir.path().join("engine.sock"), &dir.path().join("unbraid-engine"), dir.path());
+        let (mut s, mut inbox) = session_on(dir.path(), engine);
+        let pin = Server {
+            name: "Netherlands #1".into(),
+            host: "nl1.nordvpn.com".into(),
+            ip: "203.0.113.7".into(),
+            public_key: "dW5icmFpZC10ZXN0LXB1YmxpYy1rZXktMDAwMDAwMDE=".into(),
+            ..Server::default()
+        };
+        let dedicated = Location { group: Some(nord::DEDICATED_IP.into()), ..Location::of("nord") };
+        let mut setup = base();
+        setup.routes[0].loc.pinned = Some(pin.clone());
+        setup.routes[1].loc = dedicated;
+        connected(&mut s, &setup);
+        const KEY: &str = "dW5icmFpZC10ZXN0LXByaXZhdGUta2V5LTAwMDAwMDE=";
+        s.store.account("nord", Some(&format!(r#"{{"token":"t","key":"{KEY}","user":"u","pass":"p"}}"#)));
+        s.applied_accounts = s.store.current_accounts();
+        s.retry_blocked(&setup, &[("us".to_string(), Error::Io("timeout".into()))].into());
+        let asked = Arc::new(Mutex::new(vec![]));
+        let listed = Arc::new(Mutex::new(pin.clone()));
+        let (seen, now) = (asked.clone(), listed.clone());
+        let answer = move |url: &str, _: &str| {
+            let sv = now.lock().unwrap();
+            seen.lock().unwrap().push(url.split('?').next().unwrap().to_string());
+            let key = json!([{ "name": "public_key", "value": sv.public_key }]);
+            let tech = json!([{ "identifier": "wireguard_udp", "metadata": key }]);
+            let row =
+                json!({ "name": sv.name, "hostname": sv.host, "station": sv.ip, "load": 5, "technologies": tech });
+            (200, json!([row]).to_string())
+        };
+        crate::http::fake::elsewhere("https://api.nordvpn.com", answer, || {
+            // As NordVPN makes it, read once from its list.
+            let made = nord::Nord.connect(&setup.routes[0].loc, &s.applied_accounts["nord"]).unwrap();
+            s.links = [("nl".to_string(), made)].into();
+            asked.lock().unwrap().clear();
+            let mut look = |s: &mut Session| {
+                let (keep, keep_from) = (Some(s.links.clone()), s.generation);
+                let refresh = IndexSet::from(["nl".to_string()]);
+                let r = Reload { keep, keep_from, health: true, refresh, pins_only: true, ..Reload::default() };
+                rt.block_on(s.on(Msg::Reload(r)));
+                assert_eq!(
+                    (keep_from, true),
+                    (s.generation, s.links.contains_key("nl")),
+                    "it stays until the list answers"
+                );
+                let picked = rt.block_on(inbox.recv()).unwrap();
+                let Msg::Picked(p) = &picked else { panic!("not asked") };
+                let got = (
+                    p.1.blocked.keys().cloned().collect::<Vec<_>>(),
+                    p.1.links.get("nl").map(|l| l.server().ip.clone()),
+                );
+                rt.block_on(s.on(picked));
+                (got, s.generation - keep_from)
+            };
+            let blocked = vec!["us".to_string()];
+            assert_eq!(((blocked.clone(), Some("203.0.113.7".into())), 0), look(&mut s));
+            *listed.lock().unwrap() = Server { ip: "203.0.113.8".into(), ..pin.clone() };
+            assert_eq!(((blocked.clone(), Some("203.0.113.8".into())), 1), look(&mut s));
+            *listed.lock().unwrap() = Server { host: "nl2.nordvpn.com".into(), ..pin.clone() };
+            s.rejected = None;
+            let ((_, ip), installs) = look(&mut s);
+            assert_eq!((None, 1), (ip, installs), "no longer offered");
+            assert!(asked.lock().unwrap().iter().all(|u| u.ends_with("/v1/servers")), "{:?}", asked.lock().unwrap());
+        });
     }
 
     /// A new key cut short is settled before any tunnel is built; not while apps wait for a lost engine.
@@ -3881,6 +4053,8 @@ mod tests {
             setup: setup.clone(),
             accounts: s.store.current_accounts(),
             health: false,
+            refresh: IndexSet::new(),
+            pins_only: false,
         };
         let starts = s.starts;
         s.picked(asked(&s, &setup), found).await;

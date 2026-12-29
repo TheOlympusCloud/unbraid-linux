@@ -456,6 +456,23 @@ fn through_shadowsocks(setup: &Setup, r: &Route) -> bool {
     !r.imported() && setup.disguise(&r.loc.provider).as_deref() == Some("shadowsocks")
 }
 
+/// Of the `dead` routes, those pinned to a standard NordVPN server over WireGuard: its public list may have a new address
+/// or key for that server.
+pub fn nord_pins_to_refresh(
+    setup: &Setup,
+    links: &IndexMap<String, Link>,
+    dead: &IndexSet<String>,
+) -> IndexSet<String> {
+    let standard = |l: &Location| {
+        l.provider == "nord" && l.pinned.is_some() && [None, Some(nord::STANDARD)].contains(&l.group.as_deref())
+    };
+    let pin = |id: &&String| {
+        let route = setup.route(Some(id)).filter(|r| !r.imported() && standard(&r.loc));
+        route.is_some() && matches!(links.get(*id), Some(Link::Wg { .. }))
+    };
+    dead.iter().filter(pin).cloned().collect()
+}
+
 /// Routes on one server share its tunnel, so they go through one hop: the running tunnel's, else the one a new tunnel
 /// took because its first had failed.
 fn share_hops(setup: &Setup, keep: &IndexMap<String, Link>, out: &mut IndexMap<String, Link>) {
@@ -1965,6 +1982,28 @@ mod tests {
         assert_eq!(vec!["1"], r.links.keys().collect::<Vec<_>>());
         assert!(matches!(&r.blocked["2"], Error::NoLongerOffered(n) if n == "Aquila"));
         assert_ne!(gone_key(&pin("Aladfar")), gone_key(&pin("Aquila")));
+    }
+
+    #[test]
+    fn only_dead_standard_nordlynx_pins_check_the_public_list() {
+        let pin = Location { pinned: Some(a()), ..Location::of("nord") };
+        let of = |group: &str| Location { group: Some(group.into()), ..pin.clone() };
+        let routes = [
+            ("pin", pin.clone()),
+            ("standard", of(nord::STANDARD)),
+            ("dedicated", of(nord::DEDICATED_IP)),
+            ("p2p", of("legacy_p2p")),
+            ("tcp", Location { protocol: Some("openvpn_tcp".into()), ..pin.clone() }),
+            ("healthy", pin.clone()),
+            ("auto", Location::of("nord")),
+            ("other", Location { provider: "mullvad".into(), ..pin.clone() }),
+        ];
+        let s = setup(routes.map(|(id, l)| Route::new(id, l)).to_vec());
+        let mut links: IndexMap<String, Link> = s.routes.iter().map(|r| (r.id.clone(), link(&a()))).collect();
+        let profile = OvpnProfile { name: "a".into(), config: "".into(), username: "".into(), password: "".into() };
+        links.insert("tcp".into(), Link::Ovpn { server: a(), profile });
+        let dead = links.keys().filter(|id| *id != "healthy").cloned().collect();
+        assert_eq!(vec!["pin", "standard"], nord_pins_to_refresh(&s, &links, &dead).into_iter().collect::<Vec<_>>());
     }
 
     /// Nord routes of a server type that few servers have, picked with the tunnels kept by an earlier pick.
