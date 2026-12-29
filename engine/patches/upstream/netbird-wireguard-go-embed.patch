@@ -1,0 +1,418 @@
+diff --git a/device/allowedips.go b/device/allowedips.go
+index 5e809a1..09e5d4f 100644
+--- a/device/allowedips.go
++++ b/device/allowedips.go
+@@ -12,6 +12,7 @@ import (
+ 	"math/bits"
+ 	"net"
+ 	"net/netip"
++	"slices"
+ 	"sync"
+ 	"unsafe"
+ )
+@@ -188,12 +189,12 @@ func (trie parentIndirection) insert(ip []byte, cidr uint8, peer *Peer) {
+ 	}
+ }
+ 
+-func (node *trieEntry) lookup(ip []byte) *Peer {
+-	var found *Peer
++// lookup is the longest match: its peer and the length of its prefix.
++func (node *trieEntry) lookup(ip []byte) (found *Peer, cidr uint8) {
+ 	size := uint8(len(ip))
+ 	for node != nil && commonBits(node.bits, ip) >= node.cidr {
+ 		if node.peer != nil {
+-			found = node.peer
++			found, cidr = node.peer, node.cidr
+ 		}
+ 		if node.bitAtByte == size {
+ 			break
+@@ -201,15 +202,28 @@ func (node *trieEntry) lookup(ip []byte) *Peer {
+ 		bit := node.choose(ip)
+ 		node = node.child[bit]
+ 	}
+-	return found
++	return found, cidr
+ }
+ 
+ type AllowedIPs struct {
+ 	IPv4  *trieEntry
+ 	IPv6  *trieEntry
+ 	mutex sync.RWMutex
++	// noDefault are networks whose addresses never fall back to a default route ([Device.SetNoDefault]).
++	noDefault []netip.Prefix
++	// One entry per /16 past the bound: at most 337 for the private IPv4 ranges and 512 for IPv6.
++	overflow4, overflow6 map[uint16]overflowNetwork
+ }
+ 
++// Within each /16, require the longest match only inside the smallest prefix covering the networks that didn't fit.
++type overflowNetwork struct {
++	network netip.Prefix
++	bits    uint8
++}
++
++// maxNoDefault bounds [AllowedIPs.noDefault], which a server's network maps fill and every packet walks.
++const maxNoDefault = 1024
++
+ func (table *AllowedIPs) EntriesForPeer(peer *Peer, cb func(prefix netip.Prefix) bool) {
+ 	table.mutex.RLock()
+ 	defer table.mutex.RUnlock()
+@@ -319,14 +333,69 @@ func (table *AllowedIPs) insertLocked(prefix netip.Prefix, peer *Peer) {
+ 	}
+ }
+ 
++// SetNoDefault names networks that no wider entry, a default route (0.0.0.0/0, ::/0) included, ever stands in for: an
++// address in one with no entry at least as close has no peer. A network stays named for the device's life: what was
++// already under way to one that is gone must not move to the default route, or to another router's wider network.
++func (device *Device) SetNoDefault(networks []netip.Prefix) {
++	device.allowedips.mutex.Lock()
++	defer device.allowedips.mutex.Unlock()
++	for _, network := range networks {
++		switch network = network.Masked(); {
++		case slices.Contains(device.allowedips.noDefault, network):
++		case len(device.allowedips.noDefault) < maxNoDefault:
++			device.allowedips.noDefault = append(device.allowedips.noDefault, network)
++		default:
++			entries := &device.allowedips.overflow4
++			if network.Addr().Is6() {
++				entries = &device.allowedips.overflow6
++			}
++			if *entries == nil {
++				*entries = make(map[uint16]overflowNetwork)
++			}
++			ip := network.Addr().AsSlice()
++			first := binary.BigEndian.Uint16(ip)
++			for i := range 1 << max(0, 16-network.Bits()) {
++				key := first + uint16(i)
++				old := (*entries)[key]
++				cover := network
++				if old.network.IsValid() {
++					common := commonBits(ip, old.network.Addr().AsSlice())
++					cover = netip.PrefixFrom(network.Addr(), min(network.Bits(), old.network.Bits(), int(common))).Masked()
++				}
++				(*entries)[key] = overflowNetwork{cover, max(old.bits, uint8(network.Bits()))}
++			}
++		}
++	}
++}
++
++func (table *AllowedIPs) lookup(root *trieEntry, ip []byte) *Peer {
++	peer, cidr := root.lookup(ip)
++	if peer != nil && len(table.noDefault) > 0 {
++		addr, _ := netip.AddrFromSlice(ip)
++		entries := table.overflow4
++		if addr.Is6() {
++			entries = table.overflow6
++		}
++		if entry := entries[binary.BigEndian.Uint16(ip)]; cidr < entry.bits && entry.network.Contains(addr) {
++			return nil
++		}
++		for _, network := range table.noDefault {
++			if int(cidr) < network.Bits() && network.Contains(addr) {
++				return nil
++			}
++		}
++	}
++	return peer
++}
++
+ func (table *AllowedIPs) Lookup(ip []byte) *Peer {
+ 	table.mutex.RLock()
+ 	defer table.mutex.RUnlock()
+ 	switch len(ip) {
+ 	case net.IPv6len:
+-		return table.IPv6.lookup(ip)
++		return table.lookup(table.IPv6, ip)
+ 	case net.IPv4len:
+-		return table.IPv4.lookup(ip)
++		return table.lookup(table.IPv4, ip)
+ 	default:
+ 		panic(errors.New("looking up unknown address type"))
+ 	}
+diff --git a/device/allowedips_test.go b/device/allowedips_test.go
+index a4b08a3..17b344a 100644
+--- a/device/allowedips_test.go
++++ b/device/allowedips_test.go
+@@ -302,3 +302,158 @@ func TestTrieIPv6(t *testing.T) {
+ 	remove(a, 0x24446800, 0xf0e40800, 0xeeaebeef, 0, 98)
+ 	assertNEQ(a, 0x24446800, 0xf0e40800, 0xeeaebeef, 0x10101010)
+ }
++
++func TestLookupNoDefault(t *testing.T) {
++	device := &Device{}
++	table := &device.allowedips
++	exit, router, host := &Peer{}, &Peer{}, &Peer{}
++	table.Insert(netip.MustParsePrefix("0.0.0.0/0"), exit)
++	table.Insert(netip.MustParsePrefix("10.1.0.0/24"), router)
++	table.Insert(netip.MustParsePrefix("100.64.0.5/32"), host)
++	check := func(ip string, want *Peer) {
++		t.Helper()
++		if got := table.Lookup(netip.MustParseAddr(ip).AsSlice()); got != want {
++			t.Errorf("%s: wrong peer", ip)
++		}
++	}
++	check("100.64.0.9", exit)
++	device.SetNoDefault([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/16"), netip.MustParsePrefix("10.1.0.0/24")})
++	check("100.64.0.9", nil)
++	check("100.64.0.5", host)
++	check("10.1.0.7", router)
++	check("9.9.9.9", exit)
++	table.Remove(netip.MustParsePrefix("10.1.0.0/24"), router)
++	check("10.1.0.7", nil)
++	check("10.1.1.7", exit)
++	device.SetNoDefault([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/16")}) // the network itself is gone
++	check("10.1.0.7", nil)
++}
++
++// A router that is gone leaves its network to nobody: not to a wider network's router either.
++func TestLookupNoWiderNetwork(t *testing.T) {
++	device := &Device{}
++	table := &device.allowedips
++	wide, narrow, exit := &Peer{}, &Peer{}, &Peer{}
++	table.Insert(netip.MustParsePrefix("0.0.0.0/0"), exit)
++	table.Insert(netip.MustParsePrefix("10.0.0.0/8"), wide)
++	table.Insert(netip.MustParsePrefix("10.1.0.0/16"), wide)
++	table.Insert(netip.MustParsePrefix("10.1.2.0/24"), narrow)
++	table.Insert(netip.MustParsePrefix("fd00:1::/64"), narrow)
++	table.Insert(netip.MustParsePrefix("fd00::/16"), wide)
++	device.SetNoDefault([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("10.1.2.0/24"), netip.MustParsePrefix("fd00:1::/64")})
++	check := func(ip string, want *Peer) {
++		t.Helper()
++		if got := table.Lookup(netip.MustParseAddr(ip).AsSlice()); got != want {
++			t.Errorf("%s: wrong peer", ip)
++		}
++	}
++	check("10.1.2.3", narrow)
++	check("10.1.9.9", wide)
++	check("10.9.9.9", wide)
++	check("fd00:1::5", narrow)
++	table.Remove(netip.MustParsePrefix("10.1.2.0/24"), narrow)
++	table.Remove(netip.MustParsePrefix("fd00:1::/64"), narrow)
++	check("10.1.2.3", nil)
++	check("fd00:1::5", nil)
++	check("10.1.9.9", wide)
++	check("fd00:2::5", wide)
++}
++
++// The list is bounded, one entry a network however it was written; what doesn't fit still never takes the default route.
++func TestNoDefaultBounded(t *testing.T) {
++	device := &Device{}
++	table := &device.allowedips
++	exit := &Peer{}
++	table.Insert(netip.MustParsePrefix("0.0.0.0/0"), exit)
++	var networks []netip.Prefix
++	for i := range maxNoDefault + 10 {
++		for host := range byte(2) {
++			networks = append(networks, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), host}), 24))
++		}
++	}
++	device.SetNoDefault(networks)
++	if len(table.noDefault) != maxNoDefault {
++		t.Fatalf("%d entries", len(table.noDefault))
++	}
++	last := networks[len(networks)-1].Addr()
++	if table.Lookup(last.AsSlice()) != nil || table.Lookup(netip.MustParseAddr("192.0.2.1").AsSlice()) != exit {
++		t.Fatal("past the bound")
++	}
++}
++
++func TestRouteSelectionWithLargeMaps(t *testing.T) {
++	device := &Device{}
++	table := &device.allowedips
++	wide, narrow := &Peer{}, &Peer{}
++	table.Insert(netip.MustParsePrefix("10.0.0.0/8"), wide)
++	table.Insert(netip.MustParsePrefix("fd00::/8"), wide)
++	var networks []netip.Prefix
++	for i := range maxNoDefault + 1 {
++		networks = append(networks, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 0}), 24))
++	}
++	device.SetNoDefault(networks)
++	last := networks[len(networks)-1]
++	v6 := netip.MustParsePrefix("fd00:1::/64")
++	device.SetNoDefault([]netip.Prefix{v6})
++	for _, p := range []netip.Prefix{last, v6} {
++		table.Insert(p, narrow)
++		if table.Lookup(p.Addr().AsSlice()) != narrow {
++			t.Errorf("%s: no router", p)
++		}
++		table.RemoveByPeer(narrow)
++		if table.Lookup(p.Addr().AsSlice()) != nil {
++			t.Errorf("%s: fell back to the wider network", p)
++		}
++		table.Insert(p, narrow)
++		if table.Lookup(p.Addr().AsSlice()) != narrow {
++			t.Errorf("%s: no router after it came back", p)
++		}
++	}
++}
++
++// A private route past the bound doesn't take public addresses away from the exit, or a neighbour from its router.
++func TestOtherNetworksPastTheBound(t *testing.T) {
++	device := &Device{}
++	table := &device.allowedips
++	exit, router, host := &Peer{}, &Peer{}, &Peer{}
++	table.Insert(netip.MustParsePrefix("0.0.0.0/0"), exit)
++	table.Insert(netip.MustParsePrefix("10.0.0.0/8"), router)
++	table.Insert(netip.MustParsePrefix("10.252.0.0/16"), router)
++	table.Insert(netip.MustParsePrefix("192.168.2.0/24"), router)
++	table.Insert(netip.MustParsePrefix("fd00:2::/64"), router)
++	var networks []netip.Prefix
++	for i := range maxNoDefault {
++		networks = append(networks, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 0}), 24))
++	}
++	device.SetNoDefault(networks)
++	for _, s := range []string{
++		"172.19.1.2/32", "10.253.0.0/24", "192.168.1.2/32", "192.168.1.3/32", "100.101.1.2/32", "fd00:1::2/128",
++	} {
++		p := netip.MustParsePrefix(s)
++		device.SetNoDefault([]netip.Prefix{p})
++		table.Insert(p, host)
++	}
++	check := func(ip string, want *Peer) {
++		t.Helper()
++		if table.Lookup(netip.MustParseAddr(ip).AsSlice()) != want {
++			t.Errorf("%s: wrong peer", ip)
++		}
++	}
++	check("172.64.1.2", exit)
++	check("192.0.2.1", exit)
++	check("100.128.1.2", exit)
++	check("10.252.1.2", router)
++	check("192.168.2.1", router)
++	check("fd00:2::1", router)
++	check("172.19.1.2", host)
++	table.RemoveByPeer(host)
++	check("172.19.1.2", nil)
++	check("10.253.1.2", router)
++	check("10.253.0.2", nil)
++	check("192.168.1.2", nil)
++	check("192.168.1.3", nil)
++	device.SetNoDefault([]netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")})
++	check("100.64.0.1", nil)
++	check("100.127.255.254", nil)
++	check("100.128.1.2", exit)
++}
+diff --git a/tun/netstack/tun.go b/tun/netstack/tun.go
+index eb4d2a7..27ac9ed 100644
+--- a/tun/netstack/tun.go
++++ b/tun/netstack/tun.go
+@@ -47,6 +47,7 @@ type netTun struct {
+ 	events         chan tun.Event
+ 	notifyHandle   *channel.NotificationHandle
+ 	incomingPacket chan *buffer.View
++	closed         chan struct{}
+ 	mtu            int
+ 	dnsServers     []netip.Addr
+ 	hasV4, hasV6   bool
+@@ -66,6 +67,7 @@ func CreateNetTUN(localAddresses, dnsServers []netip.Addr, mtu int) (tun.Device,
+ 		stack:          stack.New(opts),
+ 		events:         make(chan tun.Event, 10),
+ 		incomingPacket: make(chan *buffer.View),
++		closed:         make(chan struct{}),
+ 		dnsServers:     dnsServers,
+ 		mtu:            mtu,
+ 	}
+@@ -133,9 +135,11 @@ func (tun *netTun) Events() <-chan tun.Event {
+ }
+ 
+ func (tun *netTun) Read(buf [][]byte, sizes []int, offset int) (int, error) {
+-	view, ok := <-tun.incomingPacket
+-	if !ok {
++	var view *buffer.View
++	select {
++	case <-tun.closed:
+ 		return 0, os.ErrClosed
++	case view = <-tun.incomingPacket:
+ 	}
+ 
+ 	n, err := view.Read(buf[0][offset:])
+@@ -175,7 +179,11 @@ func (tun *netTun) WriteNotify() {
+ 	view := pkt.ToView()
+ 	pkt.DecRef()
+ 
+-	tun.incomingPacket <- view
++	select {
++	case tun.incomingPacket <- view:
++	case <-tun.closed:
++		view.Release()
++	}
+ }
+ 
+ // Close tears the device down. It is safe to call more than once and from
+@@ -185,6 +193,9 @@ func (tun *netTun) WriteNotify() {
+ // the whole process down with a close of closed channel panic.
+ func (tun *netTun) Close() error {
+ 	tun.closeOnce.Do(func() {
++		// First, so that no packet waits for a reader while the stack is taken down. incomingPacket itself stays
++		// open: a packet may still be on its way into it.
++		close(tun.closed)
+ 		tun.stack.RemoveNIC(1)
+ 		tun.stack.Close()
+ 		tun.ep.RemoveNotify(tun.notifyHandle)
+@@ -193,10 +204,6 @@ func (tun *netTun) Close() error {
+ 		if tun.events != nil {
+ 			close(tun.events)
+ 		}
+-
+-		if tun.incomingPacket != nil {
+-			close(tun.incomingPacket)
+-		}
+ 	})
+ 
+ 	return nil
+@@ -459,10 +466,13 @@ func (pc *PingConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
+ 	pc.wq.EventRegister(&e)
+ 	defer pc.wq.EventUnregister(&e)
+ 
+-	select {
+-	case <-pc.deadline.C:
+-		return 0, nil, os.ErrDeadlineExceeded
+-	case <-notifyCh:
++	// The answer may have come before this read registered: nothing is notified for it then.
++	if pc.ep.Readiness(waiter.EventIn) == 0 {
++		select {
++		case <-pc.deadline.C:
++			return 0, nil, os.ErrDeadlineExceeded
++		case <-notifyCh:
++		}
+ 	}
+ 
+ 	w := tcpip.SliceWriter(p)
+diff --git a/tun/netstack/tun_pending_test.go b/tun/netstack/tun_pending_test.go
+new file mode 100644
+index 0000000..02dbf4a
+--- /dev/null
++++ b/tun/netstack/tun_pending_test.go
+@@ -0,0 +1,33 @@
++package netstack
++
++import (
++	"net/netip"
++	"testing"
++	"time"
++)
++
++// A packet still waiting for a reader when the device closes is dropped with it.
++func TestCloseWithPendingPacket(t *testing.T) {
++	dev, network, err := CreateNetTUN([]netip.Addr{netip.MustParseAddr("100.64.0.1")}, nil, 1280)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn, err := network.DialUDPAddrPort(netip.AddrPort{}, netip.MustParseAddrPort("100.64.0.2:9"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	written := make(chan struct{})
++	go func() {
++		defer close(written)
++		_, _ = conn.Write([]byte("x"))
++	}()
++	time.Sleep(50 * time.Millisecond) // nobody reads: the write is stuck by now
++	if err := dev.Close(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-written:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the packet's sender is still waiting")
++	}
++}

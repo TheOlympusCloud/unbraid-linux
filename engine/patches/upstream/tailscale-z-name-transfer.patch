@@ -1,0 +1,222 @@
+Changes to Tailscale v1.102.1-sing-box-1.14-mod.5.0.20261019070639-79c1732442a9 (BSD-3-Clause), made by the unbraid authors on 2026-12-27:
+Keep the new owner of a MagicDNS name when the former owner changes in the same delta.
+Keep the lookup tables in sync as peers are replaced.
+Control can still patch a peer filtered by Tailnet Lock. Continue the batch and request a full map if no base is available.
+
+diff --git a/ipn/ipnlocal/name_transfer_test.go b/ipn/ipnlocal/name_transfer_test.go
+new file mode 100644
+index 0000000..656f7f3
+--- /dev/null
++++ b/ipn/ipnlocal/name_transfer_test.go
+@@ -0,0 +1,107 @@
++package ipnlocal
++
++import (
++	"testing"
++	"time"
++
++	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/types/key"
++	"github.com/sagernet/tailscale/types/logger"
++	"github.com/sagernet/tailscale/types/netmap"
++	"github.com/sagernet/tailscale/util/eventbus"
++)
++
++func TestNameTransferInOneDelta(t *testing.T) {
++	bus := eventbus.New()
++	t.Cleanup(bus.Close)
++	nb := newNodeBackend(t.Context(), logger.Discard, bus)
++	a := &tailcfg.Node{ID: 3, Key: key.NewNode().Public(), Name: "old.example."}
++	b := &tailcfg.Node{ID: 5, Key: key.NewNode().Public(), Name: "desk.example."}
++	nb.SetNetMap(&netmap.NetworkMap{
++		SelfNode: (&tailcfg.Node{ID: 1, Name: "phone.example."}).View(),
++		Peers:    []tailcfg.NodeView{a.View(), b.View()},
++	})
++	renamed := a.Clone()
++	renamed.Name = b.Name
++	muts, ok := netmap.MutationsFromMapResponse(&tailcfg.MapResponse{
++		PeersChanged: []*tailcfg.Node{renamed},
++		PeersRemoved: []tailcfg.NodeID{b.ID},
++	}, time.Now())
++	if !ok {
++		t.Fatal("expected a delta")
++	}
++	if _, ok := nb.UpdateNetmapDelta(muts); !ok {
++		t.Fatal("delta not applied")
++	}
++	for _, name := range []string{"desk", "desk.example"} {
++		if id, ok := nb.NodeByName(name); !ok || id != a.ID {
++			t.Errorf("%s resolves to %v, want %v", name, id, a.ID)
++		}
++	}
++	for _, name := range []string{"old", "old.example"} {
++		if _, ok := nb.NodeByName(name); ok {
++			t.Errorf("%s still resolves", name)
++		}
++	}
++}
++
++func TestDeltaPeerIndexes(t *testing.T) {
++	bus := eventbus.New()
++	t.Cleanup(bus.Close)
++	nb := newNodeBackend(t.Context(), logger.Discard, bus)
++	old := &tailcfg.Node{ID: 5, StableID: "desk", Key: key.NewNode().Public()}
++	nb.SetNetMap(&netmap.NetworkMap{Peers: []tailcfg.NodeView{old.View()}})
++	next := old.Clone()
++	next.ID = 3
++	if _, ok := nb.UpdateNetmapDelta([]netmap.NodeMutation{
++		netmap.NodeMutationUpsert{Node: next.View()},
++		netmap.MakeNodeMutationRemove(old.ID),
++	}); !ok {
++		t.Fatal("delta not applied")
++	}
++	if id, ok := nb.NodeByKey(next.Key); !ok || id != next.ID {
++		t.Error("lost peer by key")
++	}
++	if id, ok := nb.NodeByWireGuardString(next.Key.WireGuardGoString()); !ok || id != next.ID {
++		t.Error("lost peer by WireGuard key string")
++	}
++	if n, ok := nb.PeerByStableID(next.StableID); !ok || n.ID() != next.ID {
++		t.Error("lost peer by stable ID")
++	}
++}
++
++func TestDeltaUnknownPeer(t *testing.T) {
++	bus := eventbus.New()
++	t.Cleanup(bus.Close)
++	nb := newNodeBackend(t.Context(), logger.Discard, bus)
++	mkNode := func(id tailcfg.NodeID) tailcfg.NodeView {
++		return (&tailcfg.Node{ID: id, Key: key.NewNode().Public(), HomeDERP: 1}).View()
++	}
++	nb.SetNetMap(&netmap.NetworkMap{Peers: []tailcfg.NodeView{mkNode(1), mkNode(3)}})
++
++	muts, ok := netmap.MutationsFromMapResponse(&tailcfg.MapResponse{
++		PeersChangedPatch: []*tailcfg.PeerChange{
++			{NodeID: 1, DERPRegion: 2},
++			{NodeID: 2, DERPRegion: 2},
++			{NodeID: 3, DERPRegion: 2},
++		},
++	}, time.Now())
++	if !ok {
++		t.Fatal("MutationsFromMapResponse failed")
++	}
++	if _, handled := nb.UpdateNetmapDelta(muts); !handled {
++		t.Fatal("UpdateNetmapDelta not handled")
++	}
++	for _, id := range []tailcfg.NodeID{1, 3} {
++		n, ok := nb.NodeByID(id)
++		if !ok {
++			t.Fatalf("peer %d missing", id)
++		}
++		if got := n.HomeDERP(); got != 2 {
++			t.Errorf("peer %d HomeDERP = %d; want 2", id, got)
++		}
++	}
++	if _, ok := nb.NodeByID(2); ok {
++		t.Error("patch for unknown peer 2 added it")
++	}
++}
+diff --git a/ipn/ipnlocal/node_backend.go b/ipn/ipnlocal/node_backend.go
+index 54cfa8e..7c18ae4 100644
+--- a/ipn/ipnlocal/node_backend.go
++++ b/ipn/ipnlocal/node_backend.go
+@@ -787,15 +787,21 @@ func (nb *nodeBackend) addNodeNameLocked(name string, nid tailcfg.NodeID) {
+ 
+ // removeNodeNameLocked removes both the FQDN and short-name keys for the
+ // given node from nb.nodeByName. nb.mu must be held.
+-func (nb *nodeBackend) removeNodeNameLocked(name string) {
++func (nb *nodeBackend) removeNodeNameLocked(name string, nid tailcfg.NodeID) {
+ 	if name == "" {
+ 		// We might support name-less nodes in the future; tailscale/corp#43949
+ 		return
+ 	}
+ 	canon := strings.ToLower(strings.TrimSuffix(name, "."))
+-	delete(nb.nodeByName, canon)
++	// A previous upsert in this delta may have taken the name.
++	if nb.nodeByName[canon] == nid {
++		delete(nb.nodeByName, canon)
++	}
+ 	if suffix := nb.netMap.MagicDNSSuffix(); dnsname.HasSuffix(canon, suffix) {
+-		delete(nb.nodeByName, dnsname.TrimSuffix(canon, suffix))
++		short := dnsname.TrimSuffix(canon, suffix)
++		if nb.nodeByName[short] == nid {
++			delete(nb.nodeByName, short)
++		}
+ 	}
+ }
+ 
+@@ -1077,6 +1083,20 @@ func (nb *nodeBackend) forgetAddressLocked(address netip.Addr, nid tailcfg.NodeI
+ 	}
+ }
+ 
++// Only drop keys still owned by this peer. A preceding upsert may
++// already have assigned them to a replacement.
++func (nb *nodeBackend) forgetPeerKeysLocked(old tailcfg.NodeView) {
++	if nb.nodeByKey[old.Key()] == old.ID() {
++		delete(nb.nodeByKey, old.Key())
++	}
++	if k := old.Key().WireGuardGoString(); nb.nodeByWGString[k] == old.ID() {
++		delete(nb.nodeByWGString, k)
++	}
++	if nb.nodeByStableID[old.StableID()] == old.ID() {
++		delete(nb.nodeByStableID, old.StableID())
++	}
++}
++
+ // UpdateNetmapDelta applies the given netmap mutations to the live
+ // peer state. It returns the side effects for the caller to
+ // propagate, and reports whether it handled all of the mutations.
+@@ -1128,10 +1148,8 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
+ 						nb.forgetAddressLocked(ipp.Addr(), nid)
+ 					}
+ 				}
+-				delete(nb.nodeByKey, old.Key())
+-				delete(nb.nodeByWGString, old.Key().WireGuardGoString())
+-				delete(nb.nodeByStableID, old.StableID())
+-				nb.removeNodeNameLocked(old.Name())
++				nb.forgetPeerKeysLocked(old)
++				nb.removeNodeNameLocked(old.Name(), nid)
+ 			}
+ 			mak.Set(&nb.peers, nid, m.Node)
+ 			for _, ipp := range m.Node.Addresses().All() {
+@@ -1153,11 +1171,9 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
+ 						nb.forgetAddressLocked(ipp.Addr(), nid)
+ 					}
+ 				}
+-				delete(nb.nodeByKey, old.Key())
+-				delete(nb.nodeByWGString, old.Key().WireGuardGoString())
+-				delete(nb.nodeByStableID, old.StableID())
++				nb.forgetPeerKeysLocked(old)
+ 				delete(nb.tsmpLearnedDisco, old.Key())
+-				nb.removeNodeNameLocked(old.Name())
++				nb.removeNodeNameLocked(old.Name(), nid)
+ 				delete(nb.peers, nid)
+ 				rt.RemovePeer(nid)
+ 			}
+@@ -1169,8 +1185,8 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
+ 		if !ok {
+ 			nv, ok := nb.peers[nid]
+ 			if !ok {
+-				// TODO(bradfitz): unexpected metric?
+-				return res, false
++				// Tailnet lock can filter out a peer that control still patches.
++				continue
+ 			}
+ 			n = nv.AsStruct()
+ 			mak.Set(&mutableNodes, nv.ID(), n)
+diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
+index 82185f3..974500b 100644
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -2461,7 +2461,10 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
+ 	needsAuthReconfig := netmapDeltaNeedsAuthReconfig(cn, muts)
+ 
+ 	cn.keepMovedAddresses = b.keepsListCurrent.Load()
+-	deltaRes, _ := cn.UpdateNetmapDelta(muts)
++	deltaRes, ok := cn.UpdateNetmapDelta(muts)
++	if !ok {
++		return false // Request a full netmap.
++	}
+ 	b.resetExpiryTimerLocked(muts)
+ 	if buildfeatures.HasDrive {
+ 		// Drive's lazy remotes-source caches its rebuild keyed by this

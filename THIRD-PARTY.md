@@ -10,8 +10,9 @@ regenerates that file after an engine build.
 | Component | Used for | Licence |
 |---|---|---|
 | [sing-box](https://github.com/SagerNet/sing-box) 1.14.7, its Linux daemon, with the patches in `engine/patches/` | The VPN engine | GPL-3.0-or-later |
-| [wireguard-go](https://github.com/sagernet/wireguard-go) (SagerNet fork) | WireGuard inside the engine | MIT, Copyright WireGuard LLC |
-| [Tailscale](https://github.com/tailscale/tailscale) | The built-in Tailscale client | BSD-3-Clause |
+| [wireguard-go](https://github.com/sagernet/wireguard-go) (SagerNet fork), with the patches in `engine/patches/upstream/` | WireGuard inside the engine | MIT, Copyright WireGuard LLC |
+| [Tailscale](https://github.com/tailscale/tailscale) (SagerNet fork), with the patches in `engine/patches/upstream/` | The built-in Tailscale client | BSD-3-Clause |
+| [NetBird](https://github.com/netbirdio/netbird) 0.86.0, its client, and its [wireguard-go](https://github.com/netbirdio/wireguard-go) fork, with the patches in `engine/patches/` | The built-in NetBird client | BSD-3-Clause; none of its AGPL-3.0 folders (its servers) is in the engine. wireguard-go MIT |
 | [sing-openconnect](https://github.com/sagernet/sing-openconnect) and [Pion DTLS](https://github.com/pion/dtls) | The FortiGate SSL VPN client | GPL-3.0-or-later; Pion MIT |
 | [sing-tun](https://github.com/SagerNet/sing-tun), with the patches in `engine/patches/upstream/` | The engine's network interface | GPL-3.0-or-later |
 | [gVisor](https://github.com/google/gvisor) (SagerNet fork), with the patches in `engine/patches/upstream/` | The engine's network stack | Apache-2.0 |

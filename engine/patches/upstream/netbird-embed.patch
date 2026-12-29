@@ -1,0 +1,3822 @@
+diff --git a/client/embed/dns.go b/client/embed/dns.go
+new file mode 100644
+index 0000000..32740aa
+--- /dev/null
++++ b/client/embed/dns.go
+@@ -0,0 +1,95 @@
++package embed
++
++import (
++	"errors"
++	"net/netip"
++	"strings"
++
++	"github.com/miekg/dns"
++
++	mgmProto "github.com/netbirdio/netbird/shared/management/proto"
++)
++
++// DNSRoute says who answers Domain and the names under it: Servers, in the order the administrator gave them. One that
++// can't be used stays in its place as the zero AddrPort, so that a group of them is never taken for a record. Without
++// any it is a record kept in management, which NetBird answers itself: Domain alone then, or with "*." in front the
++// names under it.
++type DNSRoute struct {
++	Domain  string
++	Servers []netip.AddrPort
++}
++
++// DNSRoutes lists the names of the current network map that have an answer of their own. Left out are the peers' own
++// names, which the status has, and the nameservers for every other name.
++func (c *Client) DNSRoutes() ([]DNSRoute, error) {
++	engine, err := c.getEngine()
++	if err != nil {
++		return nil, err
++	}
++	state := c.recorder.GetFullStatus()
++	peers := map[string]bool{recordName(state.LocalPeerState.FQDN): true}
++	for _, p := range state.Peers {
++		peers[recordName(p.FQDN)] = true
++	}
++	return dnsRoutes(engine.MapDNS(), peers), nil
++}
++
++func recordName(name string) string {
++	return strings.ToLower(strings.TrimSuffix(name, "."))
++}
++
++func dnsRoutes(config *mgmProto.DNSConfig, peers map[string]bool) []DNSRoute {
++	if !config.GetServiceEnable() {
++		return nil
++	}
++	var routes []DNSRoute
++	for _, group := range config.GetNameServerGroups() {
++		var servers []netip.AddrPort
++		for _, ns := range group.GetNameServers() {
++			var server netip.AddrPort
++			ip, err := netip.ParseAddr(ns.GetIP())
++			if ip = ip.Unmap(); err == nil && ip.Zone() == "" && !ip.IsUnspecified() && !ip.IsMulticast() &&
++				ns.GetPort() > 0 && ns.GetPort() <= 65535 {
++				server = netip.AddrPortFrom(ip, uint16(ns.GetPort()))
++			}
++			servers = append(servers, server)
++		}
++		if len(servers) == 0 {
++			servers = []netip.AddrPort{{}}
++		}
++		for _, domain := range group.GetDomains() {
++			routes = append(routes, DNSRoute{Domain: domain, Servers: servers})
++		}
++	}
++	// By record, not by zone: a zone may be a public domain with a few names of its own in it. A record of a group's very
++	// name is listed too: it answers that name alone, the group the names under it.
++	seen := map[string]bool{}
++	for _, zone := range config.GetCustomZones() {
++		for _, record := range zone.GetRecords() {
++			if name := recordName(record.GetName()); !peers[name] && !seen[name] {
++				seen[name] = true
++				routes = append(routes, DNSRoute{Domain: name})
++			}
++		}
++	}
++	return routes
++}
++
++// ExchangeDNS answers from the records kept in management. A name without one doesn't exist here: no nameserver is
++// asked, which is for the app's own rules. A CNAME that leads outside those records gets a server failure with the
++// chain so far.
++func (c *Client) ExchangeDNS(message *dns.Msg) (*dns.Msg, error) {
++	engine, err := c.getEngine()
++	if err != nil {
++		return nil, err
++	}
++	server := engine.LocalDNS()
++	if server == nil {
++		return nil, ErrEngineNotStarted
++	}
++	reply := server.LocalAnswer(message)
++	if reply == nil {
++		return nil, errors.New("no answer from NetBird's records")
++	}
++	return reply, nil
++}
+diff --git a/client/embed/embed.go b/client/embed/embed.go
+index e41159d..3d32c09 100644
+--- a/client/embed/embed.go
++++ b/client/embed/embed.go
+@@ -22,6 +22,7 @@ import (
+ 	"github.com/netbirdio/netbird/client/internal/peer"
+ 	"github.com/netbirdio/netbird/client/internal/profilemanager"
+ 	"github.com/netbirdio/netbird/client/mdm"
++	"github.com/netbirdio/netbird/client/netevents"
+ 	nbssh "github.com/netbirdio/netbird/client/ssh"
+ 	"github.com/netbirdio/netbird/client/system"
+ 	"github.com/netbirdio/netbird/shared/management/domain"
+@@ -48,26 +49,50 @@ const (
+ // PeerConnStatus is a peer's connection status.
+ type PeerConnStatus = peer.ConnStatus
+ 
++// setenv sets [key] only when it differs: an app's C code reads the environment without a lock.
++func setenv(key, value string) error {
++	if os.Getenv(key) == value {
++		return nil
++	}
++	return os.Setenv(key, value)
++}
++
+ // Client manages a netbird embedded client instance.
+ type Client struct {
+-	deviceName string
+-	config     *profilemanager.Config
+-	mu         sync.Mutex
+-	cancel     context.CancelFunc
+-	setupKey   string
+-	jwtToken   string
+-	connect    *internal.ConnectClient
+-	// exit belongs to the current connect; read lock-free so callers never wait on a
+-	// Start or Stop holding mu.
+-	exit     atomic.Pointer[runExit]
+-	recorder *peer.Status
++	interfaceDiscover InterfaceDiscover
++	pinnedExit        string
++	netEvents         *netevents.Manager
++	deviceName        string
++	config            *profilemanager.Config
++	mu                sync.Mutex
++	cancel            context.CancelFunc
++	setupKey          string
++	jwtToken          string
++	connect           *internal.ConnectClient
++	exit              atomic.Pointer[runExit]
++	recorder          *peer.Status
++	// loginStatus reads the run loop's state: whether management turned this peer's login down.
++	loginStatus func() internal.StatusType
++	registered  atomic.Bool
+ 	// inMemoryState is set when no StatePath was given in netstack mode,
+ 	// where the client changes nothing on the host that needs restoring.
+ 	inMemoryState bool
+ }
+ 
++// InterfaceDiscover lists the host's network interfaces, one per line, in the Android client's format:
++// "name index mtu up broadcast loopback pointToPoint multicast | addr/prefix addr/prefix".
++type InterfaceDiscover interface {
++	IFaces() (string, error)
++}
++
+ // Options configures a new Client.
+ type Options struct {
++	// PinnedExitNode is the network ID of the only exit node this peer may use: no other one is ever selected,
++	// whatever management auto-applies, and none while it isn't offered. Empty leaves the selection to management.
++	PinnedExitNode string
++	// InterfaceDiscover supplies the host's interfaces for ICE candidates on Android, where an app can't list
++	// them through Go (netlink is closed to apps). Nil leaves the default.
++	InterfaceDiscover InterfaceDiscover
+ 	// DeviceName is this peer's name in the network
+ 	DeviceName string
+ 	// SetupKey is used for authentication
+@@ -150,26 +175,15 @@ type Performance struct {
+ 	MaxBatchSize *uint32
+ }
+ 
+-// validateCredentials checks that exactly one credential type is provided
++// validateCredentials checks that a credential is provided, and at most one of SetupKey and JWTToken. A PrivateKey
++// may come with either: it names the peer, and the other registers that peer when management doesn't know it yet.
+ func (opts *Options) validateCredentials() error {
+-	credentialsProvided := 0
+-	if opts.SetupKey != "" {
+-		credentialsProvided++
++	if opts.SetupKey != "" && opts.JWTToken != "" {
++		return fmt.Errorf("only one of SetupKey or JWTToken can be specified")
+ 	}
+-	if opts.JWTToken != "" {
+-		credentialsProvided++
+-	}
+-	if opts.PrivateKey != "" {
+-		credentialsProvided++
+-	}
+-
+-	if credentialsProvided == 0 {
++	if opts.SetupKey == "" && opts.JWTToken == "" && opts.PrivateKey == "" {
+ 		return fmt.Errorf("one of SetupKey, JWTToken, or PrivateKey must be provided")
+ 	}
+-	if credentialsProvided > 1 {
+-		return fmt.Errorf("only one of SetupKey, JWTToken, or PrivateKey can be specified")
+-	}
+-
+ 	return nil
+ }
+ 
+@@ -198,16 +212,20 @@ func New(opts Options) (*Client, error) {
+ 	}
+ 
+ 	if !opts.NoUserspace {
+-		if err := os.Setenv(netstack.EnvUseNetstackMode, "true"); err != nil {
++		if err := setenv(netstack.EnvUseNetstackMode, "true"); err != nil {
+ 			return nil, fmt.Errorf("setenv: %w", err)
+ 		}
+-		if err := os.Setenv(netstack.EnvSkipProxy, "true"); err != nil {
++		// Do not discover routers or request port mappings on the host network.
++		if err := setenv("NB_DISABLE_NAT_MAPPER", "true"); err != nil {
++			return nil, fmt.Errorf("setenv: %w", err)
++		}
++		if err := setenv(netstack.EnvSkipProxy, "true"); err != nil {
+ 			return nil, fmt.Errorf("setenv: %w", err)
+ 		}
+ 	}
+ 
+ 	if opts.StatePath != "" {
+-		if err := os.Setenv("NB_DNS_STATE_FILE", opts.StatePath); err != nil {
++		if err := setenv("NB_DNS_STATE_FILE", opts.StatePath); err != nil {
+ 			return nil, fmt.Errorf("setenv: %w", err)
+ 		}
+ 	}
+@@ -274,18 +292,27 @@ func New(opts Options) (*Client, error) {
+ 		wgbackend.SetMaxBatchSizeOverride(*opts.Performance.MaxBatchSize)
+ 	}
+ 
++	recorder := peer.NewRecorder(config.ManagementURL.String())
+ 	return &Client{
+-		deviceName: opts.DeviceName,
+-		setupKey:   opts.SetupKey,
+-		jwtToken:   opts.JWTToken,
+-		config:     config,
+-		recorder:   peer.NewRecorder(config.ManagementURL.String()),
++		interfaceDiscover: opts.InterfaceDiscover,
++		pinnedExit:        opts.PinnedExitNode,
++		netEvents:         netevents.NewManager(recorder),
++		deviceName:        opts.DeviceName,
++		setupKey:          opts.SetupKey,
++		jwtToken:          opts.JWTToken,
++		config:            config,
++		recorder:          recorder,
+ 		// Without a path the default would be the installed client's state
+ 		// file, which this client must neither read nor overwrite.
+ 		inMemoryState: opts.StatePath == "" && !opts.NoUserspace,
+ 	}, nil
+ }
+ 
++// Registered reports whether management has accepted this device, even if the engine is still starting or trying again.
++func (c *Client) Registered() bool {
++	return c.registered.Load()
++}
++
+ // Start begins client operation and blocks until the engine has been started successfully or a startup error occurs.
+ // Pass a context with a deadline to limit the time spent waiting for the engine to start.
+ func (c *Client) Start(startCtx context.Context) error {
+@@ -299,6 +326,9 @@ func (c *Client) Start(startCtx context.Context) error {
+ 	}
+ 
+ 	ctx, cancel := context.WithCancel(internal.CtxInitState(context.Background()))
++	// Login and the engine start run on ctx: giving up on startCtx must end them too, not only the wait below.
++	stopStartCancellation := context.AfterFunc(startCtx, cancel)
++	defer stopStartCancellation()
+ 	defer func() {
+ 		if c.connect == nil {
+ 			cancel()
+@@ -308,16 +338,28 @@ func (c *Client) Start(startCtx context.Context) error {
+ 	//nolint:staticcheck
+ 	ctx = context.WithValue(ctx, system.DeviceNameCtxKey, c.deviceName)
+ 
+-	authClient, err := auth.NewAuth(ctx, c.config.PrivateKey, c.config.ManagementURL, c.config)
+-	if err != nil {
+-		return fmt.Errorf("create auth client: %w", err)
+-	}
+-	defer authClient.Close()
++	// A saved identity logs in through the engine itself. Only registration needs a separate client.
++	if c.setupKey != "" || c.jwtToken != "" {
++		// Registration runs before the engine's own offline wait.
++		if _, err := c.netEvents.Wait(startCtx); err != nil {
++			return err
++		}
++		authClient, err := auth.NewAuth(ctx, c.config.PrivateKey, c.config.ManagementURL, c.config)
++		if err != nil {
++			return fmt.Errorf("create auth client: %w", err)
++		}
++		defer authClient.Close()
+ 
+-	if err, _ := authClient.Login(ctx, c.setupKey, c.jwtToken); err != nil {
+-		return fmt.Errorf("login: %w", err)
++		if err, _ := authClient.Login(ctx, c.setupKey, c.jwtToken); err != nil {
++			return fmt.Errorf("login: %w", err)
++		}
++		c.setupKey = "" // a later start retries with this device's own key
++		c.registered.Store(true)
++	}
++	connectOpts := []internal.ConnectClientOption{internal.WithNetEvents(c.netEvents), internal.WithPinnedExitNode(c.pinnedExit), internal.WithRegistration(&c.registered)}
++	if c.interfaceDiscover != nil {
++		connectOpts = append(connectOpts, internal.WithInterfaceDiscover(c.interfaceDiscover))
+ 	}
+-	var connectOpts []internal.ConnectClientOption
+ 	if c.inMemoryState {
+ 		connectOpts = append(connectOpts, internal.WithInMemoryState())
+ 	}
+@@ -354,6 +396,7 @@ func (c *Client) Start(startCtx context.Context) error {
+ 
+ 	c.connect = client
+ 	c.cancel = cancel
++	c.loginStatus = internal.CtxGetState(ctx).CurrentStatus
+ 	c.exit.Store(exit)
+ 
+ 	return nil
+diff --git a/client/embed/embed_test.go b/client/embed/embed_test.go
+index 54b7870..045716b 100644
+--- a/client/embed/embed_test.go
++++ b/client/embed/embed_test.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/netbirdio/netbird/management/internals/controllers/peerliveness/peerlivenesstest"
+ 	"github.com/netbirdio/netbird/management/internals/modules/peers"
+ 	"github.com/netbirdio/netbird/management/internals/modules/peers/ephemeral/manager"
++	"github.com/netbirdio/netbird/management/internals/modules/reverseproxy/service"
+ 	networkmapdb "github.com/netbirdio/netbird/management/internals/network_map_db"
+ 	networkmapdbfactory "github.com/netbirdio/netbird/management/internals/network_map_db/factory"
+ 	"github.com/netbirdio/netbird/management/internals/server/config"
+@@ -79,9 +80,11 @@ func TestClientStartTimeoutRollback(t *testing.T) {
+ 		startErr <- client.Start(startCtx)
+ 	}()
+ 
++	require.Eventually(t, client.Registered, 5*time.Second, 50*time.Millisecond, "management accepted this device before signal connected")
+ 	select {
+ 	case err := <-startErr:
+ 		require.ErrorIs(t, err, context.DeadlineExceeded)
++		require.True(t, client.Registered(), "a failed start keeps the registration")
+ 	case <-time.After(60 * time.Second):
+ 		t.Fatal("client.Start did not return after its context expired: Engine.Stop deadlocked against Engine.Start waiting for the signal stream")
+ 	}
+@@ -254,6 +257,10 @@ func startManagement(t *testing.T, signalAddr string) testManagement {
+ 	peersManager.SetAccountManager(accountManager)
+ 	peersManager.SetIntegratedPeerValidator(mgmt.MockIntegratedValidator{})
+ 
++	serviceManager := service.NewMockManager(ctrl)
++	serviceManager.EXPECT().GetServiceIDByTargetID(gomock.Any(), gomock.Any(), gomock.Any()).Return("", nil).AnyTimes()
++	accountManager.SetServiceManager(serviceManager)
++
+ 	secretsManager, err := nbgrpc.NewTimeBasedAuthSecretsManager(updateManager, cfg.TURNConfig, cfg.Relay, settingsMockManager, groupsManager)
+ 	require.NoError(t, err)
+ 
+diff --git a/client/embed/exitnode.go b/client/embed/exitnode.go
+new file mode 100644
+index 0000000..fba146c
+--- /dev/null
++++ b/client/embed/exitnode.go
+@@ -0,0 +1,175 @@
++package embed
++
++import (
++	"net/netip"
++	"sort"
++
++	"github.com/netbirdio/netbird/client/internal"
++	"github.com/netbirdio/netbird/client/internal/peer"
++	"github.com/netbirdio/netbird/client/internal/routemanager"
++	"github.com/netbirdio/netbird/route"
++)
++
++// NoExitNode as Options.PinnedExitNode uses no exit node at all, whatever management auto-applies: no network can have
++// this ID.
++const NoExitNode = "\x00"
++
++// ExitNode is an exit-node network (a default route) that management offers this peer.
++type ExitNode struct {
++	// ID is its network ID (what Options.PinnedExitNode takes).
++	ID string
++	// Peers are the WireGuard public keys of the routing peers that serve it.
++	Peers []string
++	// Selected reports whether its default route is the one installed for this peer.
++	Selected bool
++}
++
++// routes returns the route manager once the engine has set it up fully ([internal.Engine.ReadyRouteManager]).
++func (c *Client) routes() (routemanager.Manager, error) {
++	engine, err := c.getEngine()
++	if err != nil {
++		return nil, err
++	}
++	rm := engine.ReadyRouteManager()
++	if rm == nil {
++		return nil, ErrEngineNotStarted
++	}
++	return rm, nil
++}
++
++// ExitNodes lists the exit nodes this peer may use, sorted by ID. Selected is what gets installed (so, with an exit
++// node pinned, only that one); routes are read by network, as a network ID may also carry ordinary networks. One with
++// an IPv6 default route alone is left out: it can't carry this client's IPv4 traffic.
++func (c *Client) ExitNodes() ([]ExitNode, error) {
++	rm, err := c.routes()
++	if err != nil {
++		return nil, err
++	}
++	defaults := make(map[route.NetID][]*route.Route)
++	for id, routes := range rm.GetClientRoutes() {
++		if isV4Exit(routes) {
++			defaults[id.NetID()] = append(defaults[id.NetID()], routes...)
++		}
++	}
++	selected := make(map[route.NetID]bool)
++	for id, routes := range rm.GetSelectedClientRoutes() {
++		if isV4Exit(routes) {
++			selected[id.NetID()] = true
++		}
++	}
++	var nodes []ExitNode
++	for id, routes := range defaults {
++		n := ExitNode{ID: string(id), Selected: selected[id]}
++		for _, r := range routes {
++			n.Peers = append(n.Peers, r.Peer)
++		}
++		nodes = append(nodes, n)
++	}
++	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
++	return nodes, nil
++}
++
++// RoutedNetworks maps the networks behind routing peers that this peer uses (selected network routes with an IP
++// range; exit nodes and domain routes are left out) to the public keys of the routing peers that serve them.
++func (c *Client) RoutedNetworks() (map[netip.Prefix][]string, error) {
++	rm, err := c.routes()
++	if err != nil {
++		return nil, err
++	}
++	networks := map[netip.Prefix][]string{}
++	// By network and ID: one network ID may name several networks, and two IDs the same one.
++	for _, routes := range rm.GetSelectedClientRoutes() {
++		if len(routes) == 0 || isExit(routes) || routes[0].IsDynamic() || !routes[0].Network.IsValid() {
++			continue
++		}
++		p := routes[0].Network.Masked()
++		for _, r := range routes {
++			networks[p] = append(networks[p], r.Peer)
++		}
++	}
++	return networks, nil
++}
++
++// Routable reports whether the routing peer with public key [key] can be given traffic: connected, or idle until its
++// first packet. While it connects, WireGuard has no entry for its networks and hands their traffic to the exit node.
++func (c *Client) Routable(key string) bool {
++	st, err := c.recorder.GetPeer(key)
++	return err == nil && st.ConnStatus != peer.StatusConnecting
++}
++
++// SetNetworkAvailable parks reconnects while the host has no usable network.
++func (c *Client) SetNetworkAvailable(available bool) {
++	c.netEvents.SetNetworkAvailable(available)
++}
++
++// NetworkChanged tells the client that the host switched networks: its management, signal and relay connections
++// redial on the new one.
++func (c *Client) NetworkChanged() {
++	c.netEvents.NotifyNetworkChange()
++}
++
++// MapToken names the running engine and the network map it has applied in full, else nil (no map yet, or one being
++// applied). Equal tokens before and after reading the client's state mean that state came from one engine and one map.
++func (c *Client) MapToken() any {
++	engine, err := c.getEngine()
++	if err != nil {
++		return nil
++	}
++	n := engine.MapCount()
++	if !engine.MapApplied() || engine.MapCount() != n {
++		return nil
++	}
++	return mapToken{engine, n}
++}
++
++// EngineToken names the running engine, nil while none runs: what was read from one engine says nothing of the next,
++// whose WireGuard device starts with no protected networks.
++func (c *Client) EngineToken() any {
++	engine, err := c.getEngine()
++	if err != nil {
++		return nil
++	}
++	return engine
++}
++
++type mapToken struct {
++	engine any
++	count  uint64
++}
++
++// LocalPeerState reads this peer alone without refreshing the others' WireGuard statistics.
++func (c *Client) LocalPeerState() peer.LocalPeerState {
++	return c.recorder.GetLocalPeerState()
++}
++
++// Snapshot is the client's last known state without running health probes (no network calls), unlike Status.
++func (c *Client) Snapshot() peer.FullStatus {
++	_ = c.recorder.RefreshWireGuardStats() // read from the engine itself: no harm in the last known ones
++	return c.recorder.GetFullStatus()
++}
++
++// Exited reports whether a started client's run loop has ended for good: stopped, or a permanent error such as a
++// login its management server no longer accepts. Its status still reads as it last was.
++func (c *Client) Exited() bool {
++	c.mu.Lock()
++	connect := c.connect
++	c.mu.Unlock()
++	return connect != nil && connect.Exited()
++}
++
++// NeedsLogin reports whether a client that [Client.Exited] did so because management no longer accepts its login: it
++// expired, or the peer was removed.
++func (c *Client) NeedsLogin() bool {
++	c.mu.Lock()
++	status := c.loginStatus
++	c.mu.Unlock()
++	return status != nil && status() == internal.StatusNeedsLogin
++}
++
++func isV4Exit(routes []*route.Route) bool {
++	return len(routes) > 0 && route.IsV4DefaultRoute(routes[0].Network)
++}
++
++func isExit(routes []*route.Route) bool {
++	return len(routes) > 0 && (route.IsV4DefaultRoute(routes[0].Network) || route.IsV6DefaultRoute(routes[0].Network))
++}
+diff --git a/client/embed/ping.go b/client/embed/ping.go
+new file mode 100644
+index 0000000..c5d6158
+--- /dev/null
++++ b/client/embed/ping.go
+@@ -0,0 +1,53 @@
++package embed
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"net/netip"
++	"time"
++
++	"golang.org/x/net/icmp"
++	"golang.org/x/net/ipv4"
++)
++
++// Ping sends one ICMP echo to a peer's IPv4 address and waits for its answer until ctx ends.
++func (c *Client) Ping(ctx context.Context, addr netip.Addr) (time.Duration, error) {
++	conn, err := c.DialContext(ctx, "ping4", addr.String())
++	if err != nil {
++		return 0, err
++	}
++	defer conn.Close()
++	return ping(ctx, conn)
++}
++
++func ping(ctx context.Context, conn net.Conn) (time.Duration, error) {
++	if deadline, ok := ctx.Deadline(); ok {
++		if err := conn.SetDeadline(deadline); err != nil {
++			return 0, err
++		}
++	}
++	// The stack sets the identifier itself and hands this connection only the answers to it.
++	msg, err := (&icmp.Message{Type: ipv4.ICMPTypeEcho, Body: &icmp.Echo{Seq: 1, Data: []byte("unbraid")}}).Marshal(nil)
++	if err != nil {
++		return 0, err
++	}
++	start := time.Now()
++	if _, err := conn.Write(msg); err != nil {
++		return 0, err
++	}
++	buf := make([]byte, 1500)
++	n, err := conn.Read(buf)
++	if err != nil {
++		return 0, err
++	}
++	took := time.Since(start)
++	reply, err := icmp.ParseMessage(ipv4.ICMPTypeEchoReply.Protocol(), buf[:n])
++	if err != nil {
++		return 0, err
++	}
++	if reply.Type != ipv4.ICMPTypeEchoReply {
++		return 0, fmt.Errorf("unexpected answer: %v", reply.Type)
++	}
++	return took, nil
++}
+diff --git a/client/embed/running_test.go b/client/embed/running_test.go
+new file mode 100644
+index 0000000..d53101e
+--- /dev/null
++++ b/client/embed/running_test.go
+@@ -0,0 +1,104 @@
++package embed
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++
++	mgmProto "github.com/netbirdio/netbird/shared/management/proto"
++)
++
++// A device that connects, asks NetBird's own resolver, signs out of its server and is then refused there.
++func TestRunningClient(t *testing.T) {
++	url := "http://" + startManagement(t, startSignal(t)).addr
++	key, err := wgtypes.GeneratePrivateKey()
++	require.NoError(t, err)
++	port := 0
++	start := func(setupKey string) (*Client, error) {
++		client, err := New(Options{DeviceName: "phone", PrivateKey: key.String(), SetupKey: setupKey, ManagementURL: url, WireguardPort: &port, BlockInbound: true})
++		require.NoError(t, err)
++		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++		defer cancel()
++		return client, client.Start(ctx)
++	}
++	client, err := start(testSetupKey)
++	require.NoError(t, err)
++	require.True(t, client.Registered())
++	require.Eventually(t, func() bool { return client.MapToken() != nil }, 20*time.Second, 50*time.Millisecond)
++
++	name := client.recorder.GetLocalPeerState().FQDN
++	routes, err := client.DNSRoutes()
++	require.NoError(t, err)
++	require.Empty(t, routes, "the peers' own names are not among them")
++
++	reply, err := client.ExchangeDNS(new(dns.Msg).SetQuestion(dns.Fqdn(name), dns.TypeA))
++	require.NoError(t, err)
++	require.Len(t, reply.Answer, 1)
++	require.Contains(t, client.recorder.GetLocalPeerState().IP, reply.Answer[0].(*dns.A).A.String())
++	reply, err = client.ExchangeDNS(new(dns.Msg).SetQuestion("nobody."+dns.Fqdn(name), dns.TypeA))
++	require.NoError(t, err)
++	require.Equal(t, dns.RcodeNameError, reply.Rcode)
++	require.False(t, client.NeedsLogin())
++
++	require.NoError(t, SignOut(context.Background(), url, key.String()))
++	require.NoError(t, SignOut(context.Background(), url, key.String()), "already gone")
++	require.NoError(t, client.Stop(context.Background()))
++	client, err = start("")
++	require.Error(t, err, "a removed device needs a sign-in")
++	require.False(t, client.Registered())
++}
++
++func TestDNSRoutes(t *testing.T) {
++	peers := map[string]bool{"phone.netbird.cloud": true}
++	config := &mgmProto.DNSConfig{
++		ServiceEnable: true,
++		CustomZones: []*mgmProto.CustomZone{
++			{Domain: "netbird.cloud", Records: []*mgmProto.SimpleRecord{{Name: "phone.netbird.cloud."}, {Name: "files.netbird.cloud."}}},
++			{Domain: "example.com", NonAuthoritative: true, Records: []*mgmProto.SimpleRecord{
++				{Name: "app.example.com."}, {Name: "app.example.com."}, {Name: "*.dev.example.com."}}},
++		},
++		NameServerGroups: []*mgmProto.NameServerGroup{
++			{Domains: []string{"corp.lan"}, NameServers: []*mgmProto.NameServer{{IP: "192.168.1.53", Port: 53}, {IP: "bad", Port: 53}}},
++			{Primary: true, NameServers: []*mgmProto.NameServer{{IP: "9.9.9.9", Port: 53}}},
++		},
++	}
++	require.Equal(t, []DNSRoute{
++		{Domain: "corp.lan", Servers: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.53:53"), {}}},
++		{Domain: "files.netbird.cloud"},
++		{Domain: "app.example.com"},
++		{Domain: "*.dev.example.com"},
++	}, dnsRoutes(config, peers))
++	// An account's own zone, as the only one there is.
++	config.CustomZones = config.CustomZones[1:]
++	require.Len(t, dnsRoutes(config, peers), 3)
++	config.ServiceEnable = false
++	require.Empty(t, dnsRoutes(config, peers))
++}
++
++// A server that can't be used keeps its place, so a group is never listed without any (that is a record NetBird
++// answers); and a record of a group's very name is listed beside it: it covers that name alone, the group those under it.
++func TestDNSRoutesUnusableAndShared(t *testing.T) {
++	config := &mgmProto.DNSConfig{
++		ServiceEnable: true,
++		CustomZones:   []*mgmProto.CustomZone{{Domain: "corp.lan", Records: []*mgmProto.SimpleRecord{{Name: "corp.lan."}, {Name: "shut.lan."}}}},
++		NameServerGroups: []*mgmProto.NameServerGroup{
++			{Domains: []string{"Corp.lan."}, NameServers: []*mgmProto.NameServer{{IP: "dns.corp.lan", Port: 53}, {IP: "10.1.0.53", Port: 53}}},
++			{Domains: []string{"shut.lan"}, NameServers: []*mgmProto.NameServer{{IP: "10.1.0.53"}, {IP: "10.1.0.53", Port: 65589}}},
++			{Domains: []string{"odd.lan"}, NameServers: []*mgmProto.NameServer{{IP: "0.0.0.0", Port: 53}, {IP: "224.0.0.251", Port: 53}, {IP: "fe80::1%eth0", Port: 53}, {IP: "::ffff:10.1.0.54", Port: 53}}},
++			{Domains: []string{"none.lan"}},
++		},
++	}
++	require.Equal(t, []DNSRoute{
++		{Domain: "Corp.lan.", Servers: []netip.AddrPort{{}, netip.MustParseAddrPort("10.1.0.53:53")}},
++		{Domain: "shut.lan", Servers: []netip.AddrPort{{}, {}}},
++		{Domain: "odd.lan", Servers: []netip.AddrPort{{}, {}, {}, netip.MustParseAddrPort("10.1.0.54:53")}},
++		{Domain: "none.lan", Servers: []netip.AddrPort{{}}},
++		{Domain: "corp.lan"},
++		{Domain: "shut.lan"},
++	}, dnsRoutes(config, map[string]bool{}))
++}
+diff --git a/client/embed/signin.go b/client/embed/signin.go
+new file mode 100644
+index 0000000..bc3b1e9
+--- /dev/null
++++ b/client/embed/signin.go
+@@ -0,0 +1,155 @@
++package embed
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"strings"
++	"time"
++
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	"github.com/netbirdio/netbird/client/internal/auth"
++	"github.com/netbirdio/netbird/client/internal/profilemanager"
++	"github.com/netbirdio/netbird/client/system"
++	mgm "github.com/netbirdio/netbird/shared/management/client"
++)
++
++// ErrNoBrowserSignIn: the management server has no identity provider a client can sign in with.
++var ErrNoBrowserSignIn = errors.New("this server doesn't offer browser sign-in: use a setup key")
++
++// serverTimeout bounds each talk with the management server; the user's time in the browser is not part of it.
++const serverTimeout = 30 * time.Second
++
++// SignIn signs the peer named by privateKey in as the user who confirms it in a browser: registers it, or renews a
++// login that expired. open gets the address to show and the code its page must repeat (empty when there is none).
++func SignIn(ctx context.Context, managementURL, privateKey, deviceName string, open func(url, code string)) error {
++	config, err := signInConfig(managementURL, privateKey)
++	if err != nil {
++		return err
++	}
++	// nolint:staticcheck
++	ctx = context.WithValue(ctx, system.DeviceNameCtxKey, deviceName)
++
++	flow, info, err := requestSignIn(ctx, config)
++	if err != nil {
++		return err
++	}
++	if ctx.Err() != nil { // cancelled meanwhile: the device flow's request doesn't end with ctx
++		return ctx.Err()
++	}
++	open(info.VerificationURIComplete, info.UserCode)
++
++	token, err := waitToken(ctx, flow, info)
++	if err != nil {
++		return err
++	}
++
++	// A connection of its own: the one from before the browser may not have outlived a change of network.
++	ctx, cancel := context.WithTimeout(ctx, serverTimeout)
++	defer cancel()
++	client, err := auth.NewAuth(ctx, config.PrivateKey, config.ManagementURL, config)
++	if err != nil {
++		return fmt.Errorf("reach the management server: %w", err)
++	}
++	defer client.Close()
++	if err := client.SignIn(ctx, token.GetTokenToUse()); err != nil {
++		return fmt.Errorf("register this device: %w", err)
++	}
++	return nil
++}
++
++// SignOut removes the peer named by privateKey from its management server. A peer the server doesn't know is fine.
++func SignOut(ctx context.Context, managementURL, privateKey string) error {
++	config, err := signInConfig(managementURL, privateKey)
++	if err != nil {
++		return err
++	}
++	key, err := wgtypes.ParseKey(privateKey)
++	if err != nil {
++		return err
++	}
++	ctx, cancel := context.WithTimeout(ctx, serverTimeout)
++	defer cancel()
++	client, err := mgm.NewClient(ctx, config.ManagementURL.Host, key, config.ManagementURL.Scheme == "https")
++	if err != nil {
++		return fmt.Errorf("reach the management server: %w", err)
++	}
++	defer client.Close()
++	err = client.Logout()
++	if s, ok := status.FromError(err); ok && s.Code() == codes.NotFound {
++		return nil
++	}
++	return err
++}
++
++func signInConfig(managementURL, privateKey string) (*profilemanager.Config, error) {
++	// As New does: on Android every connection to the server is refused without it, and no client may have run yet.
++	if err := setenv(netstack.EnvUseNetstackMode, "true"); err != nil {
++		return nil, fmt.Errorf("setenv: %w", err)
++	}
++	block := true
++	config, err := profilemanager.CreateInMemoryConfig(profilemanager.ConfigInput{
++		ManagementURL: managementURL, DisableServerRoutes: &block, BlockInbound: &block,
++	})
++	if err != nil {
++		return nil, fmt.Errorf("create config: %w", err)
++	}
++	config.PrivateKey = privateKey
++	return config, nil
++}
++
++// requestSignIn starts the first of the server's sign-ins that its identity provider accepts.
++func requestSignIn(ctx context.Context, config *profilemanager.Config) (auth.OAuthFlow, auth.AuthFlowInfo, error) {
++	ctx, cancel := context.WithTimeout(ctx, serverTimeout)
++	defer cancel()
++	client, err := auth.NewAuth(ctx, config.PrivateKey, config.ManagementURL, config)
++	if err != nil {
++		return nil, auth.AuthFlowInfo{}, fmt.Errorf("reach the management server: %w", err)
++	}
++	defer client.Close()
++	flows, err := client.SignInFlows(ctx)
++	if err != nil {
++		return nil, auth.AuthFlowInfo{}, fmt.Errorf("ask the management server: %w", err)
++	}
++	err = ErrNoBrowserSignIn
++	for _, flow := range flows {
++		info, e := flow.RequestAuthInfo(ctx)
++		if e == nil {
++			return flow, info, nil
++		}
++		if errors.Is(e, auth.ErrSignInHTTPS) {
++			return nil, auth.AuthFlowInfo{}, e
++		}
++		err = fmt.Errorf("start the sign-in: %w", e)
++	}
++	return nil, auth.AuthFlowInfo{}, err
++}
++
++// waitToken waits for the user. A device code lives on the server, so a poll that failed on the way (the phone changed
++// networks, or slept while the browser was open) is no reason to give up before the code expires.
++func waitToken(ctx context.Context, flow auth.OAuthFlow, info auth.AuthFlowInfo) (auth.TokenInfo, error) {
++	ctx, cancel := context.WithTimeout(ctx, time.Duration(info.ExpiresIn)*time.Second)
++	defer cancel()
++	if info.DeviceCode != "" && info.Interval <= 0 {
++		info.Interval = 5 // the default of RFC 8628, for a provider that names none
++	}
++	for {
++		token, err := flow.WaitToken(ctx, info)
++		if err == nil {
++			return token, nil
++		}
++		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
++			return token, errors.New("the sign-in page expired: start again")
++		}
++		if ctx.Err() != nil {
++			return token, ctx.Err()
++		}
++		if info.DeviceCode == "" || !strings.HasPrefix(err.Error(), "parsing token response failed") {
++			return token, fmt.Errorf("sign in: %w", err)
++		}
++	}
++}
+diff --git a/client/embed/signin_test.go b/client/embed/signin_test.go
+new file mode 100644
+index 0000000..acd2ad4
+--- /dev/null
++++ b/client/embed/signin_test.go
+@@ -0,0 +1,132 @@
++package embed
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/http"
++	"net/netip"
++	"os"
++	"testing"
++	"time"
++
++	"github.com/netbirdio/wireguard-go/tun"
++	"github.com/netbirdio/wireguard-go/tun/netstack"
++	"github.com/stretchr/testify/require"
++	"golang.org/x/net/http2"
++	"golang.org/x/net/http2/h2c"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++
++	"github.com/netbirdio/netbird/client/internal/auth"
++)
++
++// stubFlow answers each wait with the next error, then with a token.
++type stubFlow struct {
++	errs  []error
++	waits int
++}
++
++func (f *stubFlow) RequestAuthInfo(context.Context) (auth.AuthFlowInfo, error) {
++	return auth.AuthFlowInfo{}, nil
++}
++func (f *stubFlow) GetClientID(context.Context) string { return "" }
++func (f *stubFlow) WaitToken(_ context.Context, info auth.AuthFlowInfo) (auth.TokenInfo, error) {
++	f.waits++
++	if info.DeviceCode != "" && info.Interval <= 0 {
++		return auth.TokenInfo{}, errors.New("no interval")
++	}
++	if f.waits <= len(f.errs) {
++		return auth.TokenInfo{}, f.errs[f.waits-1]
++	}
++	return auth.TokenInfo{AccessToken: "t"}, nil
++}
++
++func TestWaitTokenOutlivesALostPoll(t *testing.T) {
++	lost := errors.New("parsing token response failed with error: connection reset")
++	f := &stubFlow{errs: []error{lost, lost}}
++	token, err := waitToken(context.Background(), f, auth.AuthFlowInfo{DeviceCode: "d", ExpiresIn: 60})
++	require.NoError(t, err)
++	require.Equal(t, "t", token.AccessToken)
++	require.Equal(t, 3, f.waits)
++}
++
++// Android refuses every connection of a client that isn't in this mode ("socket protection function not set").
++func TestSignInBeforeAnyClientRan(t *testing.T) {
++	t.Setenv("NB_USE_NETSTACK_MODE", "")
++	key, err := wgtypes.GeneratePrivateKey()
++	require.NoError(t, err)
++	_, err = signInConfig("https://nb.example.org", key.String())
++	require.NoError(t, err)
++	require.Equal(t, "true", os.Getenv("NB_USE_NETSTACK_MODE"))
++}
++
++// An address that is an ordinary website is a wrong server, not one without browser sign-in.
++func TestSignInAtAWebsite(t *testing.T) {
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	server := &http.Server{Handler: h2c.NewHandler(http.NotFoundHandler(), &http2.Server{})}
++	defer server.Close()
++	go func() { _ = server.Serve(listener) }()
++	key, err := wgtypes.GeneratePrivateKey()
++	require.NoError(t, err)
++	err = SignIn(context.Background(), "http://"+listener.Addr().String(), key.String(), "phone", func(string, string) {})
++	require.ErrorContains(t, err, "ask the management server")
++	require.NotErrorIs(t, err, ErrNoBrowserSignIn)
++}
++
++func TestWaitTokenEnds(t *testing.T) {
++	denied := &stubFlow{errs: []error{errors.New("access denied")}}
++	_, err := waitToken(context.Background(), denied, auth.AuthFlowInfo{DeviceCode: "d", ExpiresIn: 60})
++	require.ErrorContains(t, err, "access denied")
++	require.Equal(t, 1, denied.waits)
++
++	expired := &stubFlow{errs: []error{context.DeadlineExceeded}}
++	_, err = waitToken(context.Background(), expired, auth.AuthFlowInfo{DeviceCode: "d", ExpiresIn: 60})
++	require.ErrorContains(t, err, "expired")
++
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	_, err = waitToken(ctx, &stubFlow{errs: []error{context.Canceled}}, auth.AuthFlowInfo{DeviceCode: "d", ExpiresIn: 60})
++	require.ErrorIs(t, err, context.Canceled)
++}
++
++func TestPing(t *testing.T) {
++	a, b := netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("100.64.0.2")
++	devA, netA, err := netstack.CreateNetTUN([]netip.Addr{a}, nil, 1280)
++	require.NoError(t, err)
++	devB, _, err := netstack.CreateNetTUN([]netip.Addr{b}, nil, 1280)
++	require.NoError(t, err)
++	defer devA.Close()
++	defer devB.Close()
++	carry := func(from, to tun.Device) {
++		buf, sizes := [][]byte{make([]byte, 2048)}, []int{0}
++		for {
++			n, err := from.Read(buf, sizes, 0)
++			if err != nil {
++				return
++			}
++			if n > 0 {
++				_, _ = to.Write([][]byte{buf[0][:sizes[0]]}, 0)
++			}
++		}
++	}
++	go carry(devA, devB)
++	go carry(devB, devA)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	conn, err := netA.DialContext(ctx, "ping4", b.String())
++	require.NoError(t, err)
++	defer conn.Close()
++	took, err := ping(ctx, conn)
++	require.NoError(t, err)
++	require.Greater(t, took, time.Duration(0))
++
++	short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer cancel()
++	nobody, err := netA.DialContext(short, "ping4", "100.64.0.9")
++	require.NoError(t, err)
++	defer nobody.Close()
++	_, err = ping(short, nobody)
++	require.Error(t, err)
++}
+diff --git a/client/firewall/uspfilter/filter.go b/client/firewall/uspfilter/filter.go
+index 93de6d1..574bd53 100644
+--- a/client/firewall/uspfilter/filter.go
++++ b/client/firewall/uspfilter/filter.go
+@@ -936,11 +936,8 @@ func (m *Manager) filterOutbound(packetData []byte, size int) bool {
+ 	d := m.decoders.Get().(*decoder)
+ 	defer m.decoders.Put(d)
+ 
+-	if err := d.decodePacket(packetData); err != nil {
+-		return false
+-	}
+-
+-	if len(d.decoded) < 2 {
++	valid, fragment := m.isValidPacket(d, packetData)
++	if !valid {
+ 		return false
+ 	}
+ 
+@@ -952,6 +949,15 @@ func (m *Manager) filterOutbound(packetData []byte, size int) bool {
+ 		return false
+ 	}
+ 
++	// Only the first fragment carries the ports or echo ID needed to recognise the reply.
++	if fragment {
++		meta, ok := fragmentMetadata(d, srcIP, dstIP)
++		if ok && meta.offset == 0 && meta.proto != layers.IPProtocolTCP && d.decodeTransport(meta.proto, meta.l4payload) {
++			m.trackOutbound(d, srcIP, dstIP, packetData, size)
++		}
++		return false
++	}
++
+ 	switch d.decoded[1] {
+ 	case layers.LayerTypeUDP:
+ 		if m.udpHooksDrop(uint16(d.udp.DstPort), dstIP, packetData) {
+diff --git a/client/firewall/uspfilter/fragment_test.go b/client/firewall/uspfilter/fragment_test.go
+index 93e87f9..ab7e888 100644
+--- a/client/firewall/uspfilter/fragment_test.go
++++ b/client/firewall/uspfilter/fragment_test.go
+@@ -334,6 +334,41 @@ func TestFragment_ConntrackAllowsFirstFragment(t *testing.T) {
+ 		"trailing fragment of a tracked flow should pass")
+ }
+ 
++// At MTU 1280 the first fragment carries 1248 of a 1253-byte message after the UDP or echo header.
++func TestFragment_Outbound(t *testing.T) {
++	first := func(src, dst string, proto layers.IPProtocol, header gopacket.SerializableLayer) []byte {
++		t.Helper()
++		ip := &layers.IPv4{
++			Version: 4, IHL: 5, Length: 1276, TTL: 64, Id: 1, Protocol: proto,
++			SrcIP: net.ParseIP(src), DstIP: net.ParseIP(dst), Flags: layers.IPv4MoreFragments,
++		}
++		buf := gopacket.NewSerializeBuffer()
++		require.NoError(t, gopacket.SerializeLayers(buf, gopacket.SerializeOptions{}, ip, header, gopacket.Payload(make([]byte, 1248))))
++		return buf.Bytes()
++	}
++	t.Run("UDP", func(t *testing.T) {
++		m := newFragmentTestManager(t)
++		out := first(fragTestDst, fragTestSrc, layers.IPProtocolUDP, &layers.UDP{SrcPort: 12345, DstPort: 40000, Length: 1261})
++		reply := normalUDPPacket(t, 12345, 2)
++		// The same bytes in a later fragment are just data.
++		out[7] = 1
++		require.False(t, m.filterOutbound(out, len(out)))
++		require.True(t, m.filterInbound(reply, len(reply)))
++		out[7] = 0
++		require.False(t, m.filterOutbound(out, len(out)))
++		require.False(t, m.filterInbound(reply, len(reply)))
++	})
++	t.Run("echo", func(t *testing.T) {
++		m := newFragmentTestManager(t)
++		out := first(fragTestDst, fragTestSrc, layers.IPProtocolICMPv4, &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoRequest, 0), Id: 7})
++		require.False(t, m.filterOutbound(out, len(out)))
++		reply := first(fragTestSrc, fragTestDst, layers.IPProtocolICMPv4, &layers.ICMPv4{TypeCode: layers.CreateICMPv4TypeCode(layers.ICMPv4TypeEchoReply, 0), Id: 7})
++		require.False(t, m.filterInbound(reply, len(reply)))
++		last := trailingFragmentTo(t, fragTestDst, layers.IPProtocolICMPv4, 1, 157, false, 5)
++		require.False(t, m.filterInbound(last, len(last)))
++	})
++}
++
+ // TestFragment_RoutingDisabledDropsFragment verifies routed first fragments are
+ // dropped when routing is disabled.
+ func TestFragment_RoutingDisabledDropsFragment(t *testing.T) {
+diff --git a/client/firewall/uspfilter/log/log.go b/client/firewall/uspfilter/log/log.go
+index 03e7d48..1dde4ab 100644
+--- a/client/firewall/uspfilter/log/log.go
++++ b/client/firewall/uspfilter/log/log.go
+@@ -415,20 +415,11 @@ func (l *Logger) handleShutdown(buffer *[]byte) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+ 	defer cancel()
+ 
+-	for {
+-		select {
+-		case msg := <-l.msgChannel:
+-			l.processMessage(msg, buffer)
+-		case <-ctx.Done():
+-			l.flushBuffer(buffer)
+-			return
+-		}
+-
+-		if len(l.msgChannel) == 0 {
+-			l.flushBuffer(buffer)
+-			return
+-		}
++	// Checked before waiting: with nothing queued there is nothing to wait for.
++	for len(l.msgChannel) > 0 && ctx.Err() == nil {
++		l.processMessage(<-l.msgChannel, buffer)
+ 	}
++	l.flushBuffer(buffer)
+ }
+ 
+ // worker is the main goroutine that processes log messages
+diff --git a/client/internal/auth/auth.go b/client/internal/auth/auth.go
+index b7b036e..6b624c2 100644
+--- a/client/internal/auth/auth.go
++++ b/client/internal/auth/auth.go
+@@ -478,7 +478,7 @@ func (a *Auth) withRetry(ctx context.Context, operation func(client *mgm.GrpcCli
+ 			}
+ 
+ 			// For authentication errors, don't retry
+-			if isAuthenticationError(err) {
++			if isAuthenticationError(err) || err == ErrSignInHTTPS {
+ 				return backoff.Permanent(err)
+ 			}
+ 
+diff --git a/client/internal/auth/device_flow.go b/client/internal/auth/device_flow.go
+index c2b8d34..d4d3fc7 100644
+--- a/client/internal/auth/device_flow.go
++++ b/client/internal/auth/device_flow.go
+@@ -101,6 +101,9 @@ type TokenRequestResponse struct {
+ 
+ // NewDeviceAuthorizationFlow returns device authorization flow client
+ func NewDeviceAuthorizationFlow(config DeviceAuthProviderConfig) (*DeviceAuthorizationFlow, error) {
++	if !signInHTTPS(config.DeviceAuthEndpoint) || !signInHTTPS(config.TokenEndpoint) {
++		return nil, ErrSignInHTTPS
++	}
+ 	httpTransport := http.DefaultTransport.(*http.Transport).Clone()
+ 	httpTransport.MaxIdleConns = 5
+ 
+@@ -117,8 +120,9 @@ func NewDeviceAuthorizationFlow(config DeviceAuthProviderConfig) (*DeviceAuthori
+ 	}
+ 
+ 	httpClient := &http.Client{
+-		Timeout:   10 * time.Second,
+-		Transport: httpTransport,
++		Timeout:       10 * time.Second,
++		Transport:     httpTransport,
++		CheckRedirect: signInRedirect,
+ 	}
+ 
+ 	return &DeviceAuthorizationFlow{
+@@ -151,6 +155,9 @@ func (d *DeviceAuthorizationFlow) RequestAuthInfo(ctx context.Context) (AuthFlow
+ 	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
+ 
+ 	res, err := d.HTTPClient.Do(req)
++	if errors.Is(err, ErrSignInHTTPS) {
++		return AuthFlowInfo{}, ErrSignInHTTPS
++	}
+ 	if err != nil {
+ 		return AuthFlowInfo{}, fmt.Errorf("doing request failed with error: %v", err)
+ 	}
+@@ -218,7 +225,7 @@ func (d *DeviceAuthorizationFlow) requestToken(info AuthFlowInfo) (TokenRequestR
+ 
+ 	res, err := d.HTTPClient.Do(req)
+ 	if err != nil {
+-		return TokenRequestResponse{}, fmt.Errorf("failed to request access token with error: %v", err)
++		return TokenRequestResponse{}, fmt.Errorf("failed to request access token with error: %w", err)
+ 	}
+ 
+ 	defer func() {
+@@ -272,6 +279,9 @@ func (d *DeviceAuthorizationFlow) WaitToken(ctx context.Context, info AuthFlowIn
+ 
+ 			polls++
+ 			tokenResponse, err := d.requestToken(info)
++			if errors.Is(err, ErrSignInHTTPS) {
++				return TokenInfo{}, ErrSignInHTTPS
++			}
+ 			if err != nil {
+ 				return TokenInfo{}, fmt.Errorf("parsing token response failed with error: %v", err)
+ 			}
+diff --git a/client/internal/auth/device_flow_test.go b/client/internal/auth/device_flow_test.go
+index 6a433cb..18f6389 100644
+--- a/client/internal/auth/device_flow_test.go
++++ b/client/internal/auth/device_flow_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/http/httptest"
+ 	"net/url"
+ 	"strings"
+ 	"testing"
+@@ -117,8 +118,8 @@ func TestHosted_RequestDeviceCode(t *testing.T) {
+ 				Audience:           expectedAudience,
+ 				ClientID:           expectedClientID,
+ 				Scope:              expectedScope,
+-				TokenEndpoint:      "test.hosted.com/token",
+-				DeviceAuthEndpoint: "test.hosted.com/device/auth",
++				TokenEndpoint:      "https://test.hosted.com/token",
++				DeviceAuthEndpoint: "https://test.hosted.com/device/auth",
+ 				UseIDToken:         false,
+ 			}
+ 
+@@ -282,8 +283,8 @@ func TestHosted_WaitToken(t *testing.T) {
+ 			config := DeviceAuthProviderConfig{
+ 				Audience:           testCase.inputAudience,
+ 				ClientID:           clientID,
+-				TokenEndpoint:      "test.hosted.com/token",
+-				DeviceAuthEndpoint: "test.hosted.com/device/auth",
++				TokenEndpoint:      "https://test.hosted.com/token",
++				DeviceAuthEndpoint: "https://test.hosted.com/device/auth",
+ 				Scope:              "openid",
+ 				UseIDToken:         false,
+ 			}
+@@ -306,3 +307,28 @@ func TestHosted_WaitToken(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestDeviceSignInServiceURL(t *testing.T) {
++	const plain, secure = "http://id.example.org", "https://id.example.org"
++	_, err := NewDeviceAuthorizationFlow(DeviceAuthProviderConfig{DeviceAuthEndpoint: plain, TokenEndpoint: secure})
++	require.ErrorContains(t, err, "HTTPS")
++	_, err = NewDeviceAuthorizationFlow(DeviceAuthProviderConfig{DeviceAuthEndpoint: secure, TokenEndpoint: plain})
++	require.ErrorContains(t, err, "HTTPS")
++}
++
++func TestDeviceSignInRedirect(t *testing.T) {
++	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("followed the redirect to HTTP") }))
++	defer other.Close()
++	provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
++	}))
++	defer provider.Close()
++	flow, err := NewDeviceAuthorizationFlow(DeviceAuthProviderConfig{DeviceAuthEndpoint: provider.URL, TokenEndpoint: provider.URL})
++	require.NoError(t, err)
++	flow.HTTPClient.(*http.Client).Transport = provider.Client().Transport
++	_, err = flow.RequestAuthInfo(context.Background())
++	require.ErrorContains(t, err, "HTTPS")
++	_, err = flow.WaitToken(context.Background(), AuthFlowInfo{DeviceCode: "d", Interval: 1, ExpiresIn: 5})
++	require.ErrorContains(t, err, "HTTPS")
++	require.NotContains(t, err.Error(), "parsing token response failed", "the app retries a lost poll")
++}
+diff --git a/client/internal/auth/pkce_flow.go b/client/internal/auth/pkce_flow.go
+index a494cc9..8731590 100644
+--- a/client/internal/auth/pkce_flow.go
++++ b/client/internal/auth/pkce_flow.go
+@@ -99,6 +99,9 @@ type PKCEAuthorizationFlow struct {
+ 
+ // NewPKCEAuthorizationFlow returns new PKCE authorization code flow.
+ func NewPKCEAuthorizationFlow(config PKCEAuthProviderConfig) (*PKCEAuthorizationFlow, error) {
++	if !signInHTTPS(config.TokenEndpoint) {
++		return nil, ErrSignInHTTPS
++	}
+ 	var availableRedirectURL string
+ 
+ 	excludedRanges := getSystemExcludedPortRanges()
+@@ -235,7 +238,8 @@ func (p *PKCEAuthorizationFlow) WaitToken(ctx context.Context, info AuthFlowInfo
+ 		return TokenInfo{}, fmt.Errorf("failed to parse redirect URL: %v", err)
+ 	}
+ 
+-	server := &http.Server{Addr: callbackListenAddr(parsedURL.Port())}
++	// waitCtx: a cancelled sign-in ends the token exchange too.
++	server := &http.Server{Addr: callbackListenAddr(parsedURL), BaseContext: func(net.Listener) context.Context { return waitCtx }}
+ 	defer func() {
+ 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+ 		defer cancel()
+@@ -245,7 +249,11 @@ func (p *PKCEAuthorizationFlow) WaitToken(ctx context.Context, info AuthFlowInfo
+ 		}
+ 	}()
+ 
+-	go p.startServer(server, tokenChan, errChan)
++	path := parsedURL.EscapedPath()
++	if path == "" || path == "/" {
++		path = "/{$}"
++	}
++	go p.startServer(server, path, tokenChan, errChan)
+ 
+ 	select {
+ 	case <-waitCtx.Done():
+@@ -257,23 +265,21 @@ func (p *PKCEAuthorizationFlow) WaitToken(ctx context.Context, info AuthFlowInfo
+ 	}
+ }
+ 
+-func (p *PKCEAuthorizationFlow) startServer(server *http.Server, tokenChan chan<- *oauth2.Token, errChan chan<- error) {
++func (p *PKCEAuthorizationFlow) startServer(server *http.Server, path string, tokenChan chan<- *oauth2.Token, errChan chan<- error) {
+ 	mux := http.NewServeMux()
+-	mux.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) {
++	mux.HandleFunc(path, func(w http.ResponseWriter, req *http.Request) {
+ 		log.Infof("pkce flow: received authorization callback from IdP")
+-		cert := p.providerConfig.ClientCertPair
+-		if cert != nil {
+-			tr := &http.Transport{
++		client := &http.Client{CheckRedirect: signInRedirect}
++		if cert := p.providerConfig.ClientCertPair; cert != nil {
++			client.Transport = &http.Transport{
+ 				TLSClientConfig: &tls.Config{
+ 					Certificates: []tls.Certificate{*cert},
+ 				},
+ 			}
+-			sslClient := &http.Client{Transport: tr}
+-			ctx := context.WithValue(req.Context(), oauth2.HTTPClient, sslClient)
+-			req = req.WithContext(ctx)
+ 		}
+ 
+-		token, err := p.handleRequest(req)
++		ctx := context.WithValue(req.Context(), oauth2.HTTPClient, client)
++		token, err := p.handleRequest(req.WithContext(ctx))
+ 		if err != nil {
+ 			renderPKCEFlowTmpl(w, err)
+ 			errChan <- fmt.Errorf("PKCE authorization flow failed: %v", err)
+@@ -317,6 +323,9 @@ func (p *PKCEAuthorizationFlow) handleRequest(req *http.Request) (*oauth2.Token,
+ 		code,
+ 		oauth2.SetAuthURLParam("code_verifier", p.codeVerifier),
+ 	)
++	if errors.Is(err, ErrSignInHTTPS) {
++		return nil, ErrSignInHTTPS
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -411,7 +420,7 @@ func isRedirectURLPortUsed(redirectURL string, excludedRanges []excludedPortRang
+ 		return true
+ 	}
+ 
+-	if !canBindCallbackPort(port) {
++	if !canBindCallbackPort(parsedURL) {
+ 		return true
+ 	}
+ 
+@@ -421,8 +430,9 @@ func isRedirectURLPortUsed(redirectURL string, excludedRanges []excludedPortRang
+ // canBindCallbackPort probes the port with the bind the callback server makes. A dial alone
+ // misses a port held by a socket that is not listening, such as an outbound connection that
+ // got it as its ephemeral local port.
+-func canBindCallbackPort(port string) bool {
+-	listener, err := net.Listen("tcp", callbackListenAddr(port))
++func canBindCallbackPort(parsedURL *url.URL) bool {
++	port := parsedURL.Port()
++	listener, err := net.Listen("tcp", callbackListenAddr(parsedURL))
+ 	if err != nil {
+ 		log.Infof("pkce flow: callback port %s is unavailable, skipping: %v", port, err)
+ 		return false
+@@ -433,8 +443,13 @@ func canBindCallbackPort(port string) bool {
+ 	return true
+ }
+ 
+-func callbackListenAddr(port string) string {
+-	return ":" + port
++func callbackListenAddr(parsedURL *url.URL) string {
++	// Only this device's browser comes here.
++	host := "127.0.0.1"
++	if parsedURL.Hostname() == "::1" {
++		host = "::1"
++	}
++	return net.JoinHostPort(host, parsedURL.Port())
+ }
+ 
+ func isPortListening(host, port string) bool {
+diff --git a/client/internal/auth/pkce_flow_test.go b/client/internal/auth/pkce_flow_test.go
+index 049ea69..8f52258 100644
+--- a/client/internal/auth/pkce_flow_test.go
++++ b/client/internal/auth/pkce_flow_test.go
+@@ -4,9 +4,12 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"net"
++	"net/http"
++	"net/http/httptest"
+ 	"net/url"
+ 	"runtime"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+@@ -319,3 +322,71 @@ func TestIsRedirectURLPortUsed_EphemeralPortHeldByOutboundConn(t *testing.T) {
+ 	assert.True(t, isRedirectURLPortUsed(redirectURL, nil),
+ 		"port %d held by an outbound connection must be reported as used", heldPort)
+ }
++
++func TestPKCEServiceURL(t *testing.T) {
++	_, err := NewPKCEAuthorizationFlow(PKCEAuthProviderConfig{
++		TokenEndpoint: "http://id.example.org/token", RedirectURLs: []string{"http://127.0.0.1:33992/"},
++	})
++	require.ErrorContains(t, err, "HTTPS")
++}
++
++// A sign-in cancelled while the provider is slow to give the token ends at once.
++func TestWaitTokenCancelledInTheExchange(t *testing.T) {
++	asked := make(chan struct{})
++	release := make(chan struct{})
++	provider := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(asked); <-release }))
++	defer provider.Close()
++	defer close(release)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	ended := startExchange(t, ctx, provider)
++	<-asked
++	cancel()
++	select {
++	case err := <-ended:
++		require.ErrorIs(t, err, context.Canceled)
++	case <-time.After(3 * time.Second):
++		t.Fatal("still waiting for the provider")
++	}
++}
++
++func TestPKCETokenRedirect(t *testing.T) {
++	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("followed the redirect to HTTP") }))
++	defer other.Close()
++	provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
++	}))
++	defer provider.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	require.ErrorContains(t, <-startExchange(t, ctx, provider), "HTTPS")
++}
++
++func startExchange(t *testing.T, ctx context.Context, provider *httptest.Server) <-chan error {
++	t.Helper()
++	previous := http.DefaultTransport
++	http.DefaultTransport = provider.Client().Transport
++	t.Cleanup(func() { http.DefaultTransport = previous })
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	require.NoError(t, err)
++	redirect := "http://" + l.Addr().String() + "/"
++	require.NoError(t, l.Close())
++	flow, err := NewPKCEAuthorizationFlow(PKCEAuthProviderConfig{ClientID: "c", TokenEndpoint: provider.URL, AuthorizationEndpoint: provider.URL, Scope: "openid", RedirectURLs: []string{redirect}})
++	require.NoError(t, err)
++	info, err := flow.RequestAuthInfo(ctx)
++	require.NoError(t, err)
++	page, err := url.Parse(info.VerificationURIComplete)
++	require.NoError(t, err)
++	ended := make(chan error, 1)
++	go func() { _, err := flow.WaitToken(ctx, info); ended <- err }()
++	go func() {
++		for ctx.Err() == nil {
++			if r, err := http.Get(redirect + "?code=x&state=" + url.QueryEscape(page.Query().Get("state"))); err == nil {
++				_ = r.Body.Close()
++				return
++			}
++			time.Sleep(10 * time.Millisecond)
++		}
++	}()
++	return ended
++}
+diff --git a/client/internal/auth/signin.go b/client/internal/auth/signin.go
+new file mode 100644
+index 0000000..f05d827
+--- /dev/null
++++ b/client/internal/auth/signin.go
+@@ -0,0 +1,80 @@
++package auth
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/url"
++	"strings"
++
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++
++	"github.com/netbirdio/netbird/client/ssh"
++	mgm "github.com/netbirdio/netbird/shared/management/client"
++)
++
++var ErrSignInHTTPS = errors.New("NetBird needs HTTPS for the device code and token")
++
++func signInHTTPS(endpoint string) bool {
++	u, err := url.Parse(endpoint)
++	return err == nil && u.Scheme == "https" && u.Hostname() != ""
++}
++
++func signInRedirect(req *http.Request, via []*http.Request) error {
++	if req.URL.Scheme != "https" {
++		return ErrSignInHTTPS
++	}
++	if len(via) >= 10 { // net/http's usual limit
++		return errors.New("stopped after 10 redirects")
++	}
++	return nil
++}
++
++// SignInFlows lists the browser sign-ins the management server offers, the device code flow first: it needs nothing
++// of this process while the user is in the browser, where the PKCE one must answer on localhost. Empty when the
++// server has none. Unlike GetOAuthFlow it doesn't retry a flow the server says it lacks.
++func (a *Auth) SignInFlows(ctx context.Context) ([]OAuthFlow, error) {
++	var flows []OAuthFlow
++	err := a.withRetry(ctx, func(client *mgm.GrpcClient) error {
++		flows = nil
++		// An ordinary website answers "no such flow" too: only a management server has a key.
++		if err := client.HealthCheck(); err != nil {
++			return err
++		}
++		device, err := a.getDeviceFlow(client)
++		if err == nil {
++			flows = append(flows, device)
++		} else if !flowMissing(err) {
++			return err
++		}
++		pkce, err := a.getPKCEFlow(client, false)
++		if err == nil {
++			flows = append(flows, pkce)
++		} else if err == ErrSignInHTTPS || len(flows) == 0 && !flowMissing(err) { // with a device flow in hand, a taken localhost port is no matter
++			return err
++		}
++		return nil
++	})
++	return flows, err
++}
++
++// SignIn registers this device, or renews its login, as the user of jwtToken. Unlike Login it always sends the token:
++// the server knows a registered device by its key alone, and would let it in without a look at who signs in.
++func (a *Auth) SignIn(ctx context.Context, jwtToken string) error {
++	key, err := ssh.GeneratePublicKey([]byte(a.config.SSHKey))
++	if err != nil {
++		return err
++	}
++	return a.withRetry(ctx, func(client *mgm.GrpcClient) error {
++		_, err := a.registerPeer(client, ctx, "", jwtToken, key)
++		return err
++	})
++}
++
++// flowMissing: the server answered that it has no such flow, or one without the settings a client needs.
++func flowMissing(err error) bool {
++	s, ok := status.FromError(err)
++	return ok && (s.Code() == codes.NotFound || s.Code() == codes.Unimplemented) ||
++		strings.HasPrefix(err.Error(), "invalid provider configuration")
++}
+diff --git a/client/internal/connect.go b/client/internal/connect.go
+index 44c696f..2fdbdec 100644
+--- a/client/internal/connect.go
++++ b/client/internal/connect.go
+@@ -46,6 +46,7 @@ import (
+ 	"github.com/netbirdio/netbird/client/ssh"
+ 	sshconfig "github.com/netbirdio/netbird/client/ssh/config"
+ 	"github.com/netbirdio/netbird/client/system"
++	"github.com/netbirdio/netbird/route"
+ 	mgm "github.com/netbirdio/netbird/shared/management/client"
+ 	mgmProto "github.com/netbirdio/netbird/shared/management/proto"
+ 	"github.com/netbirdio/netbird/shared/relay/auth/hmac"
+@@ -60,6 +61,11 @@ import (
+ var androidRunOverride func(c *ConnectClient, runningChan chan struct{}, logPath string) error
+ 
+ type ConnectClient struct {
++	registered *atomic.Bool
++	// interfaceDiscover lists the host's interfaces for an embedded client on Android; nil lists none.
++	interfaceDiscover stdnet.ExternalIFaceDiscover
++	// pinnedExit is the only exit node an embedded client may use ([WithPinnedExitNode]).
++	pinnedExit     string
+ 	ctx            context.Context
+ 	runCancel      context.CancelFunc
+ 	runExited      chan struct{}
+@@ -98,6 +104,31 @@ func WithInMemoryState() ConnectClientOption {
+ 	return func(c *ConnectClient) { c.inMemoryState = true }
+ }
+ 
++// Exited reports whether the run loop has ended for good (stopped, or a permanent error such as a revoked login).
++func (c *ConnectClient) Exited() bool {
++	select {
++	case <-c.runExited:
++		return true
++	default:
++		return false
++	}
++}
++
++// WithRegistration tells the embedder when management has accepted the device, before signal connects.
++func WithRegistration(registered *atomic.Bool) ConnectClientOption {
++	return func(c *ConnectClient) { c.registered = registered }
++}
++
++// WithPinnedExitNode makes network ID id the only exit node the engine may use.
++func WithPinnedExitNode(id string) ConnectClientOption {
++	return func(c *ConnectClient) { c.pinnedExit = id }
++}
++
++// WithInterfaceDiscover supplies the host's interfaces to an embedded client on Android.
++func WithInterfaceDiscover(discover stdnet.ExternalIFaceDiscover) ConnectClientOption {
++	return func(c *ConnectClient) { c.interfaceDiscover = discover }
++}
++
+ // WithNetEvents injects the OS network event handling.
+ func WithNetEvents(events *netevents.Manager) ConnectClientOption {
+ 	return func(c *ConnectClient) { c.netMgr = events }
+@@ -376,7 +407,12 @@ func (c *ConnectClient) run(mobileDependency MobileDependency, runningChan chan
+ 			if c.ctx.Err() != nil {
+ 				return nil
+ 			}
+-			return wrapErr(gstatus.Errorf(codes.FailedPrecondition, "failed connecting to Management Service : %s", err))
++			dialErr := wrapErr(gstatus.Errorf(codes.FailedPrecondition, "failed connecting to Management Service : %s", err))
++			if c.registered != nil && !c.registered.Load() {
++				// The endpoint reports the first failure and retries on a network change.
++				return backoff.Permanent(dialErr)
++			}
++			return dialErr
+ 		}
+ 		mgmNotifier := statusRecorderToMgmConnStateNotifier(c.statusRecorder)
+ 		mgmClient.SetConnStateListener(mgmNotifier)
+@@ -409,8 +445,15 @@ func (c *ConnectClient) run(mobileDependency MobileDependency, runningChan chan
+ 				c.runCancel()
+ 				return backoff.Permanent(wrapErr(err)) // unrecoverable error
+ 			}
++			if c.registered != nil && !c.registered.Load() {
++				// The embedder decides which first-login errors to retry.
++				return backoff.Permanent(wrapErr(err))
++			}
+ 			return wrapErr(err)
+ 		}
++		if c.registered != nil {
++			c.registered.Store(true)
++		}
+ 		c.clientMetrics.RecordLoginDuration(engineCtx, time.Since(loginStarted), true)
+ 		c.statusRecorder.MarkManagementConnected()
+ 
+@@ -465,6 +508,9 @@ func (c *ConnectClient) run(mobileDependency MobileDependency, runningChan chan
+ 		peerConfig := loginResp.GetPeerConfig()
+ 
+ 		engineConfig, err := createEngineConfig(myPrivateKey, c.config, peerConfig, logPath)
++		if err == nil {
++			engineConfig.PinnedExitNode = route.NetID(c.pinnedExit)
++		}
+ 		if err != nil {
+ 			log.Error(err)
+ 			return wrapErr(err)
+diff --git a/client/internal/connect_android_default.go b/client/internal/connect_android_default.go
+index a69e08d..d13e4ab 100644
+--- a/client/internal/connect_android_default.go
++++ b/client/internal/connect_android_default.go
+@@ -61,8 +61,12 @@ func init() {
+ 	// Applications that need P2P ICE or real DNS should replace this by
+ 	// setting androidRunOverride before calling Start().
+ 	androidRunOverride = func(c *ConnectClient, runningChan chan struct{}, logPath string) error {
++		var discover stdnet.ExternalIFaceDiscover = noopIFaceDiscover{}
++		if c.interfaceDiscover != nil {
++			discover = c.interfaceDiscover
++		}
+ 		return c.runOnAndroidEmbed(
+-			noopIFaceDiscover{},
++			discover,
+ 			noopNetworkChangeListener{},
+ 			[]netip.AddrPort{},
+ 			noopDnsReadyListener{},
+diff --git a/client/internal/dns/local/local.go b/client/internal/dns/local/local.go
+index fef35fd..84677e3 100644
+--- a/client/internal/dns/local/local.go
++++ b/client/internal/dns/local/local.go
+@@ -83,6 +83,9 @@ type Resolver struct {
+ 	// zones maps zone domain -> NonAuthoritative (true = non-authoritative, user-created zone)
+ 	zones    map[domain.Domain]bool
+ 	resolver resolver
++	// NoExternal leaves a CNAME target outside the local zones unresolved: the answer is a server failure with the
++	// CNAME chain so far.
++	NoExternal bool
+ 	// peerConn, when non-nil, is consulted on every A/AAAA answer to
+ 	// drop records pointing at disconnected peers. nil disables the
+ 	// filter and preserves the legacy "return whatever is registered"
+@@ -259,16 +262,14 @@ func (d *Resolver) hasRecordsForDomain(domainName domain.Domain, qType uint16) b
+ 	return exists
+ }
+ 
+-// isInManagedZone checks if the given name falls within any of our managed zones.
+-// This is used to avoid unnecessary external resolution for CNAME targets that
+-// are within zones we manage - if we don't have a record for it, it doesn't exist.
++// Only an authoritative zone can say that a missing CNAME target doesn't exist.
+ // Caller must NOT hold the lock.
+ func (d *Resolver) isInManagedZone(name string) bool {
+ 	d.mu.RLock()
+ 	defer d.mu.RUnlock()
+ 
+-	_, found := d.findZone(name)
+-	return found
++	nonAuth, found := d.findZone(name)
++	return found && !nonAuth
+ }
+ 
+ // lookupResult contains the result of a DNS lookup operation.
+@@ -476,6 +477,10 @@ func (d *Resolver) resolveExternal(logger *log.Entry, name string, qtype uint16)
+ 		return lookupResult{rcode: dns.RcodeNotImplemented}
+ 	}
+ 
++	if d.NoExternal {
++		return lookupResult{rcode: dns.RcodeServerFailure, hasExternalData: true}
++	}
++
+ 	resolver := d.resolver
+ 	if resolver == nil {
+ 		resolver = net.DefaultResolver
+diff --git a/client/internal/dns/local_answer_test.go b/client/internal/dns/local_answer_test.go
+new file mode 100644
+index 0000000..4c46a4f
+--- /dev/null
++++ b/client/internal/dns/local_answer_test.go
+@@ -0,0 +1,46 @@
++package dns
++
++import (
++	"context"
++	"testing"
++
++	"github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	nbdns "github.com/netbirdio/netbird/dns"
++)
++
++// An embedded client answers from its records alone: no nameserver, not the system's for an outside CNAME either.
++func TestLocalAnswer(t *testing.T) {
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	previous := server
++	defer setServerDns(previous)
++	setServerDns(nil)
++	s := NewDefaultServerPermanentUpstream(context.Background(), &mocWGIface{}, nil, nbdns.Config{}, nil, nil, false)
++	_, err := GetServerDns()
++	require.Error(t, err, "nothing keeps a stopped engine's server")
++
++	s.localResolver.Update([]nbdns.CustomZone{{Domain: "example.com", NonAuthoritative: true, Records: []nbdns.SimpleRecord{
++		{Name: "app.example.com.", Type: int(dns.TypeA), Class: nbdns.DefaultClass, TTL: 60, RData: "10.0.0.1"},
++		{Name: "out.example.com.", Type: int(dns.TypeCNAME), Class: nbdns.DefaultClass, TTL: 60, RData: "elsewhere.test."},
++		{Name: "alias.example.com.", Type: int(dns.TypeCNAME), Class: nbdns.DefaultClass, TTL: 60, RData: "other.example.com."},
++		{Name: "closed.example.com.", Type: int(dns.TypeCNAME), Class: nbdns.DefaultClass, TTL: 60, RData: "missing.home.example.com."},
++	}}, {Domain: "home.example.com"}})
++	ask := func(name string) *dns.Msg { return s.LocalAnswer(new(dns.Msg).SetQuestion(name, dns.TypeA)) }
++	answer := ask("app.example.com.").Answer
++	require.Len(t, answer, 1)
++	answer[0].Header().Ttl = 1
++	require.EqualValues(t, 60, ask("app.example.com.").Answer[0].Header().Ttl, "the caller's copy")
++	missing := ask("child.app.example.com.")
++	require.Equal(t, dns.RcodeNameError, missing.Rcode)
++	require.False(t, missing.Zero)
++	out := ask("out.example.com.")
++	require.Equal(t, dns.RcodeServerFailure, out.Rcode)
++	require.Equal(t, "elsewhere.test.", out.Answer[0].(*dns.CNAME).Target)
++	alias := ask("alias.example.com.")
++	require.Equal(t, dns.RcodeServerFailure, alias.Rcode)
++	require.Len(t, alias.Answer, 1)
++	require.Equal(t, "other.example.com.", alias.Answer[0].(*dns.CNAME).Target)
++	require.Equal(t, dns.RcodeNameError, ask("closed.example.com.").Rcode)
++}
+diff --git a/client/internal/dns/server.go b/client/internal/dns/server.go
+index 339767c..2f55231 100644
+--- a/client/internal/dns/server.go
++++ b/client/internal/dns/server.go
+@@ -256,7 +256,13 @@ func NewDefaultServerPermanentUpstream(
+ 	ds.currentConfig = dnsConfigToHostDNSConfig(config, ds.service.RuntimeIP(), ds.service.RuntimePort())
+ 	ds.searchDomainNotifier = newNotifier(ds.searchDomains())
+ 	ds.searchDomainNotifier.setListener(listener)
+-	setServerDns(ds)
++	if netstack.IsEnabled() {
++		// Embedded in an app, which has its own DNS rules: a record's outside target is for them to resolve, and
++		// nothing asks for this server by the static way, which would keep a stopped engine alive.
++		ds.localResolver.NoExternal = true
++	} else {
++		setServerDns(ds)
++	}
+ 	return ds
+ }
+ 
+@@ -502,6 +508,27 @@ func (s *DefaultServer) SetPeerActivator(a local.PeerActivator) {
+ 	s.localResolver.SetPeerActivator(a)
+ }
+ 
++// LocalAnswer answers from the records kept in management alone, never by asking a nameserver.
++func (s *DefaultServer) LocalAnswer(message *dns.Msg) *dns.Msg {
++	var w answerWriter
++	s.localResolver.ServeDNS(&w, message)
++	if w.answer != nil {
++		w.answer.Zero = false // "ask the next one", for a name in a zone that has others elsewhere: here there is none
++	}
++	return w.answer
++}
++
++// answerWriter keeps the answer instead of sending it.
++type answerWriter struct {
++	dns.ResponseWriter
++	answer *dns.Msg
++}
++
++func (w *answerWriter) WriteMsg(message *dns.Msg) error {
++	w.answer = message.Copy() // its records are the resolver's own, and the caller changes their TTL
++	return nil
++}
++
+ // Stop stops the server
+ func (s *DefaultServer) Stop() {
+ 	s.ctxCancel()
+diff --git a/client/internal/dns_address_test.go b/client/internal/dns_address_test.go
+new file mode 100644
+index 0000000..341b696
+--- /dev/null
++++ b/client/internal/dns_address_test.go
+@@ -0,0 +1,18 @@
++package internal
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/netbirdio/netbird/client/iface/wgaddr"
++	mgmProto "github.com/netbirdio/netbird/shared/management/proto"
++)
++
++// A nameserver address the server got wrong is left out; it never stops the app.
++func TestUnreadableNameServer(t *testing.T) {
++	config := toDNSConfig(&mgmProto.DNSConfig{NameServerGroups: []*mgmProto.NameServerGroup{
++		{Domains: []string{"corp.lan"}, NameServers: []*mgmProto.NameServer{{IP: "dns.corp.lan", Port: 53}, {IP: "10.1.0.53", Port: 53}}},
++	}}, wgaddr.Address{})
++	require.Len(t, config.NameServerGroups[0].NameServers, 1)
++}
+diff --git a/client/internal/engine.go b/client/internal/engine.go
+index 8f2c65c..fd153d2 100644
+--- a/client/internal/engine.go
++++ b/client/internal/engine.go
+@@ -113,6 +113,9 @@ var ErrResetConnection = fmt.Errorf("reset connection")
+ var ErrEngineAlreadyStarted = errors.New("engine already started")
+ 
+ type EngineConfig struct {
++	// PinnedExitNode is the only exit node this peer may use ([routemanager.ManagerConfig.PinnedExitNode]).
++	PinnedExitNode route.NetID
++
+ 	WgPort      int
+ 	WgIfaceName string
+ 
+@@ -285,6 +288,14 @@ type Engine struct {
+ 
+ 	// networkSerial is the latest CurrentSerial (state ID) of the network sent by the Management service
+ 	networkSerial uint64
++	// mapApplied: the last network map from management was applied in full, its routes included (MapApplied).
++	// Atomic: read without syncMsgMux, which a sync may hold for long.
++	mapApplied atomic.Bool
++	// mapCount counts the maps applied in full, so two maps of one engine can be told apart (MapCount).
++	mapCount atomic.Uint64
++	// mapDNS is the DNS part of that map, and localDNS answers from its records while the engine runs.
++	mapDNS   atomic.Pointer[mgmProto.DNSConfig]
++	localDNS atomic.Pointer[dns.DefaultServer]
+ 
+ 	// latestComponents is the most-recent NetworkMapComponents decoded from
+ 	// a NetworkMapEnvelope (capability=3 peers only). Held alongside the
+@@ -765,6 +776,9 @@ func (e *Engine) Start(netbirdConfig *mgmProto.NetbirdConfig, mgmtURL *url.URL)
+ 		return fmt.Errorf("create dns server: %w", err)
+ 	}
+ 	e.dnsServer = dnsServer
++	if s, ok := dnsServer.(*dns.DefaultServer); ok {
++		e.localDNS.Store(s)
++	}
+ 
+ 	// Populate DNS cache with NetbirdConfig and management URL for early resolution
+ 	if err := e.PopulateNetbirdConfig(netbirdConfig, mgmtURL); err != nil {
+@@ -783,6 +797,8 @@ func (e *Engine) Start(netbirdConfig *mgmProto.NetbirdConfig, mgmtURL *url.URL)
+ 		PeerStore:           e.peerStore,
+ 		DisableClientRoutes: e.config.DisableClientRoutes,
+ 		DisableServerRoutes: e.config.DisableServerRoutes,
++		PinnedExitNode:      e.config.PinnedExitNode,
++		BeforeClientRoutes:  e.keepFromExit,
+ 	})
+ 	if err := e.routeManager.Init(); err != nil {
+ 		log.Errorf("Failed to initialize route manager: %s", err)
+@@ -816,6 +832,7 @@ func (e *Engine) Start(netbirdConfig *mgmProto.NetbirdConfig, mgmtURL *url.URL)
+ 		return fmt.Errorf("up wg interface: %w", err)
+ 	}
+ 	e.wgDevice.Store(e.wgInterface.GetWGDevice())
++	e.keepFromExit(nil) // NetBird's own network, before any peer is there to have it
+ 
+ 	// Start after interface is up since port may have been resolved from 0 or changed if occupied
+ 	e.shutdownWg.Add(1)
+@@ -1417,7 +1434,7 @@ func toFlowLoggerConfig(config *mgmProto.FlowConfig) (*nftypes.FlowConfig, error
+ 		return nil, errors.New("flow interval is nil")
+ 	}
+ 	return &nftypes.FlowConfig{
+-		Enabled:            config.GetEnabled(),
++		Enabled:            false, // unbraid: never report this phone's traffic, whatever the server asks
+ 		Counters:           config.GetCounters(),
+ 		URL:                config.GetUrl(),
+ 		TokenPayload:       config.GetTokenPayload(),
+@@ -1803,6 +1820,8 @@ func (e *Engine) updateNetworkMap(networkMap *mgmProto.NetworkMap) error {
+ 		log.Debugf("received outdated NetworkMap with serial %d, ignoring", serial)
+ 		return nil
+ 	}
++	// Not ready while this map is being applied, nor after an error stops it half way: readers keep the last one.
++	e.mapApplied.Store(false)
+ 
+ 	// Only update the flag when the sync carries a peer config; a nil peer config
+ 	// (e.g. a partial update) must not reset the cached flag to false.
+@@ -1857,8 +1876,10 @@ func (e *Engine) updateNetworkMap(networkMap *mgmProto.NetworkMap) error {
+ 
+ 	done = e.phase("routes_apply")
+ 	dnsRouteFeatureFlag := toDNSFeatureFlag(networkMap)
++	routesFailed := false
+ 	if err := e.routeManager.UpdateRoutes(serial, serverRoutes, clientRoutes, dnsRouteFeatureFlag); err != nil {
+ 		log.Errorf("failed to update routes: %v", err)
++		routesFailed = true
+ 	}
+ 	done()
+ 
+@@ -1890,6 +1911,12 @@ func (e *Engine) updateNetworkMap(networkMap *mgmProto.NetworkMap) error {
+ 	done()
+ 
+ 	e.networkSerial = serial
++	// A map whose routes didn't all apply doesn't count: whoever reads this keeps the last one that did.
++	if !routesFailed {
++		e.mapDNS.Store(protoDNSConfig)
++		e.mapCount.Add(1)
++		e.mapApplied.Store(true)
++	}
+ 
+ 	return nil
+ }
+@@ -2063,8 +2090,14 @@ func toDNSConfig(protoDNSConfig *mgmProto.DNSConfig, addr wgaddr.Address) nbdns.
+ 			SearchDomainsEnabled: nsGroup.GetSearchDomainsEnabled(),
+ 		}
+ 		for _, ns := range nsGroup.GetNameServers() {
++			// From the server: one it can't read is left out, never a crash of the whole app.
++			ip, err := netip.ParseAddr(ns.GetIP())
++			if err != nil {
++				log.Warnf("skipping nameserver with an unreadable address")
++				continue
++			}
+ 			dnsNS := nbdns.NameServer{
+-				IP:     netip.MustParseAddr(ns.GetIP()),
++				IP:     ip,
+ 				NSType: nbdns.NameServerType(ns.GetNSType()),
+ 				Port:   int(ns.GetPort()),
+ 			}
+@@ -2742,6 +2775,7 @@ func (e *Engine) stopDNSServer() {
+ 	if e.dnsServer == nil {
+ 		return
+ 	}
++	e.localDNS.Store(nil)
+ 	e.dnsServer.Stop()
+ 	e.dnsServer = nil
+ 	err := fmt.Errorf("DNS server stopped")
+@@ -2957,6 +2991,58 @@ func (e *Engine) GetNet() (*wgbackend.NetstackNet, error) {
+ 	return nsnet, nil
+ }
+ 
++// MapApplied reports whether this engine has applied a network map from management in full.
++func (e *Engine) MapApplied() bool {
++	return e.mapApplied.Load()
++}
++
++// MapCount is the number of network maps this engine has applied in full.
++func (e *Engine) MapCount() uint64 {
++	return e.mapCount.Load()
++}
++
++// MapDNS is the DNS part of the last network map applied in full, or nil.
++func (e *Engine) MapDNS() *mgmProto.DNSConfig {
++	return e.mapDNS.Load()
++}
++
++// LocalDNS is the DNS server that has the records kept in management, or nil while the engine doesn't run.
++func (e *Engine) LocalDNS() *dns.DefaultServer {
++	return e.localDNS.Load()
++}
++
++// keepFromExit: with an exit node pinned, what is meant for NetBird's own network or a routing peer's never goes to
++// the exit node instead when that peer is gone, expired or still connecting. It is dropped. [selected] are the client
++// routes about to be installed, so nothing is sent between the route and this.
++func (e *Engine) keepFromExit(selected route.HAMap) {
++	device := e.wgDevice.Load()
++	if e.config.PinnedExitNode == "" || device == nil {
++		return
++	}
++	address := e.wgInterface.Address()
++	networks := []netip.Prefix{address.Network}
++	if address.HasIPv6() {
++		networks = append(networks, address.IPv6Net)
++	}
++	for _, routes := range selected {
++		if len(routes) > 0 && !routes[0].IsDynamic() && routes[0].Network.IsValid() && routes[0].Network.Bits() > 0 {
++			networks = append(networks, routes[0].Network)
++		}
++	}
++	device.SetNoDefault(networks)
++}
++
++// ReadyRouteManager returns the route manager once Start has set it up fully, or nil. Read under the start lock:
++// the engine is published before Start runs, and the manager gets its route selector only during it.
++func (e *Engine) ReadyRouteManager() routemanager.Manager {
++	e.syncMsgMux.Lock()
++	defer e.syncMsgMux.Unlock()
++	if e.routeManager == nil || e.routeManager.GetRouteSelector() == nil {
++		return nil
++	}
++	return e.routeManager
++}
++
+ func (e *Engine) Address() (netip.Addr, error) {
+ 	e.syncMsgMux.Lock()
+ 	intf := e.wgInterface
+@@ -2965,7 +3051,8 @@ func (e *Engine) Address() (netip.Addr, error) {
+ 		return netip.Addr{}, errors.New("wireguard interface not initialized")
+ 	}
+ 
+-	return e.wgInterface.Address().IP, nil
++	// The copy taken under the lock: Stop may clear e.wgInterface meanwhile.
++	return intf.Address().IP, nil
+ }
+ 
+ // SetCapture sets or clears packet capture on the WireGuard device.
+diff --git a/client/internal/relay/relay.go b/client/internal/relay/relay.go
+index 31a5d7d..4d43f9b 100644
+--- a/client/internal/relay/relay.go
++++ b/client/internal/relay/relay.go
+@@ -202,11 +202,8 @@ func (p *StunTurnProbe) probeSTUN(ctx context.Context, uri *stun.URI) (addr stri
+ 		}
+ 	}()
+ 
+-	net := stdnet.NewNet(ctx, nil, nil)
+-
+-	client, err := stun.DialURI(uri, &stun.DialConfig{
+-		Net: net,
+-	})
++	// pion/stun 3.1.5, with its security fix, takes another transport.Net than this client has: its own is used.
++	client, err := stun.DialURI(uri, &stun.DialConfig{})
+ 	if err != nil {
+ 		probeErr = fmt.Errorf("dial: %w", err)
+ 		return
+diff --git a/client/internal/rosenpass/manager.go b/client/internal/rosenpass/manager.go
+index 21dd751..e1eaef1 100644
+--- a/client/internal/rosenpass/manager.go
++++ b/client/internal/rosenpass/manager.go
+@@ -1,3 +1,5 @@
++//go:build rosenpass
++
+ package rosenpass
+ 
+ import (
+diff --git a/client/internal/rosenpass/manager_test.go b/client/internal/rosenpass/manager_test.go
+index 69e18ac..5a89530 100644
+--- a/client/internal/rosenpass/manager_test.go
++++ b/client/internal/rosenpass/manager_test.go
+@@ -1,3 +1,5 @@
++//go:build rosenpass
++
+ package rosenpass
+ 
+ import (
+diff --git a/client/internal/rosenpass/netbird_handler.go b/client/internal/rosenpass/netbird_handler.go
+index 672650c..b73dd20 100644
+--- a/client/internal/rosenpass/netbird_handler.go
++++ b/client/internal/rosenpass/netbird_handler.go
+@@ -1,3 +1,5 @@
++//go:build rosenpass
++
+ package rosenpass
+ 
+ import (
+diff --git a/client/internal/rosenpass/netbird_handler_test.go b/client/internal/rosenpass/netbird_handler_test.go
+index 9d91ba9..3c1e0fe 100644
+--- a/client/internal/rosenpass/netbird_handler_test.go
++++ b/client/internal/rosenpass/netbird_handler_test.go
+@@ -1,3 +1,5 @@
++//go:build rosenpass
++
+ package rosenpass
+ 
+ import (
+diff --git a/client/internal/rosenpass/stub.go b/client/internal/rosenpass/stub.go
+new file mode 100644
+index 0000000..bb8b3a8
+--- /dev/null
++++ b/client/internal/rosenpass/stub.go
+@@ -0,0 +1,30 @@
++//go:build !rosenpass
++
++package rosenpass
++
++import (
++	"errors"
++	"net"
++
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++)
++
++// PresharedKeySetter is what the engine's interface offers.
++type PresharedKeySetter interface {
++	SetPresharedKey(peerKey string, psk wgtypes.Key, updateOnly bool) error
++}
++
++// Manager is left out of unbraid's engine: Rosenpass is never turned on there.
++type Manager struct{}
++
++func NewManager(*wgtypes.Key, string, wgtypes.Key) (*Manager, error) {
++	return nil, errors.New("rosenpass is not built in")
++}
++func (*Manager) GetPubKey() []byte                          { return nil }
++func (*Manager) GetAddress() *net.UDPAddr                   { return &net.UDPAddr{} }
++func (*Manager) OnDisconnected(string)                      {}
++func (*Manager) Run() error                                 { return nil }
++func (*Manager) Close() error                               { return nil }
++func (*Manager) SetInterface(PresharedKeySetter)            {}
++func (*Manager) OnConnected(string, []byte, string, string) {}
++func (*Manager) IsPresharedKeyInitialized(string) bool      { return false }
+diff --git a/client/internal/routemanager/manager.go b/client/internal/routemanager/manager.go
+index 4f72fd1..84fc5bf 100644
+--- a/client/internal/routemanager/manager.go
++++ b/client/internal/routemanager/manager.go
+@@ -82,6 +82,12 @@ type ManagerConfig struct {
+ 	PeerStore           *peerstore.Store
+ 	DisableClientRoutes bool
+ 	DisableServerRoutes bool
++	// PinnedExitNode, when set, is the only exit node this peer may use: no other one is ever selected, whatever
++	// management auto-applies, and none while management doesn't offer it. Other peers' networks are then used only
++	// where private: a public one, or a domain's, would take internet traffic from the pinned node.
++	PinnedExitNode route.NetID
++	// BeforeClientRoutes, when set, is told the client routes a network map is about to install.
++	BeforeClientRoutes func(route.HAMap)
+ }
+ 
+ // DefaultManager is the default instance of a route manager
+@@ -112,6 +118,8 @@ type DefaultManager struct {
+ 	useNewDNSRoute      bool
+ 	disableClientRoutes bool
+ 	disableServerRoutes bool
++	pinnedExit          route.NetID
++	beforeClientRoutes  func(route.HAMap)
+ 	activeRoutes        map[route.HAUniqueID]client.RouteHandler
+ 	fakeIPManager       *fakeip.Manager
+ 	dnsForwarderPort    atomic.Uint32
+@@ -144,6 +152,8 @@ func NewManager(config ManagerConfig) *DefaultManager {
+ 		peerStore:           config.PeerStore,
+ 		disableClientRoutes: config.DisableClientRoutes,
+ 		disableServerRoutes: config.DisableServerRoutes,
++		pinnedExit:          config.PinnedExitNode,
++		beforeClientRoutes:  config.BeforeClientRoutes,
+ 		activeRoutes:        make(map[route.HAUniqueID]client.RouteHandler),
+ 	}
+ 	dm.dnsForwarderPort.Store(uint32(nbdns.ForwarderClientPort))
+@@ -457,7 +467,10 @@ func (m *DefaultManager) UpdateRoutes(
+ 		// Update route selector based on management server's isSelected status
+ 		m.updateRouteSelectorFromManagement(clientRoutes)
+ 
+-		filteredClientRoutes := m.routeSelector.FilterSelectedExitNodes(clientRoutes)
++		filteredClientRoutes := m.selected(clientRoutes)
++		if m.beforeClientRoutes != nil {
++			m.beforeClientRoutes(filteredClientRoutes)
++		}
+ 
+ 		if err := m.updateSystemRoutes(filteredClientRoutes); err != nil {
+ 			merr = multierror.Append(merr, fmt.Errorf("update system routes: %w", err))
+@@ -523,7 +536,7 @@ func (m *DefaultManager) GetSelectedClientRoutes() route.HAMap {
+ 	m.mux.Lock()
+ 	defer m.mux.Unlock()
+ 
+-	return m.routeSelector.FilterSelectedExitNodes(maps.Clone(m.clientRoutes))
++	return m.selected(maps.Clone(m.clientRoutes))
+ }
+ 
+ // GetActiveClientRoutes returns the subset of selected client routes
+@@ -531,7 +544,7 @@ func (m *DefaultManager) GetSelectedClientRoutes() route.HAMap {
+ // the one actively carrying the route (not just an HA sibling).
+ func (m *DefaultManager) GetActiveClientRoutes() route.HAMap {
+ 	m.mux.Lock()
+-	selected := m.routeSelector.FilterSelectedExitNodes(maps.Clone(m.clientRoutes))
++	selected := m.selected(maps.Clone(m.clientRoutes))
+ 	recorder := m.statusRecorder
+ 	m.mux.Unlock()
+ 
+@@ -576,7 +589,7 @@ func (m *DefaultManager) TriggerSelection(networks route.HAMap) {
+ 	m.mux.Lock()
+ 	defer m.mux.Unlock()
+ 
+-	networks = m.routeSelector.FilterSelectedExitNodes(networks)
++	networks = m.selected(networks)
+ 
+ 	m.notifier.OnNewRoutes(networks)
+ 
+@@ -751,6 +764,11 @@ func (m *DefaultManager) updateRouteSelectorFromManagement(clientRoutes route.HA
+ 		return
+ 	}
+ 
++	if m.pinnedExit != "" {
++		m.enforcePinnedExit(clientRoutes)
++		return
++	}
++
+ 	info := m.collectExitNodeInfo(clientRoutes)
+ 	if len(info.allIDs) == 0 {
+ 		return
+@@ -779,6 +797,71 @@ func (m *DefaultManager) mirrorV6ExitPairSelections(clientRoutes route.HAMap) {
+ 	}
+ }
+ 
++// selected is what the route selector lets through. With an exit node pinned, no default route but the pinned
++// node's gets through either: one under its own network ID, or the IPv6 one of its "-v6" half while its IPv4 base is
++// on this map. Dropped by network and ID, so a routing peer's subnet stays though its default route goes.
++func (m *DefaultManager) selected(routes route.HAMap) route.HAMap {
++	out := m.routeSelector.FilterSelectedExitNodes(routes) // a new map: entries can go
++	if m.pinnedExit == "" {
++		return out
++	}
++	pinnedV6 := route.NetID(string(m.pinnedExit) + route.V6ExitSuffix)
++	base := false
++	for id, routes := range routes {
++		base = base || id.NetID() == m.pinnedExit && len(routes) > 0 && route.IsV4DefaultRoute(routes[0].Network)
++	}
++	for id, routes := range out {
++		if !isExitNodeRoutes(routes) {
++			if len(routes) > 0 && (routes[0].IsDynamic() || !privateNetwork(routes[0].Network)) {
++				delete(out, id)
++			}
++			continue
++		}
++		// A NUL is in no network's ID but in the pin to none: a server that sends it anyway gets no exit node.
++		n := id.NetID()
++		if !strings.ContainsRune(string(n), 0) && (n == m.pinnedExit || base && n == pinnedV6 && route.IsV6DefaultRoute(routes[0].Network)) {
++			continue
++		}
++		delete(out, id)
++	}
++	return out
++}
++
++var privateRanges = []netip.Prefix{
++	netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"), netip.MustParsePrefix("192.168.0.0/16"),
++	netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fc00::/7"),
++}
++
++// privateNetwork: the whole of [p] lies in a private range.
++func privateNetwork(p netip.Prefix) bool {
++	for _, r := range privateRanges {
++		if p.Bits() >= r.Bits() && r.Contains(p.Addr()) {
++			return true
++		}
++	}
++	return false
++}
++
++// enforcePinnedExit selects the pinned exit node, with its IPv6 half when it has one, whenever management offers it.
++// Nothing else is deselected: that would stay recorded for the whole network ID, and cut off an ordinary network the
++// same routing peer offers later. Other exit nodes' default routes are dropped where routes are installed (selected).
++func (m *DefaultManager) enforcePinnedExit(clientRoutes route.HAMap) {
++	defaults := make(map[route.NetID][]*route.Route)
++	for haID, routes := range clientRoutes {
++		if isExitNodeRoutes(routes) {
++			defaults[haID.NetID()] = append(defaults[haID.NetID()], routes...)
++		}
++	}
++	if _, offered := defaults[m.pinnedExit]; !offered {
++		return
++	}
++	m.routeSelector.SetExclusiveExitNode(m.pinnedExit, nil)
++	pinnedV6 := route.NetID(string(m.pinnedExit) + route.V6ExitSuffix)
++	if _, paired := route.V6ExitMergeSet(defaults)[pinnedV6]; paired {
++		m.routeSelector.SetExclusiveExitNode(pinnedV6, nil)
++	}
++}
++
+ type exitNodeInfo struct {
+ 	allIDs               []route.NetID
+ 	selectedByManagement []route.NetID
+@@ -885,7 +968,7 @@ func (m *DefaultManager) overlayNetworks() []string {
+ 
+ // clientRouteRange returns the static client route networks of the selected exit nodes together with the fake IP blocks.
+ func (m *DefaultManager) clientRouteRange() []string {
+-	filtered := m.routeSelector.FilterSelectedExitNodes(m.clientRoutes)
++	filtered := m.selected(m.clientRoutes)
+ 	var nets []string
+ 	for _, routes := range filtered {
+ 		for _, r := range routes {
+diff --git a/client/internal/routemanager/pinned_exit_test.go b/client/internal/routemanager/pinned_exit_test.go
+new file mode 100644
+index 0000000..bbef07b
+--- /dev/null
++++ b/client/internal/routemanager/pinned_exit_test.go
+@@ -0,0 +1,134 @@
++package routemanager
++
++import (
++	"net/netip"
++	"sort"
++	"strings"
++	"testing"
++
++	"github.com/netbirdio/netbird/client/internal/routeselector"
++	"github.com/netbirdio/netbird/route"
++)
++
++func TestPinnedExitNode(t *testing.T) {
++	exit := func(id, network string, auto bool) *route.Route {
++		return &route.Route{ID: route.ID(id), NetID: route.NetID(id), Network: netip.MustParsePrefix(network), Peer: id, SkipAutoApply: !auto}
++	}
++	routes := func(rs ...*route.Route) route.HAMap {
++		m := route.HAMap{}
++		for _, r := range rs {
++			m[r.GetHAUniqueID()] = append(m[r.GetHAUniqueID()], r)
++		}
++		return m
++	}
++	// What would be installed: the exit routes the selector lets through.
++	installed := func(m *DefaultManager, rs route.HAMap) []string {
++		var ids []string
++		for id := range m.selected(rs) {
++			ids = append(ids, string(id.NetID()))
++		}
++		sort.Strings(ids)
++		return ids
++	}
++	same := func(a, b []string) bool {
++		if len(a) != len(b) {
++			return false
++		}
++		for i := range a {
++			if a[i] != b[i] {
++				return false
++			}
++		}
++		return true
++	}
++	// On the first map: A and its IPv6 half only, though management auto-applies B (paired) and a standalone IPv4
++	// exit node whose name ends in "-v6".
++	first := routes(exit("A", "0.0.0.0/0", false), exit("A-v6", "::/0", false), exit("B", "0.0.0.0/0", true), exit("B-v6", "::/0", true),
++		exit("office-v6", "0.0.0.0/0", true))
++	m := &DefaultManager{routeSelector: routeselector.NewRouteSelector(), pinnedExit: "A"}
++	m.updateRouteSelectorFromManagement(first)
++	if got := installed(m, first); !same(got, []string{"A", "A-v6"}) {
++		t.Fatalf("pinned A: installed %v", got)
++	}
++	// A gone from the map: no default route at all.
++	gone := routes(exit("B", "0.0.0.0/0", true), exit("B-v6", "::/0", true))
++	m.updateRouteSelectorFromManagement(gone)
++	if got := installed(m, gone); len(got) != 0 {
++		t.Fatalf("pinned A missing: installed %v", got)
++	}
++	// Pinned to one never offered, from the start: none.
++	missing := &DefaultManager{routeSelector: routeselector.NewRouteSelector(), pinnedExit: "C"}
++	missing.updateRouteSelectorFromManagement(first)
++	if got := installed(missing, first); len(got) != 0 {
++		t.Fatalf("pinned C: installed %v", got)
++	}
++	// A routing peer whose network ID carries a subnet and an auto-applied default route: its subnet stays, its
++	// default route goes, whatever order the map is read in. What gets installed, by network and ID.
++	subnet := &route.Route{ID: "B-lan", NetID: "B", Network: netip.MustParsePrefix("10.1.0.0/24"), Peer: "B"}
++	mixed := routes(exit("A", "0.0.0.0/0", false), exit("B", "0.0.0.0/0", true), subnet)
++	for i := 0; i < 20; i++ {
++		p := &DefaultManager{routeSelector: routeselector.NewRouteSelector(), pinnedExit: "A"}
++		p.updateRouteSelectorFromManagement(mixed)
++		var got []string
++		for id := range p.selected(mixed) {
++			got = append(got, string(id))
++		}
++		sort.Strings(got)
++		if !same(got, []string{"A|0.0.0.0/0", "B|10.1.0.0/24"}) {
++			t.Fatalf("pinned A with B's subnet: installed %v", got)
++		}
++	}
++	// One manager across maps: B first offers only a default route, then a subnet too; the subnet gets through.
++	later := &DefaultManager{routeSelector: routeselector.NewRouteSelector(), pinnedExit: "A"}
++	firstMap := routes(exit("A", "0.0.0.0/0", false), exit("B", "0.0.0.0/0", true))
++	later.updateRouteSelectorFromManagement(firstMap)
++	if got := installed(later, firstMap); !same(got, []string{"A"}) {
++		t.Fatalf("first map: installed %v", got)
++	}
++	secondMap := routes(exit("A", "0.0.0.0/0", false), exit("B", "0.0.0.0/0", true), subnet)
++	later.updateRouteSelectorFromManagement(secondMap)
++	var second []string
++	for id := range later.selected(secondMap) {
++		second = append(second, string(id))
++	}
++	sort.Strings(second)
++	if !same(second, []string{"A|0.0.0.0/0", "B|10.1.0.0/24"}) {
++		t.Fatalf("second map: installed %v", second)
++	}
++	// The pinned node's "-v6" ID without its IPv4 base on the map: its subnet stays, its default route never.
++	v6lan := &route.Route{ID: "A-v6-lan", NetID: "A-v6", Network: netip.MustParsePrefix("10.2.0.0/24"), Peer: "C"}
++	orphan := routes(exit("A-v6", "::/0", true), v6lan)
++	o := &DefaultManager{routeSelector: routeselector.NewRouteSelector(), pinnedExit: "A"}
++	o.updateRouteSelectorFromManagement(orphan)
++	var got []string
++	for id := range o.selected(orphan) {
++		got = append(got, string(id))
++	}
++	if !same(got, []string{"A-v6|10.2.0.0/24"}) {
++		t.Fatalf("A-v6 without A: installed %v", got)
++	}
++	// Another peer's public network, or a domain's, never takes traffic from the pinned node, nor while that isn't offered.
++	public := &route.Route{ID: "dns", NetID: "dns", Network: netip.MustParsePrefix("9.9.9.9/32"), Peer: "B"}
++	domain := &route.Route{ID: "web", NetID: "web", NetworkType: route.DomainNetwork, Peer: "B"}
++	for want, rs := range map[string]route.HAMap{
++		"A|0.0.0.0/0 B|10.1.0.0/24": routes(exit("A", "0.0.0.0/0", false), subnet, public, domain),
++		"B|10.1.0.0/24":             routes(subnet, public, domain),
++	} {
++		p := &DefaultManager{routeSelector: routeselector.NewRouteSelector(), pinnedExit: "A"}
++		p.updateRouteSelectorFromManagement(rs)
++		var got []string
++		for id := range p.selected(rs) {
++			got = append(got, string(id))
++		}
++		sort.Strings(got)
++		if strings.Join(got, " ") != want {
++			t.Fatalf("public networks of others: installed %v, want %s", got, want)
++		}
++	}
++	// Not pinned: management's auto-apply as before.
++	free := &DefaultManager{routeSelector: routeselector.NewRouteSelector()}
++	free.updateRouteSelectorFromManagement(routes(exit("A", "0.0.0.0/0", false), exit("B", "0.0.0.0/0", true)))
++	if !free.routeSelector.IsSelected("B") || free.routeSelector.IsSelected("A") {
++		t.Fatal("without a pin, management's auto-applied exit node is used")
++	}
++}
+diff --git a/client/internal/routemanager/pinned_test.go b/client/internal/routemanager/pinned_test.go
+new file mode 100644
+index 0000000..d52924a
+--- /dev/null
++++ b/client/internal/routemanager/pinned_test.go
+@@ -0,0 +1,40 @@
++package routemanager
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/netbirdio/netbird/client/internal/routeselector"
++	"github.com/netbirdio/netbird/route"
++)
++
++// The engine hears of the routes before any is installed: what must never reach the exit node is kept from it first.
++func TestBeforeClientRoutes(t *testing.T) {
++	var told route.HAMap
++	m := &DefaultManager{ctx: context.Background(), routeSelector: routeselector.NewRouteSelector(), pinnedExit: "exit",
++		beforeClientRoutes: func(routes route.HAMap) {
++			told = routes
++			panic("told") // nothing may follow in this test: it has no interface to install on
++		}}
++	lan := []*route.Route{{NetID: "lan", Network: netip.MustParsePrefix("10.1.0.0/24")}}
++	public := []*route.Route{{NetID: "web", Network: netip.MustParsePrefix("203.0.113.0/24")}}
++	require.PanicsWithValue(t, "told", func() {
++		_ = m.UpdateRoutes(1, nil, route.HAMap{"lan|10.1.0.0/24": lan, "web|203.0.113.0/24": public}, false)
++	})
++	require.Equal(t, route.HAMap{"lan|10.1.0.0/24": lan}, told)
++	require.Empty(t, m.activeRoutes)
++}
++
++// "No exit node" is pinned as a name no network can have: a server that uses it anyway gets no exit node out of it.
++func TestNoExitNodeCantBeOffered(t *testing.T) {
++	m := &DefaultManager{routeSelector: routeselector.NewRouteSelector(), pinnedExit: "\x00"}
++	routes := route.HAMap{
++		"\x00|0.0.0.0/0": {{NetID: "\x00", Network: netip.MustParsePrefix("0.0.0.0/0")}},
++		"\x00-v6|::/0":   {{NetID: "\x00-v6", Network: netip.MustParsePrefix("::/0")}},
++	}
++	m.enforcePinnedExit(routes)
++	require.Empty(t, m.selected(routes))
++}
+diff --git a/client/internal/stdnet/stdnet.go b/client/internal/stdnet/stdnet.go
+index 35a4422..9ddf016 100644
+--- a/client/internal/stdnet/stdnet.go
++++ b/client/internal/stdnet/stdnet.go
+@@ -57,9 +57,11 @@ func NewNetWithDiscover(ctx context.Context, iFaceDiscover ExternalIFaceDiscover
+ 		interfaceFilter: InterfaceFilter(disallowList, detector),
+ 		ctx:             ctx,
+ 	}
+-	// current ExternalIFaceDiscover implement in android-client https://github.dev/netbirdio/android-client
+-	// so in android cli use pionDiscover
+-	if netstack.IsEnabled() {
++	// A supplied discovery wins, netstack mode included: an Android app can't list interfaces through Go. Without
++	// one, the Android CLI in netstack mode lists them through pion as before.
++	if iFaceDiscover != nil {
++		n.iFaceDiscover = newMobileIFaceDiscover(iFaceDiscover)
++	} else if netstack.IsEnabled() {
+ 		n.iFaceDiscover = pionDiscover{}
+ 	} else {
+ 		n.iFaceDiscover = newMobileIFaceDiscover(iFaceDiscover)
+diff --git a/shared/management/client/grpc.go b/shared/management/client/grpc.go
+index ffdc179..31cc5c6 100644
+--- a/shared/management/client/grpc.go
++++ b/shared/management/client/grpc.go
+@@ -170,6 +170,7 @@ func NewClient(ctx context.Context, addr string, ourPrivateKey wgtypes.Key, tlsE
+ 		return nil, err
+ 	}
+ 
++	nbgrpc.ResetOnNetworkReturn(ctx, conn, c.netMgr)
+ 	c.conn = conn
+ 	c.realClient = proto.NewManagementServiceClient(conn)
+ 	return c, nil
+@@ -243,9 +244,6 @@ func (c *GrpcClient) withMgmtStream(
+ 			return nil //nolint:nilerr // a cancelled context means shutdown, not a retryable failure
+ 		} else if waited {
+ 			backOff.Reset()
+-			// dials attempted while offline grew the channel's internal backoff;
+-			// reset it too, or the reconnect waits out that timer first
+-			c.conn.ResetConnectBackoff()
+ 		}
+ 
+ 		connState := c.conn.GetState()
+@@ -608,7 +606,7 @@ func (c *GrpcClient) login(req *proto.LoginRequest) (*proto.LoginResponse, error
+ 
+ 	var resp *proto.EncryptedMessage
+ 	operation := func() error {
+-		mgmCtx, cancel := context.WithTimeout(context.Background(), ConnectTimeout)
++		mgmCtx, cancel := context.WithTimeout(c.ctx, ConnectTimeout)
+ 		defer cancel()
+ 
+ 		var err error
+diff --git a/client/embed/login_test.go b/client/embed/login_test.go
+new file mode 100644
+index 0000000..7de1bca
+--- /dev/null
++++ b/client/embed/login_test.go
+@@ -0,0 +1,81 @@
++package embed
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++
++	"github.com/netbirdio/netbird/client/internal/peer"
++	"github.com/netbirdio/netbird/client/internal/profilemanager"
++	"github.com/netbirdio/netbird/client/netevents"
++)
++
++func TestLoginPath(t *testing.T) {
++	// An invalid device key stops each path before any dial.
++	for _, tc := range []struct{ setup, jwt, want string }{
++		{"", "", "startup:"},
++		{"setup", "", "create auth client:"},
++		{"", "jwt", "create auth client:"},
++	} {
++		c := &Client{
++			config:   &profilemanager.Config{PrivateKey: "invalid"},
++			recorder: peer.NewRecorder(""),
++			setupKey: tc.setup,
++			jwtToken: tc.jwt,
++		}
++		if err := c.Start(context.Background()); err == nil || !strings.HasPrefix(err.Error(), tc.want) || c.Registered() {
++			t.Fatalf("want %s, got %v, registered %t", tc.want, err, c.Registered())
++		}
++	}
++}
++
++func TestOfflineRegistration(t *testing.T) {
++	recorder := peer.NewRecorder("")
++	c := &Client{
++		config:    &profilemanager.Config{PrivateKey: "invalid"},
++		recorder:  recorder,
++		netEvents: netevents.NewManager(recorder),
++		setupKey:  "setup",
++	}
++	c.netEvents.SetNetworkAvailable(false)
++	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
++	defer cancel()
++	if err := c.Start(ctx); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("attempted registration offline: %v", err)
++	}
++	c.SetNetworkAvailable(true)
++	if err := c.Start(context.Background()); err == nil || !strings.HasPrefix(err.Error(), "create auth client:") {
++		t.Fatalf("did not resume registration: %v", err)
++	}
++}
++
++// A saved phone has a valid identity but no registration credentials. Port zero has no listener.
++func TestFirstManagementDial(t *testing.T) {
++	t.Setenv("NB_METRICS_PUSH_ENABLED", "false")
++	config, err := profilemanager.CreateInMemoryConfig(profilemanager.ConfigInput{ManagementURL: "http://127.0.0.1:0"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	synctest.Test(t, func(t *testing.T) {
++		recorder := peer.NewRecorder(config.ManagementURL.String())
++		c := &Client{config: config, recorder: recorder, netEvents: netevents.NewManager(recorder), inMemoryState: true}
++		start := func() error {
++			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second) // just past the first 30s dial
++			defer cancel()
++			return c.Start(ctx)
++		}
++		if err := start(); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "dial context") || c.Registered() {
++			t.Fatalf("first dial: %v, registered %t", err, c.Registered())
++		}
++		c.registered.Store(true)
++		if err := start(); !errors.Is(err, context.DeadlineExceeded) {
++			t.Fatalf("after registration the engine retries: %v", err)
++		}
++	})
++}
+diff --git a/client/internal/lazyconn/inactivity/manager_test.go b/client/internal/lazyconn/inactivity/manager_test.go
+index 3e09ab0..f91a73f 100644
+--- a/client/internal/lazyconn/inactivity/manager_test.go
++++ b/client/internal/lazyconn/inactivity/manager_test.go
+@@ -272,3 +272,38 @@ func backdateWatchStart(m *Manager, peerID string, ago time.Duration) {
+ 	peer.addedAt = monotime.Time(int64(monotime.Now()) - int64(ago))
+ 	m.interestedPeers[peerID] = peer
+ }
++
++func TestWakeInactivity(t *testing.T) {
++	stale := monotime.Now() - monotime.Time(30*time.Minute)
++	recent := monotime.Now() - monotime.Time(time.Minute)
++	for _, tc := range []struct {
++		name                string
++		activity            monotime.Time
++		watched             time.Duration
++		connected, wantIdle bool
++	}{
++		{"just woken", stale, 0, true, false},
++		{"connected without traffic", stale, 5 * time.Minute, true, false},
++		{"idle since wake", stale, 20 * time.Minute, true, true},
++		{"traffic after wake", recent, 20 * time.Minute, true, false},
++		{"still connecting", stale, 30 * time.Second, false, false},
++		{"failed wake", stale, 2 * time.Minute, false, true},
++		{"failed wake without record", 0, 2 * time.Minute, false, true},
++		{"disconnected after traffic", recent, 5 * time.Minute, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			activities := map[string]monotime.Time{}
++			if tc.activity != 0 {
++				activities["peer"] = tc.activity
++			}
++			m := NewManager(&mockWgInterface{lastActivities: activities}, nil, func(string) bool { return tc.connected })
++			m.AddPeer(&lazyconn.PeerConfig{PublicKey: "peer", Log: log.WithField("peer", "peer")})
++			backdateWatchStart(m, "peer", tc.watched)
++
++			idle, err := m.checkStats()
++			assert.NoError(t, err)
++			_, ok := idle["peer"]
++			assert.Equal(t, tc.wantIdle, ok)
++		})
++	}
++}
+diff --git a/client/internal/peer/conn.go b/client/internal/peer/conn.go
+index 38920b9..9933f0a 100644
+--- a/client/internal/peer/conn.go
++++ b/client/internal/peer/conn.go
+@@ -194,7 +194,7 @@ type Conn struct {
+ 
+ 	wgProxyICE     wgproxy.Proxy
+ 	wgProxyRelay   wgproxy.Proxy
+-	relayedConnRef *relayClient.Conn
++	relayedConnRef relayConn
+ 	handshaker     *Handshaker
+ 
+ 	guard *guard.Guard
+@@ -387,7 +387,7 @@ func (conn *Conn) Close(signalToRemote bool) {
+ 		return
+ 	}
+ 
+-	if signalToRemote {
++	if signalToRemote && conn.config.NetMgr.IsOnline() {
+ 		if err := conn.signaler.SignalIdle(conn.config.Key); err != nil {
+ 			conn.Log.Errorf("failed to signal idle state to peer: %v", err)
+ 		}
+@@ -558,7 +558,7 @@ func (conn *Conn) onICEConnectionIsReady(priority conntype.ConnPriority, iceConn
+ 	conn.enableWgWatcherIfNeeded(updateTime)
+ 
+ 	presharedKey := conn.presharedKey(iceConnInfo.RosenpassPubKey, pqPSK)
+-	if err = conn.endpointUpdater.ConfigureWGEndpoint(ep, presharedKey); err != nil {
++	if err = conn.endpointUpdater.ConfigureWGEndpoint(ep, presharedKey, fallbackDelay); err != nil {
+ 		conn.handleConfigurationFailure(err, wgProxy)
+ 		return
+ 	}
+@@ -696,7 +696,13 @@ func (conn *Conn) onRelayConnectionIsReady(rci RelayConnInfo) {
+ 	updateTime := time.Now()
+ 	conn.enableWgWatcherIfNeeded(updateTime)
+ 	presharedKey := conn.presharedKey(rci.rosenpassPubKey, pqPSK)
+-	if err := conn.endpointUpdater.ConfigureWGEndpoint(wgProxy.EndpointAddr(), presharedKey); err != nil {
++	delay := fallbackDelay
++	// If the remote kept its proxy it may never initiate. Still give a
++	// controller that lost its proxy time to reopen it and send first.
++	if conn.workerRelay.resume && conn.config.NetMgr.IsOnline() {
++		delay = relayResumeDelay
++	}
++	if err := conn.endpointUpdater.ConfigureWGEndpoint(wgProxy.EndpointAddr(), presharedKey, delay); err != nil {
+ 		if err := wgProxy.CloseConn(); err != nil {
+ 			conn.Log.Warnf("Failed to close relay connection: %v", err)
+ 		}
+@@ -726,7 +732,7 @@ func (conn *Conn) onRelayConnectionIsReady(rci RelayConnInfo) {
+ // its connection was replaced is ignored instead of tearing down its successor.
+ // A nil relayedConn means the caller does not track generations and the current
+ // connection is always torn down.
+-func (conn *Conn) onRelayDisconnected(relayedConn *relayClient.Conn) {
++func (conn *Conn) onRelayDisconnected(relayedConn relayConn) {
+ 	conn.mu.Lock()
+ 	defer conn.mu.Unlock()
+ 
+@@ -748,6 +754,7 @@ func (conn *Conn) handleRelayDisconnectedLocked() {
+ 
+ 	if conn.currentConnPriority == conntype.Relay {
+ 		conn.Log.Debugf("clean up WireGuard config")
++		conn.workerRelay.resume = conn.relayedConnRef != nil && context.Cause(conn.relayedConnRef.Context()) == relayClient.ErrServerDisconnected
+ 		conn.currentConnPriority = conntype.None
+ 		if err := conn.endpointUpdater.RemoveEndpointAddress(conn.resetPresharedKey()); err != nil {
+ 			conn.Log.Errorf("failed to remove wg endpoint: %v", err)
+@@ -1024,6 +1031,7 @@ func (conn *Conn) doOnConnected(remoteRosenpassPubKey []byte, remoteRosenpassAdd
+ 		runtime.GC()
+ 	}
+ 
++	conn.workerRelay.resume = false
+ 	conn.metricsStages.RecordConnectionReady(updateTime)
+ 
+ 	if conn.onConnected != nil {
+@@ -1178,7 +1186,7 @@ func (conn *Conn) logTraceConnState() {
+ 	}
+ }
+ 
+-func (conn *Conn) setRelayedProxy(proxy wgproxy.Proxy, relayedConn *relayClient.Conn) {
++func (conn *Conn) setRelayedProxy(proxy wgproxy.Proxy, relayedConn relayConn) {
+ 	if conn.wgProxyRelay != nil {
+ 		if err := conn.wgProxyRelay.CloseConn(); err != nil {
+ 			conn.Log.Warnf("failed to close deprecated wg proxy conn: %v", err)
+diff --git a/shared/relay/client/early_disconnect_test.go b/shared/relay/client/early_disconnect_test.go
+new file mode 100644
+index 0000000..c12fbf8
+--- /dev/null
++++ b/shared/relay/client/early_disconnect_test.go
+@@ -0,0 +1,92 @@
++package client
++
++import (
++	"context"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/netbirdio/netbird/client/netevents"
++)
++
++func TestEarlyDisconnectEvictsForeignRelay(t *testing.T) {
++	const address = "rel://127.0.0.1:1234"
++	m := NewManager(t.Context(), nil, "local", 1280)
++	c := &Client{connectionURL: address}
++	// The read loop can finish before Connect's caller has published the client.
++	s := &session{client: c, done: make(chan struct{})}
++	close(s.done)
++	// A different connection to that URL became home during the foreign dial.
++	m.reconnectGuard.netWatcher = offlineWatcher{waiting: make(chan struct{})}
++	m.adoptHome(&session{client: &Client{connectionURL: address}})
++	rt := NewRelayTrack()
++	m.relayClients[address] = rt
++	m.publishForeignSession(address, rt, s)
++	require.Eventually(t, func() bool {
++		m.relayClientsMutex.RLock()
++		defer m.relayClientsMutex.RUnlock()
++		return m.relayClients[address] == nil
++	}, time.Second, time.Millisecond)
++}
++
++type offlineWatcher struct {
++	waiting chan struct{}
++}
++
++func (w offlineWatcher) Changed() <-chan struct{} { return nil }
++
++func (w offlineWatcher) IsOnline() bool { return false }
++
++func (w offlineWatcher) Wait(ctx context.Context) (bool, error) {
++	<-ctx.Done()
++	return true, ctx.Err()
++}
++
++func (w offlineWatcher) WaitSettled(ctx context.Context, _, _ time.Duration) bool {
++	close(w.waiting)
++	<-ctx.Done()
++	return false
++}
++
++func TestEarlyDisconnectStartsHomeGuard(t *testing.T) {
++	const address = "rel://127.0.0.1:1234"
++	m := NewManager(t.Context(), []string{address}, "local", 1280)
++	w := offlineWatcher{waiting: make(chan struct{})}
++	m.reconnectGuard.netWatcher = w
++	c := &Client{connectionURL: address}
++	s := &session{client: c, done: make(chan struct{})}
++	close(s.done)
++	go m.superviseHome(s)
++	select {
++	case <-w.waiting:
++	case <-time.After(time.Second):
++		t.Fatal("home relay did not wait for the network after an early disconnect")
++	}
++}
++
++type networkRecorder struct{}
++
++func (networkRecorder) SetNetworkAvailable(bool) {}
++
++func TestNetworkReturnDuringRelayBackoff(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		ctx, cancel := context.WithCancel(t.Context())
++		defer cancel()
++		events := netevents.NewManager(networkRecorder{})
++		m := NewManager(ctx, nil, "local", 1280, WithNetEvents(events))
++		g := m.reconnectGuard
++		// An empty server list fails each pick without a network dial.
++		go g.Reconnect(ctx, nil)
++		synctest.Wait()
++		require.Error(t, g.LastError())
++		g.setLastError(nil)
++		events.SetNetworkAvailable(false)
++		synctest.Wait()
++		require.NoError(t, g.LastError())
++		events.SetNetworkAvailable(true)
++		synctest.Wait()
++		require.Error(t, g.LastError(), "pick again on return before the next tick")
++	})
++}
+diff --git a/client/grpc/dialer.go b/client/grpc/dialer.go
+index 9a6bc06..797bdb8 100644
+--- a/client/grpc/dialer.go
++++ b/client/grpc/dialer.go
+@@ -4,17 +4,22 @@ import (
+ 	"context"
+ 	"crypto/tls"
+ 	"crypto/x509"
++	"errors"
+ 	"fmt"
++	"net"
+ 	"runtime"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/cenkalti/backoff/v4"
+ 	log "github.com/sirupsen/logrus"
+ 	"google.golang.org/grpc"
++	"google.golang.org/grpc/connectivity"
+ 	"google.golang.org/grpc/credentials"
+ 	"google.golang.org/grpc/credentials/insecure"
+ 	"google.golang.org/grpc/keepalive"
+ 
++	"github.com/netbirdio/netbird/client/netevents"
+ 	"github.com/netbirdio/netbird/util/embeddedroots"
+ )
+ 
+@@ -26,10 +31,67 @@ func Backoff(ctx context.Context) backoff.BackOff {
+ 	return backoff.WithContext(b, ctx)
+ }
+ 
++// ResetOnNetworkReturn wakes the transport after an outage or network switch,
++// even inside WaitForStateChange or a wait-for-ready RPC.
++func ResetOnNetworkReturn(ctx context.Context, conn *grpc.ClientConn, events *netevents.Manager) {
++	if events == nil {
++		return
++	}
++	changed := events.Changed()
++	switched := events.Switched()
++	go func() {
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case <-changed:
++				changed = events.Changed()
++			case <-switched:
++				switched = events.Switched()
++			}
++			if events.IsOnline() && conn.GetState() != connectivity.Ready {
++				conn.ResetConnectBackoff()
++			}
++		}
++	}()
++}
++
++// ErrCertNotTrusted is wrapped into the error of a dial that the server's certificate failed: the certificate checks
++// are never relaxed, so the cause is for the caller to show.
++var ErrCertNotTrusted = errors.New("certificate not trusted")
++
++// certWatch remembers the handshake's refusal of the server's certificate.
++type certWatch struct {
++	credentials.TransportCredentials
++	failed func(error)
++}
++
++func (c certWatch) ClientHandshake(ctx context.Context, authority string, conn net.Conn) (net.Conn, credentials.AuthInfo, error) {
++	conn, info, err := c.TransportCredentials.ClientHandshake(ctx, authority, conn)
++	if err != nil {
++		var verify *tls.CertificateVerificationError
++		var unknown x509.UnknownAuthorityError
++		var host x509.HostnameError
++		var invalid x509.CertificateInvalidError
++		if errors.As(err, &verify) || errors.As(err, &unknown) || errors.As(err, &host) || errors.As(err, &invalid) {
++			c.failed(err)
++		}
++	}
++	return conn, info, err
++}
++
++func (c certWatch) Clone() credentials.TransportCredentials {
++	return certWatch{c.TransportCredentials.Clone(), c.failed}
++}
++
+ // CreateConnection creates a gRPC client connection with the appropriate transport options.
+ // The component parameter specifies the WebSocket proxy component path (e.g., "/management", "/signal").
+ func CreateConnection(ctx context.Context, addr string, tlsEnabled bool, component string, extraOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
+ 	transportOption := grpc.WithTransportCredentials(insecure.NewCredentials())
++	connCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	// A refused certificate ends the dial at once: waiting would only repeat the same refusal.
++	var untrusted atomic.Pointer[error]
+ 	// for js, the outer websocket layer takes care of tls
+ 	if tlsEnabled && runtime.GOOS != "js" {
+ 		certPool, err := x509.SystemCertPool()
+@@ -38,14 +100,17 @@ func CreateConnection(ctx context.Context, addr string, tlsEnabled bool, compone
+ 			certPool = embeddedroots.Get()
+ 		}
+ 
+-		transportOption = grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+-			RootCAs: certPool,
+-		}))
++		transportOption = grpc.WithTransportCredentials(certWatch{
++			credentials.NewTLS(&tls.Config{
++				RootCAs: certPool,
++			}),
++			func(err error) {
++				untrusted.CompareAndSwap(nil, &err)
++				cancel()
++			},
++		})
+ 	}
+ 
+-	connCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+-	defer cancel()
+-
+ 	opts := []grpc.DialOption{
+ 		transportOption,
+ 		WithCustomDialer(tlsEnabled, component),
+@@ -59,6 +124,9 @@ func CreateConnection(ctx context.Context, addr string, tlsEnabled bool, compone
+ 
+ 	conn, err := grpc.DialContext(connCtx, addr, opts...)
+ 	if err != nil {
++		if cause := untrusted.Load(); cause != nil {
++			return nil, fmt.Errorf("dial context: %w: %w", ErrCertNotTrusted, *cause)
++		}
+ 		return nil, fmt.Errorf("dial context: %w", err)
+ 	}
+ 
+diff --git a/client/grpc/dialer_test.go b/client/grpc/dialer_test.go
+new file mode 100644
+index 0000000..4e6a78d
+--- /dev/null
++++ b/client/grpc/dialer_test.go
+@@ -0,0 +1,80 @@
++package grpc
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"errors"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"google.golang.org/grpc/credentials"
++)
++
++const notTrusted = "certificate not trusted"
++
++func TestCreateConnectionRefusedCertificate(t *testing.T) {
++	server := httptest.NewUnstartedServer(http.NotFoundHandler())
++	server.EnableHTTP2 = true // as gRPC asks
++	server.StartTLS()         // with a certificate no root vouches for
++	defer server.Close()
++	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, host := range []string{"127.0.0.1", "localhost"} {
++		start := time.Now()
++		_, err := CreateConnection(context.Background(), net.JoinHostPort(host, port), true, "/management")
++		if err == nil || !strings.Contains(err.Error(), notTrusted) {
++			t.Fatalf("%s: %v", host, err)
++		}
++		var verify *tls.CertificateVerificationError
++		if !errors.Is(err, ErrCertNotTrusted) || !errors.As(err, &verify) {
++			t.Fatalf("%s: cause lost: %v", host, err)
++		}
++		if took := time.Since(start); took > 10*time.Second {
++			t.Fatalf("%s: took %v", host, took)
++		}
++	}
++}
++
++// A certificate whose root is trusted but which names another host.
++func TestCertWatchWrongHost(t *testing.T) {
++	server := httptest.NewUnstartedServer(http.NotFoundHandler())
++	server.EnableHTTP2 = true
++	server.StartTLS()
++	defer server.Close()
++	pool := x509.NewCertPool()
++	pool.AddCert(server.Certificate())
++	conn, err := net.Dial("tcp", server.Listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	var seen error
++	watch := certWatch{credentials.NewTLS(&tls.Config{RootCAs: pool}), func(err error) { seen = err }}
++	_, _, err = watch.ClientHandshake(context.Background(), "wrong.invalid", conn)
++	var name x509.HostnameError
++	if !errors.As(err, &name) || !errors.As(seen, &name) {
++		t.Fatal(err, seen)
++	}
++}
++
++func TestCreateConnectionClosedPort(t *testing.T) {
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := l.Addr().String()
++	l.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	_, err = CreateConnection(ctx, addr, true, "/management")
++	if err == nil || strings.Contains(err.Error(), notTrusted) || errors.Is(err, ErrCertNotTrusted) {
++		t.Fatal(err)
++	}
++}
+diff --git a/client/embed/certificate_test.go b/client/embed/certificate_test.go
+new file mode 100644
+index 0000000..59ee0e8
+--- /dev/null
++++ b/client/embed/certificate_test.go
+@@ -0,0 +1,50 @@
++package embed
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++)
++
++// Browser sign-in, a setup key and a saved identity each say why a server with an unknown certificate is not reached.
++func TestRefusedCertificateIsReported(t *testing.T) {
++	server := httptest.NewUnstartedServer(http.NotFoundHandler())
++	server.EnableHTTP2 = true // as gRPC asks
++	server.StartTLS()         // with a certificate no root vouches for
++	t.Cleanup(server.Close)
++	key, err := wgtypes.GeneratePrivateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	start := func(t *testing.T, setupKey string) error {
++		client, err := New(Options{DeviceName: "test", PrivateKey: key.String(), SetupKey: setupKey, ManagementURL: server.URL, LogOutput: io.Discard})
++		if err != nil {
++			t.Fatal(err)
++		}
++		ctx, cancel := context.WithTimeout(context.Background(), serverTimeout+serverTimeout)
++		defer cancel()
++		err = client.Start(ctx)
++		if err == nil {
++			_ = client.Stop(ctx)
++		}
++		return err
++	}
++	for name, connect := range map[string]func(*testing.T) error{
++		"browser sign-in": func(*testing.T) error {
++			return SignIn(context.Background(), server.URL, key.String(), "test", func(string, string) {})
++		},
++		"setup key":      func(t *testing.T) error { return start(t, "00000000-0000-0000-0000-000000000000") },
++		"saved identity": func(t *testing.T) error { return start(t, "") },
++	} {
++		t.Run(name, func(t *testing.T) {
++			if err := connect(t); err == nil || !strings.Contains(err.Error(), "certificate not trusted") {
++				t.Fatal(err)
++			}
++		})
++	}
++}
+diff --git a/client/internal/engine_flow_test.go b/client/internal/engine_flow_test.go
+new file mode 100644
+index 0000000..eeba3bb
+--- /dev/null
++++ b/client/internal/engine_flow_test.go
+@@ -0,0 +1,74 @@
++package internal
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"google.golang.org/protobuf/types/known/durationpb"
++
++	"github.com/netbirdio/netbird/client/internal/netflow"
++	nftypes "github.com/netbirdio/netbird/client/internal/netflow/types"
++	"github.com/netbirdio/netbird/client/internal/peer"
++	mgmProto "github.com/netbirdio/netbird/shared/management/proto"
++)
++
++// unbraid: a management server that asks for traffic reports, exit node traffic and DNS included, gets none: nothing is
++// collected and its collector is never reached. The rest of its settings still apply.
++func TestServerCannotTurnOnFlowReports(t *testing.T) {
++	collector, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer collector.Close()
++	reached := make(chan struct{}, 1)
++	go func() {
++		for {
++			conn, err := collector.Accept()
++			if err != nil {
++				return
++			}
++			conn.Close()
++			select {
++			case reached <- struct{}{}:
++			default:
++			}
++		}
++	}()
++
++	e := &Engine{flowManager: netflow.NewManager(nil, []byte("key"), peer.NewRecorder(""))}
++	defer e.flowManager.Close()
++	config := &mgmProto.FlowConfig{
++		Enabled: true, Counters: true, DnsCollection: true, ExitNodeCollection: true,
++		Url: "http://" + collector.Addr().String(), TokenPayload: "payload", TokenSignature: "signature",
++		Interval: durationpb.New(50 * time.Millisecond),
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	for range 2 { // the server repeats its settings with every update
++		if err := e.handleFlowUpdate(config); err != nil {
++			t.Fatal(err)
++		}
++		time.Sleep(50 * time.Millisecond) // a receiver that was turned on is up by now
++		e.flowManager.GetLogger().StoreEvent(nftypes.EventFields{
++			Type: nftypes.TypeStart, Protocol: nftypes.TCP, DestPort: 443,
++			SourceIP: netip.MustParseAddr("100.64.0.2"), DestIP: netip.MustParseAddr("203.0.113.7"),
++		})
++	}
++	select {
++	case <-reached:
++		t.Error("the collector was reached")
++	case <-ctx.Done():
++	}
++	if events := e.flowManager.GetLogger().ResetAggregationWindow().GetAggregatedEvents(); len(events) != 0 {
++		t.Errorf("collected %d events", len(events))
++	}
++	if err := e.handleFlowUpdate(nil); err != nil {
++		t.Error("a server without the setting:", err)
++	}
++	if err := e.handleFlowUpdate(&mgmProto.FlowConfig{Interval: durationpb.New(time.Second)}); err != nil {
++		t.Error("a server with it off:", err)
++	}
++}
+diff --git a/client/internal/metrics/metrics.go b/client/internal/metrics/metrics.go
+index 23f2f3c..7fa9ea0 100644
+--- a/client/internal/metrics/metrics.go
++++ b/client/internal/metrics/metrics.go
+@@ -292,8 +292,14 @@ func (c *ClientMetrics) UpdatePushFromMgm(ctx context.Context, enabled bool) {
+ 	}
+ }
+ 
++// unbraid: usage metrics never leave the phone, whatever the management server or the environment asks.
++const pushAllowed = false
++
+ // startPushLocked starts push. Caller must hold pushMu.
+ func (c *ClientMetrics) startPushLocked(ctx context.Context, config PushConfig) {
++	if !pushAllowed {
++		return
++	}
+ 	c.mu.RLock()
+ 	agentVersion := c.agentInfo.Version
+ 	peerID := c.agentInfo.peerID
+diff --git a/client/internal/metrics/push_off_test.go b/client/internal/metrics/push_off_test.go
+new file mode 100644
+index 0000000..4511477
+--- /dev/null
++++ b/client/internal/metrics/push_off_test.go
+@@ -0,0 +1,51 @@
++package metrics
++
++import (
++	"bytes"
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"testing"
++	"time"
++)
++
++// unbraid: no usage metrics leave the phone, whether the management server asks, asks again after a stop, or the
++// environment does. They are still collected on the phone.
++func TestMetricsAreNeverPushed(t *testing.T) {
++	reached := make(chan struct{}, 10)
++	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
++		select {
++		case reached <- struct{}{}:
++		default:
++		}
++	}))
++	defer server.Close()
++	t.Setenv(EnvMetricsForceSending, "true")
++	t.Setenv(EnvMetricsServerURL, server.URL)
++	t.Setenv(EnvMetricsPushEnabled, "")
++	os.Unsetenv(EnvMetricsPushEnabled) // as on the phone: the management server decides
++
++	c := NewClientMetrics(AgentInfo{DeploymentType: DeploymentTypeUnknown, Version: "0.83.1", OS: "android", Arch: "arm64"})
++	defer c.StopPush()
++	for name, start := range map[string]func(){
++		"management server": func() { c.UpdatePushFromMgm(context.Background(), true) },
++		"environment":       func() { c.StartPush(context.Background(), PushConfigFromEnv()) },
++	} {
++		for range 2 {
++			c.RecordLoginDuration(context.Background(), time.Second, true)
++			start()
++			select {
++			case <-reached:
++				t.Errorf("%s: metrics were sent", name)
++			case <-time.After(300 * time.Millisecond):
++			}
++			c.UpdatePushFromMgm(context.Background(), false)
++		}
++	}
++	c.RecordLoginDuration(context.Background(), time.Second, true)
++	var kept bytes.Buffer
++	if err := c.Export(&kept); err != nil || kept.Len() == 0 {
++		t.Errorf("nothing collected: %v", err)
++	}
++}
+diff --git a/client/netevents/netevents.go b/client/netevents/netevents.go
+index 474cbfa..cfa35bb 100644
+--- a/client/netevents/netevents.go
++++ b/client/netevents/netevents.go
+@@ -34,6 +34,7 @@ type Manager struct {
+ 	netState *netstate.State
+ 	sweeper  *sweep.Sweeper
+ 	recorder Recorder
++	switched chan struct{}
+ }
+ 
+ // NewManager creates a Manager reporting into recorder, starting online.
+@@ -42,6 +43,7 @@ func NewManager(recorder Recorder) *Manager {
+ 		netState: netstate.New(),
+ 		sweeper:  sweep.New(),
+ 		recorder: recorder,
++		switched: make(chan struct{}),
+ 	}
+ }
+ 
+@@ -76,9 +78,23 @@ func (m *Manager) SetNetworkAvailable(available bool) {
+ // report network changes.
+ func (m *Manager) NotifyNetworkChange() {
+ 	m.sweeper.MarkNetworkChange()
++	m.mu.Lock()
++	close(m.switched)
++	m.switched = make(chan struct{})
++	m.mu.Unlock()
+ 	log.Infof("network change: connections marked stale")
+ }
+ 
++// Switched closes on the next network switch, even when availability stays true.
++func (m *Manager) Switched() <-chan struct{} {
++	if m == nil {
++		return nil
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return m.switched
++}
++
+ // IsOnline reports whether the OS reports at least one usable network.
+ func (m *Manager) IsOnline() bool {
+ 	if m == nil {
+diff --git a/shared/signal/client/grpc.go b/shared/signal/client/grpc.go
+index dabf5c2..1b952dd 100644
+--- a/shared/signal/client/grpc.go
++++ b/shared/signal/client/grpc.go
+@@ -169,6 +169,7 @@ func NewClient(ctx context.Context, addr string, key wgtypes.Key, tlsEnabled boo
+ 
+ 	log.Debugf("connected to Signal Service: %v", conn.Target())
+ 
++	nbgrpc.ResetOnNetworkReturn(ctx, conn, c.netMgr)
+ 	c.signalConn = conn
+ 	c.realClient = proto.NewSignalExchangeClient(conn)
+ 	return c, nil
+@@ -257,9 +258,6 @@ func (c *GrpcClient) Receive(ctx context.Context, msgHandler func(msg *proto.Mes
+ 			return nil
+ 		} else if waited {
+ 			backOff.Reset()
+-			// dials attempted while offline grew the channel's internal backoff;
+-			// reset it too, or the reconnect waits out that timer first
+-			c.signalConn.ResetConnectBackoff()
+ 		}
+ 
+ 		c.notifyStreamDisconnected()
+diff --git a/shared/signal/client/network_return_test.go b/shared/signal/client/network_return_test.go
+new file mode 100644
+index 0000000..53475b0
+--- /dev/null
++++ b/shared/signal/client/network_return_test.go
+@@ -0,0 +1,68 @@
++package client
++
++import (
++	"context"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/connectivity"
++
++	"github.com/netbirdio/netbird/client/netevents"
++)
++
++type networkRecorder struct{}
++
++func (networkRecorder) SetNetworkAvailable(bool) {}
++
++func TestNetworkReturnDuringSignalDial(t *testing.T) {
++	testSignalDial(t, false)
++}
++
++func TestNetworkSwitchDuringSignalDial(t *testing.T) {
++	testSignalDial(t, true)
++}
++
++func testSignalDial(t *testing.T, switched bool) {
++	serve := func(addr string) (*grpc.Server, string) {
++		lis, err := net.Listen("tcp", addr)
++		require.NoError(t, err)
++		server := grpc.NewServer()
++		go server.Serve(lis)
++		return server, lis.Addr().String()
++	}
++	server, addr := serve("127.0.0.1:0")
++	defer server.Stop()
++	events := netevents.NewManager(networkRecorder{})
++	ctx, cancel := context.WithCancel(t.Context())
++	key, err := wgtypes.GenerateKey()
++	require.NoError(t, err)
++	c, err := NewClient(ctx, addr, key, false, WithNetEvents(events))
++	require.NoError(t, err)
++	defer c.Close()
++	defer cancel()
++
++	// Lose the transport before the phone declares the network down.
++	server.Stop()
++	state := c.signalConn.GetState
++	require.Eventually(t, func() bool { return state() == connectivity.Idle }, time.Second, time.Millisecond)
++	go c.Receive(ctx, nil)
++	require.Eventually(t, func() bool { return state() == connectivity.TransientFailure }, time.Second, time.Millisecond)
++	if !switched {
++		events.SetNetworkAvailable(false)
++	}
++	server, _ = serve(addr)
++	defer server.Stop()
++	availability := events.Changed()
++	events.SetNetworkAvailable(true)
++	if switched {
++		events.NotifyNetworkChange()
++		require.Equal(t, availability, events.Changed())
++	}
++
++	// The outstanding stream dial must not sleep through the first 1s backoff.
++	require.Eventually(t, func() bool { return state() == connectivity.Ready }, 500*time.Millisecond, time.Millisecond)
++}
+diff --git a/encryption/encryption.go b/encryption/encryption.go
+index 2e30926..af24d90 100644
+--- a/encryption/encryption.go
++++ b/encryption/encryption.go
+@@ -2,10 +2,11 @@ package encryption
+ 
+ import (
+ 	"crypto/rand"
+-	"crypto/subtle"
+ 	"fmt"
+ 
++	"golang.org/x/crypto/curve25519"
+ 	"golang.org/x/crypto/nacl/box"
++	"golang.org/x/crypto/salsa20/salsa"
+ 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+ )
+ 
+@@ -50,23 +51,15 @@ func Decrypt(encryptedMsg []byte, peerPublicKey wgtypes.Key, privateKey wgtypes.
+ 	return opened, nil
+ }
+ 
+-// lowOrderBoxKey is the box key every low-order peer key produces: X25519 yields all
+-// zeros for any private key, so the key is a constant anyone can compute.
+-var lowOrderBoxKey = func() [32]byte {
+-	var key, zeroPeer, anyPriv [32]byte
+-	anyPriv[0] = 1
+-	box.Precompute(&key, &zeroPeer, &anyPriv)
+-	return key
+-}()
+-
+-// precompute derives the box shared key with box.Precompute and refuses a low-order peer
+-// key, whose box key would be independent of our private key.
++// x/crypto v0.60.0 box.Precompute panics on a low-order public key.
++// Use the same derivation and return the X25519 error to the caller.
+ func precompute(peerPublicKey, privateKey wgtypes.Key) (*[32]byte, error) {
+-	shared := new([32]byte)
+-	box.Precompute(shared, (*[32]byte)(&peerPublicKey), (*[32]byte)(&privateKey))
+-	if subtle.ConstantTimeCompare(shared[:], lowOrderBoxKey[:]) == 1 {
+-		return nil, fmt.Errorf("derive shared key with peer %s: low-order public key", peerPublicKey.String())
++	secret, err := curve25519.X25519(privateKey[:], peerPublicKey[:])
++	if err != nil {
++		return nil, fmt.Errorf("derive shared key: %w", err)
+ 	}
++	shared := new([32]byte)
++	salsa.HSalsa20(shared, &[16]byte{}, (*[32]byte)(secret), &salsa.Sigma)
+ 	return shared, nil
+ }
+ 
+diff --git a/encryption/loworder_test.go b/encryption/loworder_test.go
+index 78303f2..6f4042b 100644
+--- a/encryption/loworder_test.go
++++ b/encryption/loworder_test.go
+@@ -52,7 +52,6 @@ func TestPrecomputeMatchesBox(t *testing.T) {
+ // key is, so a party that distributes such a key could read and forge the messages.
+ func TestLowOrderPeerKeyRefused(t *testing.T) {
+ 	priv, _ := newKeyPair(t)
+-	attackerPriv, _ := newKeyPair(t)
+ 	msg := []byte("offer")
+ 
+ 	for _, s := range lowOrderKeys {
+@@ -62,22 +61,16 @@ func TestLowOrderPeerKeyRefused(t *testing.T) {
+ 			_, err := Encrypt(msg, bad, priv)
+ 			assert.Error(t, err, "Encrypt must refuse a low-order peer key")
+ 
+-			// The attacker computes the constant box key from its own private key and
+-			// forges a message that claims to come from the low-order key.
+-			var constant [32]byte
+-			box.Precompute(&constant, (*[32]byte)(&bad), (*[32]byte)(&attackerPriv))
+-			nonce, err := genNonce()
+-			require.NoError(t, err)
+-			sealed := box.SealAfterPrecomputation(nonce[:], msg, nonce, &constant)
+-
++			// A full-length message must fail at key derivation, before authentication.
++			sealed := make([]byte, nonceSize+len(msg)+box.Overhead)
+ 			_, err = Decrypt(sealed, bad, priv)
+-			assert.Error(t, err, "Decrypt must refuse a message forged with the constant key")
++			assert.ErrorContains(t, err, "derive shared key")
+ 
+ 			cache := NewSharedKeyCache(priv)
+ 			_, err = cache.Encrypt(msg, bad)
+ 			assert.Error(t, err, "cached Encrypt must refuse a low-order peer key")
+ 			_, err = cache.Decrypt(sealed, bad)
+-			assert.Error(t, err, "cached Decrypt must refuse a low-order peer key")
++			assert.ErrorContains(t, err, "derive shared key")
+ 			_, cached := cache.cached(bad)
+ 			assert.False(t, cached, "a refused key must not be cached")
+ 		})
+diff --git a/client/internal/peer/endpoint.go b/client/internal/peer/endpoint.go
+index 0628cef..10edba5 100644
+--- a/client/internal/peer/endpoint.go
++++ b/client/internal/peer/endpoint.go
+@@ -13,6 +13,7 @@ import (
+ const (
+ 	defaultWgKeepAlive = 25 * time.Second
+ 	fallbackDelay      = 5 * time.Second
++	relayResumeDelay   = 2 * time.Second
+ )
+ 
+ type EndpointUpdater struct {
+@@ -34,7 +35,7 @@ func NewEndpointUpdater(log *logrus.Entry, wgConfig WgConfig, initiator bool) *E
+ 	}
+ }
+ 
+-func (e *EndpointUpdater) ConfigureWGEndpoint(addr *net.UDPAddr, presharedKey *wgtypes.Key) error {
++func (e *EndpointUpdater) ConfigureWGEndpoint(addr *net.UDPAddr, presharedKey *wgtypes.Key, delay time.Duration) error {
+ 	e.mu.Lock()
+ 	defer e.mu.Unlock()
+ 
+@@ -44,7 +45,7 @@ func (e *EndpointUpdater) ConfigureWGEndpoint(addr *net.UDPAddr, presharedKey *w
+ 	}
+ 
+ 	e.log.Debugf("configure up WireGuard as responder")
+-	return e.configureAsResponder(addr, presharedKey)
++	return e.configureAsResponder(addr, presharedKey, delay)
+ }
+ 
+ func (e *EndpointUpdater) SwitchWGEndpoint(addr *net.UDPAddr, presharedKey *wgtypes.Key) error {
+@@ -83,7 +84,7 @@ func (e *EndpointUpdater) configureAsInitiator(addr *net.UDPAddr, presharedKey *
+ 	return nil
+ }
+ 
+-func (e *EndpointUpdater) configureAsResponder(addr *net.UDPAddr, presharedKey *wgtypes.Key) error {
++func (e *EndpointUpdater) configureAsResponder(addr *net.UDPAddr, presharedKey *wgtypes.Key, delay time.Duration) error {
+ 	// prevent to run new update while cancel the previous update
+ 	e.waitForCloseTheDelayedUpdate()
+ 
+@@ -91,7 +92,7 @@ func (e *EndpointUpdater) configureAsResponder(addr *net.UDPAddr, presharedKey *
+ 	var ctx context.Context
+ 	ctx, e.cancelFunc = context.WithCancel(context.Background())
+ 	e.updateWg.Add(1)
+-	go e.scheduleDelayedUpdate(ctx, addr)
++	go e.scheduleDelayedUpdate(ctx, addr, delay)
+ 
+ 	if err := e.updateWireGuardPeer(nil, presharedKey); err != nil {
+ 		e.waitForCloseTheDelayedUpdate()
+@@ -117,9 +118,9 @@ func (e *EndpointUpdater) waitForCloseTheDelayedUpdate() {
+ // fallback window, applied via SetPresharedKey), and re-applying the captured one would
+ // revert WireGuard to a key the remote peer no longer uses — a mismatch that stalls the
+ // handshake until the next retry.
+-func (e *EndpointUpdater) scheduleDelayedUpdate(ctx context.Context, addr *net.UDPAddr) {
++func (e *EndpointUpdater) scheduleDelayedUpdate(ctx context.Context, addr *net.UDPAddr, delay time.Duration) {
+ 	defer e.updateWg.Done()
+-	t := time.NewTimer(fallbackDelay)
++	t := time.NewTimer(delay)
+ 	defer t.Stop()
+ 
+ 	select {
+diff --git a/client/internal/peer/endpoint_test.go b/client/internal/peer/endpoint_test.go
+index bfb0c43..a863d9d 100644
+--- a/client/internal/peer/endpoint_test.go
++++ b/client/internal/peer/endpoint_test.go
+@@ -1,16 +1,24 @@
+ package peer
+ 
+ import (
++	"context"
+ 	"net"
+ 	"net/netip"
+ 	"sync"
+ 	"testing"
++	"testing/synctest"
+ 	"time"
+ 
+ 	log "github.com/sirupsen/logrus"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++
++	"github.com/netbirdio/netbird/client/iface/wgproxy"
++	"github.com/netbirdio/netbird/client/internal/peer/conntype"
++	"github.com/netbirdio/netbird/client/internal/peer/guard"
++	relayClient "github.com/netbirdio/netbird/shared/relay/client"
++	signal "github.com/netbirdio/netbird/shared/signal/client"
+ )
+ 
+ type recordingWGIface struct {
+@@ -50,7 +58,7 @@ func TestEndpointUpdater_RemoveEndpointAddress(t *testing.T) {
+ 	}, false)
+ 
+ 	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51820}
+-	require.NoError(t, e.ConfigureWGEndpoint(addr, nil))
++	require.NoError(t, e.ConfigureWGEndpoint(addr, nil, fallbackDelay))
+ 	require.NotNil(t, e.cancelFunc, "a responder must have scheduled the delayed endpoint update")
+ 
+ 	sentinel, err := wgtypes.GenerateKey()
+@@ -71,3 +79,70 @@ func TestEndpointUpdater_RemoveEndpointAddress(t *testing.T) {
+ 		assert.Nil(t, ep, "the delayed update must not have written the endpoint")
+ 	}
+ }
++
++type testRelayConn struct {
++	net.Conn
++	ctx context.Context
++}
++
++func (c *testRelayConn) Context() context.Context { return c.ctx }
++func (c *testRelayConn) RemoteAddr() net.Addr {
++	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 33080}
++}
++func (r *recordingWGIface) GetProxy() wgproxy.Proxy { return &stubWGProxy{} }
++
++func TestResponderRelayFallback(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		cause error
++		delay time.Duration
++	}{
++		{"local loss", relayClient.ErrServerDisconnected, 2 * time.Second},
++		{"peer loss", relayClient.ErrPeerDisconnected, 5 * time.Second},
++		{"reopen", relayClient.ErrServerDisconnected, 5 * time.Second},
++		{"after ICE", relayClient.ErrServerDisconnected, 5 * time.Second},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				iface := &recordingWGIface{}
++				cfg := ConnConfig{Key: "b", LocalKey: "a", ForceRelay: true, Timeout: time.Minute,
++					WgConfig: WgConfig{WgInterface: iface, RemoteKey: "b", AllowedIps: []netip.Prefix{netip.MustParsePrefix("100.77.0.1/32")}}}
++				conn, err := NewConn(cfg, ServiceDependencies{
++					StatusRecorder: NewRecorder("http://127.0.0.1"),
++					Signaler:       NewSignaler(&signal.MockClient{}, wgtypes.Key{}),
++					SrWatcher:      guard.NewSRWatcher(nil, nil, nil, cfg.ICEConfig),
++					RelayManager:   relayClient.NewManager(t.Context(), nil, "a", 1280),
++				})
++				require.NoError(t, err)
++				require.NoError(t, conn.Open(t.Context()))
++				defer conn.Close(false)
++				ctx, cancel := context.WithCancelCause(t.Context())
++				first := &testRelayConn{ctx: ctx}
++				conn.onRelayConnectionIsReady(RelayConnInfo{relayedConn: first})
++				cancel(tc.cause)
++				conn.onRelayDisconnected(first)
++				require.Equal(t, 1, iface.removedCalls)
++				next := &testRelayConn{ctx: t.Context()}
++				switch tc.name {
++				case "reopen":
++					conn.Close(false)
++					require.NoError(t, conn.Open(t.Context()))
++				case "after ICE":
++					conn.onICEConnectionIsReady(conntype.ICEP2P, ICEConnInfo{RemoteConn: next})
++					require.Equal(t, conntype.ICEP2P, conn.currentConnPriority)
++					conn.onICEStateDisconnected(false)
++				}
++				start := time.Now()
++				conn.onRelayConnectionIsReady(RelayConnInfo{relayedConn: next})
++				time.Sleep(time.Until(start.Add(tc.delay)) - time.Millisecond)
++				synctest.Wait()
++				for _, ep := range iface.updates {
++					require.Nil(t, ep)
++				}
++				time.Sleep(time.Millisecond)
++				synctest.Wait()
++				require.Equal(t, (&stubWGProxy{}).EndpointAddr(), iface.updates[len(iface.updates)-1])
++			})
++		})
++	}
++}
+diff --git a/client/internal/peer/handshaker.go b/client/internal/peer/handshaker.go
+index d14a8e0..6892f3a 100644
+--- a/client/internal/peer/handshaker.go
++++ b/client/internal/peer/handshaker.go
+@@ -359,6 +359,7 @@ func (h *Handshaker) buildOfferAnswer() OfferAnswer {
+ 		answer.RelaySrvIP = ip
+ 	}
+ 
++	h.relay.localRelayMissing.Store(answer.RelaySrvAddress == "")
+ 	return answer
+ }
+ 
+diff --git a/client/internal/peer/handshaker_test.go b/client/internal/peer/handshaker_test.go
+index 5e203d7..363fdff 100644
+--- a/client/internal/peer/handshaker_test.go
++++ b/client/internal/peer/handshaker_test.go
+@@ -2,10 +2,14 @@ package peer
+ 
+ import (
+ 	"testing"
++	"testing/synctest"
+ 	"time"
+ 
+ 	log "github.com/sirupsen/logrus"
++	logtest "github.com/sirupsen/logrus/hooks/test"
+ 	"github.com/stretchr/testify/assert"
++
++	relayClient "github.com/netbirdio/netbird/shared/relay/client"
+ )
+ 
+ func newTestHandshaker(t *testing.T) *Handshaker {
+@@ -61,3 +65,28 @@ func TestHandshakerKeepsLatestSignalBeforeListen(t *testing.T) {
+ 		assert.Fail(t, "remote-answer dispatch: queued signal was dropped")
+ 	}
+ }
++
++func TestHandshakerSkipsRelayWhenOfferHadNoRelayAddress(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		h, _ := newControllerHandshaker(t, nil)
++		const addr = "rel://127.0.0.1:33080"
++		h.relay.relayManager = relayClient.NewManager(t.Context(), []string{addr}, "local", 1280)
++		logger, hook := logtest.NewNullLogger()
++		h.relay.log = log.NewEntry(logger)
++		h.AddRelayListener(h.relay.OnNewOffer)
++		if err := h.SendOffer(); err != nil {
++			t.Fatal(err)
++		}
++		answer := OfferAnswer{RelaySrvAddress: addr}
++		h.handleRemoteAnswer(answer)
++		synctest.Wait()
++		assert.True(t, h.relay.IsRelayConnectionSupportedWithPeer(), "keep retrying relay while ICE is running")
++		assert.Empty(t, hook.AllEntries(), "the worker must skip setup after an offer without an address")
++
++		// A normal offer reaches the manager, which has no live relay in this test.
++		h.relay.localRelayMissing.Store(false)
++		h.handleRemoteAnswer(answer)
++		synctest.Wait()
++		assert.NotEmpty(t, hook.AllEntries())
++	})
++}
+diff --git a/client/internal/peer/worker_relay.go b/client/internal/peer/worker_relay.go
+index 6942078..2e6994c 100644
+--- a/client/internal/peer/worker_relay.go
++++ b/client/internal/peer/worker_relay.go
+@@ -3,6 +3,7 @@ package peer
+ import (
+ 	"context"
+ 	"errors"
++	"net"
+ 	"net/netip"
+ 	"sync"
+ 	"sync/atomic"
+@@ -12,8 +13,13 @@ import (
+ 	relayClient "github.com/netbirdio/netbird/shared/relay/client"
+ )
+ 
++type relayConn interface {
++	net.Conn
++	Context() context.Context
++}
++
+ type RelayConnInfo struct {
+-	relayedConn     *relayClient.Conn
++	relayedConn     relayConn
+ 	rosenpassPubKey []byte
+ 	rosenpassAddr   string
+ }
+@@ -28,8 +34,10 @@ type WorkerRelay struct {
+ 
+ 	relayedConn *relayClient.Conn
+ 	relayLock   sync.Mutex
++	resume      bool // protected by conn.mu until either ICE or relay connects
+ 
+ 	relaySupportedOnRemotePeer atomic.Bool
++	localRelayMissing          atomic.Bool
+ }
+ 
+ func NewWorkerRelay(ctx context.Context, log *log.Entry, ctrl bool, config ConnConfig, conn *Conn, relayManager *relayClient.Manager) *WorkerRelay {
+@@ -45,12 +53,9 @@ func NewWorkerRelay(ctx context.Context, log *log.Entry, ctrl bool, config ConnC
+ }
+ 
+ func (w *WorkerRelay) OnNewOffer(remoteOfferAnswer *OfferAnswer) {
+-	if !w.isRelaySupported(remoteOfferAnswer) {
+-		w.log.Infof("Relay is not supported by remote peer")
+-		w.relaySupportedOnRemotePeer.Store(false)
++	if !w.canOpenRelay(remoteOfferAnswer) {
+ 		return
+ 	}
+-	w.relaySupportedOnRemotePeer.Store(true)
+ 
+ 	// the relayManager will return with error in case if the connection has lost with relay server
+ 	currentRelayAddress, _, err := w.relayManager.RelayInstanceAddress()
+@@ -120,11 +125,17 @@ func (w *WorkerRelay) CloseConn() {
+ 	}
+ }
+ 
+-func (w *WorkerRelay) isRelaySupported(answer *OfferAnswer) bool {
+-	if !w.relayManager.HasRelayAddress() {
++func (w *WorkerRelay) canOpenRelay(remote *OfferAnswer) bool {
++	supported := w.relayManager.HasRelayAddress() && remote.RelaySrvAddress != ""
++	w.relaySupportedOnRemotePeer.Store(supported)
++	if !supported {
++		w.log.Infof("Relay is not supported by remote peer")
+ 		return false
+ 	}
+-	return answer.RelaySrvAddress != ""
++	// If our offer or answer lacked a relay address, the peer skipped
++	// setup. Opening just our side would stop the guard from sending
++	// the next offer with our address.
++	return !w.localRelayMissing.Load()
+ }
+ 
+ func (w *WorkerRelay) preferredRelayServer(myRelayAddress, remoteRelayAddress string) string {
+diff --git a/shared/relay/client/guard.go b/shared/relay/client/guard.go
+index 88c34a7..fbcf7dd 100644
+--- a/shared/relay/client/guard.go
++++ b/shared/relay/client/guard.go
+@@ -26,6 +26,7 @@ const (
+ type NetworkWatcher interface {
+ 	Wait(ctx context.Context) (bool, error)
+ 	IsOnline() bool
++	Changed() <-chan struct{}
+ 	WaitSettled(ctx context.Context, budget, settleWindow time.Duration) bool
+ }
+ 
+@@ -81,8 +82,19 @@ func (g *Guard) Reconnect(ctx context.Context, relayClient *Client) *session {
+ 		ticker.Stop()
+ 	}()
+ 
++	// A short outage can fall entirely between ticks, so Wait never sees it.
++	var changed <-chan struct{}
++	if g.netWatcher != nil {
++		changed = g.netWatcher.Changed()
++	}
+ 	for {
+ 		select {
++		case <-changed:
++			changed = g.netWatcher.Changed()
++			if g.netWatcher.IsOnline() {
++				ticker.Stop()
++				ticker = g.exponentTicker(ctx)
++			}
+ 		case _, ok := <-ticker.C:
+ 			if !ok || ctx.Err() != nil {
+ 				return nil
+@@ -91,7 +103,8 @@ func (g *Guard) Reconnect(ctx context.Context, relayClient *Client) *session {
+ 			if g.netWatcher != nil {
+ 				if waited, err := g.netWatcher.Wait(ctx); err != nil {
+ 					return nil
+-				} else if waited {
++				} else if waited || changed != g.netWatcher.Changed() {
++					changed = g.netWatcher.Changed()
+ 					ticker.Stop()
+ 					ticker = g.exponentTicker(ctx)
+ 					continue
+diff --git a/shared/relay/client/manager_lifecycle_test.go b/shared/relay/client/manager_lifecycle_test.go
+index 41e88a1..3fd5b89 100644
+--- a/shared/relay/client/manager_lifecycle_test.go
++++ b/shared/relay/client/manager_lifecycle_test.go
+@@ -74,6 +74,8 @@ func (n *stubNetEvents) Wait(context.Context) (bool, error) {
+ 	return false, nil
+ }
+ 
++func (n *stubNetEvents) Changed() <-chan struct{} { return nil }
++
+ func (n *stubNetEvents) IsOnline() bool {
+ 	return true
+ }
