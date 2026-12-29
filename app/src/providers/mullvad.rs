@@ -248,7 +248,7 @@ const DNS: &str = "10.64.0.1";
 const PORT: i32 = 51820;
 /// Automatic's order: the standard port, then ones restrictive networks tend to leave open. All inside Mullvad's ranges.
 const PORTS: [i32; 4] = [PORT, 53, 123, 4500];
-const OWNED: &str = "owned";
+pub(crate) const OWNED: &str = "owned";
 /// Categories added to the base ads, trackers and malware (7), with their bit in the blocking address.
 const EXTRA: [(&str, i32, &str); 3] =
     [("adult", 8, "Adult content"), ("gambling", 16, "Gambling"), ("social", 32, "Social media")];
@@ -272,6 +272,8 @@ type PinnedHop = (String, String, String, String, SsHop);
 #[derive(Default)]
 struct Memory {
     owned: watch::Sender<Owned>,
+    /// Host names of the relays the last list read said are offline.
+    inactive: Mutex<HashSet<String>>,
     /// The network where the API answered only at [`BOOTSTRAP`], and when that was seen.
     hint: Mutex<Option<(String, i64)>>,
     /// Hops that stopped answering, oldest first, and when.
@@ -587,13 +589,17 @@ impl Provider for Mullvad {
         let (owned, disguise, (network, _)) = (owned_only(), disguised(), here());
         let mut list = match fetch(disguise) {
             Ok(l) => Some(l),
+            // A list that can't be read now doesn't bring back a relay the last one said is offline.
+            Err(_) if loc.pinned.as_ref().is_some_and(|p| lock(&memory().inactive).contains(&p.host)) => {
+                return Err(offline(loc.pinned.as_ref().map_or("", |p| &p.name)));
+            }
             Err(e) if loc.pinned.is_none() || disguise || !is_io(&e) => return Err(e),
             Err(_) => None,
         };
         // A list without the pinned server is read once more: one glitch there would block the route for as long as the
         // connection lasts. A second read that fails says nothing of the server.
         if let (Some(l), Some(p)) = (&list, &loc.pinned)
-            && current(l, p).is_err()
+            && current(l, p)?.is_none()
         {
             list = Some(fetch(disguise)?);
         }
@@ -758,6 +764,7 @@ fn fetch(disguise: bool) -> Result<RelayList> {
     let path = if disguise { "app/v1/relays" } else { "public/relays/wireguard/v2" };
     let l = parse(&Api::default().get(path, None)?)?;
     let relay = |r: &Relay| (r.hostname.clone(), r.ip.clone(), r.public_key.clone());
+    *lock(&memory().inactive) = l.wireguard.relays.iter().filter(|r| !r.active).map(|r| r.hostname.clone()).collect();
     let owned = Some(l.usable().filter(|r| r.owned).map(relay).collect());
     memory().owned.send_if_modified(|was| {
         let changed = *was != owned;
@@ -839,7 +846,7 @@ pub(crate) fn link(
         (None, None) => return Err(Error::State(String::new())),
         (pinned, Some(l)) => {
             let r = match pinned {
-                Some(p) => current(l, p)?,
+                Some(p) => current(l, p)?.ok_or_else(|| Error::NoLongerOffered(p.name.clone()))?,
                 None => {
                     let mut rs = matching(l, loc, owned_only);
                     if rs.is_empty() {
@@ -898,12 +905,18 @@ fn prefer(rs: &mut Vec<&Relay>, are: impl Fn(&Relay) -> bool) {
     }
 }
 
-/// `p` as the fresh list has it, found by host name, else by IP.
-fn current<'a>(l: &'a RelayList, p: &Server) -> Result<&'a Relay> {
-    l.usable()
-        .find(|r| r.hostname == p.host)
-        .or_else(|| l.usable().find(|r| r.ip == p.ip))
-        .ok_or_else(|| Error::NoLongerOffered(p.name.clone()))
+/// `p` as the fresh list has it, found by host name; none when the list lacks it. One listed as offline can come back,
+/// so that is an error the route tries again after.
+fn current<'a>(l: &'a RelayList, p: &Server) -> Result<Option<&'a Relay>> {
+    let found = l.usable().find(|r| r.hostname == p.host);
+    if found.is_none() && l.wireguard.relays.iter().any(|r| r.hostname == p.host && !r.active) {
+        return Err(offline(&p.name));
+    }
+    Ok(found)
+}
+
+fn offline(name: &str) -> Error {
+    Error::Unsupported(format!("{name} is offline. Trying again soon"))
 }
 
 /// Mullvad's `weight` is a selection weight (higher = preferred), not a load; the app picks weighted at random.
@@ -1107,6 +1120,51 @@ pub(crate) mod tests {
         let l = link(None, &pinned_to("mullvad", sv.clone()), &acct(), &mut rand::rng(), false, None).unwrap();
         assert_eq!(&sv, l.server());
         assert_eq!(format!("{}:51820", sv.ip), peer(&l).endpoint);
+    }
+
+    /// An offline pinned relay waits for its own return: nothing stands in, and an unreadable list doesn't bring it
+    /// back.
+    #[test]
+    fn an_offline_pin_waits_for_its_own_relay_to_return() {
+        let relays = |active: bool, name: &str, ip: &str| {
+            format!(
+                r#"{{"locations":{{"se-got":{{"country":"Sweden","city":"Gothenburg"}}}},"wireguard":{{"relays":[
+                {{"hostname":"se-got-wg-001","location":"se-got","active":true,"ipv4_addr_in":"185.65.135.9","public_key":"{KEY}","weight":1}},
+                {{"hostname":"{name}","location":"se-got","active":{active},"ipv4_addr_in":"{ip}","public_key":"{KEY}","weight":1}}]}}}}"#
+            )
+        };
+        let name = "se-got-wg-002";
+        // It has the address another relay has now: the name decides.
+        let pin = Server {
+            name: name.into(),
+            host: name.into(),
+            ip: "185.65.135.9".into(),
+            public_key: KEY.into(),
+            ..Server::default()
+        };
+        let loc = pinned_to("mullvad", pin);
+        let blob = encode(&acct()).unwrap();
+        let ask = |status: u16, body: String, opts: &[(&str, &str)]| {
+            let answer = move |_: &str| (status, body.clone());
+            with_opts("mullvad", opts, || http::fake::answering(answer, || Mullvad.connect(&loc, &blob)))
+        };
+        let waits = |r: Result<Link>| {
+            let e = r.unwrap_err();
+            assert!(matches!(&e, Error::Unsupported(m) if m == "se-got-wg-002 is offline. Trying again soon"), "{e:?}");
+        };
+        assert_eq!(
+            &loc.pinned.clone().unwrap(),
+            ask(503, String::new(), &[]).unwrap().server(),
+            "nothing known of it yet"
+        );
+        waits(ask(200, relays(false, name, "185.65.135.8"), &[]));
+        waits(ask(503, String::new(), &[]));
+        waits(ask(503, String::new(), SHADOWSOCKS));
+        let back = ask(200, relays(true, name, "185.65.135.10"), &[]).unwrap();
+        assert_eq!((name, "185.65.135.10"), (back.server().host.as_str(), back.server().ip.as_str()));
+        assert!(ask(503, String::new(), &[]).is_ok());
+        let gone = ask(200, relays(false, "se-got-wg-003", "185.65.135.10"), &[]);
+        assert!(matches!(gone, Err(Error::NoLongerOffered(n)) if n == name));
     }
 
     #[test]
