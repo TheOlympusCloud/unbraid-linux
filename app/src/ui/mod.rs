@@ -414,7 +414,7 @@ const EXIT_VIA: &str =
     "A Tailscale exit node can't use Via. To use this node, choose “Straight to the server” under Via first.";
 
 /// Whether `r` is a Tailscale exit that can run: one with a Via stays blocked until that is cleared.
-fn straight_exit(r: &Route) -> bool {
+pub(crate) fn straight_exit(r: &Route) -> bool {
     r.ts_exit.is_some() && r.via.is_none()
 }
 

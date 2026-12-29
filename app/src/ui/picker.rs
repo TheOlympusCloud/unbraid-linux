@@ -3,7 +3,7 @@
 //! Two tabs: Providers (the provider and protocol fields, then their locations) and Own servers (Tailscale devices and
 //! the servers saved in Settings). The country list starts collapsed; a country's cities and servers open beside it.
 
-use super::Fetch;
+use super::{Fetch, straight_exit};
 use crate::http;
 use crate::model::{Country, Location, Route, Server, Setup, eq_ignore_case};
 use crate::providers::{self, Protocol, Provider, key_provider, nord::OPEN_VPN_ONLY, proton, proton_directory};
@@ -578,7 +578,7 @@ pub fn view(i: &Inputs) -> PickerView {
     let mut nodes: Vec<&TsNode> = i.nodes.iter().collect();
     nodes.sort_by_key(|n| !n.online);
     let exit_node =
-        s.routes.iter().find(|r| r.ts_exit.is_some()).and_then(|r| r.ts_name.clone().or_else(|| r.ts_exit.clone()));
+        s.routes.iter().find(|r| straight_exit(r)).and_then(|r| r.ts_name.clone().or_else(|| r.ts_exit.clone()));
     let custom = s.prefs.filter.routes && !s.prefs.filter.servers().is_empty();
     let mut rows: Vec<PickRow> = p.ts_note.iter().map(|n| note(n.clone(), true)).collect();
     let mut places = IndexMap::new();
@@ -1717,6 +1717,10 @@ mod tests {
             (v.rows[2].sub.as_str(), v.rows[2].online, v.rows[2].on, v.rows[2].i, v.rows[2].n)
         );
         assert_eq!("Tailscale exit node", v.sub);
+        // An exit left with a Via isn't the one replaced.
+        w.setup.routes.last_mut().unwrap().via = Some("nl".into());
+        assert_eq!(vec!["Tailscale exit node", "pi", "nas"], titles(&w.view("lab", &p).rows)[..3]);
+        w.setup.routes.last_mut().unwrap().via = None;
         // A device the tailnet hasn't listed can be typed; one it lists, by name or address, isn't offered twice.
         p.query = "100.100.7.7".into();
         let v = w.view("ts", &p);
