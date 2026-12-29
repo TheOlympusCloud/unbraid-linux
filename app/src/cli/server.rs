@@ -142,6 +142,9 @@ fn server_json(s: &Setup, v: &OwnServer) -> Value {
             .or_else(|| v.ovpn.as_ref().map(|o| crate::manual::ovpn_servers(o).join(", ")));
     let mut j = json!({ "id": v.id, "name": v.name(), "kind": v.kind(), "endpoint": endpoint,
         "routes": s.routes.iter().filter(|r| r.own.as_deref() == Some(v.id.as_str())).map(|r| &r.id).collect::<Vec<_>>() });
+    if let Some(note) = v.ovpn.as_ref().and_then(crate::manual::ovpn_note) {
+        j["note"] = json!(note);
+    }
     if v.keyless {
         j["needs_config"] = json!(true);
     }
@@ -287,7 +290,11 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
                 .map(|v| {
                     let j = server_json(&s, v);
                     let at = j["endpoint"].as_str().unwrap_or_default();
-                    let at = if v.keyless { format!("{at} (needs its config again)") } else { at.into() };
+                    let at = match j["note"].as_str() {
+                        _ if v.keyless => format!("{at} (needs its config again)"),
+                        Some(note) => format!("{at} ({note})"),
+                        None => at.into(),
+                    };
                     vec![v.id.clone(), v.name(), v.kind().into(), at.trim().into()]
                 })
                 .collect();

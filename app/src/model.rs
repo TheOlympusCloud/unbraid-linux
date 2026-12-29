@@ -2,6 +2,7 @@
 //! earlier (JVM) app wrote, field for field, so an existing setup opens unchanged: defaults and empty values are left
 //! out, unknown keys are ignored.
 
+use crate::manual;
 use crate::providers::{Provider, nord, proton};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
@@ -346,6 +347,13 @@ pub struct SsProfile {
     pub plugin_opts: Option<String>,
 }
 
+impl SsProfile {
+    /// Its name as shown and as a backup without keys has it: never one that holds a server's link, password and all.
+    pub fn label(&self) -> String {
+        if manual::has_link(&self.name) { "Shadowsocks".into() } else { self.name.clone() }
+    }
+}
+
 /// A FortiGate SSL VPN gateway, the one FortiClient and openfortivpn connect to: `gateway` is "host" or "host:port"
 /// (443 when left out). `trusted_cert` is openfortivpn's: the SHA-256 of the gateway's certificate, in lower-case hex;
 /// none = the computer's trusted authorities decide ([`crate::fortinet`]).
@@ -522,7 +530,7 @@ impl Route {
             return o.name.clone();
         }
         if let Some(s) = &self.ss {
-            return s.name.clone();
+            return s.label();
         }
         if let Some(f) = &self.forti {
             return f.name.clone();
@@ -781,7 +789,12 @@ impl OwnServer {
                 username: String::new(),
                 password: String::new(),
             }),
-            ss: self.ss.as_ref().map(|s| SsProfile { password: String::new(), plugin_opts: None, ..s.clone() }),
+            ss: self.ss.as_ref().map(|s| SsProfile {
+                name: s.label(),
+                password: String::new(),
+                plugin_opts: None,
+                ..s.clone()
+            }),
             forti: self.forti.as_ref().map(|f| FortiProfile {
                 username: String::new(),
                 password: String::new(),
@@ -802,7 +815,7 @@ impl OwnServer {
             .as_ref()
             .map(|w| w.name.clone())
             .or_else(|| self.ovpn.as_ref().map(|o| o.name.clone()))
-            .or_else(|| self.ss.as_ref().map(|s| s.name.clone()))
+            .or_else(|| self.ss.as_ref().map(SsProfile::label))
             .or_else(|| self.forti.as_ref().map(|f| f.name.clone()))
             .or_else(|| self.socks5.as_ref().map(|p| p.name.clone()))
             .unwrap_or_default()

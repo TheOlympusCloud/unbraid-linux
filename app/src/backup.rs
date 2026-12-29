@@ -349,6 +349,10 @@ fn read(plain: &[u8]) -> Result<Contents> {
     }
     need(c.format == CONTENTS, "its backup format is invalid")?;
     need(c.keys || c.setup.home.wg.is_none(), "a backup without keys holds a home WireGuard config")?;
+    // An older version left a server's link in the name of one saved without keys.
+    let servers = c.setup.servers.iter_mut().filter(|v| v.keyless).filter_map(|v| v.ss.as_mut());
+    let routes = c.setup.routes.iter_mut().filter(|r| r.keyless).filter_map(|r| r.ss.as_mut());
+    servers.chain(routes).for_each(|x| x.name = x.label());
     // Without keys every server is as saving left it: stripped again, nothing changes.
     let bare = |v: &OwnServer| v.without_secrets() == *v;
     need(c.keys || c.setup.servers.iter().all(bare), "a backup without keys holds an own server's")?;
@@ -630,7 +634,7 @@ fn server(v: &OwnServer) -> Result<()> {
             if o.config.len() > 256 * 1024 || o.username.len() > 1024 || o.password.len() > 1024 {
                 return Some("it is damaged".into());
             }
-            manual::parse_ovpn(&o.config, &o.name, &o.username, &o.password).err().map(|e| e.to_string())
+            manual::ovpn_endpoint("check", o).err().map(|e| e.to_string())
         });
         said.or(ovpn).or_else(|| fortinet::check(v.forti.as_ref()?).err().map(|e| e.to_string()))
     };
@@ -678,7 +682,7 @@ fn shadowsocks(x: &SsProfile) -> bool {
         format!("/?plugin={escaped}")
     });
     let link = format!("ss://{login}@{host}:{}{}", x.port, plugin.unwrap_or_default());
-    manual::parse_ss(&link, "").is_ok_and(|p| SsProfile { name: x.name.clone(), ..p } == *x)
+    manual::read_ss(&link, "").is_ok_and(|p| SsProfile { name: x.name.clone(), ..p } == *x)
 }
 
 /// Own servers in `s` an import would warn about, unless `accepted` (the setup here, which accepted them at their
@@ -714,7 +718,9 @@ pub fn restored(here: &Setup, c: &Contents, keep: bool, now: i64) -> Option<Setu
     // One saved without keys has them back from the same server here, everything the file keeps being the same. A
     // WireGuard server's name and address say too little of its settings to know it by.
     let full = |v: &OwnServer| {
-        let same = |h: &&OwnServer| v.keyless && v.wg.is_none() && !h.keyless && h.without_secrets() == *v;
+        // A name that was hidden for the link in it says nothing either.
+        let named = |h: &OwnServer| v.ss.as_ref().zip(h.ss.as_ref()).is_none_or(|(a, b)| a.name == b.name);
+        let same = |h: &&OwnServer| v.keyless && v.wg.is_none() && !h.keyless && named(h) && h.without_secrets() == *v;
         here.servers.iter().find(same).cloned()
     };
     for v in &mut b.servers {

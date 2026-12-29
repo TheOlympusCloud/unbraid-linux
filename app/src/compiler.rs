@@ -269,7 +269,14 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     };
     // A server that pushes no DNS at all is answered by Quad9 through the same tunnel (an engine patch).
-    let ovpn_server = |tag: &str, t: &str| json!({"type": "openvpn", "tag": tag, "endpoint": t, "accept_default_resolvers": true, "fallback_server": "9.9.9.9"});
+    // The profile's own server is asked before it.
+    let ovpn_server = |tag: &str, t: &str, r: &Route| {
+        let own = match i.links.get(&r.id) {
+            Some(Link::Ovpn { profile, .. }) => manual::ovpn_dns(profile).fallback,
+            _ => None,
+        };
+        json!({"type": "openvpn", "tag": tag, "endpoint": t, "accept_default_resolvers": true, "fallback_server": own.as_deref().unwrap_or("9.9.9.9")})
+    };
     let forti_server = |tag: &str, t: &str| json!({"type": "openconnect", "tag": tag, "endpoint": t, "accept_default_resolvers": true});
     let tunnel_server = |r: &Route, tag: &str, t: &str| json!({"type": if tcp_only(&r.id) { "tcp" } else { "udp" }, "tag": tag, "server": dns_server(s, r, i.links.get(&r.id)), "detour": t});
     // The filter gives way for a route's domains when the user keeps them on that VPN's own DNS, the one the route would
@@ -282,9 +289,9 @@ pub fn compile(i: &Input) -> Result<String> {
         } else if !pushed_dns(r) {
             tunnel_server(r, &format!("dns-vpn-{}", r.id), &t)
         } else if active.iter().find(|a| tag(&a.id) == t).is_some_and(|a| ovpn_boot(&a.id)) {
-            ovpn_server(&format!("boot-{t}"), &t) // that tunnel's one DNS server already looks the filter's name up
+            ovpn_server(&format!("boot-{t}"), &t, r) // that tunnel's one DNS server already looks the filter's name up
         } else {
-            ovpn_server(&format!("dns-ovpn-{t}"), &t)
+            ovpn_server(&format!("dns-ovpn-{t}"), &t, r)
         }
     };
     let direct_filtered = !filter.is_empty() && s.prefs.filter.direct && s.default_route == DIRECT;
@@ -433,7 +440,7 @@ pub fn compile(i: &Input) -> Result<String> {
         // A filter reached by name is looked up first through the same tunnel, with the route's own resolver.
         let boot = format!("boot-{t}");
         if filter_named && boots.insert(boot.clone()) {
-            servers.push(if ovpn_boot(&r.id) { ovpn_server(&boot, &t) } else { tunnel_server(r, &boot, &t) });
+            servers.push(if ovpn_boot(&r.id) { ovpn_server(&boot, &t, r) } else { tunnel_server(r, &boot, &t) });
         }
         servers.extend(filter_dns(&filter, &at_home, &own_tag, &t, &boot, tcp_only(&r.id)));
     }
@@ -441,8 +448,10 @@ pub fn compile(i: &Input) -> Result<String> {
     if direct_asks_filter {
         servers.extend(filter_dns(&filter, &at_home, "dns-filter", "direct", "local", false));
     }
-    for t in active.iter().filter(|r| ovpn_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
-        servers.push(ovpn_server(&format!("dns-ovpn-{t}"), &t));
+    let mut tunnels = HashSet::new();
+    for r in active.iter().filter(|r| ovpn_dns(&r.id) && tunnels.insert(tag(&r.id))) {
+        let t = tag(&r.id);
+        servers.push(ovpn_server(&format!("dns-ovpn-{t}"), &t, r));
     }
     for t in active.iter().filter(|r| forti_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
         servers.push(forti_server(&format!("dns-oc-{t}"), &t));
@@ -603,6 +612,7 @@ pub fn compile(i: &Input) -> Result<String> {
                 let pushed = active.iter().any(|a| {
                     tag(&a.id) == t && (ovpn_dns(&a.id) || ovpn_boot(&a.id) || (keeps_dns(a) && pushed_dns(a)))
                 });
+                let pushed = pushed && !manual::ovpn_dns(profile).no_pull;
                 endpoints.push(Value::Object(if pushed { open_vpn(e) } else { e }));
             }
             Link::Forti { profile, .. } => endpoints.push(Value::Object(fortinet::endpoint(&t, profile)?)),
@@ -3125,6 +3135,17 @@ PersistentKeepalive = 25
         ids.iter()
             .map(|id| (id.to_string(), Link::Ovpn { server: sv("x"), profile: s.routes[0].ovpn.clone().unwrap() }))
             .collect()
+    }
+
+    /// The profile's own DNS server comes before Quad9; with route-nopull, what the server pushes is ignored.
+    #[test]
+    fn open_vpn_routes_use_the_dns_their_file_names() {
+        let mut s = ovpn_setup(Prefs::default());
+        let o = s.routes[0].ovpn.as_mut().unwrap();
+        o.config += "\nroute-nopull\ndhcp-option DNS 10.9.0.1\n";
+        let c = json(&Input { links: ovpn_links(&s, &["x"]), ..input(&s) });
+        assert_eq!("10.9.0.1", dns_server(&c, "dns-ovpn-r-x")["fallback_server"]);
+        assert_eq!(json!(true), c["endpoints"][0]["route_no_pull"]);
     }
 
     #[test]
