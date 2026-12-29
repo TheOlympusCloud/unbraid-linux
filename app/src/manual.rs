@@ -427,7 +427,7 @@ pub fn ovpn_endpoint(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
 }
 
 /// The DNS a profile names itself: the first plain IPv4 server the engine can ask when the tunnel pushes none, and
-/// whether what the server pushes is to be ignored (`route-nopull`).
+/// whether what the server pushes is to be ignored when the file names one of its own (`route-nopull`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct OvpnDns {
     pub fallback: Option<String>,
