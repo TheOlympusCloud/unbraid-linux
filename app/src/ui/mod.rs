@@ -32,6 +32,7 @@ use crate::model::{
     Prefs, Profile, Route, Setup, Socks5Profile, SsProfile, WgPeer, new_server_id,
 };
 use crate::prefs::SharedPreferences;
+use crate::providers::nord_api::GroupPlaces;
 use crate::providers::proton::{self, ProtonVpn};
 use crate::providers::{self, Field, PROTECT, Provider, nord, proton_auth, proton_directory};
 use crate::store::Store;
@@ -321,7 +322,8 @@ pub struct Ui {
     pub import_draft: watch::Sender<Draft>,
     /// The backup dialog; same lifetime, and as secret.
     pub backup: watch::Sender<settings::backup::Flow>,
-    group_countries: Mutex<HashMap<String, IndexSet<String>>>,
+    /// By Nord server type and protocol, where it has servers.
+    group_places: Mutex<HashMap<(String, Option<String>), GroupPlaces>>,
     /// Whether the window is on screen; it says so itself.
     pub shown: watch::Sender<bool>,
     /// App list reads asked for: only the newest one's answer is used.
@@ -506,7 +508,7 @@ impl Ui {
             signing: watch::Sender::new(IndexSet::new()),
             import_draft: watch::Sender::new(Draft::default()),
             backup: watch::Sender::default(),
-            group_countries: Mutex::default(),
+            group_places: Mutex::default(),
             shown: watch::Sender::new(false),
             apps_asked: Mutex::new(0),
             icons: Mutex::default(),
@@ -1229,14 +1231,20 @@ impl Ui {
         });
     }
 
-    /// Countries offering a Nord specialty group; none if unknown (offline).
-    pub async fn nord_group_countries(&self, group: &str) -> Option<IndexSet<String>> {
-        if let Some(known) = held(&self.group_countries).get(group) {
+    /// Where a Nord specialty group has servers for `protocol`; none if unknown (offline). A Dedicated IP is the
+    /// account's own, so it is read each time.
+    pub async fn nord_group_places(&self, group: &str, protocol: Option<&str>) -> Option<GroupPlaces> {
+        let key = (group.to_string(), protocol.map(String::from));
+        if let Some(known) = held(&self.group_places).get(&key) {
             return Some(known.clone());
         }
-        let g = group.to_string();
-        let found = self.rt.spawn_blocking(move || nord::group_countries(&g).ok()).await.ok().flatten()?;
-        held(&self.group_countries).insert(group.into(), found.clone());
+        let account = self.store.current_accounts().get("nord").cloned()?;
+        let (g, p) = key.clone();
+        let read = move || nord::group_places(&g, p.as_deref(), &account).ok();
+        let found = self.rt.spawn_blocking(read).await.ok().flatten()?;
+        if group != nord::DEDICATED_IP {
+            held(&self.group_places).insert(key, found.clone());
+        }
         Some(found)
     }
 

@@ -2,7 +2,7 @@
 //! earlier (JVM) app wrote, field for field, so an existing setup opens unchanged: defaults and empty values are left
 //! out, unknown keys are ignored.
 
-use crate::providers::{Provider, proton};
+use crate::providers::{Provider, nord, proton};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::de::Error as _;
@@ -168,9 +168,15 @@ impl Location {
     }
 
     /// This location as a favourite: whole (a pinned server keeps its address and key, to connect to it later), without
-    /// server type or protocol. Proton's keeps the list it is on.
+    /// server type or protocol. Proton's keeps the list it is on, and a NordVPN server its server type: a country or
+    /// city is one of every type.
     pub fn favorite(&self) -> Location {
-        let group = self.group.clone().filter(|_| proton::of(&self.provider).is_some());
+        let group = match &self.group {
+            g if self.provider == "nord" && self.pinned.is_some() => {
+                Some(g.clone().unwrap_or_else(|| nord::STANDARD.into()))
+            }
+            g => g.clone().filter(|_| proton::of(&self.provider).is_some()),
+        };
         Location { group, protocol: None, ..self.clone() }
     }
 }

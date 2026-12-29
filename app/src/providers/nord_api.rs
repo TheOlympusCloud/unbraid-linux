@@ -7,7 +7,7 @@ use crate::{addr, http};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::NaiveDateTime;
-use indexmap::IndexSet;
+use indexmap::IndexMap;
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -54,7 +54,12 @@ pub fn recommend(loc: &Location, limit: usize, tech: &str) -> Result<Vec<Server>
     q.extend(loc.group.clone().map(|g| ("filters[servers_groups][identifier]", g)));
     q.push(("limit", limit.to_string()));
     let q = q.iter().map(|(k, v)| http::enc(k) + "=" + v).collect::<Vec<_>>().join("&");
-    Ok(parse_servers(&get(&format!("/servers/recommendations?{q}"), None)?, tech == "wireguard_udp")?.servers)
+    let found = parse_servers(&get(&format!("/servers/recommendations?{q}"), None)?, tech == "wireguard_udp")?;
+    // Only an empty reply says there is no server here.
+    if found.servers.is_empty() && !found.named.is_empty() {
+        return Err(addr::unexpected("NordVPN"));
+    }
+    Ok(found.servers)
 }
 
 fn query(pairs: &[(&str, Option<&str>)]) -> String {
@@ -65,18 +70,18 @@ fn query(pairs: &[(&str, Option<&str>)]) -> String {
         .join("&")
 }
 
-/// The `/servers` list of `place` (all of it without one) for `tech`, cut down to the given response `fields`.
-fn servers(place: Option<(&str, &str)>, tech: &str, fields: &[&str]) -> Result<String> {
+/// The `/servers` list of `place` (all of it without one) in server `group` for `tech`, cut down to the given response
+/// `fields`.
+fn servers(place: Option<(&str, &str)>, group: &str, tech: &str, fields: &[&str]) -> Result<String> {
     let fields: Vec<String> = fields.iter().map(|f| format!("fields[servers.{f}]")).collect();
     let mut pairs: Vec<(&str, Option<&str>)> = place.iter().map(|(k, v)| (*k, Some(*v))).collect();
-    pairs.extend([("filters[servers_technologies][identifier]", Some(tech)), ("limit", Some("20000"))]);
+    pairs.extend([
+        ("filters[servers_groups][identifier]", Some(group)),
+        ("filters[servers_technologies][identifier]", Some(tech)),
+        ("limit", Some("20000")),
+    ]);
     pairs.extend(fields.iter().map(|f| (f.as_str(), None)));
     get(&format!("/servers?{}", query(&pairs)), None)
-}
-
-/// The whole `/servers` list of a specialty `group` for `tech`, cut down to the given response `fields`.
-fn group_servers(group: &str, tech: &str, fields: &[&str]) -> Result<String> {
-    servers(Some(("filters[servers_groups][identifier]", group)), tech, fields)
 }
 
 /// The servers of a reply this computer can use, and every host name the reply carried: a pin must tell a server left
@@ -87,10 +92,10 @@ pub struct Place {
     pub named: HashSet<String>,
 }
 
-/// A city's servers for `tech`, or a country's without a city (the API can't look one up by host name), cut down to
-/// what a [`Server`] needs: a few hundred at most per city, some thousands for a whole large country. Without either,
-/// every server: only for a pinned server whose country isn't known.
-pub fn in_place(country_id: Option<i32>, city_id: Option<i32>, tech: &str) -> Result<Place> {
+/// A city's servers in server `group` for `tech`, or a country's without a city (the API can't look one up by host
+/// name), cut down to what a [`Server`] needs: a few hundred at most per city, some thousands for a whole large
+/// country. Without either, every server: only for a pinned server whose country isn't known.
+pub fn in_place(country_id: Option<i32>, city_id: Option<i32>, tech: &str, group: &str) -> Result<Place> {
     let place = match (city_id, country_id) {
         (Some(city), _) => Some(("filters[country_city_id]", city.to_string())),
         (None, Some(country)) => Some(("filters[country_id]", country.to_string())),
@@ -107,17 +112,39 @@ pub fn in_place(country_id: Option<i32>, city_id: Option<i32>, tech: &str) -> Re
         "technologies.metadata",
     ];
     let place = place.as_ref().map(|(k, v)| (*k, v.as_str()));
-    parse_servers(&servers(place, tech, &fields)?, tech == "wireguard_udp")
+    parse_servers(&servers(place, group, tech, &fields)?, tech == "wireguard_udp")
 }
 
-/// Country codes with servers in a specialty `group`. `/servers/recommendations` is distance-sorted and cuts a long
-/// list short (P2P came back as 4 countries); the full `/servers` list with two fields is complete and small.
-pub fn group_countries(group: &str, tech: &str) -> Result<IndexSet<String>> {
-    country_codes(&group_servers(group, tech, &["locations.country.code", "hostname"])?)
+/// Where a server group has servers: country codes with their cities' names, and every host name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupPlaces {
+    pub cities: IndexMap<String, HashSet<String>>,
+    pub hosts: HashSet<String>,
+}
+
+impl GroupPlaces {
+    /// Of `all`, the countries it has servers in, each with only its cities.
+    pub fn countries(&self, all: &[Country]) -> Vec<Country> {
+        let mine = |c: &Country| {
+            let names = self.cities.get(&c.code)?;
+            let cities = c.cities.iter().filter(|t| names.contains(&t.name)).cloned().collect();
+            Some(Country { cities, ..c.clone() })
+        };
+        all.iter().filter_map(mine).collect()
+    }
+}
+
+/// Where a specialty `group` has servers. `/servers/recommendations` is distance-sorted and cuts a long list short (P2P
+/// came back as 4 countries); the full `/servers` list with three fields is complete and small. Its host names also
+/// tell the server type of a favourite saved without it.
+pub fn group_places(group: &str, tech: &str) -> Result<GroupPlaces> {
+    parse_group(&servers(None, group, tech, &["locations.country.code", "locations.country.city.name", "hostname"])?)
 }
 
 #[derive(Deserialize)]
 struct Located {
+    #[serde(default)]
+    hostname: Option<String>,
     #[serde(default)]
     locations: Vec<Site>,
 }
@@ -141,9 +168,17 @@ struct Named {
     name: Option<String>,
 }
 
-pub(crate) fn country_codes(body: &str) -> Result<IndexSet<String>> {
+pub(crate) fn parse_group(body: &str) -> Result<GroupPlaces> {
     let all: Vec<Located> = http::parsed("NordVPN", || serde_json::from_str(body))?;
-    Ok(all.into_iter().flat_map(|s| s.locations).filter_map(|p| p.country?.code).collect())
+    let mut places = GroupPlaces::default();
+    for s in all {
+        places.hosts.extend(s.hostname);
+        for w in s.locations.into_iter().filter_map(|p| p.country) {
+            let Some(code) = w.code else { continue };
+            places.cities.entry(code).or_default().extend(w.city.and_then(|c| c.name));
+        }
+    }
+    Ok(places)
 }
 
 /// The servers of the account's active Dedicated IP services, as nordvpn-linux does it (daemon/serverpicker/dip.go):
@@ -165,7 +200,7 @@ pub fn dedicated(token: &str, tech: &str) -> Result<Option<Place>> {
         "technologies.identifier",
         "technologies.metadata",
     ];
-    with_ids(&group_servers("legacy_dedicated_ip", tech, &fields)?, &ids, tech == "wireguard_udp").map(Some)
+    with_ids(&servers(None, "legacy_dedicated_ip", tech, &fields)?, &ids, tech == "wireguard_udp").map(Some)
 }
 
 pub(crate) fn with_ids(body: &str, ids: &HashSet<i64>, need_key: bool) -> Result<Place> {

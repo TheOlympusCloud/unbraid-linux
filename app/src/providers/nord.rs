@@ -1,12 +1,12 @@
 //! NordVPN: NordLynx (WireGuard), or OpenVPN UDP/TCP, which Double VPN and Onion over VPN need.
 
-use super::nord_api::{self, Place};
+use super::nord_api::{self, GroupPlaces, Place};
 use super::{Field, Limit, Opt, PROTECT, Protocol, Provider, encode};
 use crate::error::{Error, Result};
 use crate::manual::{self, require};
 use crate::model::{Country, Link, Location, Server, WgPeer, eq_ignore_case};
 use crate::{addr, compiler, http};
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use rand::seq::IndexedRandom;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,8 @@ pub struct Account {
     pub pass: String,
 }
 
+/// The server type of a place that names none.
+pub const STANDARD: &str = "legacy_standard";
 /// Groups only served over OpenVPN.
 pub const OPEN_VPN_ONLY: [&str; 2] = ["legacy_double_vpn", "legacy_onion_over_vpn"];
 pub const DEDICATED_IP: &str = "legacy_dedicated_ip";
@@ -104,7 +106,8 @@ impl Provider for Nord {
     fn connect(&self, loc: &Location, blob: &str) -> Result<Link> {
         let a = account(blob)?;
         let tech = tech(loc);
-        let dedicated_ip = loc.group.as_deref() == Some(DEDICATED_IP);
+        let group = loc.group.as_deref().unwrap_or(STANDARD);
+        let dedicated_ip = group == DEDICATED_IP;
         let sv = match &loc.pinned {
             // A pinned server as Nord lists it now (address and key can change); as saved when the list can't be read.
             Some(p) => {
@@ -112,26 +115,37 @@ impl Provider for Nord {
                 let list = if dedicated_ip {
                     nord_api::dedicated(&a.token, &tech).map(Option::unwrap_or_default)
                 } else {
-                    nord_api::in_place(loc.country_id.or_else(|| country_of(p)), loc.city_id, &tech)
+                    nord_api::in_place(loc.country_id.or_else(|| country_of(p)), loc.city_id, &tech, group)
                 };
                 match list {
                     Err(e @ Error::Auth { .. }) => return Err(e),
+                    Err(_) if needs_group_check(loc) => {
+                        let why = format!("Can't check {} in this server group. Try again later", p.name);
+                        return Err(Error::Fail(why));
+                    }
                     Err(_) => p.clone(),
                     Ok(place) => refreshed(p, place)?,
                 }
             }
-            None if dedicated_ip => dedicated(&a, loc, &tech)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::Fail(format!("Your Dedicated IP isn't in {}", loc.label())))?,
+            None if dedicated_ip => {
+                dedicated(&a, loc, &tech)?.into_iter().next().ok_or_else(|| dedicated_unavailable(loc))?
+            }
             // One of the three least loaded, not always the first: Nord gives an account one WireGuard key for every
             // device, and two devices with one key on one server knock each other off. Every device at the same place
             // (and Nord's own apps) is told the same first choice.
-            None => nord_api::recommend(loc, 3, &tech)?
-                .choose(&mut rand::rng())
-                .cloned()
-                .ok_or_else(|| Error::Io(format!("No NordVPN server for {}", loc.label())))?,
+            None => {
+                nord_api::recommend(loc, 3, &tech)?.choose(&mut rand::rng()).cloned().ok_or_else(|| match group {
+                    STANDARD => Error::Io(format!("No NordVPN server for {}", loc.label())),
+                    _ => Error::Unsupported(format!(
+                        "No NordVPN server for {} in this group. Choose another location",
+                        loc.label()
+                    )),
+                })?
+            }
         };
+        if dedicated_ip && !matches_dedicated(loc, &sv) {
+            return Err(dedicated_unavailable(loc));
+        }
         addr::usable(&sv)?;
         if tech == "wireguard_udp" {
             return Ok(Link::Wg {
@@ -206,16 +220,45 @@ fn refreshed(p: &Server, place: Place) -> Result<Server> {
     }
 }
 
-/// Country codes that have servers in a specialty `group` (P2P, Double VPN, Onion…).
-pub fn group_countries(group: &str) -> Result<IndexSet<String>> {
-    nord_api::group_countries(group, if OPEN_VPN_ONLY.contains(&group) { "openvpn_udp" } else { "wireguard_udp" })
+/// Whether `loc`'s pinned server runs only once Nord's list confirms it in its server type. Standard and P2P ones can
+/// fall back on what was saved.
+pub fn needs_group_check(loc: &Location) -> bool {
+    let special = |g: &str| g != STANDARD && g != "legacy_p2p";
+    loc.provider == "nord" && loc.pinned.is_some() && loc.group.as_deref().is_some_and(special)
 }
 
-/// The servers of the account's own Dedicated IP, narrowed to `loc`'s country. An account without one is told so; one
-/// whose servers this computer can't use is told that instead, never to add what it already owns.
+/// Where a specialty `group` (P2P, Double VPN, Onion…) has servers for `protocol`; the account's own Dedicated IP is
+/// where its servers are.
+pub fn group_places(group: &str, protocol: Option<&str>, blob: &str) -> Result<GroupPlaces> {
+    let at = Location { group: Some(group.into()), protocol: protocol.map(String::from), ..Location::of("nord") };
+    if group != DEDICATED_IP {
+        return nord_api::group_places(group, &tech(&at));
+    }
+    let mine = nord_api::dedicated(&account(blob)?.token, &tech(&at))?.unwrap_or_default().servers;
+    let mut places = GroupPlaces::default();
+    for s in mine {
+        places.cities.entry(s.country).or_default().insert(s.city);
+        places.hosts.insert(s.host);
+    }
+    Ok(places)
+}
+
+/// Whether the account's Dedicated IP server `s` is at `loc`.
+pub fn matches_dedicated(loc: &Location, s: &Server) -> bool {
+    let is = |want: &Option<String>, has: &str| want.as_ref().is_none_or(|w| eq_ignore_case(w, has));
+    is(&loc.country_code, &s.country) && is(&loc.city, &s.city)
+}
+
+fn dedicated_unavailable(loc: &Location) -> Error {
+    let place = Location { pinned: None, ..loc.clone() }.label();
+    Error::Unsupported(format!("No Dedicated IP for {place} on this account. Choose another location"))
+}
+
+/// The servers of the account's own Dedicated IP, narrowed to `loc`'s country and city. An account without one is told
+/// so; one whose servers this computer can't use is told that instead, never to add what it already owns.
 fn dedicated(a: &Account, loc: &Location, tech: &str) -> Result<Vec<Server>> {
     let Some(Place { servers: mine, .. }) = nord_api::dedicated(&a.token, tech)? else {
-        return Err(Error::Fail(
+        return Err(Error::Unsupported(
             "This NordVPN account has no Dedicated IP. Add one in your Nord Account, or pick another server group."
                 .into(),
         ));
@@ -223,7 +266,7 @@ fn dedicated(a: &Account, loc: &Location, tech: &str) -> Result<Vec<Server>> {
     if mine.is_empty() {
         return Err(Error::Fail("NordVPN sent details for your Dedicated IP this computer can't use. Try again later, or pick another server group.".into()));
     }
-    Ok(mine.into_iter().filter(|s| loc.country_code.as_ref().is_none_or(|c| eq_ignore_case(&s.country, c))).collect())
+    Ok(mine.into_iter().filter(|s| matches_dedicated(loc, s)).collect())
 }
 
 pub(crate) fn with_legacy_ciphers(profile: &str) -> String {

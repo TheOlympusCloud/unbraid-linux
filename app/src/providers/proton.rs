@@ -1592,7 +1592,13 @@ pub(crate) mod tests {
             assert_ne!(own.fav_key(), listed.fav_key());
         }
         let p2p = Location { group: Some("legacy_p2p".into()), ..by_code("nord", "DE") };
-        assert_eq!(by_code("nord", "DE").fav_key(), p2p.fav_key(), "Nord's server type is no part of a favourite");
+        assert_eq!(by_code("nord", "DE").fav_key(), p2p.fav_key(), "a country is one of every server type");
+        let pin = |group: Option<&str>| Location {
+            group: group.map(String::from),
+            ..crate::providers::tests::pinned_to("nord", Server { name: "DE #1".into(), ..Server::default() })
+        };
+        assert_ne!(pin(None).fav_key(), pin(Some("legacy_p2p")).fav_key(), "a server isn't");
+        assert_eq!(pin(None).fav_key(), pin(None).favorite().fav_key(), "as one saved before");
     }
 
     #[test]
