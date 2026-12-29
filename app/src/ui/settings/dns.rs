@@ -2,7 +2,7 @@
 
 use super::local_names::local_names_row;
 use super::*;
-use crate::compiler::{TS_TAG, home_via, ts_domains};
+use crate::compiler::{TS_TAG, filter_via};
 use crate::model::{DIRECT, Dns, filters};
 use crate::providers::PROTECT;
 
@@ -120,12 +120,10 @@ fn own_server_notes(s: &Setup, reported: Option<&str>) -> Vec<(String, &'static 
         s.home.tailscale = true;
         s
     };
-    let note = |d: &Dns| match home_via(s, d, &ts_domains(&s.home, reported)) {
+    let note = |d: &Dns| match filter_via(s, d, reported) {
         Some(TS_TAG) => "through Tailscale",
         Some(_) => "through your home tunnel",
-        None if home_via(&reached, d, &ts_domains(&s.home, reported)).is_some() => {
-            "needs Reach your tailnet on, under Tailscale"
-        }
+        None if filter_via(&reached, d, reported).is_some() => "needs Reach your tailnet on, under Tailscale",
         None if d.tls.is_none() && d.path.is_none() => "not encrypted",
         None => "",
     };
@@ -196,7 +194,7 @@ pub fn set_filter_direct_apps(s: &Setup, on: bool) -> Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::WgPeer;
+    use crate::model::{DnsRule, WgPeer};
     use crate::ui::settings::tests::World;
 
     /// unbraid's filter on VPN routes turns each provider's blocking switch off, greyed, keeping its choice.
@@ -250,6 +248,19 @@ mod tests {
         let id = w.setup.default_route.clone();
         w.setup.routes.iter_mut().find(|r| r.id == id).unwrap().destinations = nets();
         assert_eq!("192.168.1.53 · not encrypted", own_servers_sub(&w.setup, None));
+        // By a name that a DNS rule answers, it goes where the rule does.
+        for (via, server, on, note) in [
+            ("wg", "192.168.1.1", true, "through your home tunnel"),
+            ("ts", "100.64.0.1", true, "through Tailscale"),
+            ("ts", "100.64.0.1", false, "needs Reach your tailnet on, under Tailscale"),
+        ] {
+            let mut w = World::new().at(&["dns"]);
+            w.setup.home = Home { tailscale: on, ..both.clone() };
+            w.setup.prefs.dns_rules =
+                vec![DnsRule { names: "corp.example".into(), server: server.into(), via: via.into() }];
+            w.setup = save_filter(&w.setup, OWN, "tls://dns.corp.example");
+            assert_eq!(format!("tls://dns.corp.example · {note}"), own_servers_sub(&w.setup, None));
+        }
         // Several, each on its own.
         assert_eq!(
             "192.168.1.53 (through your home tunnel), 100.101.1.2 (through Tailscale), tls://dns.example.com",

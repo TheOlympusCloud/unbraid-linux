@@ -2545,7 +2545,7 @@ pub mod profiles {
 /// ([`compiler::HOME_SWITCH`]) follows the network. On a task of its own, as the connection's can be busy for seconds.
 pub mod home_pause {
     use super::{Live, Phase, TAG, live, log, redact};
-    use crate::compiler::{HOME_SWITCH, HOME_WG, home_lan};
+    use crate::compiler::{HOME_SWITCH, HOME_WG, home_lan, pauses};
     use crate::engine;
     use crate::net::NetMonitor;
     use crate::networks::{Net, trusted};
@@ -2599,7 +2599,7 @@ pub mod home_pause {
             let left = until.map(|t| t.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero());
             let here = if left.is_some() { &seen } else { &now };
             let running = live.running();
-            let has = on && running.as_ref().is_some_and(|s| s.home.pause_on_wifi && s.home.wg.is_some());
+            let has = on && running.as_ref().is_some_and(|s| pauses(&s.home));
             let wifi = trusted(&home, running.as_ref(), here.as_ref(), route().as_deref()).filter(|_| has);
             let want = (engine, wifi.is_some());
             if has && told != Some(want) {

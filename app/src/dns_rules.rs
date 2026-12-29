@@ -242,10 +242,15 @@ impl Rules {
     /// The rule that answers `name` (any case, a final dot or not); none when no rule does, or the tailnet's own lookup
     /// does first.
     pub fn answer(&self, name: &str) -> Option<&Running> {
+        self.which(name).map(|n| &self.list[n])
+    }
+
+    /// Where in [`Rules::list`] the rule is that [`Rules::answer`] gives.
+    pub fn which(&self, name: &str) -> Option<usize> {
         let name = name.to_lowercase();
         let name = name.trim_end_matches('.');
         let any = |l: &[String]| l.iter().any(|n| under(name, n));
-        self.list.iter().find(|r| under(name, &r.rule.names) && !any(&r.except)).filter(|_| !any(&self.tailnet))
+        self.list.iter().position(|r| under(name, &r.rule.names) && !any(&r.except)).filter(|_| !any(&self.tailnet))
     }
 }
 
