@@ -1009,7 +1009,7 @@ pub fn view(i: &Inputs) -> PickerView {
                     _ => "automatic server",
                 };
                 let how = c.pinned.is_none().then(|| how.to_string());
-                [route.map(Route::source), c.pinned.as_ref().map(|v| v.name.clone()).or_else(|| c.city.clone()), how]
+                [route.map(Route::source), c.pin_name().or_else(|| c.city.clone()), how]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
