@@ -9,7 +9,7 @@ use crate::ts_login::same_server;
 use serde::Deserialize;
 
 /// Routes a copy keeps, and as many of an admin's reverse lookups apart from them; and resolvers of each.
-const MAX_ROUTES: usize = 64;
+const MAX_ROUTES: usize = 256;
 const MAX_SERVERS: usize = 4;
 const MAX_ADDR: usize = 255;
 
