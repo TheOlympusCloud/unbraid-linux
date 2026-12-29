@@ -136,6 +136,7 @@ pub enum Act {
     /// Sends files to tailnet device `arg` (its Tailscale ID): the file chooser opens.
     SendFiles,
     CancelSend,
+    EndLetOut,
     /// Files from the tailnet's devices are taken.
     Receive,
     /// Opens the sheet of tailnet device `arg` (its Tailscale ID).
@@ -449,6 +450,8 @@ pub struct Inputs<'a> {
     pub ts_node: Option<SignIn>,
     /// A browser sign-in waits for its page ([`AwaitedLink`]).
     pub ts_waiting: bool,
+    /// A browser connects directly for that sign-in ([`crate::let_out`]).
+    pub ts_let_out: bool,
     /// A key hasn't signed in after [`KEY_SLOW`] ([`ts_key_waits`]).
     pub ts_key_slow: bool,
     /// The last send of files to a tailnet device ([`crate::taildrop::sending`]).
@@ -651,6 +654,7 @@ pub(super) mod tests {
         pub(super) ping: Option<Ping>,
         pub(super) ts_node: Option<SignIn>,
         pub(super) ts_waiting: bool,
+        pub(super) ts_let_out: bool,
         pub(super) ts_key_slow: bool,
         pub(super) network: Status,
         pub(super) paused_on: Option<String>,
@@ -710,6 +714,7 @@ pub(super) mod tests {
                 ping: None,
                 ts_node: None,
                 ts_waiting: false,
+                ts_let_out: false,
                 ts_key_slow: false,
                 network: Status::default(),
                 paused_on: None,
@@ -743,6 +748,7 @@ pub(super) mod tests {
                 plan: None,
                 ts_node: self.ts_node,
                 ts_waiting: self.ts_waiting,
+                ts_let_out: self.ts_let_out,
                 ts_key_slow: self.ts_key_slow,
                 sending: self.sending.as_ref(),
                 query: &self.query,

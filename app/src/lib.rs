@@ -24,6 +24,7 @@ pub mod http;
 pub mod instance;
 pub mod intro;
 pub mod keyring;
+pub mod let_out;
 pub mod limits;
 pub mod link_picker;
 pub mod linux_pass;

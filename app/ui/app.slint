@@ -83,6 +83,10 @@ export component AppWindow inherits Window {
     // A Tailscale sign-in link to another host than the control server's (its host), or one not opened.
     in property <string> ts-host;
     in property <bool> ts-refused;
+    // The browser goes through the exit node that waits for the sign-in: asks to let it connect directly. And the sign-in
+    // link that didn't come after a yes.
+    in property <bool> ts-cut-off;
+    in property <bool> ts-no-link;
     // Where the tour's stops point, as the pages shown say: Routes' power button and default route, the Apps list, the
     // Stats intro, three of Settings' subjects.
     private property <{x: length, y: length, width: length, height: length}> power-spot;
@@ -116,6 +120,8 @@ export component AppWindow inherits Window {
     callback placed();
     callback ts-open();
     callback ts-dismissed();
+    callback ts-let-out();
+    callback ts-way-closed();
 
     // The logo, drawn at start (the window's icon in the desktop's task bar).
     in property <image> logo;
@@ -403,6 +409,36 @@ export component AppWindow inherits Window {
             }
             Sub {
                 text: "Your control server sent a sign-in link to \{root.ts-host}, not to its own address. Open it only if you trust that site.";
+                color: Ink.text;
+                wrap: word-wrap;
+            }
+        }
+        if root.ts-cut-off: Prompt {
+            title: "Let your browser connect directly?";
+            confirm: "Continue";
+            confirmed => {
+                root.ts-let-out();
+            }
+            dismissed => {
+                root.ts-way-closed();
+            }
+            Sub {
+                text: "It goes through your Tailscale exit node, which doesn't work until you sign in. Until then, for ten minutes at most, this browser uses your normal connection and your own IP address, except for websites and local names with a rule of their own. In every app, tailscale.com and tailscale.io, or your Headscale server, bypass this exit, even with a website rule. Block still applies.";
+                color: Ink.text;
+                wrap: word-wrap;
+            }
+        }
+        if root.ts-no-link: Prompt {
+            title: "Sign-in page not opened";
+            confirm: "OK";
+            confirmed => {
+                root.ts-way-closed();
+            }
+            dismissed => {
+                root.ts-way-closed();
+            }
+            Sub {
+                text: "Tailscale gave no sign-in link. Your browser stays on its route. Check your connection and try again.";
                 color: Ink.text;
                 wrap: word-wrap;
             }

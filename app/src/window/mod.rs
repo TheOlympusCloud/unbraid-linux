@@ -27,7 +27,7 @@ use crate::ui::settings::AwaitedLink;
 use crate::ui::settings::backup::Step;
 use crate::ui::{Ui, tour};
 use crate::vpn::{self, VpnState};
-use crate::{APP, VERSION_NAME, app, cli, desktop, stats as recorded, tray};
+use crate::{APP, VERSION_NAME, app, cli, desktop, let_out, stats as recorded, tray};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{
     CloseRequestResponse, ComponentHandle, Global, LogicalPosition, LogicalSize, ModelRc, SharedString, VecModel,
@@ -70,10 +70,25 @@ pub struct State {
     pub ts: Option<crate::ts_login::Check>,
     /// A Tailscale sign-in in the browser that waits for its link.
     pub ts_link: Option<AwaitedLink>,
+    /// Where a browser's way out for that sign-in stands.
+    pub ts_way: TsWay,
     /// The page last shown, to let it go when another shows.
     pub shown: Option<usize>,
     /// What showed at the last redraw, pages and dialogs: when it changes, the window's keys get the focus back.
     pub layer: (i32, usize, bool, i32, bool, bool, (bool, bool)),
+}
+
+/// A browser's way out for a Tailscale sign-in ([`crate::let_out`]), from the question to its new link.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum TsWay {
+    #[default]
+    None,
+    /// Asks to let this browser connect directly, to open this link.
+    Ask(crate::ts_login::Check, String),
+    /// The user said yes: the engine starts again, and Tailscale then gives a new link.
+    Asked,
+    /// It gave none.
+    Failed,
 }
 
 /// The window, its model, and each page's own state.
@@ -532,6 +547,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(crate::providers::proton_directory::changes());
     follow(app::store().ts_node.subscribe());
     follow(live.ts_try.subscribe());
+    follow(live.let_out.subscribe());
     follow(ds::theme().subscribe());
     follow(ds::close_to_tray().subscribe());
     follow(ds::remember_window().subscribe());
@@ -851,9 +867,9 @@ impl Win {
         });
         w.on_ts_open(|| {
             with(|win| {
-                let url = win.s.borrow_mut().ts.take().and_then(|c| c.url);
-                if let Some(u) = url {
-                    desktop::open(&u);
+                let link = win.s.borrow_mut().ts.take();
+                if let Some(c) = link {
+                    win.ts_open(c);
                 }
                 win.refresh();
             });
@@ -861,6 +877,15 @@ impl Win {
         w.on_ts_dismissed(|| {
             with(|win| {
                 win.s.borrow_mut().ts = None;
+                win.refresh();
+            });
+        });
+        w.on_ts_let_out(|| {
+            with(Win::ts_let_out);
+        });
+        w.on_ts_way_closed(|| {
+            with(|win| {
+                win.s.borrow_mut().ts_way = TsWay::None;
                 win.refresh();
             });
         });
@@ -906,7 +931,7 @@ impl Win {
     /// Signs in to Tailscale with the browser, not with a saved key: its page opens at once, or as soon as the engine has
     /// it, which takes a connection.
     pub(crate) fn ts_browser(&self) {
-        if self.s.borrow().ts_link.is_some() {
+        if self.s.borrow().ts_link.is_some() || self.s.borrow().ts_way == TsWay::Asked {
             return; // clicked again while it is on its way
         }
         let had_key = self.ui.setup().borrow().home.ts_auth_key.is_some();
@@ -943,13 +968,45 @@ impl Win {
         let control = self.ui.setup().borrow().home.ts_control_url.clone();
         let c = crate::ts_login::check(url, control.as_deref());
         if c.verdict == crate::ts_login::Verdict::Open {
-            if let Some(u) = &c.url {
-                desktop::open(u);
-            }
-            return;
+            return self.ts_open(c);
         }
         self.s.borrow_mut().ts = Some(c);
         self.refresh();
+    }
+
+    /// Opens a sign-in link, unless the browser goes through the exit node that waits for this very sign-in: then the user
+    /// is asked to let it connect directly.
+    fn ts_open(&self, c: crate::ts_login::Check) {
+        let (live, setup, vpn) = (self.ui.live(), self.ui.setup().borrow().clone(), self.ui.vpn().borrow().clone());
+        let out = live.let_out.borrow().clone();
+        app::runtime().spawn_blocking(move || match let_out::cut_off(&setup, &vpn, out.as_ref()) {
+            Some(browser) => post(move |win| win.s.borrow_mut().ts_way = TsWay::Ask(c, browser)),
+            None => c.url.iter().for_each(|u| desktop::open(u)),
+        });
+    }
+
+    /// The user's yes: the browser is let out, and the link that comes then is opened if it goes where the one seen did,
+    /// else looked at as any other.
+    fn ts_let_out(&self) {
+        let TsWay::Ask(seen, browser) = std::mem::replace(&mut self.s.borrow_mut().ts_way, TsWay::Asked) else {
+            return;
+        };
+        self.refresh();
+        app::runtime().spawn(async move {
+            let link = vpn::let_out(browser).await;
+            post(move |win| {
+                win.s.borrow_mut().ts_way = if link.is_some() { TsWay::None } else { TsWay::Failed };
+                let Some(url) = link else { return };
+                let control = win.ui.setup().borrow().home.ts_control_url.clone();
+                let c = crate::ts_login::check(&url, control.as_deref());
+                match &c.url {
+                    Some(u) if c.verdict == crate::ts_login::Verdict::Open || c.destination == seen.destination => {
+                        desktop::open(u);
+                    }
+                    _ => win.s.borrow_mut().ts = Some(c),
+                }
+            });
+        });
     }
 
     /// The window moved or changed size: noted once it stays so for 800 ms.
@@ -1022,7 +1079,7 @@ impl Win {
         w.set_stats_consent(s.stats_consent);
         w.set_unsaved(*app::store().unsaved.borrow());
         let (tab, picker_open, touring) = (s.tab, s.picker.is_some(), s.tour.is_some());
-        let ts = s.ts.clone();
+        let (ts, way) = (s.ts.clone(), s.ts_way.clone());
         let backing_up = ui.backup.borrow().step != Step::Closed;
         let layer = (
             stage,
@@ -1030,7 +1087,7 @@ impl Win {
             picker_open,
             s.sheet,
             s.shortcuts || s.stats_consent || backing_up,
-            ts.is_some(),
+            ts.is_some() || matches!(way, TsWay::Ask(..) | TsWay::Failed),
             websites::layer(self),
         );
         drop(s);
@@ -1045,6 +1102,8 @@ impl Win {
                 .unwrap_or("")
                 .into(),
         );
+        w.set_ts_cut_off(matches!(way, TsWay::Ask(..)));
+        w.set_ts_no_link(way == TsWay::Failed);
         w.set_ts_refused(ts.as_ref().is_some_and(|c| c.verdict == crate::ts_login::Verdict::Refuse));
         self.sidebar(&setup, &vpn);
         // The page shown before lets go of what it follows (its clock, its samples, its checks), also when the window

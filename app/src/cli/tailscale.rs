@@ -22,7 +22,15 @@ pub enum TailscaleCmd {
     /// Stop reaching your tailnet
     Off,
     /// The address to open in a browser to sign this computer in to the tailnet
-    Login,
+    Login {
+        /// Let your default browser connect directly until you are signed in, for ten minutes at most: for when it goes
+        /// through a Tailscale exit node, which doesn't work before
+        #[arg(long)]
+        direct: bool,
+        /// Put a browser let out with --direct back on its route now
+        #[arg(long, conflicts_with = "direct")]
+        end_direct: bool,
+    },
     /// Skip VPN providers: Tailscale only
     Only,
     /// Use a self-hosted control server (Headscale), and an auth key read from stdin or a file. Another server signs this
@@ -232,7 +240,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             Reply::ok(text).with(json!({
                 "on": h.tailscale, "state": v.ts_state, "login_url": v.ts_login_url, "control_url": h.ts_control_url,
                 "auth_key_set": h.ts_auth_key.is_some(), "subnets": h.subnets, "domains": h.domains, "dns_suffix": v.ts_suffix,
-                "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": node.is_some(),
+                "browser_direct": ui.live().let_out.borrow().is_some(), "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": node.is_some(),
                 "receive": !h.ts_receive_off,
                 "signed_in": signed_in.map(|how| match how { SignIn::Key => "key", SignIn::Browser => "browser", _ => "unknown" }),
             }))
@@ -241,7 +249,11 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             ui.store().edit(|x| logic::set_tailscale(x, matches!(c, TailscaleCmd::On)));
             Reply::ok("")
         }
-        TailscaleCmd::Login => match v.ts_login_url {
+        TailscaleCmd::Login { end_direct: true, .. } => {
+            crate::vpn::end_let_out();
+            Reply::ok("")
+        }
+        TailscaleCmd::Login { direct, .. } => match v.ts_login_url.clone() {
             None => Reply::fail(
                 FAILED,
                 if s.home.tailscale {
@@ -250,8 +262,28 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                     "Tailscale is off: unbraid tailscale on, then connect"
                 },
             ),
-            Some(u) => {
+            Some(mut u) => {
                 use crate::ts_login::Verdict;
+                let out = ui.live().let_out.borrow().clone();
+                let cut_off = crate::let_out::cut_off(&s, &v, out.as_ref());
+                if let Some(browser) = cut_off.clone().filter(|_| *direct) {
+                    match ui.rt().block_on(crate::vpn::let_out(browser)) {
+                        Some(new) => u = new,
+                        None => {
+                            return Reply::fail(
+                                FAILED,
+                                "Tailscale gave no sign-in link. Your browser stays on its route",
+                            );
+                        }
+                    }
+                }
+                // Said beside the link, which any other browser or device can open too.
+                let hint = cut_off.filter(|_| !direct).map(|_| {
+                    "Your browser goes through your Tailscale exit node, which doesn't work until you are signed in. \
+                     --direct lets it connect directly for that, for ten minutes at most"
+                });
+                let with_hint =
+                    |text: String| [Some(text.as_str()), hint].into_iter().flatten().collect::<Vec<_>>().join("\n");
                 // The window's own check: a link to another host is asked about, a bad one refused.
                 let c = crate::ts_login::check(&u, s.home.ts_control_url.as_deref());
                 // The browser signs in with it, unless a saved key gets there first.
@@ -259,13 +291,16 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                     ui.live().ts_try.send_replace(Some(SignIn::Browser));
                 }
                 match (c.verdict, c.url) {
-                    (Verdict::Open, Some(url)) => Reply::ok(url.clone()).with(json!({ "url": url })),
+                    (Verdict::Open, Some(url)) => {
+                        Reply::ok(with_hint(url.clone())).with(json!({ "url": url, "hint": hint }))
+                    }
                     (Verdict::Ask, Some(url)) => {
                         let host = c.destination.unwrap_or_default();
                         let warning = format!(
                             "This sign-in link goes to {host}, not your control server: open it only if you trust {host}"
                         );
-                        Reply::ok(format!("{url}\n{warning}")).with(json!({ "url": url, "warning": warning }))
+                        Reply::ok(with_hint(format!("{url}\n{warning}")))
+                            .with(json!({ "url": url, "warning": warning, "hint": hint }))
                     }
                     _ => Reply::fail(FAILED, "The tailnet gave a sign-in link unbraid won't open"),
                 }
@@ -704,7 +739,7 @@ mod tests {
                 home: Home { ts_auth_key: key.map(str::to_string), ..s.home.clone() },
                 ..s.clone()
             });
-            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Login));
+            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Login { direct: false, end_direct: false }));
             assert_eq!((code, tries), (r.code, *w.live.ts_try.borrow()), "{link} {key:?}");
         }
     }

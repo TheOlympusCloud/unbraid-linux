@@ -13,6 +13,7 @@ use crate::engine_api::daemon::TailscaleEndpointStatus;
 use crate::error::{Error, Result};
 use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
+use crate::let_out::{self, LetOut};
 use crate::limits::{self, Counts};
 use crate::link_picker::{self, Picked};
 use crate::model::{Link, Location, Route, Server, Setup, SsHop, TailnetDns};
@@ -32,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -118,6 +119,7 @@ impl VpnState {
     /// After every engine start, numbered `engine`: no route has been checked through this one yet.
     fn restarted(&mut self, engine: i32) {
         self.engine = engine;
+        self.ts_login_url = None; // that of the engine before, which Tailscale has forgotten
         self.unchecked();
     }
 
@@ -172,6 +174,8 @@ pub struct Live {
     pub summary: watch::Sender<String>,
     /// The Tailscale sign-in under way: the way last chosen, by key or in the browser, until the node runs.
     pub ts_try: watch::Sender<Option<SignIn>>,
+    /// The browser that connects directly until Tailscale is signed in, by the user's own yes ([`let_out`]).
+    pub let_out: watch::Sender<Option<LetOut>>,
     /// The network the computer is on ([`crate::networks`]).
     pub network: watch::Sender<networks::Status>,
     /// The switch of profiles by network.
@@ -330,6 +334,71 @@ pub async fn tailscale_logout() -> bool {
     // On a task of its own: the call goes on after this answer stops waiting for it.
     let call = tokio::spawn(async { engine::get().tailscale_logout(TS_TAG).await.is_ok() });
     matches!(tokio::time::timeout(Duration::from_secs(8), call).await, Ok(Ok(true)))
+}
+
+/// Lets browser `app` out for a Tailscale sign-in ([`crate::let_out`]), instead of any let out before, and gives the link
+/// to open there: the engine starts again with it, and Tailscale then has a new one. None, and nobody out, when that
+/// didn't come.
+pub async fn let_out(app: String) -> Option<String> {
+    static RUNS: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+    let (live, me) = (live(), INBOX.get()?.clone());
+    let way = LetOut::new(app);
+    let (tx, rx) = oneshot::channel();
+    {
+        let mut runs = RUNS.lock().unwrap();
+        cancel(&mut runs);
+        let from = live.state.borrow().engine;
+        live.let_out.send_replace(Some(way.clone()));
+        // A task of its own: it ends the way out whatever happens to who asked.
+        *runs = Some(tokio::spawn(async move {
+            let until = way.until;
+            let _ = let_out::run(&Out { live, me, way, from }, until, |link| _ = tx.send(link)).await;
+        }));
+    }
+    rx.await.ok().flatten()
+}
+
+/// Puts a browser let out back on its route.
+pub fn end_let_out() {
+    live().let_out.send_replace(None);
+}
+
+/// A way out as the connection has it.
+struct Out {
+    live: &'static Live,
+    me: Inbox,
+    way: LetOut,
+    /// The engine start that ran at the yes.
+    from: i32,
+}
+
+impl let_out::Connection for Out {
+    fn now(&self) -> i64 {
+        clock::elapsed_realtime()
+    }
+    async fn pause(&self, ms: i64) {
+        tokio::time::sleep(Duration::from_millis(ms as u64)).await;
+    }
+    fn reload(&self) {
+        let _ = self.me.send(Msg::Reload(Reload::default()));
+    }
+    async fn link(&self) -> Option<String> {
+        let (app, from) = (self.way.app.clone(), self.from);
+        let link = move |s: &mut Session| {
+            let v = s.live.state.borrow();
+            v.ts_login_url.clone().filter(|_| v.engine != from && s.lets_out().as_ref() == Some(&app))
+        };
+        locked(&self.me, link).await.flatten()
+    }
+    fn wanted(&self) -> bool {
+        self.live.let_out.borrow().as_ref() == Some(&self.way)
+    }
+    async fn applied(&self) -> bool {
+        locked(&self.me, |s| s.live.let_out.borrow().is_none() && s.lets_out().is_some()).await == Some(true)
+    }
+    fn end(&self) {
+        self.live.let_out.send_if_modified(|l| l.take_if(|l| *l == self.way).is_some());
+    }
 }
 
 /// Deletes the Tailscale node the engine keeps for this user (its state is the engine's, in its root-only folder);
@@ -946,6 +1015,8 @@ impl Session {
             self.launch(json.clone(), input.fake_block).await?;
             self.live.set_probe(Some(next));
             self.last_input = Some(input);
+        } else if let Some(last) = &mut self.last_input {
+            last.ts_login_app = input.ts_login_app; // one that changed no rule needs no restart
         }
         *self.live.tunnel_dns.write().unwrap() = compiler::probe_dns(&json).unwrap_or_default();
         let mut tags = compiler::shared(setup, &link_picker::ported(setup, links, &self.port_step), &blocked)?;
@@ -1005,6 +1076,7 @@ impl Session {
             fake_block: self.fake_block(new_table),
             blocked: blocked.clone(),
             ts_login_pending: self.ts_login_pending,
+            ts_login_app: self.let_out_now(),
             ..Input::new(
                 setup.clone(),
                 link_picker::ported(setup, links, &self.port_step),
@@ -1014,6 +1086,16 @@ impl Session {
                 "cache.db",
             )
         }
+    }
+
+    /// The browser that may be out now.
+    fn let_out_now(&self) -> Option<String> {
+        self.live.let_out.borrow().as_ref().filter(|l| !l.over()).map(|l| l.app.clone())
+    }
+
+    /// The browser the engine has out.
+    fn lets_out(&self) -> Option<String> {
+        self.last_input.as_ref().and_then(|i| i.ts_login_app.clone())
     }
 
     /// The running table's fake-IP block, to compare a reload with what runs; a new table (an engine start) takes the
@@ -1074,12 +1156,14 @@ impl Session {
         setup.home.ts_suffix_allowed = saved.home.ts_suffix_allowed;
         let fake_block = compiler::next_block(self.last_block.unwrap_or(last.fake_block), false);
         let ts_login_pending = last.ts_login_pending && self.ts_login_pending;
+        let ts_login_app = last.ts_login_app.take().filter(|b| self.let_out_now().as_ref() == Some(b));
         let input = Input {
             setup,
             ts_suffix: self.store.ts_suffix(),
             probe: Some(next.clone()),
             fake_block,
             ts_login_pending,
+            ts_login_app,
             ..last
         };
         let Ok(json) = compile(&input, &self.own).await else { return failed(self) };
@@ -1164,6 +1248,7 @@ impl Session {
         self.retrying.clear();
         self.rejected = None;
         self.last_input = None;
+        self.live.let_out.send_replace(None);
         self.forget_running();
         let state = match self.engine.ours().await {
             Ok(false) => return self.teardown(Some(why)).await,
@@ -1336,6 +1421,7 @@ impl Session {
         };
         let routes: IndexSet<String> = setup.active_routes().into_iter().map(|r| r.id.clone()).collect();
         ready.blocked.iter().any(blocked)
+            || self.lets_out() != self.let_out_now()
             || self.links.keys().any(|id| via(setup, id) != was.and_then(|w| via(w, id)))
             || !link_picker::exposed_routes(setup, was, &self.links).is_empty()
             || !link_picker::still_suits(setup, &self.links, &self.store.current_accounts(), &providers::get)
@@ -1448,7 +1534,8 @@ impl Session {
         // The engine stops the old service before starting the new one: only then bring the last good config back. It
         // comes back with a new probe pair too: the old password may have been seen while the old engine's port was free.
         // One that kept running doesn't go on where that was taken back since.
-        let exposed = self.last_input.as_ref().is_some_and(|i| !self.taken_back(i).is_empty());
+        let exposed = self.last_input.as_ref().is_some_and(|i| !self.taken_back(i).is_empty())
+            || self.lets_out().is_some_and(|b| Some(b) != self.let_out_now());
         let restarted = self.restarting || exposed;
         if restarted && self.run_last().await != Outcome::Ran {
             self.lose(redact::message(&e, "Connection lost.")).await;
@@ -1902,7 +1989,11 @@ impl Session {
         // engine reports no link at first, which must not close it (each reload restarts Tailscale). Compared with what
         // the engine runs, so a reload that failed is tried again on the next status.
         self.ts_login_pending = ts_login::pending(&ep.auth_url, Some(&ep.backend_state), self.ts_login_pending);
-        let mut reload = self.last_input.as_ref().is_some_and(|i| i.ts_login_pending != self.ts_login_pending);
+        if matches!(ep.backend_state.as_str(), "Running" | "NeedsMachineAuth") {
+            self.live.let_out.send_replace(None);
+        }
+        let mut reload = self.last_input.as_ref().is_some_and(|i| i.ts_login_pending != self.ts_login_pending)
+            || self.lets_out().is_some_and(|b| Some(b) != self.let_out_now());
         // A speed test that was cut off left Tailscale on its test node: put the configured one back.
         if running && self.store.ts_test_from().is_some() && !speed_test::testing() {
             speed_test::restore_node();
@@ -2064,6 +2155,7 @@ impl Session {
         self.gone.clear();
         self.live.failing.write().unwrap().clear();
         self.ts_login_pending = false;
+        self.live.let_out.send_replace(None);
         self.table_open = false;
         self.net.stop();
         self.applied = None;
@@ -2399,7 +2491,7 @@ fn engine<T, E: std::error::Error + 'static>(r: std::result::Result<T, E>, failu
 async fn compile(i: &Input, own: &Option<String>) -> Result<String> {
     let (i, own) = (i.clone(), own.clone());
     blocking(move || {
-        let routed: Vec<&str> = i.setup.apps.keys().map(String::as_str).collect();
+        let routed: Vec<&str> = i.setup.apps.keys().chain(&i.ts_login_app).map(String::as_str).collect();
         // SAFETY: getuid has no preconditions and always succeeds.
         let user = unsafe { libc::getuid() };
         Ok(linux_pass::config(&compiler::compile(&i)?, |key| apps::matchers(key, &routed), own.as_deref(), user))
@@ -4528,6 +4620,25 @@ mod tests {
             s.edited(setup.clone(), accounts.clone()).await;
             assert_eq!((both.clone(), false), (runs(&s), s.reduced()), "{stops}");
         }
+    }
+
+    /// Signed in, or waiting only for an approval, the browser goes back; while it still has to sign in it stays out.
+    #[tokio::test]
+    async fn signing_in_ends_the_browsers_way_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        for (state, stays) in
+            [("NeedsLogin", true), ("Starting", true), ("NeedsMachineAuth", false), ("Running", false)]
+        {
+            s.live.let_out.send_replace(Some(LetOut::new("com.b".into())));
+            let status = TailscaleEndpointStatus { backend_state: state.into(), ..Default::default() };
+            s.tailscale(&status, None).await;
+            assert_eq!(stays, s.live.let_out.borrow().is_some(), "{state}");
+        }
+        s.live.let_out.send_replace(Some(LetOut { app: "com.b".into(), until: 0 }));
+        assert_eq!(None, s.let_out_now(), "its time is over");
+        s.stop_engine(false).await;
+        assert_eq!(None, *s.live.let_out.borrow());
     }
 
     /// Proton's third-party list turned off: a tunnel to one of its servers can't wait for another, and isn't started again

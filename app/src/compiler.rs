@@ -88,6 +88,9 @@ pub struct Input {
     pub blocked: IndexSet<String>,
     /// Tailscale asks the user to sign in (it gave a login link): only then do its sign-in pages skip the exit.
     pub ts_login_pending: bool,
+    /// The browser the user let connect directly until Tailscale is signed in ([`crate::let_out`]): only while that waits,
+    /// and only one that goes through its exit node.
+    pub ts_login_app: Option<String>,
 }
 
 impl Input {
@@ -112,6 +115,7 @@ impl Input {
             fake_block: 0,
             blocked: IndexSet::new(),
             ts_login_pending: false,
+            ts_login_app: None,
         }
     }
 }
@@ -812,6 +816,10 @@ pub fn compile(i: &Input) -> Result<String> {
             o
         })
     };
+    // The browser let out for that sign-in, whose pages may be another company's (Google, GitHub).
+    let waits = ts && i.ts_login_pending && ts_exit.is_some();
+    let let_out = i.ts_login_app.as_ref().filter(|b| waits && on_ts(&s.route_of(b)));
+    let way_out = |b: &String| json!({"package_name": [b], "outbound": "direct"});
     // The user's domains and websites beat any app's route: looked up on their route's DNS, then out through it.
     for (domains, Carried { dns, out, site, .. }) in &by_domain {
         let Some(t) = out else {
@@ -845,6 +853,7 @@ pub fn compile(i: &Input) -> Result<String> {
         if on_ts(id) {
             rules.extend(login_rules(json!({"package_name": p, "outbound": "direct"})));
         }
+        rules.extend(let_out.filter(|b| s.apps.get(*b) == Some(id)).map(way_out));
         rules.push(json!({"package_name": p, "action": "resolve", "server": dns_for(id)}));
         rules.extend(network.iter().cloned());
         if udpless.contains(&tag(id)) {
@@ -870,6 +879,7 @@ pub fn compile(i: &Input) -> Result<String> {
         if on_ts(&s.default_route) {
             rules.extend(login_rules(json!({"outbound": "direct"})));
         }
+        rules.extend(let_out.filter(|b| s.route_of(b) == s.default_route).map(way_out));
         rules.push(json!({"action": "resolve", "server": default_dns}));
         rules.extend(network.iter().cloned());
         // Ping has no owner the engine can look up, so it never matches an app's rule and lands here: with Direct as the
@@ -923,7 +933,16 @@ pub fn offline(i: Input) -> Input {
         setup.routes.push(Route::new(&setup.default_route, Location::default()));
     }
     let blocked = setup.active_routes().into_iter().map(|r| r.id.clone()).collect();
-    Input { setup, links: IndexMap::new(), probe: None, ts_suffix: None, ts_login_pending: false, blocked, ..i }
+    Input {
+        setup,
+        links: IndexMap::new(),
+        probe: None,
+        ts_suffix: None,
+        ts_login_pending: false,
+        ts_login_app: None,
+        blocked,
+        ..i
+    }
 }
 
 /// [`offline`]'s Linux config `json` without stand-in addresses, for when their block couldn't be noted down. Only an app
@@ -2623,6 +2642,49 @@ PersistentKeepalive = 25
             rs.iter().position(|r| *r == d).unwrap()
                 < rs.iter().position(|r| r["package_name"] == json!(["com.n"]) && r["action"] == "resolve").unwrap()
         );
+    }
+
+    /// The browser let out for a sign-in connects directly while that waits, if it goes through the exit: before its own
+    /// lookup there, and after the rules a website or a blocked one has.
+    #[test]
+    fn a_browser_let_out_for_a_sign_in_goes_direct() {
+        let compiled = |s: &Setup, login: bool| {
+            json(&Input { ts_login_pending: login, ts_login_app: Some("com.b".into()), ..input(s) })
+        };
+        let out = |r: &Value| *r == json!({"package_name": ["com.b"], "outbound": "direct"});
+        let count = |s: &Setup, login: bool| rules(&compiled(s, login)).iter().filter(|r| out(r)).count();
+        let exit = |apps: &[(&str, &str)]| plus(example(), vec![ts_route("ts", "100.101.102.103", 4)], apps);
+        let own = exit(&[("com.b", "ts"), ("com.n", "ts")]);
+        let mut default = Setup { default_route: "ts".into(), ..exit(&[]) };
+        default.apps.shift_remove("com.b");
+        for s in [&own, &default] {
+            assert_eq!((1, 0), (count(s, true), count(s, false)));
+            let mut s = s.clone();
+            s.sites = pairs(&[("a.com", "nl"), ("b.com", BLOCK)]);
+            let c = compiled(&s, true);
+            let rs = rules(&c);
+            let at = rs.iter().position(out).unwrap();
+            let site = |d: &str| rs.iter().rposition(|r| has(&r["domain_suffix"], d)).unwrap();
+            assert!(site("a.com") < at && site("b.com") < at);
+            let lookup = |r: &Value| r["action"] == "resolve" && r["server"] == dns_for_exit(&rs[at + 1..]);
+            assert!(at < rs.iter().rposition(lookup).unwrap());
+        }
+        // One on another route keeps it, and so does one on an exit that is blocked.
+        assert_eq!(0, count(&exit(&[("com.b", "nl"), ("com.n", "ts")]), true));
+        assert_eq!(0, count(&exit(&[("com.n", "ts")]), true));
+        let blocked = Input {
+            ts_login_pending: true,
+            ts_login_app: Some("com.b".into()),
+            blocked: ["ts".to_string()].into(),
+            ..input(&own)
+        };
+        assert!(!rules(&json(&blocked)).iter().any(out));
+        assert_eq!(None, offline(blocked).ts_login_app);
+    }
+
+    /// The server of the first lookup in `rules`.
+    fn dns_for_exit(rules: &[Value]) -> Value {
+        rules.iter().find(|r| r["action"] == "resolve").unwrap()["server"].clone()
     }
 
     /// Tailscale listens on the same port after a reload, one other programs on this computer are unlikely to use.

@@ -53,6 +53,12 @@ fn ts_browser_sub(control_url: Option<&str>, off: bool, waiting: bool) -> String
     }
 }
 
+/// While a route uses a Tailscale exit node and this computer isn't signed in: only the server's own sign-in pages skip
+/// the exit, so another company's can't load through it. No browser leaves its route without the user's yes.
+const EXIT_NOTE: &str = "A sign-in page of another company, like Google or GitHub, can't load through a Tailscale exit \
+                         node before this computer is signed in. If your browser uses one, unbraid asks to let it \
+                         connect directly for the sign-in.";
+
 /// A key sign-in that still asks to sign in: never while starting or waiting for approval, never a browser one.
 pub fn ts_key_waits(trying: Option<SignIn>, vpn: &VpnState) -> bool {
     trying == Some(SignIn::Key) && vpn.phase == Phase::On && vpn.ts_state.as_deref() == Some("NeedsLogin")
@@ -141,6 +147,12 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         },
         ..group("", rows)
     }];
+    if i.ts_let_out {
+        let sub = "Until you are signed in, for ten minutes at most · click to end it now";
+        groups.push(group("", vec![row("Your browser connects directly", sub).act(Act::EndLetOut, "")]));
+    } else if asks && s.ts_exit().is_some() {
+        groups.push(caption(EXIT_NOTE));
+    }
     if s.tailscale() {
         groups.push(caption("Pick an exit node for a route in Routes. Reaching your home network through Tailscale is under Local & home access."));
         let on = !h.ts_receive_off;
@@ -444,6 +456,26 @@ mod tests {
         w.vpn = vpn(Phase::On, Some("NeedsMachineAuth"));
         assert_eq!(vec!["Reach your tailnet"], titles(&first(&w)));
         assert_eq!(vec!["Server", "Sign in with another auth key"], set(&w));
+    }
+
+    /// With a route through an exit node, the page says before the sign-in what a browser there can't load; one let out has
+    /// a row that takes it back.
+    #[test]
+    fn a_browser_let_out_can_be_taken_back() {
+        let mut w = World::new().at(&["tailscale"]);
+        w.setup.home.tailscale = true;
+        let notes = |w: &World| w.view().groups.iter().filter(|g| g.caption == EXIT_NOTE).count();
+        assert_eq!(0, notes(&w));
+        w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Default::default()) });
+        w.setup.apps.insert("steam".into(), "ts".into());
+        assert_eq!(1, notes(&w));
+        w.ts_let_out = true;
+        assert_eq!(0, notes(&w));
+        let ends = |g: &Group| g.rows.iter().any(|r| r.act == Act::EndLetOut);
+        assert!(w.view().groups.iter().any(ends));
+        w.ts_let_out = false;
+        w.ts_node = Some(SignIn::Browser);
+        assert_eq!(0, notes(&w));
     }
 
     /// The server's dialog says first what a change takes: the sign-in, a saved key and the exit routes. While one of

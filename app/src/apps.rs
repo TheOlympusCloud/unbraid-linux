@@ -214,6 +214,17 @@ pub fn matchers(key: &str, routed: &[&str]) -> Matchers {
     }
 }
 
+/// The key that decides app `key`'s route in a setup whose routed keys are `routed`, as [`matchers`] has it: of the apps
+/// the engine can't tell apart the first routed one, else a program of its own that is, else itself. None for an app no
+/// process is known for.
+pub fn leader(key: &str, routed: &[&str]) -> Option<String> {
+    let app = cached(key).or_else(|| scan().into_iter().find(|a| a.key == key)).filter(|a| !a.matchers.is_empty())?;
+    let group = if app.group.is_empty() { std::slice::from_ref(&app.key) } else { &app.group[..] };
+    let program = || routed.iter().find(|k| k.starts_with('/') && matches(&app.matchers, k)).map(|k| k.to_string());
+    let led = group.iter().find(|k| routed.contains(&k.as_str())).cloned().or_else(program);
+    Some(led.unwrap_or_else(|| key.into()))
+}
+
 /// The keys the engine can't tell from `key` ([`matchers`]), the one that leads first: its group's, or for a program an app
 /// runs, that app's group and then the program. Empty when it is one of its own.
 pub fn sharing(key: &str) -> Vec<String> {
@@ -1072,6 +1083,33 @@ mod tests {
             "ELECTRON=\"$VSCODE_PATH/code\"\nELECTRON_RUN_AS_NODE=1 \"$ELECTRON\" \"$CLI\" --ms-enable-electron-run-as-node \"$@\"\nexit $?",
         );
         assert_eq!(dirs(&[canonical(&code) + "/"]), entry_on("c", &desktop(&s(&code_sh), ""), &[]).unwrap().matchers);
+    }
+
+    /// A browser let out for a sign-in goes by the key its route is under, which is then the one the engine matches.
+    #[test]
+    fn the_routed_app_of_a_group_leads() {
+        let _one = one_scan_at_a_time();
+        let app = |key: &str, argc: usize, path: &str| DesktopApp {
+            key: key.into(),
+            label: key.into(),
+            system: false,
+            icon: None,
+            matchers: Matchers { paths: vec![path.into()], ..Matchers::default() },
+            group: vec![],
+            argc,
+            kind: "",
+        };
+        let blank = DesktopApp { matchers: Matchers::default(), ..app("blank", 1, "") };
+        let apps =
+            share_routes(vec![app("web", 1, "/x/web"), app("mail", 2, "/x/web"), app("other", 1, "/x/other"), blank]);
+        *cache() = Scanned { apps, at: Some(Instant::now()) };
+        for (routed, led) in [(&["other"][..], "web"), (&["other", "mail"], "mail"), (&["other", "/x/web"], "/x/web")] {
+            assert_eq!(Some(led.to_string()), leader("web", routed));
+            let all: Vec<&str> = routed.iter().copied().chain([led]).collect();
+            assert_eq!(vec!["/x/web"], matchers(led, &all).paths, "{routed:?}");
+        }
+        assert_eq!(None, leader("blank", &[]));
+        *cache() = Scanned { apps: vec![], at: None };
     }
 
     /// Apps that run as one program (LibreOffice's Writer and Calc, a browser's web apps, a Flatpak of the same name) are one

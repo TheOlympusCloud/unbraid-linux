@@ -249,6 +249,7 @@ unbraid stats on                                          # record statistics, o
 unbraid stats websites off                                # the same without the websites
 unbraid report                                            # a text for a bug report: no names, keys or addresses
 unbraid tailscale server --url https://headscale.example.com --auth-key-file ~/.ts-key
+unbraid tailscale login --direct                          # sign in with the browser past your exit node, see below
 unbraid tailscale devices                                 # everything on your tailnet, by the name the console gives it
 unbraid tailscale ping my-phone                           # directly or through a relay, and how long it takes
 unbraid tailscale send my-phone ~/photo.jpg
@@ -284,6 +285,11 @@ its exit nodes (their apps follow the default route), after warning you. It can 
 connect before the change. `unbraid tailscale server` does the same and needs `--yes` when such routes would go. Saving
 the same server changes nothing. If the saved sign-in can't be read, connecting says so and nothing is deleted: try
 again, or sign out of Tailscale and sign in again.
+
+A browser that goes through a Tailscale exit node can't load another company's sign-in page (Google, GitHub) before this
+computer is signed in. If your default browser is one, unbraid asks to let it connect directly: it then uses your normal
+connection and your own IP address until you are signed in, take it back on the same page, disconnect or quit unbraid,
+and for ten minutes at most. In a terminal, `unbraid tailscale login --direct` does it and `--end-direct` takes it back.
 
 Tailscale uses one exit node at a time. With routes on two, the default route's node is used, or else the first route's;
 the routes on the other one are blocked and say why, and the rest connects. A route also says so when Tailscale is

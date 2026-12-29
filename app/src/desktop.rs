@@ -20,6 +20,12 @@ pub fn open(url: &str) {
     start("xdg-open", &[url]);
 }
 
+/// The user's browser, the one [`open`] opens links in, by its desktop entry's id ("org.mozilla.firefox").
+pub fn browser() -> Option<String> {
+    let entry = run(&["xdg-mime", "query", "default", "x-scheme-handler/https"], None, SETTING)?;
+    entry.trim().strip_suffix(".desktop").filter(|id| !id.is_empty()).map(String::from)
+}
+
 /// A desktop notification (freedesktop.org), as Android's: through notify-send when it is installed; nothing otherwise.
 pub fn notify(title: &str, text: &str) {
     let args = notify_args(title, text);

@@ -3,7 +3,7 @@
 use super::{
     AppWindow, ImportPrompt, ImporterPage, SettingsAct, SettingsAddress, SettingsDevice, SettingsDialog, SettingsEnd,
     SettingsGlyph, SettingsGroup, SettingsInput, SettingsLicence, SettingsPage, SettingsRow, SettingsSubject,
-    SettingsTone, SettingsTyped, Win, list, post, text, with,
+    SettingsTone, SettingsTyped, TsWay, Win, list, post, text, with,
 };
 use crate::autostart::Autostart;
 use crate::clock::elapsed_realtime;
@@ -62,7 +62,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -394,6 +394,7 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_cancel_send(taildrop::cancel);
+    p.on_end_let_out(vpn::end_let_out);
     p.on_set_receiving(|on| edit(|s| logic::set_receiving(s, on)));
     p.on_search_devices(|t| page(|g| g.query = t.into()));
     p.on_open_device(|id| {
@@ -591,7 +592,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         in_use: g.in_use,
         plan: g.plan.as_deref(),
         ts_node: *app::store().ts_node.borrow(),
-        ts_waiting: win.s.borrow().ts_link.is_some(),
+        ts_waiting: win.s.borrow().ts_link.is_some() || win.s.borrow().ts_way == TsWay::Asked,
+        ts_let_out: vpn::live().let_out.borrow().is_some(),
         ts_key_slow,
         sending: sending.as_ref(),
         query: &g.query,
