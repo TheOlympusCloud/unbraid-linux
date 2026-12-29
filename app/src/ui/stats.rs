@@ -470,7 +470,9 @@ fn stats_exits(setup: &Setup, running: Option<&Setup>, stored: &IndexMap<String,
             current.insert(stats::id_in(&r.id, s), r);
         }
     }
-    let named: HashSet<(&str, String)> = current.values().map(|r| (r.id.as_str(), r.choice_name())).collect();
+    // By its place too: a pinned route's histories were once stored under that, not under the server's name.
+    let named: HashSet<(&str, String)> =
+        current.values().flat_map(|r| [r.name(), r.choice_name()].map(|n| (r.id.as_str(), n))).collect();
     let ids: IndexSet<String> = stored.keys().chain(current.keys()).cloned().chain([DIRECT.to_string()]).collect();
     ids.into_iter()
         .map(|id| {
@@ -2960,6 +2962,26 @@ mod tests {
         assert_eq!("Exit (older data)", stats_exits(&direct, None, &stored)[&before].name());
         direct.routes[1].wg.as_mut().unwrap().name = "Other".into();
         assert_eq!("Exit", stats_exits(&direct, None, &stored)[&before].name());
+
+        // A route pinned to a server was stored as its country before it was stored as that server.
+        let mut nl = Route {
+            via: Some("entry".into()),
+            ..Route::new("nl", Location::country("nord", 153, "NL", "Netherlands"))
+        };
+        nl.loc.pinned =
+            Some(crate::model::Server { name: "nl1".into(), host: "nl1.example".into(), ..Default::default() });
+        let mut pinned = saved.clone();
+        pinned.routes.push(nl);
+        let old = Exit {
+            id: "nl@0011223344".into(),
+            code: "NL".into(),
+            name: "Netherlands".into(),
+            hue: 0,
+            via: "Nord".into(),
+        };
+        let exits = stats_exits(&pinned, None, &[(old.id.clone(), old.clone())].into_iter().collect());
+        assert_eq!("nl1", exits[&stats::id_in("nl", &pinned)].name());
+        assert_eq!("Netherlands (older data)", exits[&old.id].name());
     }
 
     #[test]

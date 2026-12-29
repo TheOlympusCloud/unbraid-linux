@@ -520,8 +520,8 @@ impl Leg {
 }
 
 /// Several exits measured at the same time. `down` and `up` count only the stretch every remaining exit was running in
-/// that direction; `download_bytes` are each exit's in the download's, `window_ms` long. `now` is the exits' live rates
-/// added up. `metered`: the sheet said so.
+/// that direction; `download_bytes` is what each exit moved in the download's stretch, `window_ms` long. `now` is the
+/// exits' live rates added up. `metered`: the sheet said so.
 #[derive(Clone, Debug, PartialEq)]
 pub struct All {
     pub id: i64,
@@ -630,9 +630,14 @@ fn user(exit: &str) -> Result<String> {
     Ok(combined_user(tag, exit, &tags))
 }
 
+/// The probe's user for one route on a tunnel several share.
+pub(crate) fn route_user(tag: &str, exit: &str) -> String {
+    format!("{tag}/{exit}")
+}
+
 /// A tunnel's usual probe user, with the route too when several use the tunnel: its traffic is then counted there.
 fn combined_user(tag: &str, exit: &str, tags: &IndexMap<String, String>) -> String {
-    if tags.values().filter(|t| *t == tag).count() > 1 { format!("{tag}/{exit}") } else { tag.into() }
+    if tags.values().filter(|t| *t == tag).count() > 1 { route_user(tag, exit) } else { tag.into() }
 }
 
 fn missing() -> Error {

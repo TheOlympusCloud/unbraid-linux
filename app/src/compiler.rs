@@ -325,7 +325,7 @@ pub fn compile(i: &Input) -> Result<String> {
     // On a tunnel several routes share, each of them also has a user of its own ([`crate::speed_test::combined_user`]).
     let probe_users = |t: &str| -> Vec<String> {
         let on: Vec<&&Route> = active.iter().filter(|r| tag(&r.id) == t).collect();
-        let own = on.iter().filter(|_| on.len() > 1).map(|r| format!("{t}/{}", r.id));
+        let own = on.iter().filter(|_| on.len() > 1).map(|r| crate::speed_test::route_user(t, &r.id));
         std::iter::once(t.to_string()).chain(own).collect()
     };
     // Apps with their own route, grouped. Direct only appears here under lockdown (otherwise left out by the system); also
