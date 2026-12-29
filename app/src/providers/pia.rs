@@ -10,7 +10,7 @@ use crate::manual::require;
 use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
 use crate::wg_conf::{ipv6, valid_wg_key};
 use crate::{addr, http};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
@@ -185,8 +185,8 @@ impl Provider for Pia {
     fn connect(&self, loc: &Location, blob: &str) -> Result<Link> {
         let a = account(blob)?;
         let targets: Vec<(Wg, Server)> = match &loc.pinned {
-            Some(p) => {
-                let p = refreshed(p, regions().ok().as_deref());
+            Some(_) => {
+                let p = refreshed(loc, regions().ok().as_deref())?;
                 vec![(Wg { ip: p.ip.clone(), cn: p.host.clone() }, p)]
             }
             None => {
@@ -228,11 +228,7 @@ impl Provider for Pia {
 
     fn servers(&self, loc: &Location, _account: &str, limit: usize) -> Result<Vec<Server>> {
         let list = regions()?;
-        let mut rs: Vec<&Region> = match (&loc.region, &loc.country_code) {
-            (Some(id), _) => list.iter().filter(|r| r.id == *id).collect(),
-            (None, Some(c)) => list.iter().filter(|r| eq_ignore_case(&r.country, c)).collect(),
-            (None, None) => list.iter().collect(),
-        };
+        let mut rs: Vec<&Region> = in_place(&list, loc).collect();
         rs.sort_by_key(|r| r.geo);
         let servers = rs.iter().flat_map(|r| {
             r.servers.wg.iter().map(|w| Server {
@@ -272,11 +268,37 @@ fn peer(sv: &Server, k: &AddKey, private_key: &str) -> WgPeer {
     }
 }
 
-/// A pinned server under the address PIA's list gives its name now; the saved one when the list can't be read or lacks
-/// the name (it shows only some servers).
-pub(crate) fn refreshed(pinned: &Server, listed: Option<&[Region]>) -> Server {
-    let now = listed.unwrap_or_default().iter().flat_map(|r| &r.servers.wg).find(|w| w.cn == pinned.host);
-    Server { ip: now.map_or(&pinned.ip, |w| &w.ip).clone(), ..pinned.clone() }
+/// The regions at `loc`: its own, else those of its city, in its country.
+fn in_place<'a>(list: &'a [Region], loc: &'a Location) -> impl Iterator<Item = &'a Region> {
+    list.iter().filter(|r| {
+        loc.country_code.as_ref().is_none_or(|c| eq_ignore_case(&r.country, c))
+            && match (&loc.region, &loc.city) {
+                (Some(id), _) => r.id == *id,
+                (None, Some(city)) => r.city() == *city,
+                (None, None) => true,
+            }
+    })
+}
+
+/// `loc`'s pinned server under the address PIA's list gives it now. Servers in different cities can share a name, so
+/// only the pin's own city counts. The saved address stands when the list can't be read or lacks the name altogether
+/// (it shows only some servers).
+pub(crate) fn refreshed(loc: &Location, listed: Option<&[Region]>) -> Result<Server> {
+    let pin = loc.pinned.clone().ok_or_else(|| Error::State(String::new()))?;
+    let Some(listed) = listed else { return Ok(pin) };
+    let named =
+        |r: &'_ Region| r.servers.wg.iter().filter(|w| w.cn == pin.host).map(|w| w.ip.clone()).collect::<Vec<_>>();
+    let now: IndexSet<String> = in_place(listed, loc)
+        .filter(|r| loc.region.is_some() || pin.city.trim().is_empty() || r.city() == pin.city)
+        .flat_map(named)
+        .collect();
+    if now.contains(&pin.ip) || !pin.ip.is_empty() && listed.iter().all(|r| named(r).is_empty()) {
+        return Ok(pin);
+    }
+    match now.len() {
+        1 => Ok(Server { ip: now[0].clone(), ..pin }),
+        _ => Err(Error::Unsupported(format!("PIA can't confirm {} in this location. Pick the server again", pin.name))),
+    }
 }
 
 fn regions() -> Result<Vec<Region>> {
@@ -462,7 +484,7 @@ iyd1Fzx0yujuiXDROLhISLQDRjVVAvawrAtLZWYK31bY7KlezPlQnl/D9Asxe85l
 mod tests {
     use super::*;
     use crate::providers::is_io;
-    use crate::providers::tests::fixture;
+    use crate::providers::tests::{fixture, pinned_to};
     use std::collections::HashSet;
 
     fn list() -> String {
@@ -509,9 +531,53 @@ mod tests {
             city: "Denver".into(),
             ..Server::default()
         };
-        assert_eq!(pin("181.41.206.151", "denver425"), refreshed(&pin("10.9.9.9", "denver425"), Some(&rs)));
-        assert_eq!(pin("10.9.9.9", "gone1"), refreshed(&pin("10.9.9.9", "gone1"), Some(&rs)));
-        assert_eq!(pin("10.9.9.9", "denver425"), refreshed(&pin("10.9.9.9", "denver425"), None));
+        let refreshed = |p: Server, rs: Option<&[Region]>| refreshed(&pinned_to("pia", p), rs).unwrap();
+        assert_eq!(pin("181.41.206.151", "denver425"), refreshed(pin("10.9.9.9", "denver425"), Some(&rs)));
+        assert_eq!(pin("10.9.9.9", "gone1"), refreshed(pin("10.9.9.9", "gone1"), Some(&rs)));
+        assert_eq!(pin("10.9.9.9", "denver425"), refreshed(pin("10.9.9.9", "denver425"), None));
+    }
+
+    /// Servers in two cities share a name: a pin is the one of its own city, and its saved address stands only there.
+    #[test]
+    fn pia_pin_selection_uses_the_region_and_address() {
+        let region = |country: &str, city: &str, n: i32| {
+            format!(
+                r#"{{"id":"{country}-{city}","name":"{city}","country":"{country}","servers":{{"wg":[{{"ip":"203.0.113.{n}","cn":"shared"}}]}}}}"#
+            )
+        };
+        let list = |rows: &[&String]| {
+            let rows = rows.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(",");
+            parse_regions(&format!("{{\"regions\":[{rows}]}}\n\nc2ln")).unwrap()
+        };
+        let (ca, west, east) = (region("CA", "East", 1), region("US", "West", 2), region("US", "East", 3));
+        let at = |city: &str, ip: &str| Location {
+            country_code: Some("US".into()),
+            ..pinned_to(
+                "pia",
+                Server {
+                    name: "shared".into(),
+                    host: "shared".into(),
+                    ip: ip.into(),
+                    city: city.into(),
+                    ..Server::default()
+                },
+            )
+        };
+        let (in_east, bare_east, bare_west) = (at("East", "203.0.113.3"), at("East", ""), at("West", ""));
+        assert_ne!(bare_east.fav_key(), bare_west.fav_key());
+        assert_eq!("East · shared", bare_east.label());
+        let key = |l: &Location| crate::link_picker::cache_key(&crate::model::Route::new("r", l.clone()));
+        assert_ne!(key(&bare_east), key(&bare_west));
+        let all = list(&[&ca, &west, &east]);
+        let ip = |l: &Location, rs: &[Region]| refreshed(l, Some(rs)).map(|s| s.ip);
+        assert_eq!("203.0.113.3", ip(&bare_east, &all).unwrap());
+        assert_eq!("203.0.113.2", ip(&bare_west, &all).unwrap());
+        let moved = region("US", "East", 4);
+        assert_eq!("203.0.113.3", ip(&in_east, &list(&[&moved, &ca, &west, &east])).unwrap());
+        assert_eq!("203.0.113.4", ip(&in_east, &list(&[&ca, &west, &moved])).unwrap());
+        for unsure in [list(&[&ca, &west, &east, &moved]), list(&[&ca, &west])] {
+            assert!(matches!(ip(&bare_east, &unsure), Err(Error::Unsupported(_))));
+        }
     }
 
     #[test]
