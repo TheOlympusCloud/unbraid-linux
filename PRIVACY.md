@@ -69,9 +69,10 @@ connects to, and why.
 - **Tailscale**, when you turn it on: its control server (Tailscale's own, or your Headscale server), the relay servers
   that the control server names, and your own devices. The engine is built without Tailscale's log upload.
 - **Connection checks**, while connected. Through each tunnel, a small STUN query to `stun.l.google.com` or
-  `stun.cloudflare.com`, or a TLS handshake with `www.google.com`, shows that the tunnel still carries traffic. When
-  every tunnel fails, one HTTPS request to `www.google.com` over your own network tells whether your network or the
-  servers are down. When that fails too and a Mullvad route uses *Disguise*, Mullvad's fixed address above is asked.
+  `stun.cloudflare.com`, or a TLS handshake with `www.google.com` or `www.cloudflare.com`, shows that the tunnel still
+  carries traffic. When every tunnel fails, an HTTPS request to `www.google.com` over your own network, and one to
+  `www.cloudflare.com` if that fails, tells whether your network or the servers are down. When both fail and a Mullvad
+  route uses *Disguise*, Mullvad's fixed address above is asked.
 - **Your exits' addresses**, while Routes is on screen. After a connect, a server change, or when a tunnel answers
   again, one request through each tunnel to Cloudflare's trace page (`www.cloudflare.com` or `one.one.one.one`) shows the
   address the tunnel leaves from. It is never made for Direct.

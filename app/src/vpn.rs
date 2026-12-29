@@ -99,6 +99,9 @@ pub struct VpnState {
     /// Own servers that stopped reaching the internet ([`health::failing`]), and routes in Mullvad's disguise whose latest
     /// check failed.
     pub not_answering: IndexSet<String>,
+    /// Routes whose latest check answered, and those whose latest failed, through this engine start on this network.
+    pub passed: IndexSet<String>,
+    pub failed: IndexSet<String>,
     /// The running proxies on this computer that nothing goes through now, by route, and why ([`crate::socks5`]).
     pub proxies: IndexMap<String, String>,
     /// Connecting again after a loss, with the engine refusing all but Direct apps until then ([`Session::lose`]).
@@ -112,10 +115,16 @@ pub struct VpnState {
 }
 
 impl VpnState {
-    /// After every engine start, numbered `engine`: no own server has failed through this one yet.
+    /// After every engine start, numbered `engine`: no route has been checked through this one yet.
     fn restarted(&mut self, engine: i32) {
         self.engine = engine;
-        self.not_answering.clear();
+        self.unchecked();
+    }
+
+    /// What the checks found no longer holds. True if they had found anything.
+    fn unchecked(&mut self) -> bool {
+        let found = [&mut self.not_answering, &mut self.passed, &mut self.failed];
+        found.into_iter().fold(false, |any, set| any | !std::mem::take(set).is_empty())
     }
 
     /// Whether provider route `r`'s tunnel stopped answering, or it is a proxy nothing goes through now: its exit isn't
@@ -521,22 +530,24 @@ impl Checks {
             self.history.clear();
         }
         live.failing.write().unwrap().clear();
-        live.state.send_if_modified(|v| {
-            let clear = |set: &mut IndexSet<String>| !std::mem::take(set).is_empty();
-            !same && clear(&mut v.not_answering) | (!keep && clear(&mut v.dropping))
-        });
+        live.state
+            .send_if_modified(|v| !same && v.unchecked() | (!keep && !std::mem::take(&mut v.dropping).is_empty()));
         now + health::GRACE
     }
 }
 
 /// A health round's answers.
+#[derive(Default)]
 struct Round {
     /// The engine start and the network they were made on.
     engine: i32,
     network: Option<String>,
     regular: bool,
+    /// Every tag asked, and those that didn't answer, whatever the reason.
+    asked: IndexSet<String>,
+    failed: IndexSet<String>,
+    /// The tags it judges, and those to blame; none when it was most likely the computer's own network.
     checked: IndexSet<String>,
-    /// Tags that didn't answer; none when it was most likely the computer's own network.
     down: Option<IndexSet<String>>,
     now: i64,
     /// Tag → its routes, and tag → its servers as checked ("provider|ip"), before a reload could swap them.
@@ -1553,6 +1564,18 @@ impl Session {
         }
         c.last = r.now;
         let s = self.live.running()?;
+        let ids = |tags: &dyn Fn(&String) -> bool| -> IndexSet<String> {
+            r.by_tag.iter().filter(|(t, _)| r.asked.contains(*t) && tags(t)).flat_map(|(_, ids)| ids.clone()).collect()
+        };
+        let (asked, failed) = (ids(&|_| true), ids(&|t| r.failed.contains(t)));
+        self.live.state.send_if_modified(|v| {
+            let was = (v.passed.clone(), v.failed.clone());
+            v.passed.retain(|id| !asked.contains(id));
+            v.failed.retain(|id| !asked.contains(id));
+            v.passed.extend(asked.difference(&failed).cloned());
+            v.failed.extend(failed);
+            (&was.0, &was.1) != (&v.passed, &v.failed)
+        });
         // A tunnel, named after the route it is for, starts over once the user points that route elsewhere.
         for t in r.by_tag.keys() {
             let to = t.strip_prefix("r-").and_then(|id| place(&s, id)).cloned();
@@ -2118,7 +2141,7 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
         }
         // Own servers may well answer on the new network, or once there is one again.
         if basis.as_ref().is_some_and(|(_, n)| *n != network) {
-            live.state.send_if_modified(|v| !std::mem::take(&mut v.not_answering).is_empty());
+            live.state.send_if_modified(VpnState::unchecked);
         }
         let on = live.state.borrow().phase == Phase::On;
         if !on || network.is_none() || speed_test::testing() {
@@ -2176,33 +2199,37 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
         };
         // A regular round checks every tunnel, a quick one only those due again.
         let due = |t: &String| c.streaks.get(t).and_then(|s| health::due(s, c.hold(t))).is_some_and(|d| d <= now);
-        let checked: IndexSet<String> = by_tag
-            .iter()
-            .filter(|(t, ids)| !ids.iter().any(settling) && (regular || due(t)))
-            .map(|(t, _)| t.clone())
-            .collect();
-        if checked.is_empty() {
+        let judged: ByTag = by_tag.clone().into_iter().filter(|(_, ids)| !ids.iter().any(settling)).collect();
+        let asked: IndexSet<String> = judged.keys().filter(|t| regular || due(t)).cloned().collect();
+        if asked.is_empty() {
             if regular {
                 round = now + jitter() * c.slow;
             }
             continue;
         }
-        let answered = reachable(&checked).await;
-        let failed: IndexSet<String> = checked.iter().filter(|t| answered.get(*t) != Some(&true)).cloned().collect();
+        let answered = reachable(&asked).await;
+        let failed: IndexSet<String> = asked.iter().filter(|t| answered.get(*t) != Some(&true)).cloned().collect();
         // Mullvad's API gets 4 s to answer: without it, only this round's say is lost.
         let api = async || {
             let asked = tokio::task::spawn_blocking(mullvad::reachable);
             matches!(tokio::time::timeout(Duration::from_secs(4), asked).await, Ok(Ok(true)))
         };
         let direct = async || health::direct(network.as_deref()).await;
-        let (checked, down) = health::blame_with_provider(failed, checked, &its, direct, api).await;
+        let (checked, mut down) = health::blame_with_provider(failed.clone(), asked.clone(), &its, direct, api).await;
+        if let (None, false, Some(running)) = (&down, regular, &running)
+            && basis == Some((live.state.borrow().engine, net.network()))
+        {
+            let (passed, saved) = (live.state.borrow().passed.clone(), store.current());
+            let probe = async |tag: &str| health::reachable(tag).await;
+            down = health::blame_with_witness(&checked, &judged, &passed, (running, &saved), probe).await;
+        }
         now = clock::elapsed_realtime();
         if asleep() - slept >= health::SLEPT {
             grace = c.restart(live, now, false, now - c.last < health::KEPT);
             round = grace;
             continue;
         }
-        let r = Round { engine, network, regular, checked, down, now, by_tag, servers };
+        let r = Round { engine, network, regular, asked, failed, checked, down, now, by_tag, servers };
         let judged = locked(&me, move |s| {
             let mut c = c;
             let m = s.judge(&mut c, &r);
@@ -3256,6 +3283,7 @@ mod tests {
             now,
             by_tag,
             servers,
+            ..Round::default()
         };
         let m = s.judge(&mut c, &r).unwrap();
         assert_eq!(vec!["ch"], m.keep.keys().collect::<Vec<_>>());
@@ -3406,7 +3434,8 @@ mod tests {
         for t in &down {
             c.streaks.insert(t.clone(), Streak { fails: 3, since: now - 61_000, last: now - 20_000 });
         }
-        Round { engine, network: None, regular, checked, down: Some(down), now, by_tag, servers }
+        let (asked, failed) = (checked.clone(), down.clone());
+        Round { engine, network: None, regular, asked, failed, checked, down: Some(down), now, by_tag, servers }
     }
 
     /// A route moved after each wait and still dead doesn't work on this network: it is said to, and no longer moved or
@@ -3762,16 +3791,42 @@ mod tests {
             let checked: IndexSet<String> = by_tag.keys().cloned().collect();
             let down = Some(if ok { IndexSet::new() } else { checked.clone() });
             let now = c.last + 30_000;
-            assert!(
-                s.judge(&mut c, &Round { engine, network: None, regular: true, checked, down, now, by_tag, servers })
-                    .is_none()
-            );
+            let r = Round { engine, regular: true, checked, down, now, by_tag, servers, ..Round::default() };
+            assert!(s.judge(&mut c, &r).is_none());
             s.live.state().not_answering.len()
         };
         assert_eq!([0, 1, 0], [true, false, true].map(|ok| check(&mut s, ok)));
         let plain = Setup { opts: IndexMap::new(), ..mullvad_setup(false) };
         connected(&mut s, &plain);
         assert_eq!(0, check(&mut s, false));
+    }
+
+    /// What each route's latest check found, whether or not its server is blamed for it; a route left out of a round
+    /// keeps what the one before found. An engine start says nothing of any yet.
+    #[tokio::test]
+    async fn each_routes_latest_check_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        connected(&mut s, &mullvad_setup(false));
+        s.links = [("mv".to_string(), through_shadowsocks("45.142.26.2"))].into();
+        *s.live.tags.write().unwrap() = [("mv".to_string(), "r-mv".to_string())].into();
+        let mut c = Checks { slow: 1, ..Checks::default() };
+        let mut found = |s: &mut Session, failed: Option<bool>| {
+            let (engine, _, by_tag, servers) = s.checked_tags();
+            let asked: IndexSet<String> = by_tag.keys().filter(|_| failed.is_some()).cloned().collect();
+            let failed = if failed == Some(true) { asked.clone() } else { IndexSet::new() };
+            let r = Round { engine, now: c.last + 30_000, asked, failed, by_tag, servers, ..Round::default() };
+            assert!(s.judge(&mut c, &r).is_none(), "no server is blamed");
+            let v = s.live.state();
+            (v.passed.len(), v.failed.len())
+        };
+        assert_eq!((0, 0), found(&mut s, None));
+        assert_eq!((1, 0), found(&mut s, Some(false)));
+        assert_eq!((0, 1), found(&mut s, Some(true)));
+        assert_eq!((0, 1), found(&mut s, None));
+        assert_eq!((1, 0), found(&mut s, Some(false)));
+        s.live.state.send_modify(|v| v.restarted(9));
+        assert!(s.live.state().passed.is_empty());
     }
 
     /// Mullvad-owned servers only, turned on or with a new list that says others are: a running route on another server
@@ -3842,7 +3897,10 @@ mod tests {
         let ids = |id: &str| IndexSet::from([id.to_string()]);
         let after = |keep, same| {
             let live = Live::default();
-            live.state.send_modify(|v| (v.dropping, v.not_answering, v.stalled) = (ids("a"), ids("b"), ids("c")));
+            live.state.send_modify(|v| {
+                (v.dropping, v.not_answering, v.stalled) = (ids("a"), ids("b"), ids("c"));
+                (v.passed, v.failed) = (ids("a"), ids("b"));
+            });
             *live.failing.write().unwrap() = ids("nord|x");
             let mut c = Checks { slow: 1, ..Checks::default() };
             c.streaks.insert("r-a".into(), Streak::default());
@@ -3852,6 +3910,7 @@ mod tests {
             assert!(c.streaks.is_empty() && live.failing().is_empty() && c.moves.len() == 1);
             let v = live.state();
             assert_eq!(1, v.stalled.len());
+            assert_eq!([v.not_answering.len(); 2], [v.passed.len(), v.failed.len()]);
             (v.dropping.len(), v.not_answering.len(), c.history.len())
         };
         assert_eq!((0, 0, 0), after(false, false)); // a new network, or a start of any other kind

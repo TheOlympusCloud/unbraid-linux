@@ -38,6 +38,7 @@ pub fn failing(
 }
 
 const SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+const SITES: [&str; 2] = ["www.google.com", "www.cloudflare.com"];
 
 /// One check's whole budget; a slower answer counts as none.
 pub const BUDGET: i64 = 8_000;
@@ -54,37 +55,49 @@ pub const SLEPT: i64 = 6_000;
 /// After a sleep, results older than this no longer count (ms): the computer may have slept all night.
 pub const KEPT: i64 = 3_600_000;
 
-/// Some networks and providers block STUN, so HTTPS is tried too, from 3 s on; the first answer wins and stops the
-/// others. Never takes much longer than [`BUDGET`]. A tunnel that carries TCP only (a Shadowsocks plugin) gets HTTPS
-/// alone: the engine would send STUN straight to its server, past the plugin.
+/// Some networks and providers block STUN, so HTTPS is tried too, from 3 s on, and a second site 2 s after the first,
+/// for an exit where one of them is blocked; the first answer wins and stops the others. Never takes much longer than
+/// [`BUDGET`]. A tunnel that carries TCP only (a Shadowsocks plugin) gets HTTPS alone: the engine would send STUN
+/// straight to its server, past the plugin.
 pub async fn reachable(tag: &str) -> bool {
     let (stun, web) = (tag.to_string(), tag.to_string());
     let binding = move |server| {
         let t = stun.clone();
         async move { binding(server, &t).await }
     };
-    first_answer(!tcp_only(tag), binding, async move { https(&web).await }).await
+    let https = move |site| {
+        let t = web.clone();
+        async move { https(&t, site).await }
+    };
+    first_answer(!tcp_only(tag), binding, https).await
 }
 
 fn tcp_only(tag: &str) -> bool {
     live().tcp_only.read().unwrap().contains(tag)
 }
 
-async fn first_answer<S, H>(udp: bool, stun: impl Fn(&'static str) -> S, https: H) -> bool
+async fn first_answer<S, H>(udp: bool, stun: impl Fn(&'static str) -> S, https: impl Fn(&'static str) -> H) -> bool
 where
     S: Future<Output = bool> + Send + 'static,
     H: Future<Output = bool> + Send + 'static,
 {
     let mut checks = JoinSet::new();
-    for server in SERVERS.into_iter().filter(|_| udp) {
-        checks.spawn(stun(server));
+    let after = |ms: u64| tokio::time::sleep(Duration::from_millis(ms));
+    // A quick answer saves a second lookup and STUN session on every healthy tunnel.
+    for (server, wait) in SERVERS.into_iter().zip([0, 250]).filter(|_| udp) {
+        let binding = stun(server);
+        checks.spawn(async move {
+            after(wait).await;
+            binding.await
+        });
     }
-    checks.spawn(async move {
-        if udp {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-        }
-        https.await
-    });
+    for (site, wait) in SITES.into_iter().zip([0, 2_000]) {
+        let handshake = https(site);
+        checks.spawn(async move {
+            after(wait + if udp { 3_000 } else { 0 }).await;
+            handshake.await
+        });
+    }
     let first = async {
         while let Some(answered) = checks.join_next().await {
             if answered.unwrap_or(false) {
@@ -96,16 +109,14 @@ where
     tokio::time::timeout(Duration::from_millis(BUDGET as u64), first).await.unwrap_or(false)
 }
 
-/// A TLS handshake with a well-known site through `tag`, over the app's own way into that exit ([`crate::probe`]).
-async fn https(tag: &str) -> bool {
+/// A TLS handshake with `site` through `tag`, over the app's own way into that exit ([`crate::probe`]).
+async fn https(tag: &str, site: &'static str) -> bool {
     let t = tag.to_string();
-    probe::cancellable(move |raw| probe::open(&t, "www.google.com", 443, 5_000, raw, None).map(|c| c.close()))
-        .await
-        .is_ok()
+    probe::cancellable(move |raw| probe::open(&t, site, 443, 5_000, raw, None).map(|c| c.close())).await.is_ok()
 }
 
-/// Tunnels a round's failures may be blamed on: none when every checked tunnel failed and so did a plain HTTPS request
-/// over the computer's own network (`direct`), since then it is that network that is down, not the servers.
+/// Tunnels a round's failures may be blamed on: none when every checked tunnel failed and neither site answered over the
+/// computer's own network (`direct`), since then it is likely that network that is down, not the servers.
 pub async fn blame(
     down: IndexSet<String>,
     checked: &IndexSet<String>,
@@ -116,7 +127,7 @@ pub async fn blame(
 
 /// As [`blame`], also saying which of the `checked` tunnels the round judges. When not even the computer's own network
 /// seemed to work, a `provider` that answers over it says otherwise: then the tunnels it can speak for (`its`) are blamed,
-/// and the others left alone. A network can block the site [`direct`] asks and still work.
+/// and the others left alone. A network can block the sites [`direct`] asks and still work.
 pub async fn blame_with_provider(
     down: IndexSet<String>,
     checked: IndexSet<String>,
@@ -129,6 +140,27 @@ pub async fn blame_with_provider(
         None if !scoped.is_empty() && provider().await => (scoped.clone(), Some(scoped)),
         down => (checked, down),
     }
+}
+
+/// A quick round of only failures, `checked`, that not even the computer's own network explained can ask one other of the
+/// tunnels `by_tag` (tag → its routes): one with a route that `passed` its latest check, as `running` has it and `saved`
+/// still does. Only a fresh answer counts, and only the `checked` tunnels are blamed then.
+pub async fn blame_with_witness(
+    checked: &IndexSet<String>,
+    by_tag: &IndexMap<String, Vec<String>>,
+    passed: &IndexSet<String>,
+    (running, saved): (&Setup, &Setup),
+    probe: impl AsyncFnOnce(&str) -> bool,
+) -> Option<IndexSet<String>> {
+    let active: IndexSet<&str> = saved.active_routes().into_iter().map(|r| r.id.as_str()).collect();
+    // What a check is about: everything but the route's colour.
+    let as_checked = |s: &Setup, id: &str| s.route(Some(id)).map(|r| Route { hue: 0, ..r.clone() });
+    let answers = |id: &String| {
+        let now = as_checked(saved, id).filter(|r| active.contains(id.as_str()) && eligible(r));
+        passed.contains(id) && now.is_some() && now == as_checked(running, id)
+    };
+    let (witness, _) = by_tag.iter().find(|(t, ids)| !checked.contains(*t) && ids.iter().any(answers))?;
+    probe(witness).await.then(|| checked.clone())
 }
 
 /// Of the tunnels `by_tag` (tag → its routes), those Mullvad's API can speak for: in its Shadowsocks disguise, which
@@ -248,19 +280,23 @@ pub fn ends(m: Option<&Moves>, history: &[bool]) -> bool {
     settled(history) && !m.is_some_and(doesnt_work)
 }
 
-/// One HTTPS request over `network` itself, past every tunnel: the engine sends the app's own traffic out directly.
+/// HTTPS over `network` itself, past every tunnel: the engine sends the app's own traffic out directly.
 pub async fn direct(network: Option<&str>) -> bool {
     if network.is_none() {
         return false;
     }
-    tokio::task::spawn_blocking(|| match crate::http::get("https://www.google.com/generate_204", &[]) {
+    let answers = |url: &str| match crate::http::get(url, &[]) {
         Ok(_) => true,
         // A redirect isn't followed, but it is an answer.
         Err(Error::Status { code }) => (200..=399).contains(&code),
         Err(_) => false,
-    })
-    .await
-    .unwrap_or(false)
+    };
+    tokio::task::spawn_blocking(move || online(answers)).await.unwrap_or(false)
+}
+
+/// Where Google is blocked, another site can still show that the computer is online.
+fn online(answers: impl Fn(&str) -> bool) -> bool {
+    ["https://www.google.com/generate_204", "https://www.cloudflare.com/robots.txt"].into_iter().any(answers)
 }
 
 /// Held by each STUN check until the engine reports on it, which it does once it holds the running tunnel: a restart
@@ -352,6 +388,72 @@ mod tests {
         assert_eq!((set(&all), Some(set(&its))), judged(&its, &its, None, None).await);
         assert_eq!((set(&all), None), judged(&all, &[], Some(false), None).await);
         assert_eq!((set(&all), Some(set(&[]))), judged(&[], &its, None, None).await);
+    }
+
+    /// Without Google the other site is asked; only when neither answers is it the network that is down.
+    #[tokio::test]
+    async fn a_network_without_google_can_still_be_online() {
+        let (google, cloudflare) = ("https://www.google.com/generate_204", "https://www.cloudflare.com/robots.txt");
+        for (up, asked) in [
+            (&[google, cloudflare][..], &[google][..]),
+            (&[cloudflare], &[google, cloudflare]),
+            (&[], &[google, cloudflare]),
+        ] {
+            let seen = std::cell::RefCell::new(vec![]);
+            let direct = async || {
+                online(|url| {
+                    seen.borrow_mut().push(url.to_string());
+                    up.contains(&url)
+                })
+            };
+            let all = set(&["a", "b"]);
+            assert_eq!((!up.is_empty()).then(|| all.clone()), blame(all.clone(), &all, direct).await);
+            assert_eq!(asked, *seen.borrow());
+        }
+    }
+
+    /// While not even the computer's own network seems to work, another exit's fresh answer confirms each of a tunnel's
+    /// quick failures; its silence, or an exit no longer checked or saved with other settings, says nothing.
+    #[tokio::test]
+    async fn quick_failures_need_one_fresh_answer_from_another_eligible_exit() {
+        use crate::compiler::tests::strs;
+        let own = |allowed: &[&str]| Route {
+            wg: Some(crate::model::WgPeer::new("w", "k", vec![], "p", "h.example:51820", strs(allowed))),
+            ..Route::new("b", Location::default())
+        };
+        let ran = Setup {
+            routes: vec![over("a", "nord"), own(&["0.0.0.0/0"]), over("c", "ivpn")],
+            default_route: "a".into(),
+            apps: [("one", "b"), ("two", "c")].map(|(a, r)| (a.to_string(), r.to_string())).into(),
+            ..Setup::default()
+        };
+        let by_tag: IndexMap<String, Vec<String>> =
+            [("A", "a"), ("B", "b"), ("C", "c")].map(|(t, id)| (t.to_string(), vec![id.to_string()])).into();
+        let failed = set(&["A"]);
+        let quick = async |passed: &[&str], saved: &Setup, ok: bool| {
+            let mut asked = vec![];
+            let probe = async |t: &str| {
+                asked.push(t.to_string());
+                ok
+            };
+            let blamed = blame_with_witness(&failed, &by_tag, &set(passed), (&ran, saved), probe).await;
+            (blamed, asked)
+        };
+        let mut streak = next(&Streak::default(), false, 0);
+        for now in [10_000, 20_000, 60_000] {
+            assert_eq!((Some(failed.clone()), strs(&["B"])), quick(&["b", "c"], &ran, true).await);
+            streak = next(&streak, false, now);
+        }
+        assert!(dead(&streak, 60_000, 0));
+        assert_eq!((None, strs(&["B"])), quick(&["b", "c"], &ran, false).await);
+        assert_eq!((None, vec![]), quick(&["a"], &ran, true).await, "none but the one that fails");
+        let with = |r: Route| Setup { routes: vec![over("a", "nord"), r, over("c", "ivpn")], ..ran.clone() };
+        assert_eq!((None, vec![]), quick(&["b"], &with(own(&["10.0.0.0/8"])), true).await, "not checked any more");
+        assert_eq!((None, vec![]), quick(&["b"], &with(over("b", "nord")), true).await, "another tunnel now");
+        let unused = Setup { apps: IndexMap::new(), ..ran.clone() };
+        assert_eq!((None, vec![]), quick(&["b", "c"], &unused, true).await);
+        let recoloured = with(Route { hue: 7, ..own(&["0.0.0.0/0"]) });
+        assert_eq!((Some(failed.clone()), strs(&["B"])), quick(&["b"], &recoloured, true).await);
     }
 
     fn over(id: &str, provider: &str) -> Route {
@@ -535,6 +637,7 @@ mod tests {
             s: Streak,
             history: Vec<bool>,
             moves: i32,
+            stalled: bool,
         }
         impl Route {
             // As the connection does: checked every 10 s, regular checks counted in the history once a minute.
@@ -546,12 +649,17 @@ mod tests {
                         (self.m, self.hold) = (None, 0);
                     }
                 }
-                if dead(&self.s, self.clock, self.hold) {
+                let dead = dead(&self.s, self.clock, self.hold);
+                if dead {
                     let m = moved(self.m.unwrap_or_default(), self.clock);
                     (self.m, self.hold) = (Some(m), m.hold);
                     self.moves += i32::from(!doesnt_work(&m));
                     self.s = Streak::default();
                 }
+                let on = |yes: bool| if yes { set(&["r"]) } else { set(&[]) };
+                let settled = settled(&self.history);
+                let warned = failing(&on(self.stalled), &on(self.given_up()), &on(settled), &on(dead));
+                self.stalled = !warned.is_empty();
                 self.clock += 10_000;
             }
             fn given_up(&self) -> bool {
@@ -562,9 +670,16 @@ mod tests {
         while !r.given_up() {
             r.check(false);
         }
-        assert_eq!(5, r.moves);
-        (0..4 * 6).for_each(|_| r.check(true)); // four minutes of answers
-        assert!(settled(&r.history) && r.given_up());
+        assert_eq!((5, true), (r.moves, r.stalled));
+        r.history.clear(); // an edit restarted the engine
+        (0..2 * 6).for_each(|_| r.check(true));
+        assert!(r.stalled);
+        (0..6).for_each(|_| r.check(true)); // the third regular answer
+        assert!(settled(&r.history) && r.given_up() && !r.stalled);
+        (0..6).for_each(|_| r.check(false)); // one missed regular check, still within the minute to recover
+        assert!(!r.stalled);
+        r.check(false);
+        assert!(r.stalled);
         (0..6 * 60 * 6).for_each(|_| r.check(false)); // then six hours of failures
         assert_eq!((5, true), (r.moves, r.given_up()));
         // Still being moved: three answers end the run, so a later failure starts from the first wait again.
@@ -702,14 +817,55 @@ mod tests {
             }
         };
         let start = tokio::time::Instant::now();
-        assert!(first_answer(false, stun(true), async { true }).await);
-        assert!(!first_answer(false, stun(true), async { false }).await);
+        assert!(first_answer(false, stun(true), |_| async { true }).await);
         assert_eq!((0, 0), (ASKED.load(Ordering::SeqCst), start.elapsed().as_secs()));
-        assert!(first_answer(true, stun(true), async { false }).await);
-        assert_eq!(0, start.elapsed().as_secs());
+        assert!(!first_answer(false, stun(true), |_| async { false }).await);
+        assert_eq!((0, 2), (ASKED.load(Ordering::SeqCst), start.elapsed().as_secs()));
         // STUN blocked: HTTPS answers from 3 s on.
-        assert!(first_answer(true, stun(false), async { true }).await);
-        assert_eq!((4, 3), (ASKED.load(Ordering::SeqCst), start.elapsed().as_secs()));
+        assert!(first_answer(true, stun(false), |_| async { true }).await);
+        assert_eq!((2, 5), (ASKED.load(Ordering::SeqCst), start.elapsed().as_secs()));
+    }
+
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+    /// What a check asks: noted, then answered if it is in `answers`, else silent for good or refused.
+    fn noted(
+        asked: &Asked,
+        answers: &'static [&'static str],
+        silent: bool,
+    ) -> impl Fn(&'static str) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let asked = asked.clone();
+        move |to| {
+            let asked = asked.clone();
+            Box::pin(async move {
+                asked.lock().unwrap().push(to);
+                if silent && !answers.contains(&to) {
+                    std::future::pending::<()>().await;
+                }
+                answers.contains(&to)
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quick_binding_skips_the_second_server_but_silence_does_not() {
+        for (up, n) in [(&SERVERS, 1), (&["stun.cloudflare.com:3478"; 2], 2)] {
+            let asked = Asked::default();
+            assert!(first_answer(true, noted(&asked, up, true), |_| async { false }).await);
+            assert_eq!(SERVERS[..n], *asked.lock().unwrap());
+        }
+    }
+
+    /// An exit where one of the two sites is blocked, refused or left silent, still works.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_site_is_asked_when_the_first_does_not_answer() {
+        for (up, silent, n) in [(&SITES[..], false, 1), (&SITES[1..], false, 2), (&SITES[1..], true, 2)] {
+            for udp in [false, true] {
+                let asked = Asked::default();
+                assert!(first_answer(udp, |_| async { false }, noted(&asked, up, silent)).await);
+                assert_eq!(SITES[..n], *asked.lock().unwrap());
+            }
+        }
     }
 
     /// A restart that turns a tunnel TCP-only waits for the STUN checks asked for before it, but not forever for one the
