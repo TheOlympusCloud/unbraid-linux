@@ -246,18 +246,25 @@ index ce43d9f..3b04f75 100644
  	relay, err := startWorkerDaemonRelay(workerDaemonRelaySocketPath, parent, func(relayError error) {
  		select {
 diff --git a/experimental/boxdd/desktop_service.go b/experimental/boxdd/desktop_service.go
-index 1942f9f..ee4d7dd 100644
+index 1942f9f..f426fbd 100644
 --- a/experimental/boxdd/desktop_service.go
 +++ b/experimental/boxdd/desktop_service.go
-@@ -9,7 +9,6 @@ import (
+@@ -5,11 +5,13 @@ import (
+ 	"io/fs"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 
++	"github.com/sagernet/sing-box/adapter"
  	C "github.com/sagernet/sing-box/constant"
  	"github.com/sagernet/sing-box/experimental/locale"
  	E "github.com/sagernet/sing/common/exceptions"
 -	"github.com/sagernet/tailscale/atomicfile"
++	"github.com/sagernet/sing/service"
  
  	"google.golang.org/grpc/codes"
  	"google.golang.org/grpc/status"
-@@ -57,6 +56,10 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
+@@ -57,6 +59,10 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
  	if err != nil {
  		return nil, err
  	}
@@ -268,7 +275,7 @@ index 1942f9f..ee4d7dd 100644
  	s.daemon.lifecycleAccess.Lock()
  	defer s.daemon.lifecycleAccess.Unlock()
  	if s.daemon.closed {
-@@ -69,6 +72,9 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
+@@ -69,6 +75,9 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
  	if ownerUserID != "" && ownerUserID != identity.UserID {
  		return nil, status.Error(codes.PermissionDenied, "the service is owned by another user")
  	}
@@ -278,7 +285,7 @@ index 1942f9f..ee4d7dd 100644
  	err = s.daemon.preparePlatformOwnerLocked(identity)
  	if err != nil {
  		return nil, err
-@@ -94,7 +100,11 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
+@@ -94,7 +103,11 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
  		return nil, s.daemon.cleanFailedStartLocked(identity.UserID, mergedOptions, err)
  	}
  	directory := userWorkingDirectory(identity.UserID)
@@ -291,7 +298,7 @@ index 1942f9f..ee4d7dd 100644
  	optionsError := saveStartOptions(identity.UserID, mergedOptions)
  	if configError != nil || optionsError != nil {
  		return nil, s.daemon.cleanFailedStartLocked(identity.UserID, mergedOptions, E.Errors(configError, optionsError))
-@@ -107,6 +117,10 @@ func (s *desktopService) ClaimService(ctx context.Context, empty *emptypb.Empty)
+@@ -107,6 +120,10 @@ func (s *desktopService) ClaimService(ctx context.Context, empty *emptypb.Empty)
  	if err != nil {
  		return nil, err
  	}
@@ -302,7 +309,7 @@ index 1942f9f..ee4d7dd 100644
  	s.daemon.lifecycleAccess.Lock()
  	defer s.daemon.lifecycleAccess.Unlock()
  	if s.daemon.closed {
-@@ -130,6 +144,9 @@ func (s *desktopService) ClaimService(ctx context.Context, empty *emptypb.Empty)
+@@ -130,6 +147,9 @@ func (s *desktopService) ClaimService(ctx context.Context, empty *emptypb.Empty)
  	if ownerUserID != "" {
  		return nil, status.Error(codes.Aborted, "the service was claimed by another user")
  	}
@@ -312,7 +319,7 @@ index 1942f9f..ee4d7dd 100644
  	err = s.daemon.configureWorkingDirectoryLocked(userWorkingDirectory(identity.UserID))
  	if err != nil {
  		return nil, err
-@@ -150,6 +167,10 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
+@@ -150,6 +170,10 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
  	if err != nil {
  		return nil, err
  	}
@@ -323,7 +330,7 @@ index 1942f9f..ee4d7dd 100644
  	s.daemon.lifecycleAccess.Lock()
  	if s.daemon.closed {
  		s.daemon.lifecycleAccess.Unlock()
-@@ -160,6 +181,10 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
+@@ -160,6 +184,10 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
  		s.daemon.lifecycleAccess.Unlock()
  		return nil, err
  	}
@@ -334,7 +341,7 @@ index 1942f9f..ee4d7dd 100644
  	if ownerUserID == "" || ownerUserID == identity.UserID {
  		err = s.takeOverServiceLocked(identity, ownerUserID)
  		s.daemon.lifecycleAccess.Unlock()
-@@ -189,6 +214,22 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
+@@ -189,6 +217,22 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
  	return &emptypb.Empty{}, nil
  }
  
@@ -357,6 +364,40 @@ index 1942f9f..ee4d7dd 100644
  func (s *desktopService) takeOverServiceLocked(identity peerIdentity, ownerUserID string) error {
  	if ownerUserID == identity.UserID {
  		err := s.daemon.preparePlatformOwnerLocked(identity)
+@@ -345,7 +389,8 @@ func (s *desktopService) DestroyWorkingDirectory(ctx context.Context, empty *emp
+ 	if s.daemon.closed {
+ 		return nil, os.ErrClosed
+ 	}
+-	if s.daemon.startedService.Instance() != nil {
++	instance := s.daemon.startedService.Instance()
++	if instance != nil && runsTailscale(instance.Context()) {
+ 		return nil, status.Error(codes.FailedPrecondition, "the service must be stopped before destroying the working directory")
+ 	}
+ 	ownerUserID, err := loadOwner()
+@@ -356,6 +401,10 @@ func (s *desktopService) DestroyWorkingDirectory(ctx context.Context, empty *emp
+ 		return nil, status.Error(codes.PermissionDenied, "the service is owned by another user")
+ 	}
+ 	directory := userWorkingDirectory(identity.UserID)
++	if instance != nil {
++		// Unbraid: beside a service that runs without Tailscale, only what its node left goes.
++		return &emptypb.Empty{}, E.Errors(os.RemoveAll(filepath.Join(directory, "tailscale")), os.RemoveAll(filepath.Join(directory, "Taildrop")))
++	}
+ 	err = s.daemon.configureWorkingDirectoryLocked(workingDirectory)
+ 	if err != nil {
+ 		return nil, err
+@@ -372,6 +421,12 @@ func (s *desktopService) DestroyWorkingDirectory(ctx context.Context, empty *emp
+ 	return &emptypb.Empty{}, nil
+ }
+ 
++func runsTailscale(ctx context.Context) bool {
++	return slices.ContainsFunc(service.FromContext[adapter.EndpointManager](ctx).Endpoints(), func(endpoint adapter.Endpoint) bool {
++		return endpoint.Type() == C.TypeTailscale
++	})
++}
++
+ func directorySize(root string) (int64, error) {
+ 	var size int64
+ 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 diff --git a/experimental/boxdd/main.go b/experimental/boxdd/main.go
 index 40df83a..8878ed5 100644
 --- a/experimental/boxdd/main.go
@@ -4108,10 +4149,10 @@ index 0000000..b624029
 +}
 diff --git a/experimental/boxdd/unbraid_test.go b/experimental/boxdd/unbraid_test.go
 new file mode 100644
-index 0000000..431ad08
+index 0000000..b172e49
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_test.go
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,257 @@
 +//go:build linux
 +
 +package main
@@ -4314,5 +4355,58 @@ index 0000000..431ad08
 +		if (err == nil) != allowed || handled == allowed {
 +			t.Errorf("%s: handled %v, %v", address, handled, err)
 +		}
++	}
++}
++
++// Signing out of Tailscale while the other routes stay up: the node goes, unless the service still runs it.
++func TestUnbraidNodeGoesBesideAServiceWithoutIt(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	owner := asUser("1001")
++	start := func(endpoints string) {
++		t.Helper()
++		config := `{"log":{"level":"error"},"endpoints":[` + endpoints + `],"outbounds":[{"type":"direct","tag":"direct"}]}`
++		_, err := s.StartService(owner, &StartServiceRequest{ConfigContent: config})
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	defer s.daemon.startedService.CloseService()
++	start(`{"type":"tailscale","tag":"ts","state_directory":"tailscale","control_url":"http://127.0.0.1:9"}`)
++	directory := userWorkingDirectory("1001")
++	left := []string{filepath.Join(directory, "tailscale", "left"), filepath.Join(directory, "Taildrop", "left")}
++	for _, file := range left {
++		err := os.MkdirAll(filepath.Dir(file), 0o700)
++		if err == nil {
++			err = os.WriteFile(file, nil, 0o600)
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	_, err := s.DestroyWorkingDirectory(owner, nil)
++	if status.Code(err) != codes.FailedPrecondition {
++		t.Fatalf("with Tailscale running: %v", err)
++	}
++	start("")
++	_, err = s.DestroyWorkingDirectory(asUser("1002"), nil)
++	if status.Code(err) != codes.PermissionDenied {
++		t.Fatalf("another user: %v", err)
++	}
++	for _, file := range left {
++		if _, err = os.Stat(file); err != nil {
++			t.Fatal(err)
++		}
++	}
++	_, err = s.DestroyWorkingDirectory(owner, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, file := range left {
++		if _, err = os.Stat(filepath.Dir(file)); !os.IsNotExist(err) {
++			t.Errorf("%s is still there: %v", filepath.Dir(file), err)
++		}
++	}
++	if s.daemon.startedService.Instance() == nil {
++		t.Error("the service stopped")
 +	}
 +}
