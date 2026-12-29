@@ -127,7 +127,9 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         error: match () {
             _ if s.tailscale() && url.is_some_and(|u| ts_login::control(u).is_none()) => ts_login::CONTROL_ERROR.into(),
             _ if i.ts_key_slow => {
-                "Sign-in hasn't finished. Check the key, your connection and the server address.".into()
+                "Sign-in hasn't finished. The key may have expired or been used already. If it is new, check your \
+                 connection and the server address."
+                    .into()
             }
             _ => String::new(),
         },
@@ -424,7 +426,7 @@ mod tests {
         let g = first(&w);
         assert_eq!(("hs.example.org", "Open registration page"), (g.rows[1].sub.as_str(), g.rows[2].title.as_str()));
         w.ts_key_slow = true;
-        assert!(first(&w).error.contains("Check the key"));
+        assert!(first(&w).error.contains("The key may have expired"));
         w.ts_key_slow = false;
         w.setup.home.ts_control_url = Some("https://hs.example.org:99999".into());
         assert_eq!(ts_login::CONTROL_ERROR, first(&w).error);
