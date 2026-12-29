@@ -148,18 +148,17 @@ pub fn parse(raw: &str, name: &str) -> Result<WgPeer> {
     })
 }
 
-/// Fails unless `p` sends all IPv4 traffic through its peer, as a route (an app's exit) must: 0.0.0.0/0, or ranges
-/// that together cover every address (0.0.0.0/1 and 128.0.0.0/1). Subnet-only profiles belong under Home.
-pub fn require_full_tunnel(p: &WgPeer) -> Result<()> {
+/// Whether `p`'s ranges together cover every IPv4 address; none = one of them is malformed.
+pub fn full_tunnel(p: &WgPeer) -> Option<bool> {
     let mut ranges = p
         .allowed_ips
         .iter()
         .map(|it| {
-            let (a, len) = ipv4(it).ok_or_else(|| invalid(BAD_RANGE))?;
+            let (a, len) = ipv4(it)?;
             let start = a & ((0xFFFF_FFFFu64 << (32 - len)) & 0xFFFF_FFFF);
-            Ok((start, start + (1u64 << (32 - len))))
+            Some((start, start + (1u64 << (32 - len))))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()?;
     ranges.sort_by_key(|(start, _)| *start);
     let mut covered = 0u64; // every address below this is in some range
     for (start, end) in ranges {
@@ -167,13 +166,22 @@ pub fn require_full_tunnel(p: &WgPeer) -> Result<()> {
             covered = covered.max(end);
         }
     }
+    Some(covered >= 1 << 32)
+}
+
+/// Fails unless `p` sends all IPv4 traffic through its peer, as a route (an app's exit) must: 0.0.0.0/0, or ranges
+/// that together cover every address (0.0.0.0/1 and 128.0.0.0/1). Subnet-only profiles belong under Home.
+pub fn require_full_tunnel(p: &WgPeer) -> Result<()> {
     require!(
-        covered >= 1 << 32,
+        full_tunnel(p).ok_or_else(|| invalid(BAD_RANGE))?,
         "{}",
         if p.allowed_ips.iter().any(|it| it.starts_with("0.0.0.0/") || it.starts_with("1.0.0.0/")) {
             "This config leaves out some addresses (private ranges, for example). Use a config whose AllowedIPs is 0.0.0.0/0 for an app's exit".to_string()
         } else {
-            format!("This config only reaches {}; import it under Settings → Home instead", p.allowed_ips.join(", "))
+            format!(
+                "This config only reaches {}; import it under Settings → Local & home access → Home WireGuard tunnel instead",
+                p.allowed_ips.join(", ")
+            )
         }
     );
     Ok(())
@@ -188,6 +196,7 @@ pub fn valid_wg_key(k: &str) -> bool {
 mod tests {
     use super::*;
     use crate::error::Error;
+    use crate::model::{Location, Route};
 
     fn rejects<T: std::fmt::Debug>(why: &str, r: Result<T>) {
         match r {
@@ -308,9 +317,10 @@ mod tests {
         let subnet = parse(&conf("10.0.0.0/24, 192.168.1.0/24", ""), "x").unwrap();
         assert_eq!(vec!["10.0.0.0/24", "192.168.1.0/24"], subnet.allowed_ips);
         rejects(
-            "only reaches 10.0.0.0/24, 192.168.1.0/24; import it under Settings → Home",
+            "only reaches 10.0.0.0/24, 192.168.1.0/24; import it under Settings → Local & home access → Home WireGuard tunnel",
             require_full_tunnel(&subnet),
         );
+        assert!(!Route { wg: Some(subnet), ..Route::new("r", Location::default()) }.checks_internet());
         // Ranges that together cover every IPv4 address are a full tunnel too, in any order, overlapping or not.
         for all in [
             "0.0.0.0/1, 128.0.0.0/1",
@@ -319,7 +329,12 @@ mod tests {
             "0.0.0.0/1, 0.0.0.0/0",
             "0.0.0.0/1, 64.0.0.0/2, 128.0.0.0/1",
         ] {
-            require_full_tunnel(&parse(&conf(all, ""), "x").unwrap()).unwrap();
+            let peer = parse(&conf(all, ""), "x").unwrap();
+            require_full_tunnel(&peer).unwrap();
+            // Its health is checked against the internet, unless the user said otherwise.
+            let r = Route { wg: Some(peer), ..Route::new("r", Location::default()) };
+            assert!(r.checks_internet());
+            assert!(!Route { check_internet: Some(false), ..r }.checks_internet());
         }
         // A malformed range is refused, never silently dropped.
         for bad in ["0.0.0.0/1, 128.0.0.0/1, 999.1.1.1/32", "0.0.0.0/33"] {

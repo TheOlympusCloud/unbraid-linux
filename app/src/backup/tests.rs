@@ -828,6 +828,43 @@ fn a_keyless_server_takes_its_config_only_from_the_same_one() {
     assert_eq!(vec!["s1", "s2"], moved(&|v| v.id = "s7".into(), 1));
 }
 
+/// What an import refuses now stays readable: a server saved by an older version is in its backups.
+#[test]
+fn servers_an_older_version_let_in_are_still_read() {
+    let mut s = full();
+    let o = s.servers[1].ovpn.as_mut().unwrap();
+    o.config = o.config.replace("vpn.example", "YOUR_SERVER_IP") + "remote YOUR_SERVER_IP 1194\nfragment 1300 mtu\n";
+    let o = o.clone();
+    let x = s.servers[2].ss.as_mut().unwrap();
+    (x.plugin, x.plugin_opts) = (Some("v2ray-plugin".into()), Some("mode=quic".into()));
+    let x = x.clone();
+    for r in &mut s.routes {
+        match r.own.as_deref() {
+            Some("s2") => r.ovpn = Some(o.clone()),
+            Some("s3") => r.ss = Some(x.clone()),
+            _ => {}
+        }
+    }
+    let back = through_file(&s, true).setup;
+    assert_eq!((Some(&o), Some(&x)), (back.servers[1].ovpn.as_ref(), back.servers[2].ss.as_ref()));
+}
+
+/// A second link pasted along could end up in a server's name: a backup without keys doesn't carry it, in an older
+/// version's file neither.
+#[test]
+fn a_link_in_a_servers_name_stays_out_of_a_keyless_backup() {
+    const LINK: &str = "One ss://aes-256-gcm:hidden-pass@b.example:443";
+    let mut s = full();
+    s.servers[2].ss.as_mut().unwrap().name = LINK.into();
+    for r in s.routes.iter_mut().filter(|r| r.own.as_deref() == Some("s3")) {
+        r.ss.as_mut().unwrap().name = LINK.into();
+    }
+    let back = through_file(&s, false).setup;
+    assert_eq!("Shadowsocks", back.servers[2].ss.as_ref().unwrap().name);
+    assert!(!format!("{back:?}").contains("hidden-pass"));
+    assert_eq!(LINK, through_file(&s, true).setup.servers[2].ss.as_ref().unwrap().name, "with keys it is all there");
+}
+
 /// Another computer can't say whose a port is there: a proxy's UDP has to be allowed again.
 #[test]
 fn a_proxys_udp_stays_only_with_the_very_same_proxy() {

@@ -4,6 +4,7 @@ use crate::addr;
 use crate::compiler::{CLASH, clashes, home_subnets};
 use crate::dns_rules::Rules;
 use crate::error::{Error, Result};
+use crate::manual;
 use crate::model::{BLOCK, DIRECT, Link, Location, Route, Server, Setup, SsHop, Ways, WgPeer};
 use crate::providers::{
     AUTO_PROTOCOL, ENTRY_OPT, JUNK_COUNT, JUNK_OPT, MTU_MAX, MTU_MIN, MTU_OPT, PORT_OPT, Provider, mtu, nord, proton,
@@ -251,15 +252,18 @@ pub fn pick<'p>(
                 profile: o.clone(),
             })
         } else if let Some(ss) = &r.ss {
-            Ok(Link::Ss {
-                server: Server {
-                    name: ss.name.clone(),
-                    host: ss.server.clone(),
-                    ip: ss.server.clone(),
-                    ..Server::default()
-                },
-                profile: ss.clone(),
-            })
+            match manual::ss_mode_problem(ss) {
+                Some(why) => Err(Error::Unsupported(why.into())),
+                None => Ok(Link::Ss {
+                    server: Server {
+                        name: ss.label(),
+                        host: ss.server.clone(),
+                        ip: ss.server.clone(),
+                        ..Server::default()
+                    },
+                    profile: ss.clone(),
+                }),
+            }
         } else if let Some(f) = &r.forti {
             Ok(Link::Forti {
                 server: Server { name: f.name.clone(), host: f.gateway.clone(), ..Server::default() },
@@ -1834,6 +1838,24 @@ mod tests {
         assert_eq!((1, 0), (during("East"), during("West")));
     }
 
+    /// A saved Shadowsocks server whose plugin the engine can't run is blocked with the reason; the others still run.
+    #[test]
+    fn a_saved_plugin_mode_the_engine_lacks_blocks_its_route_only() {
+        let ss = |opts: &str| crate::model::SsProfile {
+            name: "Box".into(),
+            server: "h.example".into(),
+            port: 443,
+            method: "aes-256-gcm".into(),
+            password: "pw".into(),
+            plugin: Some("v2ray-plugin".into()),
+            plugin_opts: Some(opts.into()),
+        };
+        let route = |id: &str, opts: &str| Route { ss: Some(ss(opts)), ..Route::new(id, Location::default()) };
+        let s = setup(vec![route("ok", "tls;host=h.example"), route("quic", "mode=quic")]);
+        let out = pick_from(&s, &Fake::new(vec![]), &none(), &[]);
+        assert_eq!(vec!["ok"], out.links.keys().collect::<Vec<_>>());
+        assert!(matches!(&out.blocked["quic"], Error::Unsupported(m) if m.contains("WebSocket")));
+    }
 
     #[test]
     fn a_server_is_gone_for_its_protocol() {

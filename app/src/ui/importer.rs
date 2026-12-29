@@ -13,7 +13,7 @@ use std::path::Path;
 
 /// Config files are read up to this size.
 pub const CAP: usize = 64 * 1024;
-pub const UNREADABLE: &str = "Couldn't read that file. Config files must be under 64 KB.";
+pub const UNREADABLE: &str = "Couldn't read that file. Config files can be up to 64 KiB.";
 /// The file chooser's title.
 pub const PICK_TITLE: &str = "Import a WireGuard or OpenVPN config";
 
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(None, d.picked(Some(&wg("0.0.0.0/0")), "nl1"));
         assert_eq!("PureVPN · nl1", d.name);
         assert_eq!(
-            Some("This config only reaches 10.0.0.0/8; import it under Settings → Home instead".to_string()),
+            Some("This config only reaches 10.0.0.0/8; import it under Settings → Local & home access → Home WireGuard tunnel instead".to_string()),
             d.picked(Some(&wg("10.0.0.0/8")), "lan"),
             "a split tunnel is no route"
         );

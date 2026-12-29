@@ -11,7 +11,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -47,7 +47,7 @@ fn plain(raw: &str) -> String {
 
 /// A name typed or read from a file, cleaned and cut to at most `max` characters people see, never inside one.
 pub fn clean_name(raw: &str, max: usize) -> String {
-    take_graphemes(&plain(raw), max)
+    take_graphemes(&plain(raw), max).trim_end().into()
 }
 
 /// `name` cut to at most `max` UTF-16 units, the measure a saved Shadowsocks name is held to ([`length`]), never inside
@@ -106,6 +106,7 @@ const USED: &[&str] = &[
     "verify-x509-name", "tls-version-min", "tls-version-max", "tls-cert-profile", "comp-lzo", "compress", "allow-compression",
     "mssfix", "fragment", "tun-mtu", "reneg-sec", "reneg-bytes", "reneg-pkts", "ping", "ping-restart", "keepalive", "tls-timeout",
     "hand-window", "explicit-exit-notify", "replay-window", "peer-fingerprint", "key-method", "tls-cipher", "pull-filter", "compat-mode",
+    "dhcp-option", "dns", "route-nopull",
 ];
 
 /// Directives that only affect the host OS, routing, logging or scripts; sing-box decides routing itself, scripts never run.
@@ -115,12 +116,12 @@ const IGNORED: &[&str] = &[
     "connect-retry", "connect-retry-max", "connect-timeout", "server-poll-timeout", "auth-nocache", "fast-io", "float", "sndbuf", "rcvbuf",
     "socket-flags", "tcp-nodelay", "tcp-queue-limit", "txqueuelen", "user", "group", "daemon", "log", "log-append", "syslog", "status",
     "suppress-timestamps", "script-security", "up", "down", "up-restart", "down-pre", "route-up", "route-pre-down", "ipchange", "setenv",
-    "setenv-safe", "route", "route-ipv6", "route-gateway", "route-metric", "route-delay", "route-method", "route-noexec", "route-nopull",
-    "redirect-gateway", "redirect-private", "block-outside-dns", "dhcp-option", "dhcp-renew", "dhcp-release", "register-dns",
+    "setenv-safe", "route", "route-ipv6", "route-gateway", "route-metric", "route-delay", "route-method", "route-noexec",
+    "redirect-gateway", "redirect-private", "block-outside-dns", "dhcp-renew", "dhcp-release", "register-dns",
     "ifconfig-noexec", "ifconfig-nowarn", "push-peer-info", "disable-occ", "ignore-unknown-option", "remote-random-hostname",
     "tls-exit", "ping-exit", "ping-timer-rem", "inactive", "lport", "local", "bind", "topology",
     "tun-ipv6", "mlock", "mtu-disc", "mtu-test", "link-mtu", "tun-mtu-extra", "dev-node", "ip-win32", "win-sys", "keysize",
-    "opt-verify", "dns", "allow-pull-fqdn", "tran-window", "auth-token", "show-ciphers",
+    "opt-verify", "allow-pull-fqdn", "tran-window", "auth-token", "show-ciphers",
 ];
 
 const REJECTED: &[(&str, &str)] = &[
@@ -203,6 +204,9 @@ impl Cfg {
     }
     fn all(&self, k: &str) -> impl Iterator<Item = &Vec<String>> {
         self.d.get(k).into_iter().flatten()
+    }
+    fn problem(&self) -> Option<&'static str> {
+        (self.arg_at("fragment", 1) == Some("mtu")).then_some("The mtu option on a fragment line isn't supported.")
     }
 }
 
@@ -358,8 +362,20 @@ fn put(o: &mut Map<String, Value>, k: &str, v: impl Into<Value>) {
 pub fn parse_ovpn(text: &str, name: &str, username: &str, password: &str) -> Result<OvpnProfile> {
     let p =
         OvpnProfile { name: name.into(), config: text.into(), username: username.into(), password: password.into() };
-    build("check", &p)?;
+    build("check", &p, true)?;
     Ok(p)
+}
+
+/// What to say of a saved `p` that an import would refuse now: its fragment line has an mtu option, which the engine
+/// leaves out. It connects as before.
+pub fn ovpn_note(p: &OvpnProfile) -> Option<&'static str> {
+    ovpn_problem(p).map(|_| "The mtu option on its fragment line isn't supported and does nothing.")
+}
+
+/// Why `p` can't be imported although one saved by an older version still connects: the engine takes a fragment line's
+/// size only, without its mtu option.
+fn ovpn_problem(p: &OvpnProfile) -> Option<&'static str> {
+    read(&p.config).ok()?.problem()
 }
 
 const RISK: &str = " Someone between you and this server may be able to read or change your traffic. Import it only if the server can't be updated.";
@@ -407,7 +423,47 @@ pub fn ss_weakness(p: &SsProfile) -> Option<String> {
 
 /// A sing-box `openvpn-client` endpoint for `p`.
 pub fn ovpn_endpoint(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
-    build(tag, p)
+    build(tag, p, false)
+}
+
+/// The DNS a profile names itself: the first plain IPv4 server the engine can ask when the tunnel pushes none, and
+/// whether what the server pushes is to be ignored (`route-nopull`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct OvpnDns {
+    pub fallback: Option<String>,
+    pub no_pull: bool,
+}
+
+/// `p`'s own DNS: its numbered `dns server` groups in priority order, then `dhcp-option DNS`.
+pub(crate) fn ovpn_dns(p: &OvpnProfile) -> OvpnDns {
+    let Ok(c) = read(&p.config) else { return OvpnDns { fallback: None, no_pull: false } };
+    let ipv4 = |s: &&str| !s.contains('/') && crate::compiler::ipv4(s).is_some();
+    let mut servers: BTreeMap<i32, Vec<&[String]>> = BTreeMap::new();
+    for a in c.all("dns") {
+        if let [kind, n, rest @ ..] = &a[..]
+            && kind == "server"
+            && rest.len() >= 2
+            && let Ok(n) = n.parse()
+        {
+            servers.entry(n).or_default().push(rest);
+        }
+    }
+    // Only a group for every name, over plain DNS and without DNSSEC required, can stand in for the pushed one.
+    let general = |group: &&Vec<&[String]>| {
+        group.iter().all(|a| match (a[0].as_str(), &a[1..]) {
+            ("address", _) => true,
+            ("transport", [v]) => v == "plain",
+            ("dnssec", [v]) => ["no", "optional"].contains(&v.to_lowercase().as_str()),
+            _ => false,
+        })
+    };
+    let numbered = servers.values().filter(general).find_map(|group| {
+        let addresses = group.iter().filter(|a| a[0] == "address").flat_map(|a| &a[1..]);
+        addresses.map(|a| a.strip_suffix(":53").unwrap_or(a)).find(ipv4)
+    });
+    let option = || c.all("dhcp-option").filter(|a| a.first().is_some_and(|k| k == "DNS")).filter_map(|a| a.get(1));
+    let fallback = numbered.or_else(|| option().map(String::as_str).find(ipv4)).map(String::from);
+    OvpnDns { fallback, no_pull: c.has("route-nopull") }
 }
 
 /// The hosts of a profile's remotes, as parsed (inline blocks never count).
@@ -428,7 +484,7 @@ pub fn ovpn_servers(p: &OvpnProfile) -> Vec<String> {
 /// Whether all `p` connects to is `ip`, on `port` over `net` ("udp" or "tcp"), its handshake wrapped with `wrap`
 /// ("tls-auth", …), as the engine will: a default left unsaid counts, and nothing else can be dialled.
 pub fn reaches_only(p: &OvpnProfile, ip: &str, port: i32, net: &str, wrap: &str) -> bool {
-    let Ok(o) = build("check", p) else { return false };
+    let Ok(o) = ovpn_endpoint("check", p) else { return false };
     o.get("server").and_then(Value::as_str) == Some(ip)
         && o["server_port"] == port
         && o["network"].as_str().is_some_and(|n| n.starts_with(net))
@@ -444,7 +500,8 @@ fn login(p: &OvpnProfile, inline: Option<&str>) -> (String, String) {
     if l.len() >= 2 { (l[0].trim().to_string(), l[1].to_string()) } else { (String::new(), String::new()) }
 }
 
-fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
+/// `importing`: refuses what a file must not bring in any more. A saved profile that has it goes on connecting.
+fn build(tag: &str, p: &OvpnProfile, importing: bool) -> Result<Map<String, Value>> {
     require!(length(&p.config) <= MAX_OVPN, "That file is too large for an OpenVPN config");
     let c = read(&p.config)?;
     for k in c.d.keys() {
@@ -477,6 +534,10 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
     for a in c.all("remote") {
         let host = a.first().map_or("", String::as_str);
         require!(!host.trim().is_empty(), "Empty remote host");
+        require!(
+            !importing || !eq_ignore_case(host, "YOUR_SERVER_IP"),
+            "Replace YOUR_SERVER_IP in the file with your NAS address or DDNS name"
+        );
         let port = match a.get(1) {
             Some(it) => it.parse::<i32>().map_err(|_| invalid("Invalid remote port"))?,
             None => default_port,
@@ -549,6 +610,9 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
         .collect::<Result<Vec<_>>>()?
         .pop();
     let explicit = c.arg("data-ciphers").or(c.arg("ncp-ciphers")).map(|v| ciphers("data-ciphers", v)).transpose()?;
+    if let Some(why) = c.problem().filter(|_| importing) {
+        return Err(invalid(why));
+    }
     let pinned = if c.has("ncp-disable") {
         let cipher = c.arg("cipher").map(|v| single("cipher", v)).transpose()?;
         Some(vec![cipher.ok_or_else(|| invalid("ncp-disable needs a cipher line"))?])
@@ -649,7 +713,8 @@ fn build(tag: &str, p: &OvpnProfile) -> Result<Map<String, Value>> {
     }
     if let Some(r) = c.arg("auth-retry") {
         require!(["none", "nointeract", "interact"].contains(&r), "Invalid auth-retry");
-        put(&mut o, "auth_retry", r);
+        // Nobody can be asked for another login while a connection is being made.
+        put(&mut o, "auth_retry", if r == "interact" { "none" } else { r });
     }
 
     let mut t = Map::new();
@@ -933,12 +998,28 @@ fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
 
 /// Parses a SIP002 (`ss://base64(method:password)@host:port/?plugin=…#name`, or with plain userinfo) or legacy `ss://base64(method:password@host:port)#name` link.
 pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
+    let p = read_ss(link, name)?;
+    ss_mode_problem(&p).map_or(Ok(p), |why| Err(invalid(why)))
+}
+
+/// Whether `s` holds a link to a server, which may carry its password: a scheme and "://", unless it is a web address.
+pub(crate) fn has_link(s: &str) -> bool {
+    let web = |before: &str| {
+        let before = before.to_ascii_lowercase();
+        before.ends_with("http") || before.ends_with("https")
+    };
+    s.match_indices("://").any(|(i, _)| !web(&s[..i]))
+}
+
+/// [`parse_ss`] without refusing a plugin mode: a server saved by an older version stays readable in a backup.
+pub(crate) fn read_ss(link: &str, name: &str) -> Result<SsProfile> {
     require!(length(link) <= MAX_SS_LINK, "That link is too long to be a Shadowsocks key");
     let s = link.trim();
     require!(!starts_with_ignore_case(s, "ssconf://"), "Dynamic ssconf:// keys aren't supported; use the ss:// key");
     require!(starts_with_ignore_case(s, "ss://"), "Not a Shadowsocks link (expected ss://…)");
     let rest = &s[s.char_indices().nth(5).map_or(s.len(), |(i, _)| i)..];
     let tag = plain(&unpercent(rest.split_once('#').map_or("", |(_, t)| t))?);
+    require!(!has_link(rest) && !has_link(&tag), "Paste one Shadowsocks link at a time");
     let no_frag = rest.split_once('#').map_or(rest, |(r, _)| r);
     let query = no_frag.split_once('?').map_or("", |(_, q)| q);
     let body = no_frag.split_once('?').map_or(no_frag, |(b, _)| b).trim_end_matches('/');
@@ -988,7 +1069,17 @@ pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
     let mut params = HashMap::new();
     for p in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = p.split_once('=').unwrap_or((p, ""));
-        params.insert(k, unpercent(v)?);
+        let (k, v) = (unpercent(k)?, unpercent(v)?);
+        let is = |allowed: &[&str]| allowed.contains(&v.to_lowercase().as_str());
+        match k.to_lowercase().as_str() {
+            "type" => require!(is(&["", "tcp", "raw"]), "Unsupported Shadowsocks transport type. Use TCP or raw"),
+            "security" => require!(is(&["", "none"]), "This Shadowsocks security setting isn't supported"),
+            "uot" => {
+                require!(is(&["false", "0", "off", "no"]), "UDP over TCP (uot) isn't supported for Shadowsocks links")
+            }
+            _ => {}
+        }
+        params.insert(k, v);
     }
     require!(!params.contains_key("prefix"), "Outline connection prefixes aren't supported");
     let spec = params.get("plugin").filter(|s| !s.trim().is_empty());
@@ -1026,6 +1117,29 @@ pub fn parse_ss(link: &str, name: &str) -> Result<SsProfile> {
         plugin: plugin.map(String::from),
         plugin_opts: opts.map(String::from),
     })
+}
+
+/// Why `p`'s plugin can't run, or none: the engine's v2ray-plugin only has WebSocket. Read as SIP003 has it: the first
+/// `mode` counts, and a backslash takes the next character as it is.
+pub fn ss_mode_problem(p: &SsProfile) -> Option<&'static str> {
+    let opts = p.plugin_opts.as_ref().filter(|_| p.plugin.as_deref() == Some("v2ray-plugin"))?;
+    let (mut key, mut part) = (None, String::new());
+    let mut chars = opts.chars().chain([';']);
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => part.extend(chars.next()),
+            '=' if key.is_none() => key = Some(std::mem::take(&mut part)),
+            ';' => {
+                let last = std::mem::take(&mut part);
+                let websocket = key.is_some() && last == "websocket";
+                if key.take().unwrap_or(last) == "mode" {
+                    return (!websocket).then_some("Use WebSocket mode for v2ray-plugin");
+                }
+            }
+            c => part.push(c),
+        }
+    }
+    None
 }
 
 /// A sing-box `shadowsocks` outbound for `p`.
@@ -1500,6 +1614,119 @@ mod tests {
         assert_eq!(vec!["1195", "8443"], ports("port 1195"));
         assert_eq!(vec!["443", "8443"], ports("port 1194\nremote-random\nrport 443"));
         rejects("Invalid port", parse_ovpn(&format!("{no_port}\nrport x"), "x", "u", "p"));
+    }
+
+    #[test]
+    fn ovpn_requires_the_nas_address_before_login() {
+        let text = "tls-client\npull\ndev tun\nremote YOUR_SERVER_IP 1194\nauth-user-pass\n<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n";
+        rejects("Replace YOUR_SERVER_IP", parse_ovpn(text, "NAS", "check", "check"));
+        rejects("NAS address", parse_ovpn(text, "NAS", "", ""));
+        let ready = text.replace("YOUR_SERVER_IP", "nas.example");
+        rejects("YOUR_SERVER_IP", parse_ovpn(&format!("{ready}remote your_server_ip 443\n"), "NAS", "u", "p"));
+        rejects("username and password", parse_ovpn(&ready, "NAS", "", ""));
+        assert_eq!(vec!["nas.example"], ovpn_hosts(&parse_ovpn(&ready, "NAS", "u", "p").unwrap()));
+        // One saved before that was asked for stays as it is.
+        let saved = OvpnProfile { name: "NAS".into(), config: text.into(), username: "u".into(), password: "p".into() };
+        assert!(ovpn_endpoint("t", &saved).is_ok());
+    }
+
+    /// A fragment line's mtu option is refused in a file; a server saved with one goes on as before, with a note.
+    #[test]
+    fn a_saved_fragment_mtu_still_connects() {
+        let text = base().replace("fragment 1300", "fragment 1300 mtu");
+        assert!(text.contains("fragment 1300 mtu"));
+        rejects("mtu option on a fragment line", parse_ovpn(&text, "x", "u", "p"));
+        let plain = parse_ovpn(&base(), "x", "u", "p").unwrap();
+        assert_eq!(None, ovpn_note(&plain));
+        let saved = OvpnProfile { config: text, ..plain.clone() };
+        let e = ovpn_endpoint("ovpn-saved-fragment-mtu", &saved).unwrap();
+        assert_eq!(ovpn_endpoint("ovpn-saved-fragment-mtu", &plain).unwrap(), e);
+        assert!(ovpn_note(&saved).is_some_and(|n| n.contains("mtu option")));
+        write("ovpn-saved-fragment-mtu", "ovpn-saved-fragment-mtu", Some(&e), None);
+    }
+
+    #[test]
+    fn interactive_login_stops_on_rejection() {
+        let retry = |mode: &str| {
+            let p = parse_ovpn(&format!("{}\nauth-retry {mode}", base()), "x", "u", "p")?;
+            ovpn_endpoint("t", &p).map(|e| str(&e, "auth_retry"))
+        };
+        assert_eq!("none", retry("interact").unwrap());
+        assert_eq!("none", retry("none").unwrap());
+        assert_eq!("nointeract", retry("nointeract").unwrap());
+        rejects("auth-retry", retry("unknown"));
+    }
+
+    /// The DNS a file names itself: groups by number, plain and for every name, then dhcp-option.
+    #[test]
+    fn a_profiles_own_dns() {
+        let dns = |lines: &str| {
+            let d = ovpn_dns(&parse_ovpn(&format!("{}\n{lines}", base()), "x", "u", "p").unwrap());
+            (d.fallback, d.no_pull)
+        };
+        let is = |s: &str, no_pull| (Some(s.to_string()), no_pull);
+        let pulls = base().contains("route-nopull");
+        assert_eq!((None, pulls), dns(""));
+        assert_eq!(is("10.0.0.53", true), dns("route-nopull\ndhcp-option DNS 10.0.0.53\ndhcp-option DNS 10.0.0.54"));
+        assert_eq!(is("10.0.0.1", pulls), dns("dhcp-option DNS fd00::1\ndhcp-option DNS 10.0.0.1"));
+        let numbered = "dns server 2 address 10.0.0.2\ndns server 1 address [fd00::1] 10.0.0.1:53";
+        assert_eq!(is("10.0.0.1", pulls), dns(&format!("dhcp-option DNS 10.0.0.9\n{numbered}")));
+        for special in ["resolve-domains corp.example", "transport DoT", "dnssec yes"] {
+            let split = format!("dns server 1 address 10.0.0.1\ndns server 1 {special}\ndns server 2 address 10.0.0.2");
+            assert_eq!(is("10.0.0.2", pulls), dns(&split), "{special}");
+        }
+    }
+
+    #[test]
+    fn ss_requires_udp_over_tcp_to_be_off() {
+        let link = "ss://aes-256-gcm:pw@h.example:443/";
+        rejects("uot", parse_ss(&format!("{link}?uot=true&hiddify=1"), ""));
+        rejects("uot", parse_ss(&format!("{link}?uot=1"), ""));
+        for off in ["false", "0", "off", "no"] {
+            assert_eq!(parse_ss(link, "").unwrap(), parse_ss(&format!("{link}?uot={off}&hiddify=1"), "").unwrap());
+        }
+    }
+
+    #[test]
+    fn ss_checks_transport_and_security_settings() {
+        let link = "ss://aes-256-gcm:pw@h.example:8388";
+        rejects("transport type", parse_ss(&format!("{link}/?type=ws&path=%2Fss&host=h.example&security=tls"), ""));
+        rejects("security", parse_ss(&format!("{link}/?type=tcp&security=tls"), ""));
+        rejects("transport type", parse_ss(&format!("{link}/?type=%77s&type=tcp"), ""));
+        for params in ["type=tcp&security=none", "type=raw", "outline=1"] {
+            assert_eq!(parse_ss(link, "").unwrap(), parse_ss(&format!("{link}/?{params}"), "").unwrap());
+        }
+    }
+
+    #[test]
+    fn ss_takes_one_link_at_a_time() {
+        let first = "ss://aes-256-gcm:pw@a.example:443";
+        let second = "ss://aes-256-gcm:pw@b.example:443#Two";
+        for pair in [
+            format!("{first}#One\r\n{second}"),
+            format!("{first}#One {second}"),
+            format!("{first}\n{second}"),
+            format!("{first}#One%20ss%3A%2F%2Ftwo"),
+        ] {
+            assert_eq!("Paste one Shadowsocks link at a time", parse_ss(&pair, "").unwrap_err().to_string());
+        }
+        assert_eq!("One box", parse_ss(&format!("{first}#One%20box"), "").unwrap().name);
+        for name in ["https://example.org/one", "HTTPS%3A%2F%2Fone.example"] {
+            let shown = name.replace("%3A", ":").replace("%2F", "/");
+            assert_eq!(shown, parse_ss(&format!("{first}#{name}"), "").unwrap().label());
+        }
+    }
+
+    #[test]
+    fn ss_v2ray_plugin_uses_the_first_mode() {
+        let link = "ss://aes-256-gcm:pw@h.example:443/?plugin=v2ray-plugin%3B";
+        for opts in ["mode%3Dquic", "tls;mode=quic", "mode=hysteria2", "m%5Code=quic;mode=websocket", "mode"] {
+            rejects("WebSocket", parse_ss(&format!("{link}{opts}"), ""));
+        }
+        for opts in ["tls", "mode=websocket;mode=quic", "path=/x\\;mode=quic", "mode\\=quic"] {
+            let p = parse_ss(&format!("{link}{opts}"), "").unwrap();
+            assert_eq!(Some(opts), p.plugin_opts.as_deref());
+        }
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Providers & servers, the hub: each provider with its status, the user's own servers, and Add connection.
 
 use super::*;
-use crate::limits;
 use crate::model::OwnServer;
 use crate::providers::{self, IMPORTS, proton};
 use crate::ui::status::{OLD_LIST_MS, provider_status, published_on};
+use crate::{limits, manual};
 
 fn used_by(n: usize) -> String {
     if n == 0 { "not used".into() } else { format!("used by {}", routes_word(n)) }
@@ -167,7 +167,10 @@ fn server_dialogs(s: &Setup, sv: &OwnServer) -> [Dialog; 2] {
         ..prompt(
             format!("server:{}", sv.id),
             sv.name(),
-            format!("{}{line}", sv.kind()),
+            match sv.ovpn.as_ref().and_then(manual::ovpn_note) {
+                Some(note) => format!("{}{line}. {note}", sv.kind()),
+                None => format!("{}{line}", sv.kind()),
+            },
             row("Save", "").act(Act::RenameServer, &sv.id),
         )
     };
@@ -291,6 +294,25 @@ mod tests {
             (add.rows[4].act, add.rows[4].title.as_str(), add.rows[4].arg.as_str())
         );
         assert_eq!("PureVPN, CyberGhost: download, then import", add.rows[5].sub);
+    }
+
+    /// An OpenVPN server saved before its file would be refused says so in its dialog.
+    #[test]
+    fn a_saved_server_says_what_its_file_has() {
+        let mut w = World::new();
+        let config = "client\ndev tun\nremote vpn.example 1194\nfragment 1300 mtu\n";
+        let o = crate::model::OvpnProfile {
+            name: "Office".into(),
+            config: config.into(),
+            username: String::new(),
+            password: String::new(),
+        };
+        w.setup.servers[0] = OwnServer { wg: None, ovpn: Some(o), ..w.setup.servers[0].clone() };
+        let text = w.view().dialogs.into_iter().find(|d| d.key == "server:s1").unwrap().text;
+        assert_eq!(
+            "OpenVPN · used by 1 route. The mtu option on its fragment line isn't supported and does nothing.",
+            text
+        );
     }
 
     /// A proxy on this computer has a page: its program and what naming it does, its port, UDP that is asked about before
