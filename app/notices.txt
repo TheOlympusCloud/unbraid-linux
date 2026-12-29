@@ -13799,7 +13799,7 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
-=== zbus 5.19.1
+=== zbus 5.19.2
 Licence: MIT
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -13827,7 +13827,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-=== zbus 6.9.0
+=== zbus 6.10.0
 Licence: MIT
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -13909,7 +13909,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-=== zbus_utils 6.2.0
+=== zbus_utils 6.2.1
 Licence: MIT
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -14312,7 +14312,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-=== zruntime 0.2.5
+=== zruntime 0.3.1
 Licence: MIT
 Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
 
@@ -14340,9 +14340,10 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
-benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
-(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+The broadcast channel (`src/broadcast/` and `src/sync/broadcast.rs`), its tests
+(`src/tests/broadcast.rs`) and its benchmark (`benches/broadcast.rs`) come from the
+async-broadcast crate (https://github.com/smol-rs/async-broadcast), under the license above and
+this notice:
 
 Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 
@@ -14440,7 +14441,7 @@ freely, subject to the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 
-=== zvariant 5.15.1
+=== zvariant 5.15.2
 Licence: MIT
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -14468,7 +14469,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-=== zvariant_utils 4.2.0
+=== zvariant_utils 4.2.1
 Licence: MIT
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
