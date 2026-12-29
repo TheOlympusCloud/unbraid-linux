@@ -25,6 +25,8 @@ pub struct TsDevice {
     pub ipv6: String,
     pub os: String,
     pub online: bool,
+    /// Its sign-in ran out: it reaches nothing until someone signs in on it again.
+    pub expired: bool,
     pub exit_option: bool,
     /// Epoch seconds; 0 when Tailscale doesn't say.
     pub last_seen: i64,
@@ -102,7 +104,7 @@ fn nodes(ep: &TailscaleEndpointStatus, pick: fn(&TailscalePeer) -> bool) -> Vec<
 
 /// The devices that offer themselves as exit nodes.
 pub fn exit_nodes(ep: &TailscaleEndpointStatus) -> Vec<TsNode> {
-    nodes(ep, |p| p.exit_node_option)
+    nodes(ep, |p| p.exit_node_option && !p.expired)
 }
 
 /// The devices files can be sent to: as Tailscale says, but none it hides from this computer, or can't name yet.
@@ -127,8 +129,9 @@ fn device(p: &TailscalePeer) -> TsDevice {
         ipv4: ip(false),
         ipv6: ip(true),
         os: label(&p.os),
-        online: p.online,
-        exit_option: p.exit_node_option,
+        online: p.online && !p.expired,
+        expired: p.expired,
+        exit_option: p.exit_node_option && !p.expired,
         last_seen: p.last_seen,
         takes_files: p.can_receive_files,
         shared_from: None,
@@ -191,6 +194,20 @@ pub fn seen(last_seen: i64, now: i64) -> Option<String> {
 mod tests {
     use super::*;
     use crate::engine_api::daemon::TailscaleUserGroup;
+
+    /// A device whose sign-in ran out reaches nothing, whatever Tailscale last heard of it.
+    #[test]
+    fn an_expired_device_is_no_exit_and_not_online() {
+        let old = TailscalePeer { expired: true, exit_node_option: true, online: true, ..peer("n9", "old") };
+        let new = TailscalePeer { exit_node_option: true, ..peer("n8", "new") };
+        let d = device(&old);
+        assert_eq!((true, false, false), (d.expired, d.online, d.exit_option));
+        let ep = TailscaleEndpointStatus {
+            user_groups: vec![TailscaleUserGroup { peers: vec![old, new], ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(vec!["n8"], exit_nodes(&ep).iter().map(|n| n.id.as_str()).collect::<Vec<_>>());
+    }
 
     fn peer(id: &str, name: &str) -> TailscalePeer {
         TailscalePeer {

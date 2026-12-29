@@ -61,6 +61,9 @@ pub(super) fn devices_row(i: &Inputs) -> Row {
 
 /// Whether `d` is reachable now, or since when it isn't, and whether it offers an exit.
 fn state(d: &TsDevice, now: i64) -> String {
+    if d.expired {
+        return "Needs to sign in again".into();
+    }
     let mut said = vec![if d.online { "Online" } else { "Offline" }.to_string()];
     said.extend(seen(d.last_seen, now / 1000).filter(|_| !d.online));
     said.extend(d.exit_option.then(|| "Exit node".into()));
@@ -190,6 +193,21 @@ mod tests {
 
     fn devices(w: &mut World) -> Row {
         on_tailscale(w).into_iter().find(|r| r.arg == "devices").unwrap()
+    }
+
+    /// One whose sign-in ran out says that, not that it is offline.
+    #[test]
+    fn an_expired_device_says_so() {
+        let mut w = world();
+        let d = TsDevice { expired: true, last_seen: 1, ..device("old", "old", false) };
+        w.vpn.ts_devices = Some(Arc::new(TsDirectory {
+            me: None,
+            owners: vec![TsOwner { label: "me@x".into(), devices: vec![d.clone()] }],
+        }));
+        assert_eq!("Needs to sign in again · 100.64.0.3", w.view().groups[0].rows[0].sub);
+        w.device_open = Some(d);
+        let sheet = w.view().device.unwrap();
+        assert!(sheet.about.starts_with("Needs to sign in again · ") && !sheet.sends);
     }
 
     /// Until Tailscale lists its devices, the page and the row that leads to it say what is missing.

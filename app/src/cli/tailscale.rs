@@ -125,8 +125,13 @@ fn devices_reply(d: Option<&TsDirectory>) -> Reply {
     let (mut rows, mut data) = (vec![], vec![]);
     let mine = d.me.iter().map(|m| (m, None));
     for (x, owner) in mine.chain(d.owners.iter().flat_map(|o| o.devices.iter().map(|d| (d, Some(&o.label))))) {
-        let mut said = vec![if x.online { "online" } else { "offline" }.to_string()];
-        said.extend(ts_devices::seen(x.last_seen, now).filter(|_| !x.online));
+        let state = match () {
+            _ if x.expired => "needs to sign in again",
+            _ if x.online => "online",
+            _ => "offline",
+        };
+        let mut said = vec![state.to_string()];
+        said.extend(ts_devices::seen(x.last_seen, now).filter(|_| !x.online && !x.expired));
         said.extend(x.me.then(|| "this computer".into()));
         said.extend(x.exit_option.then(|| "exit node".into()));
         said.extend((x.takes_files && !x.me).then(|| "takes files".into()));
@@ -134,7 +139,7 @@ fn devices_reply(d: Option<&TsDirectory>) -> Reply {
         rows.push(vec![x.name.clone(), x.ip().into(), x.id.clone(), said.join(", ")]);
         data.push(json!({
             "name": x.name, "ip": x.ip(), "id": x.id, "online": x.online, "ipv6": x.ipv6, "dns": x.dns, "os": x.os,
-            "last_seen": x.last_seen, "exit_node": x.exit_option, "files": x.takes_files && !x.me,
+            "last_seen": x.last_seen, "expired": x.expired, "exit_node": x.exit_option, "files": x.takes_files && !x.me,
             "owner": owner, "this_computer": x.me,
         }));
     }
@@ -464,8 +469,8 @@ mod tests {
         assert!(lines[3].contains(" days ago, exit node, shared from co@x"), "{}", lines[3]);
         let phone = json!({
             "name": "phone", "ip": "100.64.0.2", "id": "n2", "online": true, "ipv6": "fd7a::2",
-            "dns": "phone.tail1234.ts.net", "os": "linux", "last_seen": 0, "exit_node": false, "files": true,
-            "owner": "me@x", "this_computer": false,
+            "dns": "phone.tail1234.ts.net", "os": "linux", "last_seen": 0, "expired": false, "exit_node": false,
+            "files": true, "owner": "me@x", "this_computer": false,
         });
         assert_eq!(phone, r.data[1]);
         assert_eq!((json!(null), json!(true), json!(false)), {
