@@ -298,13 +298,21 @@ pub fn default_label(total: Option<usize>, chosen: usize) -> String {
     }
 }
 
-/// What becomes of `n` websites on a route that is removed.
+/// What becomes of `n` website rules on a route that is removed.
 fn sites_text(n: usize) -> String {
-    match n {
-        0 => String::new(),
-        1 => " 1 website on it goes with its app again.".into(),
-        n => format!(" {n} websites on it go with their app again."),
-    }
+    let gone = match n {
+        0 => return String::new(),
+        1 => "1 website rule is".into(),
+        n => format!("{n} website rules are"),
+    };
+    format!(" {gone} removed. A broader rule like Direct or Block takes over. Otherwise the app's route applies.")
+}
+
+/// The website rules on routes `gone`, in every profile; the one in use counts once.
+fn site_count(s: &Setup, gone: &IndexSet<String>) -> usize {
+    let on = |sites: &IndexMap<String, String>| sites.values().filter(|r| gone.contains(*r)).count();
+    on(&s.sites)
+        + s.profiles.iter().filter(|p| Some(&p.name) != s.profile.as_ref()).map(|p| on(&p.sites)).sum::<usize>()
 }
 
 /// The routes left with no way out when routes `gone`, which they go through first, are removed.
@@ -321,8 +329,8 @@ pub(super) fn cut_off(s: &Setup, gone: &IndexSet<String>) -> String {
     format!(" {left} {go} through {it} first: {whose} apps have no internet until you choose another way in Via.")
 }
 
-/// Who loses a choice when routes `gone` are removed: how many apps and websites are on one in the setup in use, the
-/// saved profiles that list one, and the routes that go through one first.
+/// Who loses a choice when routes `gone` are removed: how many apps are on one in the setup in use, how many website rules
+/// in any profile, the saved profiles that list one, and the routes that go through one first.
 pub(super) fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
     let (it, goes) = if gone.len() == 1 { ("it", "It also goes") } else { ("one of them", "They also go") };
     let mut t = match s.apps.values().filter(|r| gone.contains(*r)).count() {
@@ -330,7 +338,7 @@ pub(super) fn affected(s: &Setup, gone: &IndexSet<String>) -> String {
         1 => format!("1 app chose {it} and follows the default route from now on."),
         n => format!("{n} apps chose {it} and follow the default route from now on."),
     };
-    t += &sites_text(s.sites.values().filter(|r| gone.contains(*r)).count());
+    t += &sites_text(site_count(s, gone));
     let others = also_in(s, gone);
     if !others.is_empty() {
         t += &format!(" {goes} from {}.", others.join(", "));
@@ -1149,6 +1157,9 @@ mod tests {
     use super::*;
     use crate::model::{FortiProfile, Home, Location, Profile, Socks5Profile, SsProfile, WgPeer};
 
+    const RULE_GONE: &str = "1 website rule is removed. A broader rule like Direct or Block takes over. \
+                             Otherwise the app's route applies.";
+
     const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 
     /// The set-up app of the approved screenshots: three Nord countries and a WireGuard server, apps on routes and Direct.
@@ -1376,17 +1387,14 @@ mod tests {
         assert!(block.sheet.lead.contains("names they ask the system for may still be looked up"));
         assert_eq!(
             [
-                "Its apps will use the default route. 1 website on it goes with its app again. It also goes from Home.",
-                "1 website on it goes with its app again. It also goes from Work, Home."
+                format!("Its apps will use the default route. {RULE_GONE} It also goes from Home."),
+                format!("{RULE_GONE} It also goes from Work, Home.")
             ],
             [0, 1].map(|n| v.exceptions[n].sheet.note.as_str())
         );
         let trip = Fixture::new(s.save_as("Desk").add("Trip", false)).view(Some("Trip"));
         assert_eq!(
-            [
-                "Its apps in Trip will use its default route. 1 website on it goes with its app again.",
-                "1 website on it goes with its app again."
-            ],
+            [format!("Its apps in Trip will use its default route. {RULE_GONE}"), RULE_GONE.to_string()],
             [0, 1].map(|n| trip.exceptions[n].sheet.note.as_str())
         );
 
@@ -1593,18 +1601,23 @@ mod tests {
         assert_eq!("No app chose it.", remove_text(&set_up(), "nowhere"));
         let mut s = Setup { apps: IndexMap::new(), profiles: vec![], ..set_up() };
         for (name, said) in
-            [("a.com", "1 website on it goes with its app"), ("b.com", "2 websites on it go with their app")]
+            [("a.com", RULE_GONE.to_string()), ("b.com", RULE_GONE.replace("1 website rule is", "2 website rules are"))]
         {
             s.sites.insert(name.into(), "us".into());
             assert_eq!(
-                format!("No app chose it. {said} again. You can add the route again, but not those choices."),
+                format!("No app chose it. {said} You can add the route again, but not those choices."),
                 remove_text(&s, "us")
             );
         }
         assert_eq!(
-            "No app in Trip chose it. 1 website on it goes with its app again. The route stays for other profiles.",
+            format!("No app in Trip chose it. {RULE_GONE} The route stays for other profiles."),
             drop_text("Trip", 0, 1, None)
         );
+        // A saved profile's rules go too; the one in use counts once.
+        let mut both = Setup { profiles: vec![], ..s }.save_as("Home").add("Trip", false);
+        assert!(remove_text(&both, "us").contains(" 4 website rules are removed. "), "{}", remove_text(&both, "us"));
+        both.profiles[1].sites.clear();
+        assert!(remove_text(&both, "us").contains(" 2 website rules are removed. "), "{}", remove_text(&both, "us"));
         // The default route goes through one that no app chose: every app on it loses the internet.
         let mut s = Setup { apps: IndexMap::new(), profiles: vec![], ..set_up() };
         s.routes.iter_mut().find(|r| r.id == "nl").unwrap().via = Some("us".into());
