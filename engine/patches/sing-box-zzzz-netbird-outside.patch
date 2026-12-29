@@ -1,5 +1,5 @@
 diff --git a/protocol/netbird/endpoint.go b/protocol/netbird/endpoint.go
-index d9edef9..f208653 100644
+index d9edef9..19b4cdb 100644
 --- a/protocol/netbird/endpoint.go
 +++ b/protocol/netbird/endpoint.go
 @@ -87,6 +87,7 @@ type Endpoint struct {
@@ -10,30 +10,33 @@ index d9edef9..f208653 100644
  }
  
  func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NetbirdEndpointOptions) (adapter.Endpoint, error) {
-@@ -162,6 +163,9 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
- 			followNetwork(scope, monitor, client.SetNetworkAvailable)
- 		}
+@@ -150,6 +151,10 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	if err != nil {
+ 		return E.Cause(err, "create NetBird client")
  	}
++	// Before Close is added: the scope closes the last one first, so NetBird stops while its sockets still leave outside.
 +	if err := e.startOutside(scope); err != nil {
 +		return err
 +	}
- 	register(e)
- 	go e.run(ctx, client)
- 	return nil
-@@ -380,6 +384,7 @@ func (e *Endpoint) InterfaceUpdated(ctx context.Context) {
+ 	setLogOwner(e)
+ 	// Tied to the box: closing it (a stop or a reload) closes this endpoint and ends a start in progress.
+ 	ctx, cancel := context.WithCancel(scope.Context())
+@@ -380,6 +385,9 @@ func (e *Endpoint) InterfaceUpdated(ctx context.Context) {
  		default:
  		}
  	}
-+	e.outside.rebind()
++	if err := e.outside.rebind(); err != nil {
++		e.logger.Warn(E.Cause(err, "move NetBird's sockets to the new network"))
++	}
  	if changed != nil {
  		changed()
  	}
 diff --git a/protocol/netbird/outside.go b/protocol/netbird/outside.go
 new file mode 100644
-index 0000000..1b94f8c
+index 0000000..20be28a
 --- /dev/null
 +++ b/protocol/netbird/outside.go
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,130 @@
 +package netbird
 +
 +import (
@@ -49,6 +52,7 @@ index 0000000..1b94f8c
 +	"github.com/sagernet/sing-box/common/dialer"
 +	"github.com/sagernet/sing-box/dns"
 +	"github.com/sagernet/sing/common/control"
++	E "github.com/sagernet/sing/common/exceptions"
 +
 +	mDNS "github.com/miekg/dns"
 +	nbnet "github.com/netbirdio/netbird/client/net"
@@ -84,15 +88,19 @@ index 0000000..1b94f8c
 +}
 +
 +func (s *outsideSockets) control(network, address string, conn syscall.RawConn) error {
-+	if s.bind == nil {
++	if s.bind == nil { // only with auto_detect_interface off, which the app always turns on
 +		return nil
++	}
++	host, _, err := net.SplitHostPort(address)
++	kept := strings.HasPrefix(network, "udp") && (err != nil || !specified(host))
++	if kept { // before the bind, so that a change of network in between moves this one too
++		s.access.Lock()
++		defer s.access.Unlock()
 +	}
 +	if err := s.bind(network, address, conn); err != nil {
 +		return err
 +	}
-+	if host, _, err := net.SplitHostPort(address); strings.HasPrefix(network, "udp") && (err != nil || !specified(host)) {
-+		s.access.Lock()
-+		defer s.access.Unlock()
++	if kept {
 +		s.dropClosed()
 +		s.open = append(s.open, conn)
 +	}
@@ -115,15 +123,17 @@ index 0000000..1b94f8c
 +	s.open = open
 +}
 +
-+// rebind moves the sockets that are still open to the interface of now. With no network there is none to move to: they
-+// stay, and the next change comes back here.
-+func (s *outsideSockets) rebind() {
++// rebind moves the sockets that are still open to the interface of now. One that can't be moved stays, and the next change
++// comes back here.
++func (s *outsideSockets) rebind() error {
 +	s.access.Lock()
 +	defer s.access.Unlock()
 +	s.dropClosed()
++	var failed []error
 +	for _, conn := range s.open {
-+		_ = s.bind("udp", "", conn)
++		failed = append(failed, s.bind("udp", "", conn))
 +	}
++	return E.Errors(failed...)
 +}
 +
 +// resolver is a net.Resolver, which is what NetBird's code takes, that asks the engine instead of a server.
@@ -159,15 +169,16 @@ index 0000000..1b94f8c
 +}
 diff --git a/protocol/netbird/outside_linux_test.go b/protocol/netbird/outside_linux_test.go
 new file mode 100644
-index 0000000..d76fbbd
+index 0000000..2a9b125
 --- /dev/null
 +++ b/protocol/netbird/outside_linux_test.go
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,279 @@
 +package netbird
 +
 +import (
 +	"context"
 +	"errors"
++	"fmt"
 +	"net"
 +	"net/netip"
 +	"strings"
@@ -343,6 +354,14 @@ index 0000000..d76fbbd
 +	}
 +}
 +
++// warnings keeps what is logged as one.
++type warnings struct {
++	log.ContextLogger
++	said []string
++}
++
++func (w *warnings) Warn(args ...any) { w.said = append(w.said, fmt.Sprint(args...)) }
++
 +// The computer changed networks: the sockets that serve many addresses move along. A closed one is forgotten, and so is a
 +// connection to one server, which NetBird makes again.
 +func TestUnbraidSocketsFollowTheNetwork(t *testing.T) {
@@ -370,6 +389,13 @@ index 0000000..d76fbbd
 +		if len(network.bound) != 2 || network.bound[0] != opened[0] || network.bound[1] != opened[1] {
 +			t.Fatalf("%d sockets bound again, want the 2 open ones", len(network.bound))
 +		}
++	}
++	warned := new(warnings)
++	e.logger = warned
++	network.bound, network.fail = nil, errors.New("no such card")
++	e.InterfaceUpdated(context.Background())
++	if len(network.bound) != 2 || len(warned.said) != 1 || !strings.Contains(warned.said[0], "no such card") {
++		t.Fatalf("%d sockets tried, warned %q", len(network.bound), warned.said)
 +	}
 +}
 +

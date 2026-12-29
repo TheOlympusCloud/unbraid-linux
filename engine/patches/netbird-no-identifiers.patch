@@ -1,16 +1,16 @@
 diff --git a/client/system/identifiers_linux_test.go b/client/system/identifiers_linux_test.go
 new file mode 100644
-index 0000000..ea71b8d
+index 0000000..f748328
 --- /dev/null
 +++ b/client/system/identifiers_linux_test.go
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,48 @@
 +//go:build linux && !android
 +
 +package system
 +
 +import (
 +	"context"
-+	"net"
++	"net/netip"
 +	"sync"
 +	"testing"
 +)
@@ -35,9 +35,21 @@ index 0000000..ea71b8d
 +	if info.SystemProductName != "Model" || info.SystemManufacturer != "Maker" {
 +		t.Errorf("model %q by %q", info.SystemProductName, info.SystemManufacturer)
 +	}
-+	if cards, err := networkAddresses(); err != nil || len(cards) == 0 {
-+		interfaces, _ := net.Interfaces()
-+		t.Logf("no network card with an address here, so none could be left out: %v, %v", interfaces, err)
++}
++
++// The hardware address of a card isn't sent inside an IPv6 address either.
++func TestInfoNamesNoCard(t *testing.T) {
++	for address, want := range map[string]string{
++		"2001:db8::11:22ff:fe33:4455/64":     "2001:db8::/64",
++		"2001:db8:1:2:11:22ff:fe33:4455/48":  "2001:db8:1:2::/48",
++		"2001:db8:1:2:11:22ff:fe33:4455/128": "2001:db8:1:2::/64",
++		"2001:db8::a1b2:c3d4:e5f6:1234/64":   "2001:db8::a1b2:c3d4:e5f6:1234/64",
++		"192.0.2.7/24":                       "192.0.2.7/24",
++	} {
++		got := withoutCard(NetworkAddress{NetIP: netip.MustParsePrefix(address), Mac: "02:11:22:33:44:55"})
++		if got.Mac != "" || got.NetIP.String() != want {
++			t.Errorf("%s: sent %s and card %q, want %s", address, got.NetIP, got.Mac, want)
++		}
 +	}
 +}
 diff --git a/client/system/info.go b/client/system/info.go
@@ -61,30 +73,51 @@ index 544acd3..cb945bd 100644
  		return nil, err
  	}
 diff --git a/client/system/info_linux.go b/client/system/info_linux.go
-index 11773d9..2c71b12 100644
+index 11773d9..53a3653 100644
 --- a/client/system/info_linux.go
 +++ b/client/system/info_linux.go
-@@ -26,7 +26,8 @@ func UpdateStaticInfoAsync() {
+@@ -4,6 +4,7 @@ package system
+ 
+ import (
+ 	"context"
++	"net/netip"
+ 	"os"
+ 	"regexp"
+ 	"runtime"
+@@ -26,7 +27,21 @@ func UpdateStaticInfoAsync() {
  	go updateStaticInfo()
  }
  
 -// GetInfo retrieves and parses the system information
++// withoutCard leaves out the network card's hardware address, also where an IPv6 address was made from it (EUI-64, with
++// ff:fe in the middle of its last 64 bits): of such an address the network is left, which is what a server's checks need.
++func withoutCard(a NetworkAddress) NetworkAddress {
++	a.Mac = ""
++	if ip := a.NetIP.Addr(); ip.Is6() && !ip.Is4In6() {
++		if b := ip.As16(); b[11] == 0xff && b[12] == 0xfe {
++			clear(b[8:])
++			a.NetIP = netip.PrefixFrom(netip.AddrFrom16(b), min(a.NetIP.Bits(), 64))
++		}
++	}
++	return a
++}
++
 +// GetInfo retrieves and parses the system information. What names this one computer is left out, as the engine around
 +// NetBird runs as root and could read it: the serial number, the hardware ID and the network cards' addresses.
  func GetInfo(ctx context.Context) *Info {
  	kernelName, kernelVersion, kernelPlatform := kernelInfo()
  
-@@ -41,6 +42,9 @@ func GetInfo(ctx context.Context) *Info {
+@@ -41,6 +56,9 @@ func GetInfo(ctx context.Context) *Info {
  	if err != nil {
  		log.Warnf("failed to discover network addresses: %s", err)
  	}
 +	for i := range addrs {
-+		addrs[i].Mac = "" // the hardware address of a network card names this computer
++		addrs[i] = withoutCard(addrs[i])
 +	}
  
  	start := time.Now()
  	si := getStaticInfo()
-@@ -60,10 +64,8 @@ func GetInfo(ctx context.Context) *Info {
+@@ -60,10 +78,8 @@ func GetInfo(ctx context.Context) *Info {
  		UIVersion:          extractUserAgent(ctx),
  		KernelVersion:      kernelVersion,
  		NetworkAddresses:   addrs,
@@ -95,7 +128,7 @@ index 11773d9..2c71b12 100644
  		Environment:        si.Environment,
  	}
  
-@@ -112,17 +114,6 @@ func sysInfo() (string, string, string) {
+@@ -112,17 +128,6 @@ func sysInfo() (string, string, string) {
  	return serial, name, manufacturer
  }
  
@@ -113,6 +146,19 @@ index 11773d9..2c71b12 100644
  func defaultSysInfoImplementation() SysInfo {
  	si := sysinfo.SysInfo{}
  	si.GetSysInfo()
+diff --git a/client/system/info_source_test.go b/client/system/info_source_test.go
+index 29183e1..6b07477 100644
+--- a/client/system/info_source_test.go
++++ b/client/system/info_source_test.go
+@@ -30,7 +30,7 @@ func TestInfoSource_CurrentReusesRefreshedFiles(t *testing.T) {
+ 	var src InfoSource
+ 	refreshed, ok := src.Refresh(context.Background(), 15*time.Second, checks)
+ 	require.True(t, ok)
+-	require.Equal(t, []File{{Path: path, Exist: true}}, refreshed.Files)
++	require.Empty(t, refreshed.Files, "the file is there, but a server's question about it gets no answer")
+ 
+ 	info := src.Current(context.Background())
+ 
 diff --git a/client/system/static_info_update.go b/client/system/static_info_update.go
 index 6a3b403..e28e1e2 100644
 --- a/client/system/static_info_update.go
