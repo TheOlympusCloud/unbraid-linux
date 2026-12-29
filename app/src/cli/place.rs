@@ -8,6 +8,7 @@ use super::tailscale::find_node;
 use super::*;
 use crate::model::{Country, Location, OwnServer};
 use crate::providers::key_provider::{self, Account};
+use crate::providers::nord;
 use crate::providers::proton::{self, ProtonVpn};
 use crate::providers::{Protocol, Provider, proton_directory};
 use crate::ui::picker::{self, NORD_GROUPS};
@@ -177,7 +178,10 @@ pub(super) fn nord_group(word: &str) -> Result<Option<String>, Reply> {
     let w = key_of(word);
     NORD_GROUPS
         .iter()
-        .find(|(k, label)| k.is_some_and(|k| k == w || k == format!("legacy_{w}")) || key_of(label) == w)
+        .find(|(k, label)| {
+            let k = k.unwrap_or(nord::STANDARD);
+            k == w || k == format!("legacy_{w}") || key_of(label) == w
+        })
         .map(|(k, _)| k.map(str::to_string))
         .ok_or_else(|| Reply::fail(USAGE, format!("No server type {word}: p2p, dedicated-ip, double-vpn or onion")))
 }
@@ -265,6 +269,18 @@ pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
 mod tests {
     use super::*;
     use crate::providers;
+
+    /// A server type goes by its label or by the key the JSON has, the standard one's too.
+    #[test]
+    fn server_types_by_label_or_key() {
+        let is = |word: &str| nord_group(word).ok().unwrap();
+        assert_eq!([None, None], ["standard", "legacy_standard"].map(is));
+        assert_eq!(
+            ["Double VPN", "double-vpn", "legacy_double_vpn"].map(is),
+            [(); 3].map(|_| Some("legacy_double_vpn".into()))
+        );
+        assert_eq!(USAGE, nord_group("other").unwrap_err().code);
+    }
 
     /// Proton's places name the list they come from: the config's server, gluetun's list once it is on, or Proton's own.
     /// Without --list it is the one the picker opens on, and an account saved before there was a choice goes on as it did.
