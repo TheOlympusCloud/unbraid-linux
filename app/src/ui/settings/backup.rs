@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::backup::{self, Contents, Reason, Review, Unwritten, count};
-use crate::ui::Ui;
 use crate::ui::importer;
+use crate::ui::{Ui, country_opts};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -634,6 +634,9 @@ impl Ui {
     /// Replaces the setup with the one reviewed, all at once; the VPN, if on, reconnects with it. What to say.
     pub fn restore(self: &Arc<Self>, r: &Review) -> Result<String, String> {
         let saved = self.store().restore(&r.here, r.target.clone()).ok_or(BUSY)?;
+        if country_opts(&r.here, "mullvad") != country_opts(&r.target, "mullvad") {
+            self.refresh_countries("mullvad");
+        }
         self.viewing.send_replace(None);
         if r.target.routes.iter().any(Route::imported) || !r.target.servers.is_empty() {
             self.signed_in.send_replace(true);
