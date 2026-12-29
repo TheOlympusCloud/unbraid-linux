@@ -180,6 +180,14 @@ impl Location {
         };
         Location { group, protocol: None, ..self.clone() }
     }
+
+    /// Whether this saved favourite is `l`. One saved before it kept its NordVPN server type, or Proton's third-party
+    /// list, is of the one `l` has.
+    pub fn is_favorite(&self, l: &Location) -> bool {
+        let of = |g: &String| self.provider == "nord" || g == proton::CATALOGUE;
+        let group = self.group.clone().or_else(|| l.group.clone().filter(of));
+        Location { group, ..self.clone() }.fav_key() == l.fav_key()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash, Default)]

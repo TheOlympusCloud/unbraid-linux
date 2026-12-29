@@ -186,8 +186,7 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_star(|key| {
         with(|win| {
-            let saved = win.picker.borrow().last.as_ref().and_then(|v| v.favorites.get(key.as_str()).cloned());
-            if let Some(l) = saved.or_else(|| place(win, &key)) {
+            if let Some(l) = place(win, &key) {
                 win.ui.toggle_favorite(&l);
             }
         });

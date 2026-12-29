@@ -71,8 +71,8 @@ fn sorted(mut list: Vec<Server>) -> Vec<Server> {
 /// country is picked instead. A pin without an address wasn't looked up yet and stays: Nord's list finds it, or refuses
 /// it for NordLynx.
 pub fn picked(l: &Location) -> Location {
-    let usable =
-        |p: &Server| l.provider != "nord" || l.protocol.is_some() || !p.public_key.is_empty() || p.ip.is_empty();
+    let keyless = l.protocol.is_some() || l.group.as_deref().is_some_and(|g| OPEN_VPN_ONLY.contains(&g));
+    let usable = |p: &Server| l.provider != "nord" || keyless || !p.public_key.is_empty() || p.ip.is_empty();
     Location { pinned: l.pinned.clone().filter(usable), ..l.clone() }
 }
 
@@ -532,8 +532,6 @@ pub struct PickerView {
     pub places: IndexMap<String, Location>,
     /// The provider whose countries the window asks for again: none listed once the saved lists are read.
     pub refresh: Option<String>,
-    /// The favourite a favourite's row was made from, by the row's key: what its star takes away.
-    pub favorites: IndexMap<String, Location>,
     /// The Nord server type, with the protocol, whose places narrow the list: the window fetches them as
     /// [`Inputs::allowed`].
     pub narrow: Option<(String, Option<String>)>,
@@ -662,10 +660,9 @@ pub fn view(i: &Inputs) -> PickerView {
             all,
         )
     };
-    let mut kept = IndexMap::new();
-    let mut favorites = |rows: &mut Vec<PickRow>,
-                         place: &mut dyn FnMut(&mut Vec<PickRow>, PickRow, Location),
-                         shown: &dyn Fn(&Location) -> bool| {
+    let favorites = |rows: &mut Vec<PickRow>,
+                     place: &mut dyn FnMut(&mut Vec<PickRow>, PickRow, Location),
+                     shown: &dyn Fn(&Location) -> bool| {
         let favs: Vec<(usize, &&Location)> = own_favs.iter().enumerate().filter(|(_, f)| shown(f)).collect();
         if favs.is_empty() {
             return;
@@ -687,7 +684,6 @@ pub fn view(i: &Inputs) -> PickerView {
                 starred: true,
                 ..PickRow::default()
             };
-            kept.insert(row.key.clone(), (*f).clone());
             place(rows, row, l);
         }
     };
@@ -918,7 +914,7 @@ pub fn view(i: &Inputs) -> PickerView {
     let mut load = None;
     if let Some(c) = country {
         let all = at(Location::country(id, c.id, &c.code, &c.name));
-        let starred = |l: &Location| own_favs.iter().any(|f| f.fav_key() == l.fav_key());
+        let starred = |l: &Location| own_favs.iter().any(|f| f.is_favorite(l));
         let row = |key: String, l: &Location, title: String, sub: String| PickRow {
             key,
             title,
@@ -1104,7 +1100,6 @@ pub fn view(i: &Inputs) -> PickerView {
             enabled: !custom,
         }),
         places,
-        favorites: kept,
         refresh: provider.filter(|_| i.catalogs_read && cached && catalog.is_empty()).map(|x| x.id().to_string()),
         narrow,
         load,
@@ -1389,7 +1384,6 @@ mod tests {
         );
         assert_eq!("Click a country to use its fastest server, or its ⋯ to choose a city or a server here.", v.hint);
         assert_eq!(Some(&Location::of("nord")), v.places.get("fastest"));
-        assert!(v.favorites.keys().eq(["fav:0", "fav:1", "fav:2"]));
         assert_eq!((None, None, None), (v.refresh, v.narrow, v.load));
     }
 
@@ -1697,6 +1691,26 @@ mod tests {
         p.group = Some(DEDICATED_IP.into());
         w.allowed = Some(Some(GroupPlaces::default()));
         assert_eq!(is("No Dedicated IP is available for this account and protocol.", "", 1), says(&w, &p));
+    }
+
+    /// A server starred before favourites kept their type is starred in its country too, under the type that lists it.
+    #[test]
+    fn an_older_nord_favourite_is_starred_in_its_country() {
+        let mut w = World::new();
+        let pin = nord_pin("p2p", None, KEY).pinned;
+        w.setup.favorites =
+            vec![Location { pinned: pin.clone(), ..Location::country("nord", 153, "NL", "Netherlands") }];
+        w.allowed = Some(Some(offering(&["NL"], &["p2p"])));
+        w.servers = Some(Ok(pin.into_iter().collect()));
+        let mut p = w.open("");
+        p.group = Some("legacy_p2p".into());
+        (p.sheet, p.servers_open) = (Sheet::Country(153), true);
+        let v = w.view("", &p);
+        assert!(v.panel.iter().any(|r| r.key == "pin:0" && r.starred));
+        assert!(
+            w.setup.favorites[0].is_favorite(&v.places["pin:0"])
+                && w.setup.favorites[0].is_favorite(&v.places["fav:0"])
+        );
     }
 
     /// Favourites are offered under the server types that have them, by place or by server.

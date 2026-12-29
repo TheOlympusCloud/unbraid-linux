@@ -2247,12 +2247,11 @@ impl Ui {
     }
 
     pub fn toggle_favorite(&self, loc: &Location) {
-        let l = loc.fav_key();
         self.store.edit(|s| {
             let mut n = s.clone();
             // Matched by identity, so favourites saved with older ids are found (and dropped) too.
-            if n.favorites.iter().any(|f| f.fav_key() == l) {
-                n.favorites.retain(|f| f.fav_key() != l);
+            if n.favorites.iter().any(|f| f.is_favorite(loc)) {
+                n.favorites.retain(|f| !f.is_favorite(loc));
             } else {
                 n.favorites.push(loc.favorite());
             }
@@ -3193,6 +3192,23 @@ pub(crate) mod tests {
         assert_eq!((us().loc, Some(false)), (w.setup().routes[1].loc.clone(), w.setup().routes[1].filter));
         w.ui.set_location("us", &us().loc, Some(true));
         assert_eq!(None, w.setup().routes[1].filter, "as NordVPN's page has it: the route follows the page");
+    }
+
+    /// A NordVPN server starred before favourites kept their type is taken away under the type it is listed in, and one of
+    /// another type stays.
+    #[test]
+    fn an_older_nord_favourite_is_unstarred_in_its_type() {
+        let pin = |group: Option<&str>| Location {
+            pinned: Some(Server { name: "nl1".into(), host: "nl1".into(), ..Server::default() }),
+            group: group.map(String::from),
+            ..Location::of("nord")
+        };
+        let (p2p, double) = (pin(Some("legacy_p2p")), pin(Some("legacy_double_vpn")));
+        let w = world(Setup { favorites: vec![pin(None), double.clone()], ..base() }, &[]);
+        w.ui.toggle_favorite(&p2p);
+        assert_eq!(vec![double.clone()], w.setup().favorites);
+        w.ui.toggle_favorite(&p2p);
+        assert_eq!(vec![double, p2p], w.setup().favorites);
     }
 
     /// Only what changes the places a provider lists has them read again.
