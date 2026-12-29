@@ -652,11 +652,11 @@ this app's own go on top. Together they stop the engine from writing the running
 keys, to disk, give an OpenVPN tunnel a resolver inside it when its server pushes none, let the app's connection checks
 look up their servers through the tunnel being checked, look up a name under another network's own domain (a work VPN's)
 on that network, through it, check a FortiGate's certificate against openfortivpn's `trusted-cert`, offer the app the
-calls the Android app makes in its engine library (those for signing in to a provider run in the app's own unprivileged
-worker, not in the service), and name the daemon `unbraid-engine`. They also keep NetBird's own connections and lookups
-out of the tunnel, and don't let it send this computer's serial number, hardware ID or network card addresses. The
-engine is built with sing-box's OpenConnect support, whose FortiGate client the FortiGate servers use. To try the app
-without installing it, run the engine and point the app at it:
+calls the Android app makes in its engine library (those for signing in to a provider or to NetBird run in the app's own
+unprivileged worker, not in the service), and name the daemon `unbraid-engine`. They also keep NetBird's own connections
+and lookups out of the tunnel, and don't let it send this computer's serial number, hardware ID or network card
+addresses. The engine is built with sing-box's OpenConnect support, whose FortiGate client the FortiGate servers use. To
+try the app without installing it, run the engine and point the app at it:
 
 ```bash
 sudo engine/out/unbraid-engine run --working-directory /var/lib/unbraid-engine --socket /run/unbraid-engine/engine.sock

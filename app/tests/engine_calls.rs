@@ -12,7 +12,7 @@ use std::time::Duration;
 use tonic::Code;
 use unbraid::compiler::fake_ranges;
 use unbraid::engine::Engine;
-use unbraid::engine_api::unbraid::ProtonSignIn;
+use unbraid::engine_api::unbraid::{NetbirdAccount, NetbirdSignInRequest, ProtonSignIn, TailnetInbound};
 use unbraid::fake_pool::{CAPACITY, Step, step};
 use unbraid::prefs::SharedPreferences;
 use unbraid::providers::ivpn::kyber;
@@ -98,8 +98,14 @@ async fn calls_of_the_running_engine() {
         e.fake_ip_remaining().await.map(|_| ()),
         e.tailscale_dns_config("ts").await.map(|_| ()),
         e.set_taildrop_receive_allowed(false).await,
+        e.netbird_status().await.map(|_| ()),
+        e.netbird_ping("100.90.0.1").await.map(|_| ()),
+        e.network_changed().await,
+        e.next_tailnet_inbound_arm().await.map(|_| ()),
+        e.open_tailnet_inbound(TailnetInbound::default()).await.map(|_| ()),
+        e.close_tailnet_inbound().await,
     ];
-    assert_eq!([Some(Code::PermissionDenied); 3], refused.map(|r| r.err().map(|s| s.code())));
+    assert_eq!([Some(Code::PermissionDenied); 9], refused.map(|r| r.err().map(|s| s.code())));
 
     e.start(r#"{"log": {"level": "error"}}"#).await.unwrap();
     assert_eq!(-1, e.fake_ip_remaining().await.unwrap());
@@ -109,6 +115,18 @@ async fn calls_of_the_running_engine() {
     assert_eq!(r#"{"available":false}"#, e.tailscale_dns_config("ts").await.unwrap());
     e.set_taildrop_receive_allowed(false).await.unwrap();
     e.set_taildrop_receive_allowed(true).await.unwrap();
+
+    assert!(e.netbird_status().await.unwrap().starts_with(r#"{"state":"off","#));
+    let refused = e.netbird_ping("100.90.0.1").await.unwrap_err();
+    assert_eq!((Code::Unknown, "NetBird is not running"), (refused.code(), refused.message()));
+    e.network_changed().await.unwrap();
+    // This engine has no tunnel: there is nothing to open, whatever the arm.
+    let arm = e.next_tailnet_inbound_arm().await.unwrap();
+    assert_eq!((0, true), (arm.instance, arm.arm > 0));
+    let inbound = TailnetInbound { arm: arm.arm, stable_id: "n".into(), user_id: 1, ..TailnetInbound::default() };
+    assert!(!e.open_tailnet_inbound(inbound).await.unwrap());
+    e.close_tailnet_inbound().await.unwrap();
+    assert!(e.next_tailnet_inbound_arm().await.unwrap().arm > arm.arm);
     e.stop().await.unwrap();
 }
 
@@ -177,6 +195,19 @@ async fn sign_in_calls_need_no_service() {
     assert_eq!([256; 3], [&proof.client_ephemeral, &proof.client_proof, &proof.expected_server_proof].map(|p| size(p)));
     let unsigned = ProtonSignIn { modulus: "unsigned modulus".into(), ..sign_in };
     assert_eq!(Code::InvalidArgument, e.proton_sign_in_proof(unsigned).await.unwrap_err().code());
+
+    // A whole sign-in, with a server, is in the engine's tests.
+    let account = |url: String| NetbirdAccount { management_url: url, private_key: BASE64_STANDARD.encode([7; 32]) };
+    let start = async |url: String| {
+        let r = NetbirdSignInRequest { account: Some(account(url)), hostname: "computer".into(), new_key: true };
+        let mut pages = e.netbird_sign_in(r).await?;
+        pages.message().await
+    };
+    assert_eq!(Code::InvalidArgument, start("http://127.0.0.1:1".into()).await.unwrap_err().code());
+    assert_eq!(Code::InvalidArgument, e.netbird_sign_out(account(String::new())).await.unwrap_err().code());
+    // A server that isn't there is never taken for a missing engine.
+    let gone = start(format!("https://127.0.0.1:{}", ports::port())).await.unwrap_err();
+    assert!(gone.code() == Code::Unknown && gone.message().contains("management server"), "{gone:?}");
 }
 
 /// Signing out deletes the node with the files that wait in its folder, and what was noted of them here.

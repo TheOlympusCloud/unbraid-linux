@@ -12,8 +12,8 @@ fn main() {
     let fds = protox::compile(files, ["proto"]).expect("compile the engine's .proto files");
     tonic_prost_build::configure()
         .build_server(false)
-        // It holds an account's password: printing one, to a log say, doesn't compile.
-        .skip_debug([".unbraid.ProtonSignIn"])
+        // They hold an account's password or key: printing one, to a log say, doesn't compile.
+        .skip_debug([".unbraid.ProtonSignIn", ".unbraid.NetbirdAccount", ".unbraid.NetbirdSignInRequest"])
         .compile_fds(fds)
         .expect("generate the engine client");
     // The packages' revision, the last part of a release's tag, is written in one place only: the script that makes them.
