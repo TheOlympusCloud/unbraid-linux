@@ -1740,13 +1740,14 @@ impl Setup {
     }
 
     /// Nothing goes through a VPN or is blocked (Direct default, no app or website on anything else, no home tunnel):
-    /// running protects nothing.
-    pub fn direct_only(&self) -> bool {
+    /// running protects nothing. Tailscale counts for nothing while it is signed out or stopped (`ts_down`), and the home
+    /// tunnel while a trusted Wi-Fi takes all of it (`home_paused`: it pauses now).
+    pub fn direct_only(&self, ts_down: bool, home_paused: bool) -> bool {
         self.default_route == DIRECT
             && self.apps.values().all(|v| v == DIRECT)
             && crate::sites::applied(self, None).values().all(|v| *v == DIRECT)
-            && self.home.wg.is_none()
-            && !self.home.tailscale
+            && self.home.wg.as_ref().is_none_or(|w| home_paused && crate::compiler::pauses_in_full(w))
+            && (!self.home.tailscale || ts_down)
     }
 
     /// `provider`'s page setting `key`, or its default.
@@ -2981,8 +2982,22 @@ mod tests {
         assert!(tidy.profiles.iter().all(|p| p.sites.values().all(|id| !gone.contains(id))));
 
         let direct = |v: &[(&str, &str)]| Setup { default_route: DIRECT.into(), sites: sites(v), ..Setup::default() };
-        assert!(direct(&[("a.com", DIRECT), ("printer.lan", "nl")]).direct_only(), "neither leaves Direct");
-        assert!(!direct(&[("a.com", "nl")]).direct_only() && !direct(&[("a.com", BLOCK)]).direct_only());
+        let only = |s: &Setup| s.direct_only(false, false);
+        assert!(only(&direct(&[("a.com", DIRECT), ("printer.lan", "nl")])), "neither leaves Direct");
+        assert!(!only(&direct(&[("a.com", "nl")])) && !only(&direct(&[("a.com", BLOCK)])));
+        // Tailscale protects nothing while it is down, nor the home tunnel while a trusted Wi-Fi takes all of it.
+        let mut s = direct(&[]);
+        s.home.tailscale = true;
+        assert!(!only(&s) && s.direct_only(true, false) && !s.direct_only(false, true));
+        s.home.tailscale = false;
+        let home = |allowed: &[&str]| {
+            let allowed = allowed.iter().map(|c| c.to_string()).collect();
+            Some(WgPeer::new("Home", "k", vec!["10.8.0.2/32".into()], "k", "203.0.113.7:51820", allowed))
+        };
+        s.home.wg = home(&["192.168.1.0/24"]);
+        assert!(!s.direct_only(true, false) && s.direct_only(false, true));
+        s.home.wg = home(&["192.168.1.0/24", "100.64.0.0/10"]);
+        assert!(!s.direct_only(true, true), "Tailscale's range stays in the tunnel");
         assert!(!Setup { pristine: true, sites: sites(&[("a.com", "nl")]), ..Setup::default() }.untouched());
 
         let saved = serde_json::to_string(&trip).unwrap();

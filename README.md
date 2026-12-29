@@ -286,7 +286,8 @@ the same server changes nothing. If the saved sign-in can't be read, connecting 
 again, or sign out of Tailscale and sign in again.
 
 Tailscale uses one exit node at a time. With routes on two, the default route's node is used, or else the first route's;
-the routes on the other one are blocked and say why, and the rest connects.
+the routes on the other one are blocked and say why, and the rest connects. A route also says so when Tailscale is
+signed out, or its exit node is offline or no longer offered: its apps have no internet until then.
 
 ### Your tailnet's devices
 

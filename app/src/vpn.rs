@@ -127,6 +127,11 @@ impl VpnState {
         found.into_iter().fold(false, |any, set| any | !std::mem::take(set).is_empty())
     }
 
+    /// Tailscale carries nothing until someone acts: it is signed out, waits for approval or was stopped.
+    pub fn ts_down(&self) -> bool {
+        matches!(self.ts_state.as_deref(), Some("NeedsLogin" | "NeedsMachineAuth" | "InUseOtherUser" | "Stopped"))
+    }
+
     /// Whether provider route `r`'s tunnel stopped answering, or it is a proxy nothing goes through now: its exit isn't
     /// asked, and no address of it shows.
     pub fn silent(&self, r: &Route) -> bool {

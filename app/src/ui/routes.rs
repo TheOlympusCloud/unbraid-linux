@@ -436,10 +436,28 @@ pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNo
     vpn.ts_exit_nodes.iter().find(|n| used && n.ip == *ip && !n.online)
 }
 
-/// Whether route `r` has no exit to ask now: its tunnel is silent ([`VpnState::silent`]), or its Tailscale exit device is
-/// offline and may come back on another connection.
+/// Why route `r`, through a Tailscale exit device in the engine now, has no internet: Tailscale is signed out or stopped,
+/// or that device is offline or no longer offered. A device typed by its name isn't looked for in the list.
+fn exit_down(vpn: &VpnState, r: &Route) -> Option<String> {
+    let ip = r.ts_exit.as_ref().filter(|ip| vpn.servers.get(&r.id).is_some_and(|s| s.host == **ip))?;
+    if vpn.ts_down() {
+        return Some("Tailscale isn't connected: its apps have no internet. Check Tailscale in Settings.".into());
+    }
+    if let Some(n) = offline_exit(vpn, Some(r)) {
+        return Some(format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name));
+    }
+    let gone = vpn.ts_state.as_deref() == Some("Running")
+        && ip.parse::<std::net::Ipv4Addr>().is_ok()
+        && vpn.ts_exit_nodes.iter().all(|n| n.ip != *ip);
+    gone.then(|| {
+        "Tailscale doesn't offer this exit node: its apps have no internet. Click to choose another exit.".into()
+    })
+}
+
+/// Whether route `r` has no exit to ask now: its tunnel is silent ([`VpnState::silent`]), or its Tailscale exit is down
+/// and may come back on another connection.
 pub fn silent(vpn: &VpnState, r: &Route) -> bool {
-    vpn.silent(r) || offline_exit(vpn, Some(r)).is_some()
+    vpn.silent(r) || exit_down(vpn, r).is_some()
 }
 
 /// Whether an exit's answer taken on server `was` still holds for `live`. An own WireGuard server has a key but no
@@ -451,15 +469,15 @@ fn same_exit(was: Option<&Server>, live: Option<&Server>) -> bool {
     was == live || was.zip(live).is_some_and(renamed)
 }
 
-/// Why route `r` carries nothing now, on its card: nothing may go to its proxy, its Tailscale exit device is offline, no
+/// Why route `r` carries nothing now, on its card: nothing may go to its proxy, its Tailscale exit is down, no
 /// server of its provider works on this network, or an own server's or a disguised Mullvad tunnel's check fails. Empty
 /// when none.
 fn warning(vpn: &VpnState, r: &Route) -> String {
     if let Some(why) = vpn.proxies.get(&r.id) {
         return why.clone();
     }
-    match offline_exit(vpn, Some(r)) {
-        Some(n) => format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name),
+    match exit_down(vpn, r) {
+        Some(why) => why,
         None if vpn.stalled.contains(&r.id) => "Doesn't work on this network".into(),
         None if !vpn.not_answering.contains(&r.id) => String::new(),
         None if r.forti.is_some() => {
@@ -1113,12 +1131,12 @@ pub fn view(i: &Inputs) -> RoutesView {
         status: status_line(
             vpn,
             i.switching.is_some(),
-            s.active_routes().into_iter().filter(|r| offline_exit(vpn, Some(r)).is_some()).count(),
+            s.active_routes().into_iter().filter(|r| exit_down(vpn, r).is_some()).count(),
             i.now,
         ),
         title: match vpn.phase {
             _ if i.switching.is_some() => "Switching",
-            Phase::On if s.direct_only() => "Connected",
+            Phase::On if s.direct_only(vpn.ts_down(), i.paused_on.is_some()) => "Connected",
             Phase::On => "Protected",
             Phase::Paused => "Paused",
             Phase::Connecting => lost(vpn).unwrap_or("Connecting"),
@@ -1791,6 +1809,33 @@ mod tests {
         assert_eq!("Connected · 2 routes waiting", status_line(&f.vpn, false, 2, 0));
         f.vpn = vpn(true, "Running", ip);
         assert!(f.view(None).status.starts_with("Connected · ") && !f.view(None).status.contains("waiting"));
+    }
+
+    /// With Tailscale signed out, or its exit device gone from the list, the route's card says so, it counts as waiting and
+    /// its exit isn't asked.
+    #[test]
+    fn an_exit_that_is_signed_out_or_gone_says_so() {
+        let route = |ip: &str| Route { ts_exit: Some(ip.into()), ..Route::new("ts", Location::default()) };
+        let look = |ip: &str, state: &str, host: &str| {
+            let mut f = Fixture::new(Setup { routes: vec![route(ip)], default_route: "ts".into(), ..Setup::default() });
+            f.vpn.phase = Phase::On;
+            f.vpn.ts_state = Some(state.into());
+            f.vpn.servers.insert("ts".into(), Server { host: host.into(), ..Default::default() });
+            let v = f.view(None);
+            let warned = v.default_route.warning;
+            assert_eq!(!warned.is_empty(), v.status.ends_with("1 route waiting"), "{state}");
+            assert_eq!(!warned.is_empty(), silent(&f.vpn, &route(ip)), "{state}");
+            warned
+        };
+        let ip = "100.64.0.9";
+        for down in ["NeedsLogin", "NeedsMachineAuth", "InUseOtherUser", "Stopped"] {
+            assert!(look(ip, down, ip).starts_with("Tailscale isn't connected: its apps have no internet."), "{down}");
+        }
+        assert!(look(ip, "Running", ip).starts_with("Tailscale doesn't offer this exit node: "));
+        // Starting again, not in the engine yet, or typed by its name: nothing is known.
+        for (ip, state, host) in [(ip, "Starting", ip), (ip, "Running", "100.64.0.10"), ("nas", "Running", "nas")] {
+            assert_eq!("", look(ip, state, host), "{ip} {state} {host}");
+        }
     }
 
     /// A card says why its route carries nothing: no server works here, or an own server's internet check fails. Only

@@ -234,6 +234,8 @@ component PowerButton inherits Rectangle {
 // button connects; on or connecting, it opens Pause and Disconnect.
 export component Connection {
     in property <Phase> phase;
+    // Connected, but nothing goes through a VPN.
+    in property <bool> direct-only;
     // What apps have while a lost connection is tried again: "Offline" or "Unprotected". "" while it isn't lost.
     in property <string> lost;
     // The default route's exit ("Direct" when it has none), and the VPN's summary line.
@@ -245,7 +247,7 @@ export component Connection {
     callback pause();
     callback disconnect();
     private property <bool> on: self.phase == Phase.on || self.phase == Phase.connecting;
-    private property <string> label: self.phase == Phase.on ? "Protected"
+    private property <string> label: self.phase == Phase.on ? (self.direct-only ? "Connected" : "Protected")
         : self.phase == Phase.paused ? "Paused"
         : self.lost != "" ? self.lost
         : self.phase == Phase.connecting ? "Connecting" : "Not connected";
@@ -441,6 +443,7 @@ export component Sidebar {
     // The page shown, as an index into [pages].
     in property <int> current;
     in property <Phase> phase;
+    in property <bool> direct-only;
     in property <string> lost;
     in property <string> exit: "Direct";
     in property <string> summary;
@@ -486,6 +489,7 @@ export component Sidebar {
                 Connection {
                     wide: root.wide;
                     phase: root.phase;
+                    direct-only: root.direct-only;
                     lost: root.lost;
                     exit: root.exit;
                     summary: root.summary;

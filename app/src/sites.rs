@@ -1006,7 +1006,8 @@ pub(crate) mod tests {
         assert_eq!(["direct", "direct"], ["nas.lan", "printer.local"].map(|name| c.go("other", name)));
         // With only Direct and Block there is still something to run.
         assert!(
-            !Setup { home: Home::default(), sites: pairs(&[]), apps: pairs(&[("mail", BLOCK)]), ..s }.direct_only()
+            !Setup { home: Home::default(), sites: pairs(&[]), apps: pairs(&[("mail", BLOCK)]), ..s }
+                .direct_only(false, false)
         );
     }
 

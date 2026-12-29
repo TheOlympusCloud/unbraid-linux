@@ -1187,6 +1187,11 @@ pub fn lan_cidrs(p: &WgPeer) -> Vec<String> {
     home_cidrs(p).into_iter().filter(|c| !within(c, TAILNET)).collect()
 }
 
+/// Whether trusted Wi-Fi takes every network from this tunnel, and not only those outside Tailscale's range.
+pub fn pauses_in_full(p: &WgPeer) -> bool {
+    lan_cidrs(p).len() == home_cidrs(p).len()
+}
+
 /// The home tunnel DNS rule `r` runs through; none for the default route's.
 fn rule_tunnel(r: &Running) -> Option<&'static str> {
     match r.rule.via.as_str() {

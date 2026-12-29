@@ -440,17 +440,25 @@ fn tray_shown() -> bool {
 /// The tray, showing the connection as it goes; its clicks do what the window's own buttons do.
 fn start_tray() {
     let live = vpn::live();
-    let state = tray::state(&live.state(), &live.summary.borrow(), &app::store().current());
+    let paused = live.home_paused.borrow().is_some();
+    let state = tray::state(&live.state(), &live.summary.borrow(), &app::store().current(), paused);
     let t = TRAY.get_or_init(|| tray::Tray::start(state, tray_action));
     let (mut state, mut summary, mut setup) = (live.state.subscribe(), live.summary.subscribe(), app::store().setup());
+    let mut paused = live.home_paused.subscribe();
     app::runtime().spawn(async move {
         loop {
-            let now = tray::state(&state.borrow_and_update(), &summary.borrow_and_update(), &setup.borrow_and_update());
+            let now = tray::state(
+                &state.borrow_and_update(),
+                &summary.borrow_and_update(),
+                &setup.borrow_and_update(),
+                paused.borrow_and_update().is_some(),
+            );
             t.show(now);
             tokio::select! {
                 r = state.changed() => if r.is_err() { break },
                 r = summary.changed() => if r.is_err() { break },
                 r = setup.changed() => if r.is_err() { break },
+                r = paused.changed() => if r.is_err() { break },
             }
         }
     });
@@ -1092,6 +1100,7 @@ impl Win {
     fn sidebar(&self, setup: &Setup, vpn: &VpnState) {
         let w = &self.w;
         w.set_phase(phase(vpn.phase));
+        w.set_direct_only(setup.direct_only(vpn.ts_down(), self.ui.live().home_paused.borrow().is_some()));
         w.set_lost(crate::ui::routes::lost(vpn).unwrap_or_default().into());
         w.set_exit(setup.default_name().into());
         w.set_summary(vpn::live().summary.borrow().as_str().into());

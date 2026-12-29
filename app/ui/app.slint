@@ -67,6 +67,7 @@ export component AppWindow inherits Window {
     in property <int> tab;
     // The sidebar.
     in property <Phase> phase;
+    in property <bool> direct-only;
     in property <string> lost;
     in property <string> exit: "Direct";
     in property <string> summary;
@@ -175,6 +176,7 @@ export component AppWindow inherits Window {
                 wide: root.width >= Metrics.wide;
                 current: root.tab;
                 phase: root.phase;
+                direct-only: root.direct-only;
                 lost: root.lost;
                 exit: root.exit;
                 summary: root.summary;

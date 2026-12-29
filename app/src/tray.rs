@@ -32,6 +32,8 @@ pub enum Action {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub phase: Phase,
+    /// Connected, but nothing goes through a VPN ([`Setup::direct_only`]).
+    pub direct_only: bool,
     /// The default route's name ([`Setup::default_name`]).
     pub route: String,
     /// The connection's one line ([`crate::vpn::Live::summary`]), for the tooltip.
@@ -43,10 +45,12 @@ pub struct State {
     pub profile: Option<String>,
 }
 
-/// What the tray shows of the connection `vpn`, its `summary` and the live `setup`.
-pub fn state(vpn: &VpnState, summary: &str, setup: &Setup) -> State {
+/// What the tray shows of the connection `vpn`, its `summary` and the live `setup`. `home_paused`: the home tunnel pauses
+/// on a trusted Wi-Fi now.
+pub fn state(vpn: &VpnState, summary: &str, setup: &Setup, home_paused: bool) -> State {
     State {
         phase: vpn.phase,
+        direct_only: setup.direct_only(vpn.ts_down(), home_paused),
         route: setup.default_name(),
         summary: summary.into(),
         paused_until: vpn.paused_until,
@@ -103,7 +107,7 @@ pub fn menu(s: &State, now: i64) -> Vec<Item> {
 /// The menu's first line: how the connection stands, and while paused, the time left.
 pub fn status_line(s: &State, now: i64) -> String {
     match s.phase {
-        Phase::On => format!("Protected · {}", s.route),
+        Phase::On => format!("{} · {}", if s.direct_only { "Connected" } else { "Protected" }, s.route),
         Phase::Paused if s.paused_until <= 0 => "Paused".into(),
         // Past its end a pause is about to reconnect (also just after the computer wakes up).
         Phase::Paused if s.paused_until <= now => "Resuming…".into(),
@@ -449,10 +453,11 @@ pub(crate) mod tests {
             ..Setup::default()
         };
         let vpn = VpnState { phase: Phase::Paused, paused_until: NOW, ..VpnState::default() };
-        let s = state(&vpn, "Paused until 14:30", &setup);
+        let s = state(&vpn, "Paused until 14:30", &setup, false);
         assert_eq!(
             State {
                 phase: Phase::Paused,
+                direct_only: false,
                 route: Setup::default().routes[0].name(),
                 summary: "Paused until 14:30".into(),
                 paused_until: NOW,
@@ -466,9 +471,11 @@ pub(crate) mod tests {
             routes: vec![Route::new("nl", Location::country("nord", 153, "NL", "Netherlands"))],
             ..Setup::default()
         };
-        assert_eq!("Direct", state(&VpnState::default(), "", &direct).route);
+        assert_eq!("Direct", state(&VpnState::default(), "", &direct, false).route);
+        let on = VpnState { phase: Phase::On, ..VpnState::default() };
+        assert_eq!("Connected · Direct", status_line(&state(&on, "", &direct, false), NOW));
         let gone = Setup { default_route: "gone".into(), ..direct };
-        assert_eq!("No default route", state(&VpnState::default(), "", &gone).route);
+        assert_eq!("No default route", state(&VpnState::default(), "", &gone, false).route);
     }
 
     /// Connected shows the logo in its colour; connecting and disconnected without it; paused adds the pause badge.
