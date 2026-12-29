@@ -1566,6 +1566,42 @@ mod tests {
             assert!(matches!(refused("API key", AirVpn.connect(&over("openvpn_udp"), &pasted)), Error::Unsupported(_)));
         }
 
+        /// Only the status list can say a pinned server is gone: an older catalogue without it can't.
+        #[test]
+        fn airvpn_only_the_live_list_can_confirm_a_pin_was_removed() {
+            let _held = offline();
+            let blob = signed(&AirVpn, &conf("10.164.20.6/32", 1637));
+            let status = |name: &str| {
+                format!(
+                    r#"{{"servers":[{{"public_name":"{name}","country_name":"Finland","country_code":"fi","location":"Helsinki","ip_v4_in1":"203.0.113.2","health":"ok"}}]}}"#
+                )
+            };
+            let live = |name: &'static str| *airvpn::STATUS.write().unwrap() = Arc::new(move || Ok(status(name)));
+            let down = || *airvpn::STATUS.write().unwrap() = Arc::new(|| Err(Error::Io("offline".into())));
+            let older = |rows: Vec<Entry>| *airvpn::CATALOGUE.write().unwrap() = Arc::new(move || Ok(rows.clone()));
+            let row = airvpn::parse(&status("New"), EVIL_KEY).unwrap().remove(0);
+            let pin = Server {
+                name: "New".into(),
+                host: row.hostname.clone(),
+                ip: "203.0.113.1".into(),
+                ..Server::default()
+            };
+            let loc = Location { country: Some("Finland".into()), pinned: Some(pin.clone()), ..Location::of("airvpn") };
+            let bare = Location { pinned: Some(Server { ip: String::new(), ..pin }), ..loc.clone() };
+            let ip = |l: &Location| AirVpn.connect(l, &blob).map(|l| l.server().ip.clone());
+            down();
+            older(vec![Entry { server_name: Some("Older".into()), ..row.clone() }]);
+            assert_eq!("203.0.113.1", ip(&loc).unwrap());
+            assert!(is_io(&ip(&bare).unwrap_err()));
+            older(vec![row]);
+            assert_eq!("203.0.113.2", ip(&bare).unwrap());
+            assert_eq!("203.0.113.1", ip(&loc).unwrap());
+            live("New");
+            assert_eq!("203.0.113.2", ip(&loc).unwrap());
+            live("Older");
+            assert!(matches!(ip(&loc), Err(Error::NoLongerOffered(_))));
+        }
+
         /// OpenVPN TCP checks the server's alternative entry: with only the catalogue (no entries), it says so instead of
         /// guessing.
         #[test]
