@@ -525,7 +525,7 @@ impl Provider for AirVpn {
     /// time a route connects: anything else that asks gets WireGuard.
     fn connect(&self, loc: &Location, account: &str) -> Result<Link> {
         let Some(protocol) = loc.protocol.as_deref().filter(|p| *p != AUTO_PROTOCOL) else {
-            return key_provider::connect(self, loc, account);
+            return wire_guard(loc, &key_provider::account(account)?);
         };
         let Some(o) = OPEN_VPN.iter().find(|o| o.protocol == protocol) else {
             return Err(Error::Unsupported("AirVPN doesn't offer that protocol. Choose another in the route".into()));
@@ -573,30 +573,54 @@ impl KeyProvider for AirVpn {
     }
 
     fn entries(&self, a: &Account) -> Result<Vec<Entry>> {
-        let listed = status()
-            .and_then(|body| parse(&body, a.public_key.as_deref().unwrap_or_default()))
-            .and_then(|l| if l.is_empty() { Err(Error::Io("Empty AirVPN server list".into())) } else { Ok(l) });
-        match (listed, &a.public_key) {
-            (Ok(l), _) => Ok(l),
-            // Addresses only, and just the first: the catalogue doesn't say which of a server's addresses is which entry.
-            (Err(e), Some(key)) if is_io(&e) => {
-                let catalogue = CATALOGUE.read().unwrap_or_else(PoisonError::into_inner).clone();
-                Ok(catalogue()?
-                    .into_iter()
-                    .map(|e| Entry {
-                        wgpubkey: Some(key.clone()),
-                        ips: e.ipv4().map(String::from).into_iter().collect(),
-                        ..e
-                    })
-                    .collect())
-            }
-            (Err(e), _) => Err(e),
-        }
+        entries_with(a, None)
     }
 
     /// Every AirVPN server shares the account's [Peer] key: no list, pinned server or saved tunnel can change it.
     fn peer_key(&self, sv: &Server, a: &Account) -> String {
         a.public_key.clone().unwrap_or_else(|| sv.public_key.clone())
+    }
+}
+
+/// The servers the status API lists.
+fn live(a: &Account) -> Result<Vec<Entry>> {
+    let l = parse(&status()?, a.public_key.as_deref().unwrap_or_default())?;
+    if l.is_empty() { Err(Error::Io("Empty AirVPN server list".into())) } else { Ok(l) }
+}
+
+/// The servers listed now, or the catalogue's while the status API can't be read. The catalogue can be older than
+/// `pin`: without it, the failure stands, as only the live list can say a server is gone.
+fn entries_with(a: &Account, pin: Option<&Server>) -> Result<Vec<Entry>> {
+    match (live(a), &a.public_key) {
+        (Err(e), Some(key)) if is_io(&e) => {
+            let catalogue = CATALOGUE.read().unwrap_or_else(PoisonError::into_inner).clone();
+            let rows = catalogue()?;
+            let is = |p: &Server| rows.iter().any(|r| r.hostname == p.host && r.server_name.as_ref() == Some(&p.name));
+            if pin.is_some_and(|p| !is(p)) {
+                return Err(e);
+            }
+            // Addresses only, and just the first: the catalogue doesn't say which of a server's addresses is which
+            // entry.
+            let row = |e: Entry| Entry {
+                wgpubkey: Some(key.clone()),
+                ips: e.ipv4().map(String::from).into_iter().collect(),
+                ..e
+            };
+            Ok(rows.into_iter().map(row).collect())
+        }
+        (listed, _) => listed,
+    }
+}
+
+/// `loc`'s WireGuard tunnel. A pinned server keeps its saved address while the status API can't be read; one restored
+/// without an address needs a list that has it.
+fn wire_guard(loc: &Location, a: &Account) -> Result<Link> {
+    match &loc.pinned {
+        Some(p) if addr::server(&p.ip) => key_provider::link(&AirVpn, loc, a, || live(a)),
+        pin => {
+            let list = entries_with(a, pin.as_ref())?;
+            key_provider::link(&AirVpn, loc, a, || Ok(list.clone()))
+        }
     }
 }
 
@@ -619,9 +643,9 @@ fn open_vpn(o: &OpenVpn, loc: &Location, blob: &str) -> Result<Link> {
             url: Some(DEVICES.into()),
         }
     })?;
-    let wire_guard = key_provider::connect(&AirVpn, loc, blob)?;
-    let server = wire_guard.server().clone();
-    let entries = if let Link::Wg { entries, .. } = wire_guard { entries } else { vec![] };
+    let link = wire_guard(loc, &a)?;
+    let server = link.server().clone();
+    let entries = if let Link::Wg { entries, .. } = link { entries } else { vec![] };
     let at = match entries.into_iter().nth(o.entry - 1) {
         Some(ip) => ip,
         None if o.entry == 1 => server.ip.clone(),
