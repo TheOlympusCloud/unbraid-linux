@@ -400,6 +400,11 @@
                     "255.255.255.255/32"
                 ],
                 "outbound": "direct"
+            },
+            {
+                "action": "reject",
+                "network": "udp",
+                "no_drop": true
             }
         ],
         "final": "r-ss",

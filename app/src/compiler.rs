@@ -244,13 +244,14 @@ pub fn compile(i: &Input) -> Result<String> {
         Some(Link::Socks5 { profile, .. }) => Some(profile),
         _ => None,
     };
-    let tcp_only = |id: &str| match i.links.get(id) {
-        Some(Link::Ss { profile, .. }) => profile.plugin.is_some(),
-        _ => socks5(id).is_some(),
-    };
+    let plugin = |id: &str| matches!(i.links.get(id), Some(Link::Ss { profile, .. }) if profile.plugin.is_some());
+    let tcp_only = |id: &str| plugin(id) || socks5(id).is_some();
     // Refused at once, an app's UDP goes over to TCP; the engine would only drop it.
-    let udpless: IndexSet<String> =
-        active.iter().filter(|r| socks5(&r.id).is_some_and(|p| !p.allow_udp)).map(|r| tag(&r.id)).collect();
+    let udpless: IndexSet<String> = active
+        .iter()
+        .filter(|r| plugin(&r.id) || socks5(&r.id).is_some_and(|p| !p.allow_udp))
+        .map(|r| tag(&r.id))
+        .collect();
     let proxies: IndexSet<String> = active.iter().filter(|r| socks5(&r.id).is_some()).map(|r| tag(&r.id)).collect();
     // The programs that run the proxies: what they send would come back if it went into one.
     let programs: BTreeSet<&String> = active.iter().filter_map(|r| socks5(&r.id)?.program.as_ref()).collect();
@@ -2318,6 +2319,31 @@ PersistentKeepalive = 25
         let links =
             [("s", p.clone()), ("t", t)].map(|(id, profile)| (id.to_string(), Link::Ss { server: sv(id), profile }));
         json(&Input { links: links.into_iter().collect(), ..input(&s) })
+    }
+
+    /// UDP to a website on a route that carries TCP only is refused at once, so the browser goes on without waiting: after
+    /// the networks at home, which carry it, and right before the route.
+    #[test]
+    fn a_website_on_a_tcp_only_route_refuses_udp() {
+        let of = |plugin: Option<&str>| {
+            let p = SsProfile { plugin: plugin.map(String::from), ..ss_plain() };
+            let s = Setup {
+                routes: vec![Route { ss: Some(p.clone()), ..Route::new("s", Location::default()) }],
+                default_route: DIRECT.into(),
+                sites: pairs(&[("example.com", "s"), ("api.example.com", DIRECT)]),
+                ..Setup::default()
+            };
+            let links = [("s".to_string(), Link::Ss { server: sv("s"), profile: p })].into();
+            rules(&json(&Input { links, ..input(&s) })).clone()
+        };
+        let site = |r: &Value| r["domain_suffix"] == json!(["example.com"]);
+        let with = of(Some("obfs-local"));
+        let refuse = json!({"domain_suffix": ["example.com"], "network": "udp", "action": "reject", "no_drop": true});
+        let at = with.iter().position(|r| *r == refuse).unwrap();
+        assert_eq!("r-s", with[at + 1]["outbound"]);
+        assert_eq!("direct", with[at - 1]["outbound"], "the local network's rule");
+        assert_eq!(1, with.iter().filter(|r| site(r) && r["network"] == "udp").count());
+        assert!(of(None).iter().all(|r| r["network"] != "udp" || r["port"] == 53));
     }
 
     /// A plugin carries TCP only, so lookups go over TCP through the route and no UDP is handed to the server past it.
