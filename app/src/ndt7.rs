@@ -56,6 +56,10 @@ impl Run {
         s.1.iter().for_each(Raw::close);
     }
 
+    pub fn cancelled(&self) -> bool {
+        lock(&self.0).0
+    }
+
     /// A socket for this run to dial on, known here before it connects: a cancel either closes it or refuses it.
     fn socket(&self) -> Result<Raw> {
         let mut s = lock(&self.0);
@@ -217,10 +221,14 @@ pub fn download(
     let bps = (|| {
         let mut scratch = vec![0u8; 1 << 16];
         let mut told = start;
+        let (mut data, mut close) = (false, 0);
         while !stop() && elapsed_realtime() - start < (SECONDS + 3) * 1000 {
             let Some((op, len)) = header(&mut c.input)? else { break };
             match op {
-                8 => break,
+                8 => {
+                    close = len;
+                    break;
+                }
                 // The server's own reports: the app counts what it receives.
                 1 => text_report(&mut c.input, len, count)?,
                 9 => {
@@ -228,15 +236,8 @@ pub fn download(
                     frame(&mut c.output, 10, &p, p.len())?;
                 }
                 _ => {
-                    let mut left = len;
-                    while left > 0 && !stop() {
-                        let n = c.input.read(&mut scratch[..left.min(1 << 16) as usize])?;
-                        if n == 0 {
-                            break;
-                        }
-                        left -= n as i64;
-                        count(n as i64)?;
-                    }
+                    download_body(&mut c.input, len, &mut scratch, &stop, count)?;
+                    data |= len > 0 && matches!(op, 0 | 2);
                 }
             }
             let now = elapsed_realtime();
@@ -245,14 +246,50 @@ pub fn download(
                 rate(got.get() * 8000 / (now - start).max(1));
             }
         }
-        sample(elapsed_realtime(), got.get());
-        if got.get() == 0 && !stop() {
-            return Err(Error::Io("The test server sent nothing".into()));
+        if !stop() {
+            download_end(&mut c.input, close, data)?;
         }
+        sample(elapsed_realtime(), got.get());
         Ok(got.get() * 8000 / (elapsed_realtime() - start).max(1))
     })();
     run.done(&c.raw);
     bps
+}
+
+/// Reads a data frame of `len` bytes, counting them as they arrive, even when the frame ends early and the test fails.
+fn download_body(
+    i: &mut impl Read,
+    len: i64,
+    scratch: &mut [u8],
+    stop: impl Fn() -> bool,
+    count: impl Fn(i64) -> Result<()>,
+) -> Result<()> {
+    let mut left = len;
+    while left > 0 && !stop() {
+        let room = left.min(scratch.len() as i64) as usize;
+        let n = i.read(&mut scratch[..room])?;
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        left -= n as i64;
+        count(n as i64)?;
+    }
+    Ok(())
+}
+
+/// The server's reports alone aren't a download, and a close frame of `close` bytes must say it ended normally.
+fn download_end(i: &mut impl Read, close: i64, data: bool) -> Result<()> {
+    if !data {
+        return Err(Error::Io("No download data from the test server".into()));
+    }
+    if close == 0 {
+        return Ok(());
+    }
+    if !(2..=125).contains(&close) || payload(i, 2)? != [3, 232] {
+        return Err(Error::Io("The test server stopped the download".into()));
+    }
+    payload(i, close - 2)?;
+    Ok(())
 }
 
 /// One text report from the test server and its body: the body is the measurement, so it counts once it is here. A
@@ -507,6 +544,36 @@ mod tests {
             upload: "wss://ndt.example/v7/upload".into(),
             ..Server::default()
         }
+    }
+
+    #[test]
+    fn a_short_download_frame_counts_its_bytes_but_fails_the_test() {
+        let (mut scratch, got) = (vec![0u8; 4096], Cell::new(0));
+        let mut read = |bytes: usize, len: i64, stop: bool| {
+            got.set(0);
+            let count = |n: i64| {
+                got.set(got.get() + n);
+                Ok(())
+            };
+            let r = download_body(&mut vec![7u8; bytes].as_slice(), len, &mut scratch, || stop, count);
+            (r.is_ok(), got.get())
+        };
+        assert_eq!((false, 8192), read(8192, 16384, false), "a partial frame");
+        assert_eq!((true, 0), read(8192, 1, true), "read after a cancel");
+        assert_eq!((true, 16384), read(16384, 16384, false));
+    }
+
+    #[test]
+    fn a_download_needs_data_and_a_normal_end() {
+        let end = |data: bool, len: i64, mut bytes: &[u8]| download_end(&mut bytes, len, data).is_ok();
+        assert!(!end(false, 0, &[]));
+        assert!(!end(false, 2, &[3, 232]), "1000, no data");
+        assert!(!end(true, 2, &[3, 243]), "1011");
+        assert!(!end(true, 1, &[3]));
+        assert!(!end(true, 3, &[3, 232]), "a missing reason byte");
+        assert!(end(true, 0, &[]));
+        assert!(end(true, 2, &[3, 232]));
+        assert!(end(true, 4, &[3, 232, b'o', b'k']));
     }
 
     fn cancelled<T>(r: Result<T>) -> bool {
