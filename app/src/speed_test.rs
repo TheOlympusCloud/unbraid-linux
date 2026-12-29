@@ -774,7 +774,7 @@ impl Combined {
                 leg(mine, e, |l| {
                     let most = limits::units(o.limit, &o.unit);
                     l.error = Some(match o.no_fixed_cap {
-                        true => format!("You set a warning at {most} for {name}, all in use."),
+                        true => format!("Your warning for {name} is set to {most}, all in use."),
                         false => format!("{name} allows {most}, all in use."),
                     })
                 });

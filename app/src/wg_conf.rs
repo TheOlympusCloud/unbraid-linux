@@ -149,7 +149,7 @@ pub fn parse(raw: &str, name: &str) -> Result<WgPeer> {
 }
 
 /// Whether `p`'s ranges together cover every IPv4 address; none = one of them is malformed.
-pub fn full_tunnel(p: &WgPeer) -> Option<bool> {
+fn full_tunnel(p: &WgPeer) -> Option<bool> {
     let mut ranges = p
         .allowed_ips
         .iter()
