@@ -76,8 +76,9 @@ connects to, and why.
   address the tunnel leaves from. It is never made for Direct.
 - **Name lookups:**
   - An app on a VPN route has its names looked up inside that route's tunnel, by the resolver its server or provider
-    gives, or else by the one an OpenVPN file names, or else by Quad9 (`9.9.9.9`). With `route-nopull` in the file, what
-    the server gives is ignored. A website you gave a VPN route is looked up that way for every app.
+    gives, or else by the one an OpenVPN file names, or else by Quad9 (`9.9.9.9`). When that file also has
+    `route-nopull`, the one it names is used instead of the server's. A website you gave a VPN route is looked up that
+    way for every app.
   - Apps and websites set to Direct, and the VPN servers' own names, are looked up with your computer's own resolver; a
     website also when an app on a VPN route opens it.
   - A DNS filter you set in unbraid, or your own DNS servers, replaces these where you apply it, except for the domains
