@@ -87,7 +87,7 @@ pub enum TsWay {
     Ask(crate::ts_login::Check, String),
     /// The user said yes: the engine starts again, and Tailscale then gives a new link.
     Asked,
-    /// It gave none.
+    /// It gave none in time.
     Failed,
 }
 
@@ -995,8 +995,8 @@ impl Win {
         app::runtime().spawn(async move {
             let link = vpn::let_out(browser).await;
             post(move |win| {
-                win.s.borrow_mut().ts_way = if link.is_some() { TsWay::None } else { TsWay::Failed };
-                let Some(url) = link else { return };
+                win.s.borrow_mut().ts_way = if link == let_out::Link::Late { TsWay::Failed } else { TsWay::None };
+                let let_out::Link::Came(url) = link else { return };
                 let control = win.ui.setup().borrow().home.ts_control_url.clone();
                 let c = crate::ts_login::check(&url, control.as_deref());
                 match &c.url {

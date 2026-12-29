@@ -45,6 +45,17 @@ fn through_exit(s: &Setup, vpn: &VpnState, app: &str) -> bool {
     exit.is_some_and(|(id, ip)| vpn.servers.get(id).is_some_and(|v| v.host == *ip))
 }
 
+/// What a yes came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// The browser is out: the link to open in it.
+    Came(String),
+    /// Tailscale gave none in time.
+    Late,
+    /// Nobody waits for one any more: taken back, signed in another way, or the connection ended.
+    Ended,
+}
+
 /// The connection as [`run`] uses it; the tests have one of their own.
 pub(crate) trait Connection {
     fn now(&self) -> i64;
@@ -60,9 +71,9 @@ pub(crate) trait Connection {
     fn end(&self);
 }
 
-/// One way out, from the yes to an engine without it. `on_link` gets the link to open, none when it didn't come in time.
+/// One way out, from the yes to an engine without it. `on_link` gets the link to open, or why there is none.
 /// The clock is looked at in steps, as one long wait stands still while the computer sleeps.
-pub(crate) async fn run(c: &impl Connection, until: i64, on_link: impl FnOnce(Option<String>)) {
+pub(crate) async fn run(c: &impl Connection, until: i64, on_link: impl FnOnce(Link)) {
     c.reload();
     let give_up = c.now() + LINK;
     let mut link = c.link().await;
@@ -71,7 +82,11 @@ pub(crate) async fn run(c: &impl Connection, until: i64, on_link: impl FnOnce(Op
         link = c.link().await;
     }
     let opened = link.is_some();
-    on_link(link);
+    on_link(match link {
+        Some(url) => Link::Came(url),
+        None if c.wanted() => Link::Late,
+        None => Link::Ended,
+    });
     while opened && c.wanted() && c.now() < until {
         c.pause((until - c.now()).clamp(1, 1_000)).await;
     }
@@ -133,13 +148,13 @@ mod tests {
             });
         }
 
-        /// The link [`run`] opened.
-        fn run(&self) -> Option<String> {
-            let opened = Cell::new(None);
+        /// What [`run`] said of the link.
+        fn run(&self) -> Link {
+            let said = Cell::new(None);
             let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-            rt.block_on(run(self, LIMIT, |l| opened.set(l)));
+            rt.block_on(run(self, LIMIT, |l| said.set(Some(l))));
             assert!(!self.wanted.get() && !self.out.get() && self.coming.borrow().is_empty(), "the browser stays out");
-            opened.take()
+            said.take().unwrap()
         }
     }
 
@@ -177,30 +192,31 @@ mod tests {
     #[test]
     fn ten_minutes_are_the_most() {
         let c = Computer::new();
-        assert_eq!(Some("link".into()), c.run());
+        assert_eq!(Link::Came("link".into()), c.run());
         assert_eq!((LIMIT, 2), (c.home.get(), c.reloads.get()));
     }
 
     #[test]
     fn signed_in_or_taken_back_ends_it_at_once() {
         let c = Computer { back: 60_000, ..Computer::new() };
-        assert_eq!(Some("link".into()), c.run());
+        assert_eq!(Link::Came("link".into()), c.run());
         assert!((60_000..=61_000).contains(&c.home.get()), "back at {}", c.home.get());
     }
 
     #[test]
     fn it_ends_without_a_link_too() {
         let c = Computer { link_after: i64::MAX, ..Computer::new() };
-        assert_eq!(None, c.run());
+        assert_eq!(Link::Late, c.run());
         assert_eq!(LINK, c.home.get());
     }
 
-    /// Built with the browser out before the user took that back, an engine that only runs after is replaced too.
+    /// Built with the browser out before the user took that back, an engine that only runs after is replaced too. The link
+    /// is then missing by the user's own choice, not late.
     #[test]
     fn taken_back_while_the_engine_starts() {
         for back in [250, 1_000, 2_750] {
             let c = Computer { back, installs: 3_000, ..Computer::new() };
-            assert_eq!(None, c.run());
+            assert_eq!(Link::Ended, c.run());
             assert_eq!(6_000, c.home.get(), "taken back at {back}");
         }
     }

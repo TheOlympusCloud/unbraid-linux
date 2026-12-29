@@ -219,8 +219,9 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             let h = &s.home;
             let node = *ui.store().ts_node.borrow();
             let signed_in = ts_login::signed_in(node).filter(|_| s.tailscale());
+            let direct = ui.live().let_out.borrow().is_some();
             let text = format!(
-                "{}\n{}{}{}{}{}",
+                "{}\n{}{}{}{}{}{}",
                 logic::tailscale_sub(h, &v),
                 h.ts_control_url
                     .as_deref()
@@ -230,6 +231,11 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                     format!("\n{how}: {server}")
                 }),
                 v.ts_login_url.as_deref().map_or(String::new(), |u| format!("\nSign in: {u}")),
+                if direct {
+                    "\nYour browser connects directly until you are signed in, for ten minutes at most (--end-direct ends it)"
+                } else {
+                    ""
+                },
                 if h.subnets.is_empty() && h.domains.is_empty() {
                     String::new()
                 } else {
@@ -240,7 +246,8 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             Reply::ok(text).with(json!({
                 "on": h.tailscale, "state": v.ts_state, "login_url": v.ts_login_url, "control_url": h.ts_control_url,
                 "auth_key_set": h.ts_auth_key.is_some(), "subnets": h.subnets, "domains": h.domains, "dns_suffix": v.ts_suffix,
-                "browser_direct": ui.live().let_out.borrow().is_some(), "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": node.is_some(),
+                "browser_direct": direct,
+                "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": node.is_some(),
                 "receive": !h.ts_receive_off,
                 "signed_in": signed_in.map(|how| match how { SignIn::Key => "key", SignIn::Browser => "browser", _ => "unknown" }),
             }))
@@ -250,7 +257,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             Reply::ok("")
         }
         TailscaleCmd::Login { end_direct: true, .. } => {
-            crate::vpn::end_let_out();
+            ui.live().let_out.send_replace(None);
             Reply::ok("")
         }
         TailscaleCmd::Login { direct, .. } => match v.ts_login_url.clone() {
@@ -263,25 +270,39 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 },
             ),
             Some(mut u) => {
-                use crate::ts_login::Verdict;
+                use crate::{let_out::Link, ts_login::Verdict};
                 let out = ui.live().let_out.borrow().clone();
                 let cut_off = crate::let_out::cut_off(&s, &v, out.as_ref());
                 if let Some(browser) = cut_off.clone().filter(|_| *direct) {
                     match ui.rt().block_on(crate::vpn::let_out(browser)) {
-                        Some(new) => u = new,
-                        None => {
+                        Link::Came(new) => u = new,
+                        Link::Late => {
                             return Reply::fail(
                                 FAILED,
                                 "Tailscale gave no sign-in link. Your browser stays on its route",
                             );
                         }
+                        Link::Ended => {
+                            return Reply::fail(
+                                FAILED,
+                                "Your browser is back on its route before a sign-in link came: it was taken back, \
+                                 Tailscale no longer waits for a sign-in, or unbraid disconnected",
+                            );
+                        }
                     }
                 }
                 // Said beside the link, which any other browser or device can open too.
-                let hint = cut_off.filter(|_| !direct).map(|_| {
-                    "Your browser goes through your Tailscale exit node, which doesn't work until you are signed in. \
-                     --direct lets it connect directly for that, for ten minutes at most"
-                });
+                let hint = match (&cut_off, *direct) {
+                    (Some(_), false) => Some(
+                        "Your browser goes through your Tailscale exit node, which doesn't work until you are signed in. \
+                         --direct lets it connect directly for that, for ten minutes at most",
+                    ),
+                    (None, true) if out.is_none() => Some(
+                        "Your default browser wasn't let out: it doesn't go through your Tailscale exit node, or unbraid \
+                         can't tell which one it is",
+                    ),
+                    _ => None,
+                };
                 let with_hint =
                     |text: String| [Some(text.as_str()), hint].into_iter().flatten().collect::<Vec<_>>().join("\n");
                 // The window's own check: a link to another host is asked about, a bad one refused.
@@ -748,6 +769,34 @@ mod tests {
             let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Login { direct: false, end_direct: false }));
             assert_eq!((code, tries), (r.code, *w.live.ts_try.borrow()), "{link} {key:?}");
         }
+    }
+
+    /// Asked to let a browser out that needs no way out, or that isn't known, the command says nobody was; not when one is
+    /// out already, which the status names and --end-direct puts back.
+    #[test]
+    fn a_browser_not_let_out_is_said() {
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = nord(s);
+        let link = "https://login.tailscale.com/a/1";
+        w.live.state.send_modify(|v| v.ts_login_url = Some(link.into()));
+        let login = |direct, end_direct| ask(&w, Cmd::Tailscale(TailscaleCmd::Login { direct, end_direct }));
+        let status = || ask(&w, Cmd::Tailscale(TailscaleCmd::Status));
+        let r = login(true, false);
+        assert!(
+            r.code == OK && r.text.starts_with(&format!("{link}\nYour default browser wasn't let out")),
+            "{}",
+            r.text
+        );
+        assert!(r.data["hint"].as_str().unwrap().contains("wasn't let out"));
+        assert_eq!(link, login(false, false).text);
+
+        w.live.let_out.send_replace(Some(crate::let_out::LetOut::new("firefox".into())));
+        assert_eq!((link, json!(null)), (login(true, false).text.as_str(), login(true, false).data["hint"].clone()));
+        assert!(status().text.contains("connects directly") && status().data["browser_direct"] == true);
+        assert_eq!(OK, login(false, true).code);
+        assert_eq!(None, *w.live.let_out.borrow());
+        assert!(!status().text.contains("connects directly") && status().data["browser_direct"] == false);
     }
 
     /// How this computer is signed in, and where, in words and for scripts.

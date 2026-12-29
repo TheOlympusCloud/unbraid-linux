@@ -291,8 +291,9 @@ without Tailscale. If nothing else needs the VPN, it turns off, and the question
 
 A browser that goes through a Tailscale exit node can't load another company's sign-in page (Google, GitHub) before this
 computer is signed in. If your default browser is one, unbraid asks to let it connect directly: it then uses your normal
-connection and your own IP address until you are signed in, take it back on the same page, disconnect or quit unbraid,
-and for ten minutes at most. In a terminal, `unbraid tailscale login --direct` does it and `--end-direct` takes it back.
+connection and your own IP address until you are signed in, take it back (Settings, Tailscale), disconnect or quit
+unbraid, and for ten minutes at most. In a terminal, `unbraid tailscale login --direct` does it and `--end-direct` takes
+it back.
 
 Tailscale uses one exit node at a time. With routes on two, the default route's node is used, or else the first route's;
 the routes on the other one are blocked and say why, and the rest connects. A route also says so when Tailscale is

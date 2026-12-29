@@ -337,11 +337,12 @@ pub async fn tailscale_logout() -> bool {
 }
 
 /// Lets browser `app` out for a Tailscale sign-in ([`crate::let_out`]), instead of any let out before, and gives the link
-/// to open there: the engine starts again with it, and Tailscale then has a new one. None, and nobody out, when that
-/// didn't come.
-pub async fn let_out(app: String) -> Option<String> {
+/// to open there: the engine starts again with it, and Tailscale then has a new one. Without one nobody
+/// is out.
+pub async fn let_out(app: String) -> let_out::Link {
     static RUNS: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-    let (live, me) = (live(), INBOX.get()?.clone());
+    let Some(me) = INBOX.get().cloned() else { return let_out::Link::Ended };
+    let live = live();
     let way = LetOut::new(app);
     let (tx, rx) = oneshot::channel();
     {
@@ -355,7 +356,7 @@ pub async fn let_out(app: String) -> Option<String> {
             let _ = let_out::run(&Out { live, me, way, from }, until, |link| _ = tx.send(link)).await;
         }));
     }
-    rx.await.ok().flatten()
+    rx.await.unwrap_or(let_out::Link::Ended) // a newer yes took its place
 }
 
 /// Puts a browser let out back on its route.
@@ -4736,6 +4737,11 @@ mod tests {
         }
         s.live.let_out.send_replace(Some(LetOut { app: "com.b".into(), until: 0 }));
         assert_eq!(None, s.let_out_now(), "its time is over");
+        // A status from before the engine started without Tailscale says nothing any more.
+        let late = TailscaleEndpointStatus { backend_state: "NeedsLogin".into(), ..Default::default() };
+        s.live.state.send_modify(|v| v.ts_state = None);
+        s.on(Msg::Tailscale(s.session, Box::new(late), None)).await;
+        assert_eq!(None, s.live.state().ts_state);
         s.stop_engine(false).await;
         assert_eq!(None, *s.live.let_out.borrow());
     }
