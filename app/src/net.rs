@@ -20,7 +20,7 @@ pub struct NetMonitor {
     network: Mutex<Option<String>>,
     /// Kept between starts: the computer may have moved while nobody watched.
     seen: Mutex<Seen>,
-    /// Called when the computer moves to another network (not on the first one).
+    /// Called when the computer moves to another network (not on the first one), or signs in to the one it is on.
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Dropping it ends the running poll at once.
     job: Mutex<Option<mpsc::Sender<()>>>,
@@ -97,6 +97,14 @@ impl NetMonitor {
         *lock(&self.on_change) = f;
     }
 
+    /// Says that what failed on the network may work now.
+    pub fn changed(&self) {
+        let f = lock(&self.on_change).clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
     pub fn start(self: &Arc<Self>) {
         let mut job = lock(&self.job);
         *lock(&self.network) = self.look();
@@ -121,9 +129,8 @@ impl NetMonitor {
                     let had = std::mem::replace(&mut *network, now);
                     lost_at = None;
                     drop(network);
-                    let f = lock(&me.on_change).clone();
-                    if let (Some(_), Some(f)) = (had, f) {
-                        f();
+                    if had.is_some() {
+                        me.changed();
                     }
                 }
             }

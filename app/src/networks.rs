@@ -3,7 +3,7 @@
 //! stay in the app and its settings: never in the engine's config, the log or a notification.
 
 use crate::model::{CABLE, Home, Setup, WIFI, wifi_name};
-use crate::{speed_test, vpn};
+use crate::{net, speed_test, vpn};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -104,12 +104,15 @@ async fn follow(bus: &Connection, now: &watch::Sender<Status>) -> zbus::Result<(
     let mut changed = MessageStream::for_match_rule(changed.build()?, bus, None).await?;
     let owner = signal().sender("org.freedesktop.DBus").member("NameOwnerChanged").arg(0, NM);
     let mut owner = MessageStream::for_match_rule(owner.build()?, bus, None).await?;
+    // The stay last seen and whether it had internet, once known.
+    let mut before: (Option<String>, Option<bool>) = (None, None);
     loop {
         let limited = metered(bus).await;
         vpn::live().metered.store(limited, Ordering::Relaxed);
         if limited {
             speed_test::on_metered();
         }
+        let full = connectivity(bus).await;
         let look = look(bus).await;
         // Changed under the look (an access point gone, a restart): the same network, no longer known by name, until the
         // next look, soon.
@@ -117,7 +120,13 @@ async fn follow(bus: &Connection, now: &watch::Sender<Status>) -> zbus::Result<(
         let unsure =
             || Status { net: now.borrow().net.clone().map(|n| Net { name: None, secure: false, ..n }), missing: false };
         let status = look.unwrap_or_else(|_| unsure());
+        let stay = status.net.as_ref().map(|n| n.id.clone());
         now.send_if_modified(|s| std::mem::replace(s, status.clone()) != status);
+        if gained_validation(before.0.as_deref(), stay.as_deref(), before.1, full) {
+            net::shared().changed();
+        }
+        let known = full.or(before.1.filter(|_| before.0 == stay));
+        before = (stay, known);
         loop {
             tokio::select! {
                 m = changed.next() => match m {
@@ -137,8 +146,17 @@ async fn follow(bus: &Connection, now: &watch::Sender<Status>) -> zbus::Result<(
 
 /// Whether a change is one [`look`] reads. A Wi-Fi's strength and speed change every few seconds.
 fn matters(m: &Message) -> bool {
-    const READ: [&str; 8] =
-        ["PrimaryConnection", "Metered", "Type", "Devices", "Interface", "ActiveAccessPoint", "Ssid", "RsnFlags"];
+    const READ: [&str; 9] = [
+        "PrimaryConnection",
+        "Connectivity",
+        "Metered",
+        "Type",
+        "Devices",
+        "Interface",
+        "ActiveAccessPoint",
+        "Ssid",
+        "RsnFlags",
+    ];
     let body = m.body();
     let Ok((_, now, gone)) = body.deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>() else {
         return false;
@@ -150,6 +168,19 @@ fn matters(m: &Message) -> bool {
 async fn metered(bus: &Connection) -> bool {
     let says = get(bus, ROOT, "", "Metered").await.ok().and_then(|v| u32::try_from(v).ok());
     matches!(says, Some(1 | 3))
+}
+
+/// Whether the network in use reaches the internet, as far as NetworkManager checked: not behind a sign-in page (2) or
+/// cut off from it (1, 3). None while it doesn't know, or where its check is off.
+async fn connectivity(bus: &Connection) -> Option<bool> {
+    let says = get(bus, ROOT, "", "Connectivity").await.ok().and_then(|v| u32::try_from(v).ok())?;
+    (says != 0).then_some(says == 4)
+}
+
+/// Whether the network got internet during one stay on it, as after a Wi-Fi's sign-in page: routes blocked there can be
+/// tried again. A move to another network has its own retry.
+fn gained_validation(was: Option<&str>, now: Option<&str>, before: Option<bool>, after: Option<bool>) -> bool {
+    now.is_some() && was == now && before == Some(false) && after == Some(true)
 }
 
 async fn look(bus: &Connection) -> zbus::Result<Status> {
@@ -278,6 +309,52 @@ mod tests {
 
     fn path(p: &str) -> Variant<'static> {
         OwnedObjectPath::try_from(p.to_string()).unwrap().into()
+    }
+
+    /// Signing in to a Wi-Fi's page retries what is blocked, once; no other change of a network's state does, nor a move
+    /// to another network, which the default route tells.
+    #[test]
+    fn signing_in_on_the_same_network_retries_once() {
+        crate::tray::tests::on_own_bus("networks::tests::signing_in_on_the_same_network_retries_once", async {
+            use std::sync::atomic::AtomicI32;
+            static RETRIES: AtomicI32 = AtomicI32::new(0);
+            net::shared().set_on_change(Some(Arc::new(|| _ = RETRIES.fetch_add(1, Ordering::SeqCst))));
+            let now: &'static watch::Sender<Status> = Box::leak(Box::default());
+            let nm = Nm::start().await;
+            nm.put(ROOT, "", "Connectivity", 2u32.into());
+            let bus = Connection::session().await.unwrap();
+            tokio::spawn(async move { follow(&bus, now).await.unwrap() });
+            // Read once the state set before it was: they come in order.
+            let mut n = 0;
+            let mut settled = async |nm: &Nm| {
+                n += 1;
+                nm.set(ROOT, "", "Metered", if n % 2 == 1 { 1u32 } else { 2 }.into()).await;
+                while vpn::live().metered() != (n % 2 == 1) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                nm.set(ROOT, "", "Metered", if n % 2 == 1 { 3u32 } else { 4 }.into()).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                RETRIES.load(Ordering::SeqCst)
+            };
+            nm.join(1, b"Hotel", 0).await;
+            assert_eq!(0, settled(&nm).await);
+            // Behind the page, a check under way, then signed in; then checked again, and cut off for a while.
+            for (says, retries) in [(2u32, 0), (0, 0), (4, 1), (4, 1), (0, 1), (4, 1), (3, 1), (4, 2), (2, 2)] {
+                nm.set(ROOT, "", "Connectivity", says.into()).await;
+                assert_eq!(retries, settled(&nm).await, "{says}");
+            }
+            // Another Wi-Fi, with internet from the start; then offline.
+            nm.put(ROOT, "", "Connectivity", 4u32.into());
+            nm.join(2, b"Cafe", 0).await;
+            assert_eq!(2, settled(&nm).await);
+            nm.set(ROOT, "", "Connectivity", 1u32.into()).await;
+            nm.set(ROOT, "", "PrimaryConnection", path(NOTHING)).await;
+            nm.set(ROOT, "", "Connectivity", 4u32.into()).await;
+            assert_eq!(2, settled(&nm).await);
+        });
+        assert!(!gained_validation(None, Some("a"), None, Some(true)));
+        assert!(!gained_validation(Some("a"), Some("b"), Some(false), Some(true)));
+        assert!(!gained_validation(None, None, Some(false), Some(true)));
     }
 
     /// NetworkManager as it comes, moves between networks, restarts and goes.
