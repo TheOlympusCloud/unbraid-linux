@@ -22,9 +22,9 @@ pub struct Glue {
     seen: bool,
     /// Once a second while connected or paused: the connection's clock and a pause's ring.
     tick: Option<slint::Timer>,
-    /// Exits are still being asked; what started the asking ([`logic::asked_for`]).
+    /// Exits are still being asked; what started the asking ([`logic::asked_for`]), and the rounds gained by recoveries.
     asking: bool,
-    asked_for: Option<(bool, i32, Vec<String>)>,
+    asked_for: Option<((bool, i32, Vec<String>), i32)>,
     asker: Option<tokio::task::JoinHandle<()>>,
     /// The exceptions and the exits, updated row by row: a new list would build its rows again, and they would rise in
     /// again.
@@ -512,10 +512,11 @@ pub fn show_nets(p: &ProfilesPage, v: &plogic::NetsView) {
 
 /// Each exit is asked once its tunnels are up after a connect or a restart (a new server restarts them), then again for
 /// any that didn't answer yet: a tunnel can take some seconds to carry traffic. One that stops answering is left out,
-/// and asked afresh once it answers. Only while Routes is on screen.
+/// and asked afresh once it answers; one whose checks recover after the last attempt gets one more. Only while Routes is
+/// on screen.
 fn ask_exits(win: &Win, setup: &Setup, vpn: &VpnState) {
-    let key = logic::asked_for(setup, vpn);
-    let on = key.0;
+    let key = (logic::asked_for(setup, vpn), win.ui.exit_recoveries(vpn));
+    let on = key.0.0;
     let mut g = win.routes.borrow_mut();
     if g.asked_for.as_ref() == Some(&key) {
         return;

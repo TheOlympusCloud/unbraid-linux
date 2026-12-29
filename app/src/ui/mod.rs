@@ -278,12 +278,21 @@ pub enum Fetch {
 }
 
 /// The rounds of asking the exits, four at most, also when Routes is opened again: counted for one engine start, and
-/// anew when other routes are silent ([`VpnState::silent`]).
+/// anew when other routes are silent ([`routes::silent`]). A route that recovers gets one more.
 #[derive(Default)]
 struct Tried {
     engine: i32,
     silent: HashSet<String>,
     rounds: i32,
+    /// Routes whose latest check had failed ([`VpnState::failed`]).
+    failed: IndexSet<String>,
+    /// How many times a route's recovery gave one more round.
+    recoveries: i32,
+}
+
+/// Whether a route still without its exit's address `passed` its latest check after it had `failed` the one before.
+fn recovered_exit(failed: &IndexSet<String>, passed: &IndexSet<String>, exits: &IndexMap<String, ExitReport>) -> bool {
+    passed.intersection(failed).any(|id| exits.get(id).is_none_or(|r| r.ip.is_none()))
 }
 
 /// The window's model, one for as long as the window lives.
@@ -647,12 +656,21 @@ impl Ui {
     fn tried(&self, v: &VpnState) -> MutexGuard<'_, Tried> {
         let running = self.live.running();
         let routes = running.iter().flat_map(Setup::active_routes);
-        let silent: HashSet<String> = routes.filter(|r| v.silent(r)).map(|r| r.id.clone()).collect();
+        let silent: HashSet<String> = routes.filter(|r| routes::silent(v, r)).map(|r| r.id.clone()).collect();
         let mut tried = held(&self.tried);
         if (tried.engine, &tried.silent) != (v.engine, &silent) {
-            *tried = Tried { engine: v.engine, silent, rounds: 0 };
+            *tried = Tried { engine: v.engine, silent, recoveries: tried.recoveries, ..Tried::default() };
+        } else if tried.rounds == 4 && recovered_exit(&tried.failed, &v.passed, &self.exits.borrow()) {
+            tried.rounds = 3;
+            tried.recoveries += 1;
         }
+        tried.failed.clone_from(&v.failed);
         tried
+    }
+
+    /// Changes when a route's recovery gives the exits one more round with the connection as `v` has it.
+    pub fn exit_recoveries(&self, v: &VpnState) -> i32 {
+        self.tried(v).recoveries
     }
 
     /// Whether the exits may still be asked as things stand.
@@ -684,7 +702,7 @@ impl Ui {
             .map(|(id, _)| id.clone())
             .collect();
         let active: HashSet<&str> =
-            running.active_routes().into_iter().filter(|r| !now.silent(r)).map(|r| r.id.as_str()).collect();
+            running.active_routes().into_iter().filter(|r| !routes::silent(&now, r)).map(|r| r.id.as_str()).collect();
         let tags: IndexMap<String, String> = self
             .live
             .tags()
@@ -701,26 +719,14 @@ impl Ui {
             }
             tried.rounds += 1;
         }
-        let seen = exit_check::ask(tags.values().cloned()).await;
-        let at = now_ms();
-        let reports: IndexMap<String, ExitReport> = tags
-            .iter()
-            .map(|(id, t)| {
-                (
-                    id.clone(),
-                    ExitReport {
-                        ip: seen.get(t).cloned().flatten(),
-                        at,
-                        engine: now.engine,
-                        server: now.servers.get(id).cloned(),
-                    },
-                )
-            })
-            .collect();
-        let all = reports.values().all(|r| r.ip.is_some());
-        // Held while they land, as the clearing above reads it: a restart while asking means these answers are stale.
-        self.land_exits(&self.live.state.borrow(), reports);
-        all
+        exit_check::ask(&tags, |ids, ip| {
+            let (at, engine) = (now_ms(), now.engine);
+            let report = |id: &String| ExitReport { ip: ip.clone(), at, engine, server: now.servers.get(id).cloned() };
+            let reports = ids.iter().map(|id| (id.clone(), report(id))).collect();
+            // Held while they land, as the clearing above reads it: a restart while asking means these answers are stale.
+            self.land_exits(&self.live.state.borrow(), reports);
+        })
+        .await
     }
 
     pub fn accept_disclosure(self: &Arc<Self>) {
@@ -3810,5 +3816,69 @@ pub(crate) mod tests {
         assert!(w.ui.exit_tries_left());
         assert!(!w.rt.block_on(w.ui.check_exits()));
         assert_eq!(1, w.ui.exits.borrow().len(), "asked again");
+    }
+
+    /// A route still without its address after the four rounds gets one more when its checks recover, on the same engine
+    /// only. One with its address needs none.
+    #[test]
+    fn only_a_recovered_route_still_missing_its_address_gets_another_exit_check() {
+        let w = world(base(), &[("nord", "{}")]);
+        *w.live.running.write().unwrap() = Some(base());
+        *w.live.tags.write().unwrap() = IndexMap::from([("nl".to_string(), "nl-tag".to_string())]);
+        let nl = || IndexSet::from(["nl".to_string()]);
+        let ok = VpnState { phase: Phase::On, engine: 1, passed: nl(), ..VpnState::default() };
+        let failed = VpnState { passed: IndexSet::new(), failed: nl(), ..ok.clone() };
+        // As it lands and as the window reads it, whichever comes first.
+        let now = |v: &VpnState| {
+            w.live.state.send_replace(v.clone());
+            w.ui.exit_recoveries(v)
+        };
+        now(&ok);
+        while w.ui.exit_tries_left() {
+            assert!(!w.rt.block_on(w.ui.check_exits()));
+        }
+        assert_eq!([0, 0, 1, 1], [&ok, &failed, &ok, &ok].map(now));
+        assert!(w.ui.exit_tries_left());
+        assert!(!w.rt.block_on(w.ui.check_exits()));
+        assert!(!w.ui.exit_tries_left(), "one more, no others");
+        assert_eq!(1, now(&failed));
+        w.ui.land_exits(&failed, [("nl".to_string(), read_from("192.0.2.20", None))].into());
+        assert_eq!(1, now(&ok), "it has its address");
+        now(&failed);
+        now(&VpnState { engine: 2, ..ok.clone() });
+        let rounds = w.ui.tried(&w.live.state()).rounds;
+        assert_eq!((0, 1), (rounds, w.ui.exit_recoveries(&w.live.state())), "another engine");
+    }
+
+    /// A Tailscale exit device that goes offline takes its address with it, and is asked afresh when it returns.
+    #[test]
+    fn an_offline_exit_device_loses_its_address() {
+        let mut s = base();
+        let ts = Route { ts_exit: Some("100.64.0.2".into()), ..Route::new("ts", Location::default()) };
+        s.routes.push(ts);
+        s.apps.insert("mail".into(), "ts".into());
+        let w = world(s.clone(), &[]);
+        *w.live.running.write().unwrap() = Some(s);
+        let exit = Server { host: "100.64.0.2".into(), ..Server::default() };
+        let of = |online: bool| VpnState {
+            phase: Phase::On,
+            engine: 1,
+            ts_state: Some("Running".into()),
+            servers: IndexMap::from([("ts".to_string(), exit.clone())]),
+            ts_exit_nodes: vec![crate::vpn::TsNode { online, ip: "100.64.0.2".into(), ..Default::default() }],
+            ..VpnState::default()
+        };
+        let read = IndexMap::from([("ts".to_string(), read_from("192.0.2.20", Some(exit.clone())))]);
+        w.live.state.send_replace(of(true));
+        w.ui.land_exits(&of(true), read.clone());
+        assert_eq!(read, *w.ui.exits.borrow());
+        w.live.state.send_replace(of(false));
+        until("its address dropped", || w.ui.exits.borrow().is_empty());
+        w.live.state.send_replace(of(true));
+        assert!(w.ui.exit_tries_left() && w.ui.exits.borrow().is_empty());
+    }
+
+    fn read_from(ip: &str, server: Option<Server>) -> ExitReport {
+        ExitReport { ip: Some(ip.into()), at: 1, engine: 1, server }
     }
 }

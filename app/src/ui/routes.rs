@@ -436,6 +436,21 @@ pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNo
     vpn.ts_exit_nodes.iter().find(|n| used && n.ip == *ip && !n.online)
 }
 
+/// Whether route `r` has no exit to ask now: its tunnel is silent ([`VpnState::silent`]), or its Tailscale exit device is
+/// offline and may come back on another connection.
+pub fn silent(vpn: &VpnState, r: &Route) -> bool {
+    vpn.silent(r) || offline_exit(vpn, Some(r)).is_some()
+}
+
+/// Whether an exit's answer taken on server `was` still holds for `live`. An own WireGuard server has a key but no
+/// provider's address: renaming it leaves its tunnel in place.
+fn same_exit(was: Option<&Server>, live: Option<&Server>) -> bool {
+    let renamed = |(was, live): (&Server, &Server)| {
+        live.ip.is_empty() && !live.public_key.is_empty() && Server { name: live.name.clone(), ..was.clone() } == *live
+    };
+    was == live || was.zip(live).is_some_and(renamed)
+}
+
 /// Why route `r` carries nothing now, on its card: nothing may go to its proxy, its Tailscale exit device is offline, no
 /// server of its provider works on this network, or an own server's or a disguised Mullvad tunnel's check fails. Empty
 /// when none.
@@ -461,7 +476,7 @@ fn warning(vpn: &VpnState, r: &Route) -> String {
 
 /// What the exits are asked anew for: a connect, an engine start, or other active routes with a tunnel that answers.
 pub fn asked_for(s: &Setup, vpn: &VpnState) -> (bool, i32, Vec<String>) {
-    let answering = s.active_routes().into_iter().filter(|r| !vpn.silent(r)).map(|r| r.id.clone()).collect();
+    let answering = s.active_routes().into_iter().filter(|r| !silent(vpn, r)).map(|r| r.id.clone()).collect();
     (vpn.phase == Phase::On, vpn.engine, answering)
 }
 
@@ -898,18 +913,23 @@ pub fn view(i: &Inputs) -> RoutesView {
     // Refused, the location isn't being changed any more; the error says why.
     let changing = |r: &Route| moving(r).is_some() && vpn.refused != vpn::setup_hash(s);
     let place_now = |r: &Route| place_in(s, moving(r).unwrap_or(r), live);
-    // A route's report holds only for the engine and server it was taken on. A route with a tunnel and no answer yet is
-    // being checked, so its card keeps its size meanwhile; it couldn't be checked only once every attempt failed.
+    // A route's report holds only for the engine and server it was taken on. A route with a tunnel is being checked until
+    // its first attempt ends, so its card keeps its size meanwhile. A failed one is said at once, but not as final while
+    // more follow: a server that refuses and a tunnel still connecting look the same.
     let exit_of = |id: &str| -> ExitLine {
-        if !lit || shown.route(Some(id)).is_some_and(|r| vpn.silent(r) || moving(r).is_some()) {
+        if !lit || shown.route(Some(id)).is_some_and(|r| silent(vpn, r) || moving(r).is_some()) {
             return ExitLine::default();
         }
-        let report = i.exits.get(id).filter(|r| r.engine == vpn.engine && r.server.as_ref() == vpn.servers.get(id));
+        let report =
+            i.exits.get(id).filter(|r| r.engine == vpn.engine && same_exit(r.server.as_ref(), vpn.servers.get(id)));
         let tunnel = vpn.servers.contains_key(id) || s.route(Some(id)).is_some_and(|r| r.ts_exit.is_some());
         match report.and_then(|r| r.ip.clone()) {
             Some(ip) => ExitLine { text: ip, ip: true, failed: false },
             None if report.is_none() && !tunnel => ExitLine::default(),
-            None if i.asking => ExitLine { text: "Checking the exit…".into(), ..Default::default() },
+            None if i.asking && report.is_none() => {
+                ExitLine { text: "Checking the exit…".into(), ..Default::default() }
+            }
+            None if i.asking => ExitLine { text: "No answer through this exit yet".into(), failed: true, ip: false },
             None => ExitLine { text: "Couldn't check this exit's address".into(), failed: true, ip: false },
         }
     };
@@ -920,8 +940,7 @@ pub fn view(i: &Inputs) -> RoutesView {
         let unused = pkgs.is_empty() && sites.is_empty();
         let (apps, more) = marks(&pkgs, &labels);
         let (menu, sheet) = route_actions(s, &shown, draft, i.apps, id);
-        let exit =
-            if route.is_some() && offline_exit(vpn, route).is_none() { exit_of(id) } else { ExitLine::default() };
+        let exit = if route.is_some() { exit_of(id) } else { ExitLine::default() };
         let warned = |r: &Route| match warning(vpn, r) {
             w if w.is_empty() && changing(r) => "Changing location…".into(),
             w => w,
@@ -1243,6 +1262,7 @@ mod tests {
         key_pending: bool,
         running: Option<Setup>,
         updates: UpdateState,
+        asking: bool,
     }
 
     impl Fixture {
@@ -1258,6 +1278,7 @@ mod tests {
                 key_pending: false,
                 running: None,
                 updates: UpdateState::default(),
+                asking: false,
             }
         }
         fn view(&self, viewing: Option<&str>) -> RoutesView {
@@ -1273,7 +1294,7 @@ mod tests {
                 paused_on: self.paused_on,
                 apps: &self.apps,
                 exits: &self.exits,
-                asking: false,
+                asking: self.asking,
                 setting_up: &self.setting_up,
                 key_pending: self.key_pending,
                 tailnet: None,
@@ -1916,6 +1937,49 @@ mod tests {
         let report = ExitReport { ip: Some("192.0.2.20".into()), at: 100, engine: 2, server: Some(server) };
         f.exits.insert("mv".into(), report);
         f
+    }
+
+    /// A failed attempt is said at once, but not as final while more follow.
+    #[test]
+    fn an_exit_says_it_gave_no_answer_while_more_attempts_follow() {
+        let mut f = mullvad();
+        let mut line = |ip: Option<&str>, asking: bool| {
+            f.exits["mv"].ip = ip.map(Into::into);
+            f.asking = asking;
+            f.view(None).default_route.exit
+        };
+        let failed = |text: &str| ExitLine { text: text.into(), ip: false, failed: true };
+        assert_eq!(failed("No answer through this exit yet"), line(None, true));
+        assert_eq!(failed("Couldn't check this exit's address"), line(None, false));
+        assert_eq!("192.0.2.20", line(Some("192.0.2.20"), true).text);
+        f.exits.clear();
+        f.asking = true;
+        assert_eq!("Checking the exit…", f.view(None).default_route.exit.text);
+    }
+
+    #[test]
+    fn a_wireguard_rename_keeps_the_exit_address_only_for_the_same_tunnel() {
+        let own =
+            Server { name: "Old".into(), host: "192.0.2.1".into(), public_key: "peer".into(), ..Server::default() };
+        let named = Server { name: "New".into(), ..own.clone() };
+        assert!(same_exit(Some(&own), Some(&named)) && same_exit(None, None));
+        for other in
+            [Server { host: "192.0.2.2".into(), ..named.clone() }, Server { public_key: "x".into(), ..named.clone() }]
+        {
+            assert!(!same_exit(Some(&own), Some(&other)));
+        }
+        assert!(!same_exit(Some(&own), None) && !same_exit(None, Some(&own)));
+        let relay = Server { ip: "192.0.2.3".into(), ..own.clone() };
+        assert!(!same_exit(Some(&relay), Some(&Server { name: "other relay".into(), ..relay.clone() })));
+        let mut f = mullvad();
+        f.exits["mv"].server = Some(own);
+        f.vpn.servers["mv"] = named;
+        assert_eq!("192.0.2.20", f.view(None).default_route.exit.text);
+        f.vpn.engine = 3;
+        assert_eq!(
+            ExitLine { text: "Couldn't check this exit's address".into(), ip: false, failed: true },
+            f.view(None).default_route.exit
+        );
     }
 
     /// An unfinished IVPN key change is said, quietly, on the active IVPN routes that still have a tunnel.
