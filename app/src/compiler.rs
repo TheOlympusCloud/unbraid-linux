@@ -52,6 +52,10 @@ const OPENVPN_ROUTING: [&str; 7] = [
     "block-outside-dns",
 ];
 
+/// The UDP port Tailscale listens on: the same after every reload, so other devices' direct connections last, and another
+/// one each time the app starts.
+static TS_PORT: LazyLock<u16> = LazyLock::new(|| rand::random_range(49_152..=u16::MAX));
+
 static IPV4: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:/(\d{1,2}))?$").unwrap());
 /// Two or more DNS labels: letters, digits and inner hyphens, 63 characters each at most (253 in all: [`is_domain`]).
@@ -663,6 +667,7 @@ pub fn compile(i: &Input) -> Result<String> {
         e.insert("state_directory".into(), json!(i.ts_dir));
         e.insert("hostname".into(), json!("unbraid"));
         e.insert("accept_routes".into(), json!(true));
+        e.insert("listen_port".into(), json!(*TS_PORT));
         if let Some(k) = &s.home.ts_auth_key {
             e.insert("auth_key".into(), json!(k));
         }
@@ -2615,6 +2620,19 @@ PersistentKeepalive = 25
         );
     }
 
+    /// Tailscale listens on the same port after a reload, one other programs on this computer are unlikely to use.
+    #[test]
+    fn tailscale_keeps_its_port() {
+        let s = plus(example(), vec![ts_route("ts", "100.101.102.103", 4)], &[("com.n", "ts")]);
+        let port = || {
+            let c = compiled(&s);
+            let e = c["endpoints"].as_array().unwrap().iter().find(|e| e["type"] == "tailscale").cloned();
+            e.unwrap()["listen_port"].as_u64().unwrap()
+        };
+        assert_eq!(port(), port());
+        assert!((49_152..=65_535).contains(&port()));
+    }
+
     /// Ping has no owner to route by: with Direct as the default it would leave a VPN app from the computer's address.
     #[test]
     fn ping_is_refused_when_it_would_bypass_an_apps_vpn() {
@@ -3983,6 +4001,8 @@ PersistentKeepalive = 25
             config = crate::linux_pass::config(&config, g_apps, Some("/usr/lib/unbraid/bin/unbraid"), 1000);
             keep("compiled-linux", &config);
         }
+        // Another port in every run of the app, and none in the files.
+        config = config.replace(&format!(r#""listen_port":{},"#, *TS_PORT), "");
         let want: Value = serde_json::from_str(&fixture(&format!("golden-{name}.json"))).unwrap();
         if want != serde_json::from_str::<Value>(&config).unwrap() {
             let mine = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/golden-{name}.json"));
