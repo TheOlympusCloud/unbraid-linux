@@ -550,10 +550,10 @@ index 0000000..0fb9a1d
 +}
 diff --git a/experimental/boxdd/unbraid_inbound_linux_test.go b/experimental/boxdd/unbraid_inbound_linux_test.go
 new file mode 100644
-index 0000000..4dc9732
+index 0000000..6bd8f02
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_inbound_linux_test.go
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,451 @@
 +package main
 +
 +import (
@@ -568,6 +568,7 @@ index 0000000..4dc9732
 +	"strconv"
 +	"strings"
 +	"testing"
++	"time"
 +
 +	"github.com/sagernet/sing-box/adapter"
 +	"github.com/sagernet/sing-box/adapter/endpoint"
@@ -762,6 +763,60 @@ index 0000000..4dc9732
 +	port := strconv.Itoa(mine.Addr().(*net.TCPAddr).Port)
 +	if _, verdict := ask(&TailnetInbound{}, tcp, "127.0.0.1", port); verdict != tun.IncomingRefused {
 +		t.Errorf("the engine's own port: %v", verdict)
++	}
++	// Then for a program that just began to listen, after the programs were last read, and that another one shares the
++	// socket with, as systemd does.
++	later, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer later.Close()
++	laterPort := strconv.Itoa(later.Addr().(*net.TCPAddr).Port)
++	notTheEngine := func(request *TailnetInbound) tun.IncomingVerdict {
++		p, err := newInboundPolicy(request)
++		if err != nil {
++			t.Fatal(err)
++		}
++		p.engine = ""
++		_, verdict := p.listener(flowTo(tcp, "127.0.0.1:"+laterPort))
++		return verdict
++	}
++	if verdict := notTheEngine(&TailnetInbound{}); verdict != tun.IncomingAllowed {
++		t.Errorf("a program that just began to listen: %v", verdict)
++	}
++	socket, err := later.(*net.TCPListener).File()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer socket.Close()
++	sharing := exec.Command(python, "-I", "-c", "import sys; print(flush=True); sys.stdin.read()")
++	sharing.ExtraFiles = []*os.File{socket}
++	sharingInput, err := sharing.StdinPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	ready, err := sharing.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	err = sharing.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { sharingInput.Close(); sharing.Wait() })
++	_, err = ready.Read(line)
++	if err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(1100 * time.Millisecond) // what was read of a known socket counts for a second
++	self, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, one := range []string{program, self} {
++		if verdict := notTheEngine(&TailnetInbound{Refused: &Programs{Paths: []string{one}}}); verdict != tun.IncomingRefused {
++			t.Errorf("a socket %s shares: %v", one, verdict)
++		}
 +	}
 +	mine.Close()
 +	if _, verdict := ask(&TailnetInbound{}, tcp, "127.0.0.1", port); verdict != tun.IncomingNobody {
