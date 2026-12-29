@@ -24,7 +24,7 @@ pub struct Glue {
     tick: Option<slint::Timer>,
     /// Exits are still being asked; what started the asking ([`logic::asked_for`]), and the rounds gained by recoveries.
     asking: bool,
-    asked_for: Option<((bool, i32, Vec<String>), i32)>,
+    asked_for: Option<(logic::AskedFor, i32)>,
     asker: Option<tokio::task::JoinHandle<()>>,
     /// The exceptions and the exits, updated row by row: a new list would build its rows again, and they would rise in
     /// again.

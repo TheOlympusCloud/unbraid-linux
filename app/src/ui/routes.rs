@@ -474,8 +474,11 @@ fn warning(vpn: &VpnState, r: &Route) -> String {
     }
 }
 
+/// Whether it is connected, the engine start, and the active routes with a tunnel that answers.
+pub type AskedFor = (bool, i32, Vec<String>);
+
 /// What the exits are asked anew for: a connect, an engine start, or other active routes with a tunnel that answers.
-pub fn asked_for(s: &Setup, vpn: &VpnState) -> (bool, i32, Vec<String>) {
+pub fn asked_for(s: &Setup, vpn: &VpnState) -> AskedFor {
     let answering = s.active_routes().into_iter().filter(|r| !silent(vpn, r)).map(|r| r.id.clone()).collect();
     (vpn.phase == Phase::On, vpn.engine, answering)
 }
