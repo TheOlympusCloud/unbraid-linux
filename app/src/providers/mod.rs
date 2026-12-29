@@ -696,6 +696,7 @@ pub(crate) mod tests {
     mod provider_fixes {
         use super::*;
         use crate::catalog::{self, Entry};
+        use crate::model::City;
         use crate::providers::airvpn::AirVpn;
         use crate::providers::expressvpn::ExpressVpn;
         use crate::providers::ivpn::Ivpn;
@@ -910,11 +911,23 @@ pub(crate) mod tests {
 
         #[test]
         fn group_countries_are_read_from_the_full_server_list() {
-            let body = r#"[{"hostname":"a","locations":[{"country":{"code":"US"}}]},{"hostname":"b","locations":[{"country":{"code":"NL"}}]},{"hostname":"c","locations":[{"country":{"code":"US"}}]}]"#;
-            assert_eq!(
-                HashSet::from(["US".to_string(), "NL".to_string()]),
-                nord_api::country_codes(body).unwrap().into_iter().collect::<HashSet<_>>()
-            );
+            let body = r#"[{"hostname":"a","locations":[{"country":{"code":"US","city":{"name":"East"}}}]},
+                {"hostname":"b","locations":[{"country":{"code":"NL"}}]},
+                {"hostname":"c","locations":[{"country":{"code":"US","city":{"name":"West"}}}]}]"#;
+            let group = nord_api::parse_group(body).unwrap();
+            let city = |id: i32, name: &str| City { id, name: name.into(), key: None };
+            let us = Country {
+                id: 1,
+                name: "USA".into(),
+                code: "US".into(),
+                server_count: 3,
+                cities: vec![city(1, "East"), city(2, "West"), city(3, "North")],
+            };
+            let nl = Country { id: 2, name: "Netherlands".into(), code: "NL".into(), cities: vec![], server_count: 1 };
+            let ca = Country { code: "CA".into(), ..us.clone() };
+            let there = Country { cities: us.cities[..2].to_vec(), ..us.clone() };
+            assert_eq!(vec![there, nl.clone()], group.countries(&[us, nl, ca]));
+            assert_eq!(HashSet::from(["a".to_string(), "b".into(), "c".into()]), group.hosts);
         }
 
         #[test]
@@ -1022,7 +1035,103 @@ pub(crate) mod tests {
         fn nord_dedicated_ip_elsewhere_says_where_it_isnt() {
             let germany = Location { group: Some("legacy_dedicated_ip".into()), ..by_code("nord", "DE") };
             let why = shown(nord_dedicated(r#"{"id":947235}"#, KEY1, germany).0);
-            assert!(why.starts_with("Your Dedicated IP isn't in "), "{why}");
+            assert!(why.starts_with("No Dedicated IP for ") && why.contains("Choose another location"), "{why}");
+        }
+
+        /// The picker's places follow the protocol: a server type can be in other cities over OpenVPN.
+        #[test]
+        fn nord_group_places_follow_the_chosen_protocol() {
+            let answer = |url: &str| {
+                let city = if url.contains("openvpn_tcp") { "West" } else { "East" };
+                (
+                    200,
+                    format!(
+                        r#"[{{"hostname":"{city}","locations":[{{"country":{{"code":"US","city":{{"name":"{city}"}}}}}}]}}]"#
+                    ),
+                )
+            };
+            fake::answering(answer, || {
+                for group in ["legacy_double_vpn", "legacy_onion_over_vpn", "legacy_p2p"] {
+                    for (protocol, city) in [(None, "East"), (Some("openvpn_tcp"), "West")] {
+                        let places = nord::group_places(group, protocol, "").unwrap();
+                        assert_eq!(HashSet::from([city.to_string()]), places.cities["US"], "{group}");
+                        assert!(places.hosts.contains(city));
+                    }
+                }
+            });
+        }
+
+        /// No server of the chosen type in the chosen city: said, and nothing else stands in. A reply with servers this
+        /// computer can't use is no such answer.
+        #[test]
+        fn nord_a_city_needs_a_server_of_the_chosen_type() {
+            let loc = Location {
+                city_id: Some(2),
+                city: Some("West".into()),
+                group: Some("legacy_double_vpn".into()),
+                ..Location::country("nord", 1, "US", "USA")
+            };
+            let p2p = Location { group: Some("legacy_p2p".into()), ..loc.clone() };
+            let connect = |loc: &Location, body: &'static str| {
+                fake::answering(move |_| (200, body.into()), || Nord.connect(loc, &nord_account())).unwrap_err()
+            };
+            let none = connect(&loc, "[]");
+            assert!(matches!(&none, Error::Unsupported(m) if m.contains("West")), "{none:?}");
+            let odd = r#"[{"name":"Test","hostname":"test1.nordvpn.com","station":"203.0.113.1"}]"#;
+            assert!(is_io(&connect(&p2p, odd)));
+        }
+
+        /// The account's Dedicated IP: its city is what the picker lists and what a route has to be at.
+        #[test]
+        fn nord_dedicated_ip_has_its_own_city() {
+            let country =
+                Location { group: Some("legacy_dedicated_ip".into()), ..Location::country("nord", 1, "US", "USA") };
+            let at = |id: i32, city: &str| Location { city_id: Some(id), city: Some(city.into()), ..country.clone() };
+            let services = r#"[{"ID":2,"expires_at":"2099-01-01 00:00:00","service":{"id":11,"name":"Dedicated IP"},"details":{"servers":[{"id":947235}]}}]"#;
+            let server = nord_server(947235, "us2943", KEY1)
+                .replace(r#"{"code":"US"}"#, r#"{"code":"US","city":{"name":"East"}}"#);
+            let answer = move |url: &str| {
+                (200, if url.contains("/users/services") { services.into() } else { format!("[{server}]") })
+            };
+            fake::answering(answer, || {
+                let places = nord::group_places("legacy_dedicated_ip", None, &nord_account()).unwrap();
+                assert_eq!(HashSet::from(["East".to_string()]), places.cities["US"]);
+                let found = Nord.connect(&country, &nord_account()).unwrap().server().clone();
+                assert_eq!("East", found.city);
+                assert_eq!(&found, Nord.connect(&at(2, "East"), &nord_account()).unwrap().server());
+                let west = at(3, "West");
+                assert!(Nord.servers(&west, &nord_account(), 20).unwrap().is_empty());
+                for loc in [west.clone(), Location { pinned: Some(found), ..west }] {
+                    assert!(Nord.connect(&loc, &nord_account()).unwrap_err().to_string().contains("West"));
+                }
+            });
+        }
+
+        /// A pinned Double VPN or Onion server runs only once the list confirms it; a P2P one can use what was saved.
+        #[test]
+        fn nord_pins_of_a_server_type_while_the_list_is_down() {
+            let pin = Server {
+                name: "Test".into(),
+                host: "test1.nordvpn.com".into(),
+                ip: "203.0.113.1".into(),
+                public_key: KEY1.into(),
+                ..Server::default()
+            };
+            let at = |group: &str| Location {
+                group: Some(group.into()),
+                pinned: Some(pin.clone()),
+                ..Location::country("nord", 153, "NL", "Netherlands")
+            };
+            let connect = |loc: &Location, status: u16| {
+                fake::answering(move |_| (status, "[]".into()), || Nord.connect(loc, &nord_account()))
+            };
+            assert_eq!(&pin, connect(&at("legacy_p2p"), 503).unwrap().server());
+            assert!(matches!(connect(&at("legacy_p2p"), 200), Err(Error::NoLongerOffered(_))));
+            for group in ["legacy_double_vpn", "legacy_onion_over_vpn", "legacy_dedicated_ip"] {
+                let why = connect(&at(group), 503).unwrap_err();
+                assert!(why.to_string().contains("in this server group"), "{group}: {why}");
+                assert!(!matches!(why, Error::Unsupported(_)), "asked again later");
+            }
         }
 
         /// A pinned Dedicated IP server the account's own list lacks is gone, as any other pin; one it names with a key

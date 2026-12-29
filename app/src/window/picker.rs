@@ -5,11 +5,14 @@ use super::{AppWindow, Blocking, Choice, Lead, PickKind, PickRow, PickerPage, SE
 use crate::app;
 use crate::model::Server;
 use crate::model::{DIRECT, Location, Setup};
+use crate::providers::nord_api::GroupPlaces;
 use crate::ui::picker::{self as logic, Picks, Sheet};
 use crate::vpn::VpnState;
-use indexmap::IndexSet;
 use slint::{Global, ModelRc, VecModel};
 use std::rc::Rc;
+
+/// A Nord server type and its protocol ([`logic::PickerView::narrow`]).
+type ServerType = (String, Option<String>);
 
 #[derive(Default)]
 pub struct Glue {
@@ -18,9 +21,9 @@ pub struct Glue {
     last: Option<logic::PickerView>,
     /// The provider whose countries were asked for again.
     refreshed: Option<String>,
-    /// The Nord server type's countries, once fetched, and the one being fetched.
-    allowed: Option<(String, IndexSet<String>)>,
-    narrowing: Option<String>,
+    /// Where the Nord server type has servers, once fetched (none: that failed), and the one being fetched.
+    allowed: Option<(ServerType, Option<GroupPlaces>)>,
+    narrowing: Option<ServerType>,
     /// The servers of the place loaded, once loaded, and the one loading.
     servers: Option<(Location, Result<Vec<Server>, String>)>,
     loading: Option<Location>,
@@ -87,7 +90,9 @@ pub(super) fn opened(win: &Win, target: &str) {
     g.target = target.into();
     g.picks = Picks::open(&s, target, &accounts);
     g.last = None;
-    g.refreshed = None; // a list that failed is asked for again
+    // A list that failed is asked for again.
+    g.refreshed = None;
+    (g.narrowing, g.allowed) = (None, None);
 }
 
 /// The picker's own state changed: it shows it at once.
@@ -181,7 +186,8 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_star(|key| {
         with(|win| {
-            if let Some(l) = place(win, &key) {
+            let saved = win.picker.borrow().last.as_ref().and_then(|v| v.favorites.get(key.as_str()).cloned());
+            if let Some(l) = saved.or_else(|| place(win, &key)) {
                 win.ui.toggle_favorite(&l);
             }
         });
@@ -205,7 +211,20 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_close_country(|| page(|g| g.picks.show(Sheet::None)));
     p.on_toggle_servers(|| page(|g| g.picks.servers_open = !g.picks.servers_open));
     p.on_retry(|provider| {
-        with(|win| win.ui.refresh_countries(&provider));
+        with(|win| {
+            let failed = {
+                let g = win.picker.borrow();
+                matches!(&g.allowed, Some((of, None)) if g.narrowing.as_ref() == Some(of))
+            };
+            if !failed {
+                return win.ui.refresh_countries(&provider);
+            }
+            {
+                let mut g = win.picker.borrow_mut();
+                (g.narrowing, g.allowed) = (None, None);
+            }
+            win.refresh();
+        });
     });
     p.on_ts_exit(|ip, name| {
         with(|win| {
@@ -256,8 +275,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let catalogs = ui.countries.borrow().clone();
     let mut g = win.picker.borrow_mut();
     let v = {
-        let allowed =
-            g.allowed.as_ref().filter(|(group, _)| g.narrowing.as_deref() == Some(group.as_str())).map(|(_, a)| a);
+        let allowed = g.allowed.as_ref().filter(|(of, _)| g.narrowing.as_ref() == Some(of)).map(|(_, a)| a);
         let servers = g.servers.as_ref().filter(|(l, _)| g.loading.as_ref() == Some(l)).map(|(_, s)| s);
         logic::view(&logic::Inputs {
             setup,
@@ -272,7 +290,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
             servers,
         })
     };
-    // What the view asks the window to fetch: a provider's countries again, a server type's countries, a place's
+    // What the view asks the window to fetch: a provider's countries again, a server type's places, a place's
     // servers.
     if v.refresh != g.refreshed {
         g.refreshed = v.refresh.clone();
@@ -282,12 +300,11 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     }
     if v.narrow != g.narrowing {
         g.narrowing = v.narrow.clone();
-        if let Some(group) = v.narrow.clone() {
+        if let Some(of) = v.narrow.clone() {
             let ui = ui.clone();
             app::runtime().spawn(async move {
-                if let Some(allowed) = ui.nord_group_countries(&group).await {
-                    post(move |win| win.picker.borrow_mut().allowed = Some((group, allowed)));
-                }
+                let found = ui.nord_group_places(&of.0, of.1.as_deref()).await;
+                post(move |win| win.picker.borrow_mut().allowed = Some((of, found)));
             });
         }
     }

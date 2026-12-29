@@ -4,12 +4,15 @@
 //! the servers saved in Settings). The country list starts collapsed; a country's cities and servers open beside it.
 
 use super::Fetch;
-use crate::http;
 use crate::model::{Country, Location, Route, Server, Setup, eq_ignore_case};
-use crate::providers::{self, Protocol, Provider, key_provider, nord::OPEN_VPN_ONLY, proton, proton_directory};
+use crate::providers::nord::{DEDICATED_IP, OPEN_VPN_ONLY};
+use crate::providers::nord_api::GroupPlaces;
+use crate::providers::{self, Protocol, Provider, key_provider, proton, proton_directory};
 use crate::ui::routes::{via_entries, via_labels};
 use crate::vpn::TsNode;
-use indexmap::{IndexMap, IndexSet};
+use crate::wg_conf::valid_wg_key;
+use crate::{addr, http};
+use indexmap::IndexMap;
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
@@ -107,6 +110,37 @@ fn protocol_label(all: &[Protocol], protocol: Option<&str>) -> &'static str {
 fn ticked(current: Option<&Location>, l: &Location) -> bool {
     let place = |l: &Location| Location { protocol: None, group: opening(Some(l)).0, ..l.ident() };
     current.is_some_and(|c| !stale(l) && place(c) == place(l))
+}
+
+/// Whether the favourite `saved` is offered under Nord's server type `group` (none: standard), which has `places`; none
+/// while they aren't known. One saved without its type is of the one that lists its server.
+fn matches_nord_group(saved: &Location, group: Option<&str>, places: Option<&GroupPlaces>) -> bool {
+    if saved.provider != "nord" {
+        return true;
+    }
+    let Some(group) = group else { return saved.pinned.is_none() || opening(Some(saved)).0.is_none() };
+    let Some(places) = places else { return false };
+    if let Some(pin) = &saved.pinned {
+        return saved.group.as_deref().is_none_or(|g| g == group) && places.hosts.contains(&pin.host);
+    }
+    let Some(code) = &saved.country_code else { return true };
+    places.cities.get(code).is_some_and(|cities| saved.city.as_ref().is_none_or(|c| cities.contains(c)))
+}
+
+/// The favourite P2P servers `protocol` can reach from what was saved, offered while Nord's P2P list can't be read. An
+/// older favourite doesn't say it is one: a saved P2P route to the same server does.
+fn saved_p2p_pins<'a>(s: &'a Setup, protocol: Option<&str>) -> Vec<&'a Location> {
+    const P2P: Option<&str> = Some("legacy_p2p");
+    let p2p = s.routes.iter().filter(|r| !r.imported() && r.loc.provider == "nord" && r.loc.group.as_deref() == P2P);
+    let hosts: HashSet<&str> = p2p.filter_map(|r| Some(r.loc.pinned.as_ref()?.host.as_str())).collect();
+    let keyless = protocol.is_some_and(|p| p.starts_with("openvpn"));
+    let usable = |f: &&Location| {
+        let Some(pin) = f.pinned.as_ref().filter(|_| f.provider == "nord" && !stale(f)) else { return false };
+        (f.group.as_deref() == P2P || f.group.is_none() && hosts.contains(pin.host.as_str()))
+            && addr::server(&pin.ip)
+            && (keyless || valid_wg_key(&pin.public_key))
+    };
+    s.favorites.iter().filter(usable).collect()
 }
 
 /// The provider blocking a picked location takes along: the `pending` choice when it differs from what the route has
@@ -361,8 +395,9 @@ pub struct Inputs<'a> {
     pub fetches: &'a IndexMap<String, Fetch>,
     /// Tailnet devices that offer an exit ([`crate::vpn::VpnState::ts_exit_nodes`]).
     pub nodes: &'a [TsNode],
-    /// The countries offering [`PickerView::narrow`]'s server type, once fetched; none while unknown.
-    pub allowed: Option<&'a IndexSet<String>>,
+    /// Where [`PickerView::narrow`]'s server type has servers: none while loading, `Some(None)` when that couldn't be
+    /// read.
+    pub allowed: Option<&'a Option<GroupPlaces>>,
     /// The servers of [`PickerView::load`] ([`servers`]); none while loading.
     pub servers: Option<&'a Result<Vec<Server>, String>>,
 }
@@ -497,8 +532,11 @@ pub struct PickerView {
     pub places: IndexMap<String, Location>,
     /// The provider whose countries the window asks for again: none listed once the saved lists are read.
     pub refresh: Option<String>,
-    /// The Nord server type whose countries narrow the list: the window fetches them as [`Inputs::allowed`].
-    pub narrow: Option<String>,
+    /// The favourite a favourite's row was made from, by the row's key: what its star takes away.
+    pub favorites: IndexMap<String, Location>,
+    /// The Nord server type, with the protocol, whose places narrow the list: the window fetches them as
+    /// [`Inputs::allowed`].
+    pub narrow: Option<(String, Option<String>)>,
     /// The place whose servers the window loads ([`servers`]) as [`Inputs::servers`].
     pub load: Option<Location>,
 }
@@ -543,7 +581,10 @@ pub fn view(i: &Inputs) -> PickerView {
         .filter(|x| !openvpn_only || x.starts_with("openvpn"))
         .or_else(|| openvpn_only.then(|| "openvpn_udp".into()));
     // Specialty groups exist in a few countries only: list just those.
-    let narrow = group.clone().filter(|g| nord && g != "legacy_standard");
+    let special = group.as_deref().filter(|_| nord);
+    let narrow = special.map(|g| (g.to_string(), protocol.clone()));
+    let places_of = i.allowed.filter(|_| narrow.is_some()).and_then(Option::as_ref);
+    let failed = narrow.is_some() && matches!(i.allowed, Some(None));
     let own = match &proton {
         Some((x, a)) if direct => x.direct_countries(a),
         Some((x, a)) if list.is_none() => Some(Arc::new(x.configured_countries(a))),
@@ -555,10 +596,8 @@ pub fn view(i: &Inputs) -> PickerView {
         Some(all) => all.as_slice(),
         None => own.as_deref().map_or(&[][..], Vec::as_slice),
     };
-    let countries: Vec<&Country> = match i.allowed.filter(|_| narrow.is_some()) {
-        Some(a) => catalog.iter().filter(|c| a.contains(&c.code)).collect(),
-        None => catalog.iter().collect(),
-    };
+    let narrowed = places_of.map(|a| a.countries(catalog)).unwrap_or_default();
+    let countries: Vec<&Country> = if narrow.is_some() { &narrowed } else { catalog }.iter().collect();
     let has_load = direct || provider.is_some_and(|x| x.has_load());
     let query = p.query.trim();
     let hit = |t: &str| query.is_empty() || holds(t, query);
@@ -568,10 +607,20 @@ pub fn view(i: &Inputs) -> PickerView {
     let disguised = id == "mullvad" && s.disguise(id).as_deref() == Some("shadowsocks");
     let at = |l: Location| Location { group: group.clone(), protocol: protocol.clone(), ..l };
     let mut seen = HashSet::new();
-    let own_favs: Vec<&Location> = s
-        .favorites
-        .iter()
-        .filter(|f| f.provider == id && provider.is_some() && !stale(f))
+    // Surfshark lists only places that have a server, so a favourite one can be gone.
+    let listed = |f: &Location| {
+        let at = |c: &&Country| f.country_code.as_ref().is_none_or(|code| *code == c.code);
+        let has = |c: &Country| f.region.is_none() || c.cities.iter().any(|t| t.key == f.region);
+        f.provider != "surfshark" || f.pinned.is_some() || countries.iter().copied().filter(at).any(has)
+    };
+    let offered = if failed && special == Some("legacy_p2p") {
+        saved_p2p_pins(s, protocol.as_deref())
+    } else {
+        s.favorites.iter().filter(|f| matches_nord_group(f, special, places_of)).collect()
+    };
+    let own_favs: Vec<&Location> = offered
+        .into_iter()
+        .filter(|f| f.provider == id && provider.is_some() && !stale(f) && listed(f))
         .filter(|f| proton.as_ref().is_none_or(|(x, a)| x.favourite_available(f, a, list)))
         .filter(|f| seen.insert(f.fav_key()))
         .collect();
@@ -580,6 +629,17 @@ pub fn view(i: &Inputs) -> PickerView {
     let exit_node =
         s.routes.iter().find(|r| r.ts_exit.is_some()).and_then(|r| r.ts_name.clone().or_else(|| r.ts_exit.clone()));
     let custom = s.prefs.filter.routes && !s.prefs.filter.servers().is_empty();
+    let type_label = group_label(group.as_deref());
+    // What an empty list says, and whether with a Retry.
+    let nothing = match i.allowed {
+        _ if narrow.is_none() => no_locations(false, i.fetches.get(id), type_label),
+        None => ("Loading locations…".into(), false),
+        Some(None) => (format!("Couldn't load {type_label} locations."), true),
+        Some(Some(a)) if special == Some(DEDICATED_IP) && a.hosts.is_empty() => {
+            ("No Dedicated IP is available for this account and protocol.".into(), false)
+        }
+        _ => no_locations(!catalog.is_empty(), i.fetches.get(id), type_label),
+    };
     let mut rows: Vec<PickRow> = p.ts_note.iter().map(|n| note(n.clone(), true)).collect();
     let mut places = IndexMap::new();
     let mut place = |rows: &mut Vec<PickRow>, row: PickRow, l: Location| {
@@ -602,9 +662,10 @@ pub fn view(i: &Inputs) -> PickerView {
             all,
         )
     };
-    let favorites = |rows: &mut Vec<PickRow>,
-                     place: &mut dyn FnMut(&mut Vec<PickRow>, PickRow, Location),
-                     shown: &dyn Fn(&Location) -> bool| {
+    let mut kept = IndexMap::new();
+    let mut favorites = |rows: &mut Vec<PickRow>,
+                         place: &mut dyn FnMut(&mut Vec<PickRow>, PickRow, Location),
+                         shown: &dyn Fn(&Location) -> bool| {
         let favs: Vec<(usize, &&Location)> = own_favs.iter().enumerate().filter(|(_, f)| shown(f)).collect();
         if favs.is_empty() {
             return;
@@ -626,6 +687,7 @@ pub fn view(i: &Inputs) -> PickerView {
                 starred: true,
                 ..PickRow::default()
             };
+            kept.insert(row.key.clone(), (*f).clone());
             place(rows, row, l);
         }
     };
@@ -747,7 +809,9 @@ pub fn view(i: &Inputs) -> PickerView {
             .filter(|(c, _)| !by_name.contains(c))
             .collect();
         if !own_favs.iter().any(|f| hit(&f.label())) && by_name.is_empty() && cities.is_empty() {
-            rows.push(message("No matches", ""));
+            let (text, retry) =
+                if narrowed.is_empty() && narrow.is_some() { &nothing } else { &("No matches".into(), false) };
+            rows.push(message(text, if *retry { "Retry" } else { "" }));
         } else {
             favorites(&mut rows, &mut place, &|f| hit(&f.label()));
             if !by_name.is_empty() || !cities.is_empty() {
@@ -799,8 +863,10 @@ pub fn view(i: &Inputs) -> PickerView {
     } else if countries.is_empty() && cached {
         // While the saved lists are still being read there is nothing to say yet.
         if i.catalogs_read {
-            let (text, retry) = no_locations(!catalog.is_empty(), i.fetches.get(id), group_label(group.as_deref()));
-            rows.push(message(&text, if retry { "Retry" } else { "" }));
+            rows.push(message(&nothing.0, if nothing.1 { "Retry" } else { "" }));
+        }
+        if failed {
+            favorites(&mut rows, &mut place, &|_| true);
         }
     } else {
         let any = at(Location::of(id));
@@ -1038,7 +1104,8 @@ pub fn view(i: &Inputs) -> PickerView {
             enabled: !custom,
         }),
         places,
-        refresh: provider.filter(|_| i.catalogs_read && cached && countries.is_empty()).map(|x| x.id().to_string()),
+        favorites: kept,
+        refresh: provider.filter(|_| i.catalogs_read && cached && catalog.is_empty()).map(|x| x.id().to_string()),
         narrow,
         load,
     }
@@ -1101,7 +1168,7 @@ mod tests {
         catalogs: IndexMap<String, Vec<Country>>,
         nodes: Vec<TsNode>,
         fetches: IndexMap<String, Fetch>,
-        allowed: Option<IndexSet<String>>,
+        allowed: Option<Option<GroupPlaces>>,
         servers: Option<Result<Vec<Server>, String>>,
     }
 
@@ -1135,6 +1202,14 @@ mod tests {
 
         fn open(&self, target: &str) -> Picks {
             Picks::open(&self.setup, target, &self.accounts)
+        }
+    }
+
+    /// A server type's places: whole countries, and its host names.
+    fn offering(codes: &[&str], hosts: &[&str]) -> GroupPlaces {
+        GroupPlaces {
+            cities: codes.iter().map(|c| (c.to_string(), HashSet::new())).collect(),
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
         }
     }
 
@@ -1314,6 +1389,7 @@ mod tests {
         );
         assert_eq!("Click a country to use its fastest server, or its ⋯ to choose a city or a server here.", v.hint);
         assert_eq!(Some(&Location::of("nord")), v.places.get("fastest"));
+        assert!(v.favorites.keys().eq(["fav:0", "fav:1", "fav:2"]));
         assert_eq!((None, None, None), (v.refresh, v.narrow, v.load));
     }
 
@@ -1492,20 +1568,22 @@ mod tests {
         p.group = Some("legacy_double_vpn".into());
         let v = w.view("", &p);
         assert_eq!(("OpenVPN UDP", "Double VPN"), (v.protocol.as_str(), v.options.as_str()));
-        assert_eq!(Some("legacy_double_vpn"), v.narrow.as_deref());
+        assert_eq!(Some(("legacy_double_vpn".into(), Some("openvpn_udp".into()))), v.narrow);
         let lynx = &v.protocols[0];
         assert_eq!(
             ("NordLynx", "Double VPN and Onion use OpenVPN", false),
             (lynx.label.as_str(), lynx.sub.as_str(), lynx.enabled)
         );
         assert!(v.protocols[1].on && v.groups[3].on);
-        assert_eq!(Some("openvpn_udp"), v.places["fastest"].protocol.as_deref());
-        // Specialty groups exist in a few countries only: once known, just those are listed.
-        w.allowed = Some(IndexSet::from(["NL".to_string(), "CH".to_string()]));
+        assert_eq!(vec!["Loading locations…"], titles(&v.rows));
+        // Specialty groups exist in a few places only: once known, just those are listed.
+        w.allowed = Some(Some(offering(&["NL", "CH"], &[])));
         p.all_open = true;
+        let v = w.view("", &p);
+        assert_eq!(Some("openvpn_udp"), v.places["fastest"].protocol.as_deref());
         assert_eq!(
             vec!["Netherlands", "Switzerland"],
-            w.view("", &p).rows.iter().filter(|r| r.more).map(|r| r.title.as_str()).collect::<Vec<_>>()
+            v.rows.iter().filter(|r| r.more).map(|r| r.title.as_str()).collect::<Vec<_>>()
         );
         p.protocol("nord", "openvpn_tcp");
         assert_eq!("OpenVPN TCP", w.view("", &p).protocol);
@@ -1574,12 +1652,108 @@ mod tests {
         let mut w = World::new();
         let mut p = w.open("");
         p.group = Some("legacy_p2p".into());
-        w.allowed = Some(IndexSet::new());
+        w.allowed = Some(Some(GroupPlaces::default()));
         let says = |v: PickerView| (v.rows[0].title.clone(), v.rows[0].action.clone());
         assert_eq!((none.to_string(), String::new()), says(w.view("", &p)));
         w.catalogs.clear();
         w.fetches.insert("nord".into(), failed);
         assert_eq!(("NordVPN didn't answer.".to_string(), "Retry".to_string()), says(w.view("", &p)));
+    }
+
+    fn nord_pin(host: &str, group: Option<&str>, key: &str) -> Location {
+        let pinned = Server {
+            name: host.into(),
+            host: host.into(),
+            ip: "203.0.113.1".into(),
+            public_key: key.into(),
+            ..Server::default()
+        };
+        Location { pinned: Some(pinned), group: group.map(String::from), ..Location::of("nord") }
+    }
+
+    /// A server type's places load, fail with a Retry of their own, or are an account's own.
+    #[test]
+    fn a_server_types_places_load_or_fail() {
+        let mut w = World::new();
+        let mut p = w.open("");
+        p.group = Some("legacy_p2p".into());
+        let says = |w: &World, p: &Picks| {
+            let v = w.view("", p);
+            assert_eq!(None, v.refresh, "the countries are here");
+            (v.rows[0].title.clone(), v.rows[0].action.clone(), v.rows.len())
+        };
+        let is = |t: &str, retry: &str, n| (t.to_string(), retry.to_string(), n);
+        assert_eq!(is("Loading locations…", "", 1), says(&w, &p));
+        w.allowed = Some(None);
+        assert_eq!(is("Couldn't load P2P locations.", "Retry", 1), says(&w, &p));
+        p.query = "Germany".into();
+        assert_eq!(is("Couldn't load P2P locations.", "Retry", 1), says(&w, &p));
+        p.query.clear();
+        // Saved P2P servers don't need the list.
+        w.setup.favorites = vec![nord_pin("p2p", Some("legacy_p2p"), KEY), nord_pin("standard", None, KEY)];
+        let v = w.view("", &p);
+        assert_eq!(["Couldn't load P2P locations.", "Favorites", "p2p"], titles(&v.rows)[..]);
+        assert_eq!(Some("legacy_p2p"), v.places["fav:0"].group.as_deref());
+        p.group = Some(DEDICATED_IP.into());
+        w.allowed = Some(Some(GroupPlaces::default()));
+        assert_eq!(is("No Dedicated IP is available for this account and protocol.", "", 1), says(&w, &p));
+    }
+
+    /// Favourites are offered under the server types that have them, by place or by server.
+    #[test]
+    fn nord_favourites_follow_the_server_type() {
+        let double = Some("legacy_double_vpn");
+        let group = GroupPlaces {
+            cities: IndexMap::from([("US".to_string(), HashSet::from(["East".to_string()]))]),
+            hosts: HashSet::from(["a".to_string()]),
+        };
+        let at = |code: &str, city: Option<&str>| Location {
+            city: city.map(String::from),
+            ..Location::country("nord", 1, code, code)
+        };
+        let fits = |l: &Location| matches_nord_group(l, double, Some(&group));
+        assert!(fits(&at("US", None)) && fits(&at("US", Some("East"))));
+        assert!(!fits(&at("US", Some("North"))) && !fits(&at("NL", None)));
+        // Saved before the server type was: the list says whose it is.
+        assert!(fits(&nord_pin("a", None, "")) && !fits(&nord_pin("b", None, "")));
+        assert!(fits(&nord_pin("a", double, "")));
+        assert!(!fits(&nord_pin("a", Some("legacy_standard"), "")));
+        assert!(!matches_nord_group(&at("US", None), double, None), "not known yet");
+        assert!(
+            matches_nord_group(&at("US", None), None, None) && matches_nord_group(&Location::of("pia"), double, None)
+        );
+        assert!(matches_nord_group(&nord_pin("a", Some("legacy_standard"), "").favorite(), None, None));
+        assert!(!matches_nord_group(&nord_pin("a", double, "").favorite(), None, None));
+    }
+
+    #[test]
+    fn known_p2p_favourites_stay_while_the_list_is_down() {
+        const P2P: Option<&str> = Some("legacy_p2p");
+        let (tagged, route) = (nord_pin("one", P2P, KEY), nord_pin("two", P2P, KEY));
+        let old = Location { group: None, ..route.clone() };
+        let tcp = nord_pin("tcp", P2P, "");
+        let bare = {
+            let mut l = nord_pin("bare", P2P, "");
+            l.pinned.as_mut().unwrap().ip.clear();
+            l
+        };
+        let mut s = Setup {
+            routes: vec![Route::new("r", route.clone())],
+            favorites: vec![
+                tagged.clone(),
+                old.clone(),
+                tcp.clone(),
+                nord_pin("unknown", None, KEY),
+                Location { group: Some("legacy_standard".into()), ..route },
+                bare,
+                Location { pinned: None, ..tagged.clone() },
+            ],
+            ..Setup::default()
+        };
+        assert_eq!(vec![&tagged, &old], saved_p2p_pins(&s, None));
+        assert_eq!(vec![&tagged, &old, &tcp], saved_p2p_pins(&s, Some("openvpn_tcp")));
+        s.routes.clear();
+        assert_eq!(vec![&tagged], saved_p2p_pins(&s, None));
     }
 
     /// Protocol and blocking wait for a location, which applies only a real change; Close drops them.

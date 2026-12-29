@@ -105,11 +105,11 @@ fn pin_key(provider: &str, s: &Server) -> String {
 }
 
 /// What a pinned server no longer offered is remembered by: that server on that protocol. NordVPN's lists differ by
-/// protocol, so one without it rules out only the routes on it, and Proton's by where they come from. None for a route
-/// without a pinned server.
+/// protocol and server type, so one without it rules out only the routes on both, and Proton's by where they come from.
+/// None for a route without a pinned server.
 pub fn gone_key(l: &Location) -> Option<String> {
     let mode = match l.provider.as_str() {
-        "nord" => nord::tech(l),
+        "nord" => format!("{}|{}", nord::tech(l), l.group.as_deref().unwrap_or(nord::STANDARD)),
         // Proton's own list and the third-party one say nothing of each other.
         "proton" | "proton-free" => l.group.clone().unwrap_or_default(),
         _ => l.protocol.clone().unwrap_or_default(),
@@ -137,7 +137,12 @@ pub fn cache_key(r: &Route) -> String {
         text(&l.group),
         text(&l.protocol),
         l.pinned.as_ref().map(pin_id).unwrap_or_default()
-    ) + &l.pin_city().map_or_else(String::new, |city| format!("|{city}"))
+    ) + &match l.pin_city() {
+        Some(city) => format!("|{city}"),
+        // Only a tunnel made since server types are checked stands in while the list can't be read.
+        None if nord::needs_group_check(l) => "|group".into(),
+        None => String::new(),
+    }
 }
 
 fn server_id(s: &Server) -> String {
@@ -791,7 +796,13 @@ fn trusted<'p>(
     providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
 ) -> bool {
     let Some(p) = providers(&r.loc.provider) else { return true };
-    suits(l, r, p) && allowed(l, r, p, accounts) && accounts.get(p.id()).is_none_or(|acc| p.trusts(l, acc))
+    let elsewhere = r.loc.provider == "nord"
+        && r.loc.group.as_deref() == Some(nord::DEDICATED_IP)
+        && !nord::matches_dedicated(&r.loc, l.server());
+    !elsewhere
+        && suits(l, r, p)
+        && allowed(l, r, p, accounts)
+        && accounts.get(p.id()).is_none_or(|acc| p.trusts(l, acc))
 }
 
 /// `l`, or why not: an address in it is one no server can have, which would stop every route's config.
@@ -1612,6 +1623,96 @@ mod tests {
     }
 
     /// Gone for its protocol only: a NordVPN server missing from one protocol's list leaves routes on another running.
+    /// Nord routes of a server type that few servers have, picked with the tunnels kept by an earlier pick.
+    fn nord_pick(
+        loc: &Location,
+        last: &IndexMap<String, Link>,
+        answer: impl FnMut(&str) -> (u16, String) + 'static,
+    ) -> Picked {
+        const PRIV: &str = "dW5icmFpZC10ZXN0LXByaXZhdGUta2V5LTAwMDAwMDE=";
+        let account = pairs(&[("nord", &format!(r#"{{"token":"t","key":"{PRIV}","user":"u","pass":"p"}}"#))]);
+        let s = setup(vec![Route::new("r", loc.clone())]);
+        crate::http::fake::answering(answer, || {
+            pick(&s, &none(), None, &none(), &account, last, &IndexSet::new(), &none(), false, &none(), &|_| {
+                Some(&nord::Nord as &dyn Provider)
+            })
+        })
+    }
+
+    fn nord_server(host: &str, ip: &str) -> String {
+        format!(r#"[{{"name":"Test","hostname":"{host}","station":"{ip}"}}]"#)
+    }
+
+    /// A pinned Double VPN or Onion server confirmed once keeps its tunnel while the list can't be read; one never
+    /// confirmed, or kept by a version that didn't check, waits.
+    #[test]
+    fn a_confirmed_nord_group_pin_keeps_its_tunnel_during_an_outage() {
+        let pin = Server { host: "test1.nordvpn.com".into(), ip: "203.0.113.1".into(), ..server("Test", None) };
+        for group in nord::OPEN_VPN_ONLY {
+            let loc = Location {
+                group: Some(group.into()),
+                protocol: Some("openvpn_udp".into()),
+                pinned: Some(pin.clone()),
+                ..Location::country("nord", 153, "NL", "Netherlands")
+            };
+            let up = move |url: &str| {
+                let profile =
+                    format!("client\ndev tun\nremote 203.0.113.2 1194\npeer-fingerprint {}\n", "a".repeat(64));
+                let list = url.contains("/v1/servers");
+                assert!(
+                    !list || url.contains(&format!("filters%5Bservers_groups%5D%5Bidentifier%5D={group}")),
+                    "{url}"
+                );
+                (200, if list { nord_server("test1.nordvpn.com", "203.0.113.2") } else { profile })
+            };
+            let first = nord_pick(&loc, &none(), up);
+            assert_eq!("203.0.113.2", first.links["r"].server().ip, "{:?}", first.blocked);
+            let down = |_: &str| (503, String::new());
+            assert_eq!(first.links, nord_pick(&loc, &first.remember, down).links);
+            assert!(nord_pick(&loc, &none(), down).blocked["r"].to_string().contains("server group"));
+            let old = IndexMap::from([(
+                cache_key(&Route::new("r", Location { group: None, ..loc.clone() })),
+                first.links["r"].clone(),
+            )]);
+            assert!(nord_pick(&loc, &old, down).links.is_empty());
+            let gone = nord_pick(&loc, &first.remember, |_| (200, "[]".into()));
+            assert!(matches!(gone.blocked["r"], Error::NoLongerOffered(_)));
+        }
+    }
+
+    /// A reply this computer can't use keeps the last tunnel; one that says there is no server doesn't.
+    #[test]
+    fn a_nord_group_keeps_its_tunnel_when_no_recommendation_is_usable() {
+        let loc = Location {
+            city_id: Some(2),
+            city: Some("West".into()),
+            group: Some("legacy_p2p".into()),
+            ..Location::country("nord", 1, "US", "USA")
+        };
+        let kept = cached(&Route::new("r", loc.clone()), &server("Test", None));
+        let odd = nord_pick(&loc, &kept, |_| (200, nord_server("test1.nordvpn.com", "203.0.113.1")));
+        assert_eq!(kept.values().next(), odd.links.get("r"));
+        let empty = nord_pick(&loc, &kept, |_| (200, "[]".into()));
+        assert!(empty.links.is_empty() && matches!(empty.blocked["r"], Error::Unsupported(_)));
+    }
+
+    /// A Dedicated IP elsewhere than the route says never stands in for it, however it was kept.
+    #[test]
+    fn a_dedicated_ip_elsewhere_is_not_taken_from_the_cache() {
+        let at = |city: &str| Location {
+            city: Some(city.into()),
+            group: Some(nord::DEDICATED_IP.into()),
+            ..Location::country("nord", 1, "US", "USA")
+        };
+        let mine = Server { city: "East".into(), country: "US".into(), ..server("Test", None) };
+        let during = |city: &str| {
+            let kept = cached(&Route::new("r", at(city)), &mine);
+            nord_pick(&at(city), &kept, |_| (503, String::new())).links.len()
+        };
+        assert_eq!((1, 0), (during("East"), during("West")));
+    }
+
+
     #[test]
     fn a_server_is_gone_for_its_protocol() {
         let nord = |protocol: Option<&str>, name: &str| {
@@ -1620,6 +1721,13 @@ mod tests {
         };
         assert_ne!(nord(Some("wireguard_udp"), "a"), nord(Some("openvpn_udp"), "a"));
         assert_eq!(nord(None, "a"), nord(Some("wireguard_udp"), "renamed"));
+        let of = |group: Option<&str>| {
+            let l =
+                Location { group: group.map(String::from), pinned: Some(server("a", None)), ..Location::of("nord") };
+            gone_key(&l)
+        };
+        assert_ne!(of(None), of(Some("legacy_double_vpn")), "one server type's list says nothing of another's");
+        assert_eq!(of(None), of(Some("legacy_standard")));
         assert_eq!(None, gone_key(&Location::of("nord")));
     }
 

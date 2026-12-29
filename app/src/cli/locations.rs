@@ -4,6 +4,7 @@ use super::place::{Source, nord_group, same, signed_in};
 use super::serve::table;
 use super::*;
 use crate::model::Location;
+use crate::providers::nord::DEDICATED_IP;
 use crate::ui::{Ui, picker};
 use serde_json::json;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ pub struct LocationsArgs {
     /// The country's servers too, least loaded first and those with a problem last (asks the provider)
     #[arg(long, requires = "country")]
     pub servers: bool,
-    /// NordVPN: only countries with this server type (p2p, dedicated-ip, double-vpn, onion)
+    /// NordVPN: only places with this server type (p2p, dedicated-ip, double-vpn, onion)
     #[arg(long)]
     pub group: Option<String>,
     /// Proton VPN: which list: proton (its own), third-party (gluetun's) or config (the country your config names)
@@ -47,10 +48,13 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
             Ok(_) => return Reply::fail(USAGE, "--group is NordVPN's: p2p, dedicated-ip, double-vpn or onion"),
             Err(e) => return e,
         };
-        let Some(allowed) = ui.rt().block_on(ui.nord_group_countries(&group)) else {
+        let Some(places) = ui.rt().block_on(ui.nord_group_places(&group, None)) else {
             return Reply::fail(FAILED, "Couldn't read which countries have that server type");
         };
-        list.retain(|c| allowed.iter().any(|x| same(x, &c.code)));
+        if group == DEDICATED_IP && places.hosts.is_empty() {
+            return Reply::fail(FAILED, "No Dedicated IP is available for this account");
+        }
+        list = places.countries(&list);
         if list.is_empty() {
             return Reply::fail(FAILED, format!("No country offers {} right now", picker::group_label(Some(&group))));
         }
