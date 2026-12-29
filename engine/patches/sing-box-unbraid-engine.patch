@@ -381,7 +381,7 @@ index 40df83a..8878ed5 100644
  	},
  }
 diff --git a/experimental/boxdd/server.go b/experimental/boxdd/server.go
-index ad9df8a..0bea030 100644
+index ad9df8a..e5422dd 100644
 --- a/experimental/boxdd/server.go
 +++ b/experimental/boxdd/server.go
 @@ -88,6 +88,7 @@ func newDaemon() (*Daemon, error) {
@@ -412,6 +412,21 @@ index ad9df8a..0bea030 100644
  }
  
  func (d *Daemon) authorizeOwnerLocked(userID string) error {
+@@ -425,6 +428,14 @@ func (d *Daemon) authorizeOwnerLocked(userID string) error {
+ 
+ func newUnaryAuthorizeInterceptor(authorizer Authorizer) grpc.UnaryServerInterceptor {
+ 	return func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
++		// Unbraid: a ping waits for another device, and InvokeUnary would have every other call of the owner wait with it.
++		if info.FullMethod == EngineService_NetbirdPing_FullMethodName {
++			err := authorizer.Authorize(ctx, info.FullMethod)
++			if err != nil {
++				return nil, err
++			}
++			return handler(ctx, request)
++		}
+ 		return authorizer.InvokeUnary(ctx, info.FullMethod, func() (any, error) {
+ 			return handler(ctx, request)
+ 		})
 diff --git a/experimental/boxdd/snapshot.go b/experimental/boxdd/snapshot.go
 index 408ba86..5bd986a 100644
 --- a/experimental/boxdd/snapshot.go
@@ -433,10 +448,10 @@ index 408ba86..5bd986a 100644
  	}
 diff --git a/experimental/boxdd/unbraid_inbound_linux.go b/experimental/boxdd/unbraid_inbound_linux.go
 new file mode 100644
-index 0000000..0fb9a1d
+index 0000000..b618f3b
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_inbound_linux.go
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,114 @@
 +package main
 +
 +import (
@@ -456,6 +471,8 @@ index 0000000..0fb9a1d
 +	N "github.com/sagernet/sing/common/network"
 +
 +	"golang.org/x/sys/unix"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
 +)
 +
 +// Unbraid: which programs the tailnet's devices may reach. Android asks its app; here the engine looks, as it can read
@@ -473,7 +490,7 @@ index 0000000..0fb9a1d
 +	for _, network := range request.RefusedUdpSources {
 +		prefix, err := netip.ParsePrefix(network)
 +		if err != nil {
-+			return nil, E.Cause(err, "refused UDP source")
++			return nil, status.Error(codes.InvalidArgument, "refused UDP source: "+err.Error())
 +		}
 +		p.refusedUDPSources = append(p.refusedUDPSources, prefix)
 +	}
@@ -521,7 +538,8 @@ index 0000000..0fb9a1d
 +// kernel's own, such as an NFS server) can't be told from a refused one.
 +func (p *inboundPolicy) allows(uid uint32, programs []string) bool {
 +	uidMin, uidMax := loginUIDRange()
-+	if uid != p.user && uint64(uid) >= uidMin && uint64(uid) <= uidMax { // another person's here
++	// Another person's here. Past 16 bits are the people of a company's directory, and the users in people's containers.
++	if uid != p.user && uint64(uid) >= uidMin && (uint64(uid) <= uidMax || uid > math.MaxUint16) {
 +		return false
 +	}
 +	if len(programs) == 0 || slices.Contains(programs, "") || slices.Contains(programs, p.engine) ||
@@ -550,10 +568,10 @@ index 0000000..0fb9a1d
 +}
 diff --git a/experimental/boxdd/unbraid_inbound_linux_test.go b/experimental/boxdd/unbraid_inbound_linux_test.go
 new file mode 100644
-index 0000000..6bd8f02
+index 0000000..7705e14
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_inbound_linux_test.go
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,461 @@
 +package main
 +
 +import (
@@ -624,6 +642,8 @@ index 0000000..6bd8f02
 +		{"a service systemd listens for", refused, 0, []string{"/usr/lib/systemd/systemd", "/usr/sbin/sshd"}, tun.IncomingAllowed},
 +		{"a service with a user of its own", refused, 105, []string{"/usr/sbin/nginx"}, tun.IncomingAllowed},
 +		{"another person's program", refused, 1001, []string{"/usr/bin/python3"}, tun.IncomingRefused},
++		{"a user in somebody's container", refused, 100100, []string{"/usr/bin/python3"}, tun.IncomingRefused},
++		{"a service with a user systemd made up", refused, 61200, []string{"/usr/bin/service"}, tun.IncomingAllowed},
 +		{"a program by its path", refused, 1000, []string{"/usr/bin/blocked"}, tun.IncomingRefused},
 +		{"a program by its folder", refused, 1000, []string{"/opt/blocked/bin/x"}, tun.IncomingRefused},
 +		{"a program by its name", refused, 1000, []string{"/home/someone/proxy"}, tun.IncomingRefused},
@@ -678,8 +698,16 @@ index 0000000..6bd8f02
 +		}
 +	}
 +	_, err := newInboundPolicy(&TailnetInbound{RefusedUdpSources: []string{"100.64.8.0"}})
-+	if err == nil {
-+		t.Error("a network without its length was taken")
++	if status.Code(err) != codes.InvalidArgument {
++		t.Errorf("a network without its length: %v", err)
++	}
++	err = os.Remove(filepath.Join(workingDirectory, ownerFileName))
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = newInboundPolicy(new(TailnetInbound))
++	if err == nil || status.Code(err) == codes.InvalidArgument { // not the caller's mistake
++		t.Errorf("without a readable owner: %v", err)
 +	}
 +}
 +
@@ -1007,10 +1035,10 @@ index 0000000..6bd8f02
 +}
 diff --git a/experimental/boxdd/unbraid_netbird_test.go b/experimental/boxdd/unbraid_netbird_test.go
 new file mode 100644
-index 0000000..8c1e03b
+index 0000000..7037dc2
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_netbird_test.go
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,394 @@
 +//go:build linux
 +
 +package main
@@ -1355,12 +1383,62 @@ index 0000000..8c1e03b
 +	}
 +	ping("100.90.0.1", "NetBird")
 +}
++
++// A ping waits for a device that may not answer. Nothing else of the owner's waits with it, another ping included.
++func TestUnbraidNetbirdPingHoldsNothingUp(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	client := NewEngineServiceClient(unbraidConnect(t, s.daemon.server))
++	own(t, os.Geteuid())
++	waiting := make(chan struct{}, 2)
++	real := pingNetbird
++	t.Cleanup(func() { pingNetbird = real })
++	pingNetbird = func(ctx context.Context, address string) (time.Duration, error) {
++		if address == "100.90.0.2" {
++			return 1500 * time.Microsecond, nil
++		}
++		waiting <- struct{}{}
++		<-ctx.Done()
++		return 0, ctx.Err()
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++	defer cancel()
++	ended := make(chan error, 1)
++	go func() {
++		_, err := client.NetbirdPing(ctx, &NetbirdPingRequest{Address: "100.90.0.1"})
++		ended <- err
++	}()
++	<-waiting
++	soon, cancelSoon := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancelSoon()
++	_, err := client.CloseTailnetInbound(soon, &emptypb.Empty{})
++	if err != nil {
++		t.Errorf("closing incoming connections meanwhile: %v", err)
++	}
++	pong, err := client.NetbirdPing(soon, &NetbirdPingRequest{Address: "100.90.0.2"})
++	if err != nil || pong.Milliseconds != 1.5 {
++		t.Errorf("another ping meanwhile: %v, %v", pong, err)
++	}
++	select {
++	case err = <-ended:
++		t.Fatalf("the ping didn't wait: %v", err)
++	default:
++	}
++	cancel()
++	if err = <-ended; status.Code(err) != codes.Canceled {
++		t.Error(err)
++	}
++	own(t, os.Geteuid()+1)
++	_, err = client.NetbirdPing(soon, &NetbirdPingRequest{Address: "100.90.0.2"})
++	if status.Code(err) != codes.PermissionDenied {
++		t.Errorf("a ping of another user: %v", err)
++	}
++}
 diff --git a/experimental/boxdd/unbraid_service.go b/experimental/boxdd/unbraid_service.go
 new file mode 100644
-index 0000000..e28ecda
+index 0000000..66d5455
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_service.go
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,183 @@
 +package main
 +
 +import (
@@ -1418,8 +1496,10 @@ index 0000000..e28ecda
 +	return &NetbirdState{Json: libbox.NetbirdStatus()}, nil
 +}
 +
++var pingNetbird = netbird.Ping // tests replace it
++
 +func (s *engineService) NetbirdPing(ctx context.Context, request *NetbirdPingRequest) (*NetbirdPong, error) {
-+	took, err := netbird.Ping(ctx, request.Address)
++	took, err := pingNetbird(ctx, request.Address)
 +	if err != nil {
 +		return nil, unknown(err)
 +	}
@@ -1454,7 +1534,7 @@ index 0000000..e28ecda
 +	}
 +	policy, err := newInboundPolicy(request)
 +	if err != nil {
-+		return nil, status.Error(codes.InvalidArgument, err.Error())
++		return nil, err
 +	}
 +	return &TailnetInboundOpened{Open: s.openTailnetInbound(policy, identity)}, nil
 +}
