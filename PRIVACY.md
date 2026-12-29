@@ -20,7 +20,8 @@ connects to, and why.
   Wi-Fi you're on is read from NetworkManager on this computer: it is not kept unless you add it, not written to a log,
   and never sent anywhere.
 - Statistics, when you turn them on, and speed test results are kept only on your computer. They hold how much data
-  each app moved, and each website you gave a route of its own; nothing else of where you browse. If you turned them on
+  each app moved, and each website you gave a route of its own; nothing else of where you browse. A speed test is kept
+  with the server or node address it went through, when that is known. If you turned them on
   in version 2.8.2, which left websites out, none is recorded until you answer yes when Stats asks. *Websites* in
   Settings, Statistics, turns that off or on.
 - A backup file (Settings, Backup and restore, or `unbraid backup`) is written only where you choose, locked with your
@@ -98,7 +99,7 @@ connects to, and why.
     your *Local names* or one you gave a VPN route.
 - **Speed tests**, only when you start one, after you agree to M-Lab's terms. The test uses M-Lab's Locate service
   (`locate.measurementlab.net`) and the M-Lab server it names, through the exit being tested. M-Lab publishes every
-  result with the address it came from, which is that exit's: see
+  result with the address it came from, as M-Lab sees it, which can differ from the server's address you know: see
   [M-Lab's privacy policy](https://www.measurementlab.net/privacy/).
 - **Checks for a new version**, only after you turn them on: the welcome asks, or Routes does once, and *Check for
   updates* (Settings, About & support) or `unbraid settings updates off` turns them off again. unbraid then asks GitHub
