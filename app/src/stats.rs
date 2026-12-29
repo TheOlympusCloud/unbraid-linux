@@ -17,12 +17,12 @@ use crate::model::{DIRECT, Route, Server, Setup};
 use crate::providers::AUTO_PROTOCOL;
 use crate::sqlite::{Cursor, Schema, SqliteDatabase, SqliteOpenHelper};
 use crate::vpn::{self, Phase};
-use crate::{apps, log, manual, probe, speed_test};
-use chrono::{Local, TimeZone};
+use crate::{apps, link_picker, log, manual, probe, speed_test};
+use chrono::{DateTime, Local, TimeZone};
 use indexmap::{IndexMap, IndexSet};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -94,9 +94,26 @@ pub fn init(folder: &Path) {
         let _ = RT.set(rt);
     }
     maintain();
+    if let Some(rt) = RT.get() {
+        rt.spawn(async {
+            loop {
+                // At most an hour: the timer stands still while the computer sleeps.
+                tokio::time::sleep(until_midnight(&Local::now()).min(Duration::from_secs(3600))).await;
+                maintain();
+            }
+        });
+    }
 }
 
-/// Retention, once a day (the app start and every return to the app ask; a long-running process keeps asking).
+/// How long until the next local day begins: a day of a clock change has 23 or 25 hours.
+fn until_midnight<Tz: TimeZone>(now: &DateTime<Tz>) -> Duration {
+    let tomorrow = now.date_naive().succ_opt().unwrap_or_default();
+    // Where the clock skips midnight, the day begins at the first time there is.
+    let start = (0..24).find_map(|h| now.timezone().from_local_datetime(&tomorrow.and_hms_opt(h, 0, 0)?).earliest());
+    start.and_then(|t| (t - now.clone()).to_std().ok()).unwrap_or(Duration::from_secs(3600))
+}
+
+/// Retention, once a day: at the start, at midnight, on writes and before reads.
 pub fn maintain() {
     post(Worker::maybe_prune);
 }
@@ -177,7 +194,7 @@ pub struct Worker {
     daily: HashMap<(i64, String, String), Sum>,
     servers: HashMap<(i64, String, String), i64>,
     pruned_day: i64,
-    open: Option<(i64, bool)>,
+    sessions: Sessions,
     /// Keeps a pause's span current: while paused the engine sends no status to do it.
     pause_tick: Option<JoinHandle<()>>,
     /// Installed apps' names noted this run, by key, written with their data.
@@ -214,7 +231,7 @@ impl Worker {
             daily: HashMap::new(),
             servers: HashMap::new(),
             pruned_day: -1,
-            open: None,
+            sessions: Sessions::default(),
             pause_tick: None,
             app_labels: HashMap::new(),
             unread: None,
@@ -302,7 +319,7 @@ impl Worker {
         let d = self.db()?;
         d.exec_sql("DELETE FROM hourly WHERE h < ?", params![(today - 8) * 24])?;
         for table in ["daily", "server"] {
-            d.exec_sql(&format!("DELETE FROM {table} WHERE d < ?"), params![today - 400])?;
+            d.exec_sql(&format!("DELETE FROM {table} WHERE d < ?"), params![today - 399])?;
         }
         d.exec_sql("DELETE FROM peak", [])?; // speeds seen in use, no longer kept (the table stays for older databases)
         d.exec_sql("DELETE FROM span WHERE start < ?", params![now - 400 * 24 * HOUR])?;
@@ -324,8 +341,17 @@ impl Worker {
 
     /// Keeps the open span's end current, so a killed process loses at most half a minute.
     pub(crate) fn checkpoint_now(&mut self) -> Result<()> {
-        match self.open {
-            Some((start, paused)) if (self.recording)() => self.write_span(start, now_ms(), paused),
+        self.save_spans((self.recording)())
+    }
+
+    /// Writes the spans closed since the last time, then the open one while recording.
+    fn save_spans(&mut self, recording: bool) -> Result<()> {
+        let mut sessions = std::mem::take(&mut self.sessions);
+        let closed = sessions.flush_closed(|start, end, paused| self.write_span(start, end, paused));
+        self.sessions = sessions;
+        closed?;
+        match self.sessions.open {
+            Some((start, paused)) if recording => self.write_span(start, now_ms(), paused),
             _ => Ok(()),
         }
     }
@@ -425,7 +451,7 @@ impl Worker {
             &[&from.to_string(), &to.to_string()],
             |c| Ok((c.get_long(0)?, c.get_long(1)?, c.get_int(2)? == 1)),
         );
-        let live = self.open.map(|(s, p)| (s, now_ms(), p));
+        let live = self.sessions.open.map(|(s, p)| (s, now_ms(), p));
         stored
             .into_iter()
             .filter(|s| Some(s.0) != live.map(|l| l.0))
@@ -473,9 +499,9 @@ static LABELS: LazyLock<Mutex<HashMap<String, Exit>>> = LazyLock::new(|| Mutex::
 /// Notes the label of exit `route_id` as `setup` has it, and returns the id its usage is recorded under ([`id_of`]).
 pub fn note(route_id: &str, setup: &Setup) -> String {
     let r = setup.route(Some(route_id));
-    let id = r.map_or_else(|| route_id.to_string(), id_of);
+    let id = id_in(route_id, setup);
     let label = if let Some(r) = r {
-        Some(Exit { id: id.clone(), code: r.code(), name: r.name(), hue: r.hue, via: via(r) })
+        Some(Exit { id: id.clone(), code: r.code(), name: r.choice_name(), hue: r.hue, via: via(r) })
     } else if id == HOME {
         let via = [setup.tailscale().then_some("Tailscale"), setup.home.wg.is_some().then_some("WireGuard")]
             .into_iter()
@@ -519,13 +545,14 @@ pub fn via(r: &Route) -> String {
 
 /// The id route `route_id` of `setup` is recorded under.
 pub fn id_in(route_id: &str, setup: &Setup) -> String {
-    setup.route(Some(route_id)).map_or_else(|| route_id.to_string(), id_of)
+    setup.route(Some(route_id)).map_or_else(|| route_id.to_string(), |r| id_of(r, Some(setup)))
 }
 
 /// A route's id plus a digest of what carries it (provider and place, or the imported server), so a route moved to
 /// another provider or server, or sent through another route first, starts a new history instead of relabelling the old
-/// one. Name, colour and the filter don't count. Only addresses, names and public keys go in, never a private key or password.
-pub fn id_of(r: &Route) -> String {
+/// one. The route it goes through first counts as `setup` has it, one hop only: its server can change in place too.
+/// Name, colour and the filter don't count. Only addresses, names and public keys go in, never a private key or password.
+fn id_of(r: &Route, setup: Option<&Setup>) -> String {
     let l = &r.loc;
     let text = |v: Option<String>| v.unwrap_or_else(|| "null".into());
     let mut what: Vec<String> = if let Some(wg) = &r.wg {
@@ -554,7 +581,15 @@ pub fn id_of(r: &Route) -> String {
         ]
     };
     if let Some(v) = &r.via {
-        what.extend(["via".into(), v.clone(), if r.via_native { "one" } else { "two" }.into()]);
+        let first = setup.and_then(|s| s.route(Some(v)));
+        // Either hop's pinned server can share its host with others; a route on its own keeps the id it had.
+        let pin = |hop: &Route| {
+            hop.loc.pinned.as_ref().filter(|_| !hop.imported()).map(|p| link_picker::pin_key(&hop.loc.provider, p))
+        };
+        what.extend(["via".into(), first.map_or_else(|| v.clone(), |f| id_of(f, None))]);
+        what.extend(first.and_then(pin));
+        what.push(if r.via_native { "one" } else { "two" }.into());
+        what.extend(pin(r));
     }
     let digest = Sha256::digest(what.join("\u{0}").as_bytes());
     format!("{}@{}", r.id, digest[..5].iter().map(|b| format!("{b:02x}")).collect::<String>())
@@ -567,6 +602,38 @@ pub fn legacy(id: &str) -> bool {
 
 // ---- sessions: protected and paused spans, from the service state ------------------------------------------------
 
+/// The span under way (its start, and whether it is a pause), and those that ended: they keep their end until they are
+/// written, also when that fails and the next span begins meanwhile.
+#[derive(Default)]
+struct Sessions {
+    open: Option<(i64, bool)>,
+    closed: VecDeque<(i64, i64, bool)>,
+}
+
+impl Sessions {
+    fn change(&mut self, p: Phase, now: i64) {
+        self.closed.extend(self.open.map(|(start, paused)| (start, now, paused)));
+        self.open = match p {
+            Phase::On => Some((now, false)),
+            Phase::Paused => Some((now, true)),
+            _ => None,
+        };
+    }
+
+    fn flush_closed(&mut self, mut write: impl FnMut(i64, i64, bool) -> Result<()>) -> Result<()> {
+        while let Some(&(start, end, paused)) = self.closed.front() {
+            write(start, end, paused)?;
+            self.closed.pop_front();
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self, now: i64) {
+        self.closed.clear();
+        self.open = self.open.map(|(_, paused)| (now, paused));
+    }
+}
+
 /// On every phase change (Off when stats are turned off): closes the running span, opens the next while recording.
 pub fn phase(p: Phase) {
     post(move |w| w.phase_now(p, recording()));
@@ -574,17 +641,11 @@ pub fn phase(p: Phase) {
 
 impl Worker {
     fn phase_now(&mut self, p: Phase, recording: bool) -> Result<()> {
-        let now = now_ms();
-        let was = self.open.take();
-        self.open = match p {
-            Phase::On if recording => Some((now, false)),
-            Phase::Paused if recording => Some((now, true)),
-            _ => None,
-        };
+        self.sessions.change(if recording { p } else { Phase::Off }, now_ms());
         if let Some(t) = self.pause_tick.take() {
             t.abort();
         }
-        if let (Some((_, true)), Some(rt)) = (self.open, RT.get()) {
+        if let (Some((_, true)), Some(rt)) = (self.sessions.open, RT.get()) {
             self.pause_tick = Some(rt.spawn(async {
                 loop {
                     tokio::time::sleep(SAVE_EVERY).await;
@@ -592,9 +653,8 @@ impl Worker {
                 }
             }));
         }
-        let closed = was.map_or(Ok(()), |(start, paused)| self.write_span(start, now, paused));
         // The new span is written at once, so a killed process keeps when it began.
-        closed.and(self.open.map_or(Ok(()), |(start, paused)| self.write_span(start, now, paused)))
+        self.save_spans(recording)
     }
 }
 
@@ -637,7 +697,7 @@ pub fn delete() {
         let was_on = w.c.client.is_some();
         w.stop_now();
         w.clear_pending();
-        w.open = w.open.map(|(_, paused)| (now_ms(), paused));
+        w.sessions.reset(now_ms());
         w.helper = None;
         if let Some(f) = w.file() {
             for suffix in ["", "-journal", "-wal", "-shm"] {
@@ -653,16 +713,32 @@ pub fn delete() {
     });
 }
 
-/// Saves a test, or a combined run's tests, together; a key already taken moves to the next free millisecond.
+/// The tests of one save at the first free time from their own: a combined run is its total and then one row per route,
+/// in consecutive milliseconds, so it moves as a whole.
+fn place_tests(ts: Vec<Test>, taken: &HashSet<i64>) -> Vec<Test> {
+    let n = ts.len() as i64;
+    let first = ts.first().map_or(0, |t| t.at);
+    let start = (first..).find(|s| (0..n).all(|i| !taken.contains(&(s + i)))).unwrap_or(first);
+    (start..).zip(ts).map(|(at, t)| Test { at, grp: if t.grp == 0 { 0 } else { start }, ..t }).collect()
+}
+
+/// Saves a test, or a combined run's tests, together, each at its own time or the first free one after it.
 pub fn save_tests(ts: Vec<Test>, started_in: i32) {
     post(move |w| {
         if !recording() || started_in != epoch() {
             return Ok(());
         }
         w.db()?.transaction(|d| {
+            // Older runs can have a group that isn't the time of their total.
+            let mut taken = HashSet::new();
+            let mut c = d.raw_query("SELECT at FROM test UNION SELECT grp FROM test WHERE grp != 0", &[])?;
+            while c.move_to_next() {
+                taken.insert(c.get_long(0)?);
+            }
+            let ts = place_tests(ts, &taken);
             for t in &ts {
                 d.exec_sql(
-                    "INSERT INTO test(at, exit, via, server, ip, down, up, idle, busy_down, busy_up, grp, n) VALUES((SELECT MAX(?, IFNULL(MAX(at), 0) + 1) FROM test),?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO test(at, exit, via, server, ip, down, up, idle, busy_down, busy_up, grp, n) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     params![t.at, t.exit, t.via, t.server, t.ip, t.down, t.up, t.idle, t.busy_down, t.busy_up, t.grp, t.n],
                 )?;
             }
@@ -778,7 +854,8 @@ struct Ev {
     tag: Option<String>,
     closed: bool,
     created: i64,
-    own: bool,
+    /// The probe's user, for the app's own ([`speed_test::exit_on`]).
+    probe: Option<String>,
     path: Option<String>,
     /// The user the engine found for it; -1 for none.
     uid: i32,
@@ -815,12 +892,26 @@ struct Collector {
     closing_up: i64,
     /// Connections first seen in a replay are counted in full if they began after this (a resubscription gap), else baselined.
     count_from: i64,
+    /// When recording last began afresh (also after a delete): no replay counts from before it.
+    recording_start: i64,
     /// When this subscription began, and last heard from the engine (wall ms).
     started_at: i64,
     heard: i64,
     retries: u32,
     /// Connections counted up to their close: a replay lists recently closed ones again, and they mustn't count twice.
     done: IndexSet<String>,
+}
+
+/// What a resubscription counts from: what began since the last one stopped hearing, with two seconds of overlap, and
+/// the earliest such gap (`pending`) across failed attempts until a replay lands.
+fn replay_from(recording_start: i64, last_heard: i64, pending: i64) -> i64 {
+    pending.min(last_heard - 2_000).max(recording_start)
+}
+
+/// Whether an event's bytes flowed just now, for the live window: never a replay's catch-up, and an opening's only when
+/// it began while listening, within the last second (it may carry the whole transfer).
+fn live_event(kind: i32, created: i64, started: i64, now: i64, reset: bool, exit: &str) -> bool {
+    !reset && exit != DIRECT && (kind != NEW || created >= started && (0..=1_000).contains(&(now - created)))
 }
 
 fn done_add(done: &mut IndexSet<String>, id: &str) {
@@ -837,13 +928,13 @@ impl Worker {
 
     pub(crate) fn start_now(&mut self, retime: bool) {
         let now = now_ms();
-        // A resubscription counts what began since the last one stopped hearing (kept across failed attempts until a
-        // replay lands); a fresh start baselines what's open.
-        self.c.count_from = if retime && self.c.client.is_some() {
-            self.c.count_from.min((if self.c.heard > 0 { self.c.heard } else { now }) - 2_000)
+        if retime && self.c.client.is_some() {
+            let heard = if self.c.heard > 0 { self.c.heard } else { now };
+            self.c.count_from = replay_from(self.c.recording_start, heard, self.c.count_from);
         } else {
-            i64::MAX
-        };
+            self.c.recording_start = now;
+            self.c.count_from = i64::MAX; // a fresh start baselines what's open
+        }
         self.stop_client();
         let v = vpn::live();
         let state = v.state();
@@ -956,9 +1047,10 @@ impl Worker {
             let tag = e.tag.as_deref();
             // What went home shares its tunnel with a Tailscale exit, but belongs to no website on that exit.
             let home = tag == Some(TS_TAG) && home_rule(&e.rule, setup);
-            let site = if e.own || home || !sites { None } else { site_of(&e.host, tag, setup, tags) };
+            let own_probe = e.probe.as_deref();
+            let site = if own_probe.is_some() || home || !sites { None } else { site_of(&e.host, tag, setup, tags) };
             let app = match site {
-                _ if e.own => SELF.to_string(),
+                _ if own_probe.is_some() => SELF.to_string(),
                 Some((name, _)) => format!("{SITE}{name}"),
                 None => app_of(e, setup),
             };
@@ -968,8 +1060,10 @@ impl Worker {
             {
                 app_labels.insert(app.clone(), name);
             }
-            let tested =
-                if e.own { speed_test::exit_on(tag, engine_no) } else { speed_test::node_exit_on(tag, engine_no) };
+            let tested = match own_probe {
+                Some(user) => speed_test::exit_on(tag, engine_no, user),
+                None => speed_test::node_exit_on(tag, engine_no),
+            };
             // The running setup's assignment, not one still being edited.
             let own = site.map_or_else(|| setup.route_of(&app), |(_, id)| id.to_string());
             let exit = exit_of(tag, &own, tags, home, tested);
@@ -1022,14 +1116,15 @@ impl Worker {
                     (c.clone(), e.delta.0, e.delta.1)
                 }
                 CLOSED => {
-                    let Some(t) = e.total else { continue };
+                    let known = self.c.seen.remove(&e.id);
                     // The engine's event queue can drop a New: a connection born while listening still counts in full.
-                    let c = match self.c.seen.remove(&e.id) {
-                        Some(c) => c,
-                        None if !self.c.done.contains(&e.id) && e.created >= self.c.started_at => open(e, &mut ids),
-                        None => continue,
-                    };
+                    if known.is_none() && (self.c.done.contains(&e.id) || e.created < self.c.started_at) {
+                        continue;
+                    }
                     done_add(&mut self.c.done, &e.id);
+                    // Without totals too, a close ends the connection.
+                    let Some(t) = e.total else { continue };
+                    let c = known.unwrap_or_else(|| open(e, &mut ids));
                     let (up, down) = ((t.0 - c.up).max(0), (t.1 - c.down).max(0));
                     (c, up, down)
                 }
@@ -1038,13 +1133,12 @@ impl Worker {
             if c.exit != DIRECT || !relays.contains(c.app.as_str()) {
                 self.add(now, &c.app, &c.exit, c.server.as_deref(), up, down);
             }
-            // The live window takes only what flowed just now: never a replay's catch-up or a New's backlog.
             // unbraid's own traffic (speed tests, health checks) is drawn but counted apart: the live chart is your apps'.
-            if self.fast() && !reset && c.exit != DIRECT {
+            if self.fast() && live_event(e.kind, e.created, self.c.started_at, now, reset, &c.exit) {
                 if c.app == SELF || e.kind == CLOSED {
                     *self.c.closing.entry(c.exit).or_default() += down;
                     self.c.closing_up += up;
-                } else if e.kind == UPDATE {
+                } else if up > 0 || down > 0 {
                     *self.c.window.entry(c.exit).or_default() += down;
                     self.c.window_up += up;
                 }
@@ -1104,7 +1198,7 @@ fn write_connection_events(generation: i32, events: ConnectionEvents) {
                 tag: c.and_then(|x| first(&x.chain_list)),
                 closed: c.is_some_and(|x| x.closed_at > 0),
                 created: c.map_or(0, |x| x.created_at),
-                own: c.is_some_and(|x| x.inbound == PROBE),
+                probe: c.filter(|x| x.inbound == PROBE).map(|x| x.user.clone()),
                 path: c.and_then(|x| x.process_info.as_ref()).map(|p| p.process_path.clone()),
                 uid: c.and_then(|x| x.process_info.as_ref()).map_or(-1, |p| p.user_id),
                 rule: c.map(|x| x.rule.clone()).unwrap_or_default(),
@@ -1236,6 +1330,11 @@ mod tests {
         DnsRule, Location, OvpnProfile, Socks5Profile, SsProfile, TailnetDns, TsDnsRoute, TsDnsServer, WgPeer,
     };
 
+    /// The id of a route on its own.
+    fn direct_id(r: &Route) -> String {
+        id_of(r, None)
+    }
+
     fn nl() -> Route {
         Route::new("r1", Location::country("nord", 153, "nl", "Netherlands"))
     }
@@ -1247,16 +1346,19 @@ mod tests {
     #[test]
     fn provider_and_place_make_a_new_history() {
         let nl = nl();
-        let id = id_of(&nl);
+        let id = direct_id(&nl);
         assert!(id.starts_with("r1@"));
-        assert_ne!(id, id_of(&with_loc(&nl, Location { provider: "mullvad".into(), ..nl.loc.clone() })));
+        assert_ne!(id, direct_id(&with_loc(&nl, Location { provider: "mullvad".into(), ..nl.loc.clone() })));
         assert_ne!(
             id,
-            id_of(&with_loc(&nl, Location { country_code: Some("de".into()), country_id: Some(81), ..nl.loc.clone() }))
+            direct_id(&with_loc(
+                &nl,
+                Location { country_code: Some("de".into()), country_id: Some(81), ..nl.loc.clone() }
+            ))
         );
         assert_ne!(
             id,
-            id_of(&with_loc(&nl, Location { city_id: Some(1), city: Some("Amsterdam".into()), ..nl.loc.clone() }))
+            direct_id(&with_loc(&nl, Location { city_id: Some(1), city: Some("Amsterdam".into()), ..nl.loc.clone() }))
         );
         let pinned = Server {
             name: "nl1".into(),
@@ -1266,20 +1368,20 @@ mod tests {
             load: 0,
             ..Server::default()
         };
-        assert_ne!(id, id_of(&with_loc(&nl, Location { pinned: Some(pinned), ..nl.loc.clone() })));
-        assert_ne!(id, id_of(&Route { id: "r2".into(), ..nl.clone() }));
+        assert_ne!(id, direct_id(&with_loc(&nl, Location { pinned: Some(pinned), ..nl.loc.clone() })));
+        assert_ne!(id, direct_id(&Route { id: "r2".into(), ..nl.clone() }));
     }
 
     #[test]
     fn cosmetics_keep_the_history() {
         let nl = nl();
-        assert_eq!(id_of(&nl), id_of(&Route { hue: 5, filter: Some(true), ..nl.clone() }));
+        assert_eq!(direct_id(&nl), direct_id(&Route { hue: 5, filter: Some(true), ..nl.clone() }));
     }
 
     #[test]
     fn another_route_first_starts_a_new_history() {
         let via = |first: Option<&str>, native: bool| {
-            id_of(&Route { via: first.map(String::from), via_native: native, ..nl() })
+            direct_id(&Route { via: first.map(String::from), via_native: native, ..nl() })
         };
         let all = [via(None, false), via(Some("r2"), false), via(Some("r3"), false), via(Some("r2"), true)];
         assert_eq!(all.len(), all.iter().collect::<HashSet<_>>().len(), "{all:?}");
@@ -1301,15 +1403,15 @@ mod tests {
         };
         let peer = wg.wg.clone().unwrap();
         assert_eq!(
-            id_of(&wg),
-            id_of(&Route {
+            direct_id(&wg),
+            direct_id(&Route {
                 wg: Some(WgPeer { private_key: "OTHER".into(), name: "renamed".into(), ..peer.clone() }),
                 ..wg.clone()
             })
         );
         assert_ne!(
-            id_of(&wg),
-            id_of(&Route { wg: Some(WgPeer { endpoint: "5.6.7.8:51820".into(), ..peer }), ..wg.clone() })
+            direct_id(&wg),
+            direct_id(&Route { wg: Some(WgPeer { endpoint: "5.6.7.8:51820".into(), ..peer }), ..wg.clone() })
         );
         let profile = OvpnProfile {
             name: "x".into(),
@@ -1321,17 +1423,17 @@ mod tests {
         let with = |p: OvpnProfile| Route { ovpn: Some(p), ..ov.clone() };
         let config = |c: &str| OvpnProfile { config: c.into(), ..profile.clone() };
         assert_eq!(
-            id_of(&ov),
-            id_of(&with(OvpnProfile {
+            direct_id(&ov),
+            direct_id(&with(OvpnProfile {
                 name: "renamed".into(),
                 config: "client\nremote a.example 1194\n<auth-user-pass>\nremote y\nNEW\n</auth-user-pass>".into(),
                 password: "q".into(),
                 ..profile.clone()
             }))
         );
-        assert_ne!(id_of(&ov), id_of(&with(config("client\nremote b.example 1194"))));
-        assert_ne!(id_of(&ov), id_of(&with(config("client\nremote a.example 443"))));
-        assert_ne!(id_of(&ov), id_of(&with(config("client\nremote a.example 1194\nproto tcp"))));
+        assert_ne!(direct_id(&ov), direct_id(&with(config("client\nremote b.example 1194"))));
+        assert_ne!(direct_id(&ov), direct_id(&with(config("client\nremote a.example 443"))));
+        assert_ne!(direct_id(&ov), direct_id(&with(config("client\nremote a.example 1194\nproto tcp"))));
         let shadow = SsProfile {
             name: "s".into(),
             server: "9.9.9.9".into(),
@@ -1343,20 +1445,20 @@ mod tests {
         };
         let ss = Route { ss: Some(shadow.clone()), ..bare.clone() };
         assert_eq!(
-            id_of(&ss),
-            id_of(&Route { ss: Some(SsProfile { password: "other".into(), ..shadow }), ..ss.clone() })
+            direct_id(&ss),
+            direct_id(&Route { ss: Some(SsProfile { password: "other".into(), ..shadow }), ..ss.clone() })
         );
-        assert_ne!(id_of(&ss), id_of(&Route { ts_exit: Some("100.64.0.1".into()), ..bare.clone() }));
+        assert_ne!(direct_id(&ss), direct_id(&Route { ts_exit: Some("100.64.0.1".into()), ..bare.clone() }));
         let proxy = |port, password: &str| Route {
             socks5: Some(Socks5Profile { port, password: password.into(), ..Default::default() }),
             ..bare.clone()
         };
         let s5 = proxy(1080, "pw");
-        assert_eq!(id_of(&s5), id_of(&proxy(1080, "other")));
-        assert_ne!(id_of(&s5), id_of(&proxy(1081, "pw")));
+        assert_eq!(direct_id(&s5), direct_id(&proxy(1080, "other")));
+        assert_ne!(direct_id(&s5), direct_id(&proxy(1081, "pw")));
         for r in [&wg, &ov, &ss, &s5] {
             for secret in ["PRIVATE", "SECRET", "pw", "PUB"] {
-                assert!(!id_of(r).contains(secret));
+                assert!(!direct_id(r).contains(secret));
             }
         }
     }
@@ -1364,7 +1466,7 @@ mod tests {
     #[test]
     fn older_rows_are_legacy() {
         assert!(legacy("r1"));
-        assert!(!legacy(&id_of(&nl())));
+        assert!(!legacy(&direct_id(&nl())));
         assert!(!legacy(HOME));
         assert!(!legacy("direct"));
         assert!(!legacy("ts:100.64.0.1"));
@@ -1382,7 +1484,7 @@ mod tests {
             tag: Some("r-nl".into()),
             closed,
             created,
-            own: false,
+            probe: None,
             path: None,
             uid: -1,
             rule: String::new(),
@@ -1422,7 +1524,7 @@ mod tests {
             .daily
             .iter()
             .map(|((_, app, exit), s)| {
-                assert_eq!(("?", id_of(&r7)), (app.as_str(), exit.clone()));
+                assert_eq!(("?", direct_id(&r7)), (app.as_str(), exit.clone()));
                 (s.up, s.down)
             })
             .collect();
@@ -1457,7 +1559,7 @@ mod tests {
             tag: Some(tag.into()),
             closed: false,
             created: 2_000,
-            own: false,
+            probe: None,
             path: Some(app.into()),
             uid: 1000,
             rule: String::new(),
@@ -1479,7 +1581,8 @@ mod tests {
             rows
         };
         let row = |app: &str, exit: &str| (app.to_string(), exit.to_string());
-        let once = vec![row("/usr/bin/curl", &id_of(&proxy)), row(ssh, &id_of(&other)), row("/usr/bin/wget", DIRECT)];
+        let once =
+            vec![row("/usr/bin/curl", &direct_id(&proxy)), row(ssh, &direct_id(&other)), row("/usr/bin/wget", DIRECT)];
         assert_eq!(once, counted(&setup));
         // No route in use goes through it: its program is an app like any other.
         setup.apps.shift_remove("/usr/bin/curl");
@@ -1491,7 +1594,7 @@ mod tests {
     #[test]
     fn the_earlier_apps_history_reads_on() {
         // The earlier app's ids: the same digest of the same fields.
-        assert_eq!("r1@ac9778c8bc", id_of(&nl()));
+        assert_eq!("r1@ac9778c8bc", direct_id(&nl()));
         let wg = WgPeer::new(
             "home",
             "PRIVATE",
@@ -1500,7 +1603,7 @@ mod tests {
             "1.2.3.4:51820",
             vec!["0.0.0.0/0".into()],
         );
-        assert_eq!("r1@87f9bc57d1", id_of(&Route { wg: Some(wg), ..Route::new("r1", Location::default()) }));
+        assert_eq!("r1@87f9bc57d1", direct_id(&Route { wg: Some(wg), ..Route::new("r1", Location::default()) }));
 
         // A version 1 database, as the earlier app first made it (no upload peaks, no combined runs), and its rows.
         let tmp = tempfile::tempdir().unwrap();
@@ -1662,19 +1765,19 @@ mod tests {
         let before = now_ms();
         let mut w = Worker::new(Some(tmp.path().to_path_buf()));
         w.phase_now(Phase::On, true).unwrap();
-        w.open = Some((before - 60_000, false)); // connected a minute ago
+        w.sessions.open = Some((before - 60_000, false)); // connected a minute ago
         w.phase_now(Phase::Paused, true).unwrap();
-        let (start, paused) = w.open.expect("the pause is open");
+        let (start, paused) = w.sessions.open.expect("the pause is open");
         assert!(paused && start >= before);
         assert!(saved().contains(&(start, true)), "{:?}", saved());
         assert!(saved().contains(&(before - 60_000, false)), "the connected span is closed: {:?}", saved());
 
         w.phase_now(Phase::Paused, false).unwrap();
-        assert_eq!(None, w.open);
+        assert_eq!(None, w.sessions.open);
 
         let mut nowhere = Worker::new(None);
         assert!(nowhere.phase_now(Phase::Paused, true).is_err());
-        assert!(nowhere.open.is_some_and(|o| o.1));
+        assert!(nowhere.sessions.open.is_some_and(|o| o.1));
     }
 
     /// Home traffic over Tailscale is the home network's, also when a route leaves by a Tailscale exit through the same
@@ -1801,7 +1904,7 @@ mod tests {
             tag: Some(tag.into()),
             closed: false,
             created: 2_000,
-            own: false,
+            probe: None,
             path: Some("/opt/none/such".into()),
             uid: 1000,
             rule: String::new(),
@@ -1809,7 +1912,7 @@ mod tests {
         };
         let mut w = Worker::new(None);
         w.c.engine = (setup.clone(), tags.clone(), IndexMap::new());
-        let (r8, r9) = (id_of(&setup.routes[0]), id_of(&setup.routes[1]));
+        let (r8, r9) = (direct_id(&setup.routes[0]), direct_id(&setup.routes[1]));
         // Not until the user agreed to it: until then it counts under the app, on the route that carried it.
         w.apply(vec![ev("a", "www.example.com", "r-r9")], false);
         assert_eq!(vec![("/opt/none/such", r9.as_str())], w.daily.keys().map(|k| (&*k.1, &*k.2)).collect::<Vec<_>>());
@@ -1856,7 +1959,7 @@ mod tests {
             tag: None,
             closed: false,
             created: 0,
-            own: false,
+            probe: None,
             path: path.map(String::from),
             uid,
             rule: String::new(),
@@ -1877,6 +1980,185 @@ mod tests {
         assert_eq!("Nord · OpenVPN TCP", via(&with("openvpn_tcp")));
         assert_eq!("Nord · OpenVPN", via(&with("openvpn_udp")));
         assert_eq!("Nord · Automatic", via(&with("auto")));
-        assert_ne!(id_of(&nl()), id_of(&with("openvpn_tcp")));
+        assert_ne!(direct_id(&nl()), direct_id(&with("openvpn_tcp")));
+    }
+
+    fn setup(routes: Vec<Route>) -> Setup {
+        Setup { default_route: "exit".into(), routes, ..Setup::default() }
+    }
+
+    fn peer(name: &str, endpoint: &str, key: &str) -> WgPeer {
+        WgPeer::new(name, "private", vec!["10.0.0.2/32".into()], key, endpoint, vec!["0.0.0.0/0".into()])
+    }
+
+    /// Through "entry", whose server is `first`.
+    fn through(first: WgPeer) -> Setup {
+        let exit = peer("Exit", "192.0.2.3:51820", "X");
+        setup(vec![
+            Route { wg: Some(first), ..Route::new("entry", Location::default()) },
+            Route { wg: Some(exit), via: Some("entry".into()), ..Route::new("exit", Location::default()) },
+        ])
+    }
+
+    #[test]
+    fn changing_the_entry_server_in_place_starts_a_new_via_history() {
+        let entry = || peer("Entry", "192.0.2.1:51820", "A");
+        let first = through(entry());
+        let id = note("exit", &first);
+        assert_eq!(id, id_in("exit", &first));
+        assert_ne!(id, id_in("exit", &through(peer("Entry", "192.0.2.2:51820", "A"))));
+        assert_ne!(id, id_in("exit", &through(peer("Entry", "192.0.2.1:51820", "B"))));
+        assert_eq!(
+            id,
+            note("exit", &through(WgPeer { name: "Renamed".into(), private_key: "another".into(), ..entry() }))
+        );
+        assert_eq!("entry@e7eaaca6b2", id_in("entry", &first), "a route on its own keeps its history");
+        assert_eq!("exit@54247ea22a", direct_id(&first.routes[1]), "recorded before the entry's server counted");
+    }
+
+    #[test]
+    fn pins_sharing_a_host_have_separate_via_histories_but_keep_their_direct_id() {
+        let pin = |name: &str| Location {
+            provider: "airvpn".into(),
+            country_code: Some("US".into()),
+            pinned: Some(Server { name: name.into(), host: "us.vpn.airdns.org".into(), ..Server::default() }),
+            ..Location::default()
+        };
+        let via = |name: &str| {
+            let mut s = through(peer("Entry", "192.0.2.1:51820", "A"));
+            s.routes[0] = Route::new("entry", pin(name));
+            s
+        };
+        assert_eq!("entry@b6526e5b1e", id_in("entry", &via("Aladfar")));
+        assert_eq!("entry@b6526e5b1e", id_in("entry", &via("Aquila")));
+        assert_ne!(id_in("exit", &via("Aladfar")), id_in("exit", &via("Aquila")));
+        let exit = |name: &str| {
+            let mut s = through(peer("Entry", "192.0.2.1:51820", "A"));
+            s.routes[1] = Route { via: Some("entry".into()), ..Route::new("exit", pin(name)) };
+            s
+        };
+        assert_ne!(id_in("exit", &exit("Aladfar")), id_in("exit", &exit("Aquila")));
+    }
+
+    #[test]
+    fn a_failed_close_keeps_the_end_at_disconnect_or_pause() {
+        let mut s = Sessions::default();
+        let failed = |_: i64, _: i64, _: bool| Err(Error::State("write failed".into()));
+        let mut saved = vec![];
+        s.change(Phase::On, 0);
+        s.change(Phase::Off, 20);
+        assert!(s.flush_closed(failed).is_err());
+        assert_eq!(None, s.open);
+        s.change(Phase::On, 80);
+        let mut save = |s: &mut Sessions| {
+            s.flush_closed(|start, end, paused| {
+                saved.push((start, end, paused));
+                Ok(())
+            })
+            .unwrap();
+            saved.clone()
+        };
+        assert_eq!(vec![(0, 20, false)], save(&mut s));
+        assert_eq!(Some((80, false)), s.open);
+        s.change(Phase::Paused, 90);
+        assert!(s.flush_closed(failed).is_err());
+        assert_eq!(Some((90, true)), s.open);
+        s.change(Phase::Off, 100);
+        assert_eq!(vec![(0, 20, false), (80, 90, false), (90, 100, true)], save(&mut s));
+
+        // A delete drops what was still to be written and starts the current span again.
+        s.change(Phase::On, 110);
+        s.change(Phase::Paused, 120);
+        s.reset(130);
+        assert_eq!((3, Some((130, true))), (save(&mut s).len(), s.open));
+    }
+
+    #[test]
+    fn daily_maintenance_follows_local_midnight() {
+        let zone = crate::clock::tests::NewYork;
+        let start = |y, m, d| zone.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap();
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        assert_eq!(hours(23), until_midnight(&start(2026, 3, 8)));
+        assert_eq!(hours(25), until_midnight(&start(2026, 11, 1)));
+        let before = start(2026, 3, 8) - chrono::TimeDelta::milliseconds(1);
+        assert_eq!(Duration::from_millis(1), until_midnight(&before));
+    }
+
+    fn test_at(at: i64, exit: &str, grp: i64) -> Test {
+        Test {
+            at,
+            exit: exit.into(),
+            via: String::new(),
+            server: String::new(),
+            ip: String::new(),
+            down: 1,
+            up: 1,
+            idle: 0,
+            busy_down: 0,
+            busy_up: 0,
+            grp,
+            n: if grp == 0 { 1 } else { 2 },
+        }
+    }
+
+    /// After a clock was set back, a test keeps its own time instead of following the latest one.
+    #[test]
+    fn a_test_keeps_its_time_and_a_combined_run_moves_together() {
+        let solo = |at: i64, taken: &[i64]| place_tests(vec![test_at(at, "r", 0)], &taken.iter().copied().collect());
+        assert_eq!(vec![test_at(50, "r", 0)], solo(50, &[1000]));
+        assert_eq!(vec![test_at(52, "r", 0)], solo(50, &[1000, 50, 51]));
+        let run = ["all", "one", "two"].iter().zip(100..).map(|(e, at)| test_at(at, e, 100)).collect();
+        let placed = place_tests(run, &HashSet::from([101, 104, 108, 1000]));
+        assert_eq!(vec![test_at(105, "all", 105), test_at(106, "one", 105), test_at(107, "two", 105)], placed);
+        assert!(place_tests(vec![], &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn recording_intervals_follow_the_current_session() {
+        let first = replay_from(10_000, 10_400, i64::MAX);
+        assert_eq!(10_000, first);
+        assert_eq!(10_000, replay_from(10_000, 15_000, first));
+        assert_eq!(20_000, replay_from(20_000, 20_100, i64::MAX));
+        // A later gap keeps its overlap through retries.
+        let gap = replay_from(10_000, 25_000, i64::MAX);
+        assert_eq!((23_000, 23_000), (gap, replay_from(10_000, 32_000, gap)));
+    }
+
+    #[test]
+    fn live_takes_fresh_opening_bytes_once_and_skips_backlog() {
+        let live = |created, reset, exit| live_event(NEW, created, 10_000, 10_500, reset, exit);
+        assert!(live(10_400, false, "route"));
+        assert!(!live(10_400, true, "route"));
+        assert!(!live(10_400, false, DIRECT));
+        assert!(!live(9_999, false, "route"));
+        assert!(!live_event(NEW, 10_400, 10_000, 11_401, false, "route"));
+        assert!(live_event(UPDATE, 0, 10_000, 11_401, false, "route"));
+        assert!(live_event(CLOSED, 10_400, 10_000, 11_401, false, "route"));
+    }
+
+    #[test]
+    fn a_close_without_totals_ends_a_known_connection() {
+        let mut w = Worker::new(None);
+        let mut send = |kind, total: Option<(i64, i64)>, reset| {
+            let e = Ev {
+                kind,
+                id: "peer".into(),
+                total,
+                delta: (0, 0),
+                tag: None,
+                closed: false,
+                created: if total.is_some() { 1 } else { 0 },
+                probe: None,
+                path: None,
+                uid: -1,
+                rule: String::new(),
+                host: String::new(),
+            };
+            w.apply(vec![e], reset);
+            (w.c.seen.contains_key("peer"), w.c.done.contains("peer"))
+        };
+        assert_eq!((true, false), send(NEW, Some((100, 200)), true));
+        assert_eq!((false, true), send(CLOSED, None, false));
+        assert_eq!((false, true), send(CLOSED, Some((110, 230)), false), "it stays closed");
     }
 }

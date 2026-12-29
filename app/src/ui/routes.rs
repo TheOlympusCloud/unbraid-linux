@@ -997,7 +997,7 @@ pub fn view(i: &Inputs) -> RoutesView {
             speed: i
                 .live
                 .filter(|_| speeds)
-                .and_then(|l| l.down.get(&stats::id_of(r)))
+                .and_then(|l| l.down.get(&stats::id_in(&r.id, &shown)))
                 .and_then(|d| d.last())
                 .map(|b| rate(*b as i64))
                 .map(|(v, u)| format!("{v} {u}"))

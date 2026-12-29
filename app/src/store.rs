@@ -716,12 +716,9 @@ impl Store {
         self.dir.join("mlab").exists()
     }
 
-    pub fn set_mlab_consent(&self, v: bool) {
-        if v {
-            self.write("mlab", "1");
-        } else {
-            let _ = fs::remove_file(self.dir.join("mlab"));
-        }
+    /// False when it couldn't be saved.
+    pub fn set_mlab_consent(&self, v: bool) -> bool {
+        if v { self.write("mlab", "1") } else { fs::remove_file(self.dir.join("mlab")).is_ok() || !self.mlab_consent() }
     }
 
     fn epoch_day() -> i64 {

@@ -118,6 +118,7 @@ export component IconTap inherits Rectangle {
     in property <length> size: 48px;
     in property <brush> tint: Ink.text;
     in property <color> fill: transparent;
+    in property <bool> enabled: true;
     in property <bool> force-hover;
     callback clicked();
     width: root.size;
@@ -131,13 +132,15 @@ export component IconTap inherits Rectangle {
         x: (parent.width - 24px) / 2;
         y: (parent.height - 24px) / 2;
         icon: root.icon;
-        tint: root.tint;
+        tint: root.enabled ? root.tint : Ink.faint;
     }
     tap := Tappable {
         border-radius: root.border-radius;
+        enabled: root.enabled;
         force-hover: root.force-hover;
         accessible-role: button;
         accessible-label: root.label;
+        accessible-enabled: root.enabled;
         accessible-action-default => {
             root.clicked();
         }

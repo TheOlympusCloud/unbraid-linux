@@ -50,13 +50,12 @@ pub(super) fn statistics(ui: &Arc<Ui>, c: &StatsCmd) -> Reply {
             let s = ui.store().current();
             let Some((apps, exits, saved)) = stats::read(move |w| (w.apps(from, today), w.exits(), w.app_names()))
             else {
-                let why =
-                    if s.prefs.stats { "Couldn't read the statistics" } else { "No statistics: unbraid stats on" };
-                return Reply::fail(FAILED, why);
+                return Reply::fail(FAILED, "Couldn't read the statistics");
             };
             let names: IndexMap<String, String> =
                 ui.apps.borrow().iter().map(|a| (a.pkg.clone(), a.label.clone())).collect();
-            let exit_name = |id: &str| exits.get(id).map_or_else(|| id.to_string(), |e| e.name.clone());
+            let exits = crate::ui::stats::exit_names(&s, crate::vpn::live().running().as_ref(), &exits);
+            let exit_name = |id: &str| exits.get(id).map_or(id, String::as_str).to_string();
             let rows: Vec<Vec<String>> = apps
                 .iter()
                 .map(|(app, exit, bytes)| {

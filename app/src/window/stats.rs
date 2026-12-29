@@ -27,6 +27,8 @@ pub struct Glue {
     chosen: Option<String>,
     unticked: Vec<String>,
     leave_out: Vec<String>,
+    /// The last GO for all routes together started nothing.
+    refused: bool,
     data: Option<Data>,
     /// What the data was read for, and when.
     read_for: Option<(Period, String)>,
@@ -35,6 +37,8 @@ pub struct Glue {
     last: Option<logic::StatsView>,
     light: bool,
     seen: bool,
+    /// Runs out a while after a page with one-second samples closed.
+    quiet: Option<slint::Timer>,
 }
 
 impl Glue {
@@ -84,6 +88,7 @@ fn go_button(g: &logic::GoButton) -> GoButton {
         label: text(&g.label),
         working: g.working,
         bloom: g.bloom,
+        enabled: g.enabled,
     }
 }
 
@@ -166,6 +171,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
                         hue: r.hue,
                         name: text(&r.name),
                         line: text(&r.line),
+                        share: text(&r.share),
                         failed: r.failed,
                         down: text(&r.down),
                         up: text(&r.up),
@@ -192,6 +198,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
             ),
             nodes: choices(&t.nodes),
             go: go_button(&t.go),
+            start_error: text(&t.start_error),
             note: text(&t.note),
             start: strings(&t.start),
             deciding: t.deciding,
@@ -334,7 +341,8 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                         hue: r.hue,
                         name: text(&r.name),
                         via: text(&r.via),
-                        now: num(&r.now),
+                        spark: list(r.spark.clone()),
+                        line: text(&r.line),
                     })
                     .collect(),
             ),
@@ -391,6 +399,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                     })
                     .collect(),
             ),
+            none: text(&f.none),
             more: text(&f.more),
         });
     }
@@ -408,6 +417,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             has_prev: j.has_prev,
             has_next: j.has_next,
             spans: list(j.spans.iter().map(|x| DaySpan { from: x.from, to: x.to, paused: x.paused }).collect()),
+            ticks: list(j.ticks.clone()),
             summary: text(&j.summary),
             facts: list(j.facts.iter().map(|x| Fact { parts: nums(&x.parts), label: text(&x.label) }).collect()),
         });
@@ -481,6 +491,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                         up: text(&r.up),
                         ping: text(&r.ping),
                         line: text(&r.line),
+                        label: text(&r.label),
                         members: list(
                             r.members
                                 .iter()
@@ -491,6 +502,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                                     down: text(&m.down),
                                     up: text(&m.up),
                                     ping: text(&m.ping),
+                                    label: text(&m.label),
                                 })
                                 .collect(),
                         ),
@@ -528,9 +540,14 @@ pub(super) fn wire(w: &AppWindow) {
                     speed_test::clear();
                 });
             }
+            g.refused = false;
             // Opened from a route's page, it starts at that route.
             if to == "speed" && was != "history" && !from.is_empty() {
                 g.chosen = None;
+            }
+            if to == "flows" {
+                g.flows_exit = Some(from.to_string()).filter(|f| !f.is_empty());
+                g.flows_all = false;
             }
             g.open(&section);
         })
@@ -557,20 +574,23 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| win.ui.set_stats_sites(on));
     });
     p.on_choose(|id| {
-        page(|g| g.chosen = Some(id.into()));
+        page(|g| (g.chosen, g.refused) = (Some(id.into()), false));
         rt(speed_test::clear);
     });
     p.on_start_test(|exit, anywhere| {
         rt(|| speed_test::start(&exit, anywhere));
     });
     p.on_agree_mlab(|| {
-        app::store().set_mlab_consent(true);
+        let saved = app::store().set_mlab_consent(true);
         super::poke();
+        saved
     });
     p.on_start_all(|| {
         with(|win| {
             let start = win.stats.borrow().last.as_ref().map(|v| v.speed.together.start.clone()).unwrap_or_default();
-            rt(|| speed_test::start_all(&start, vpn::live().metered()));
+            let started = rt(|| speed_test::start_all(&start, vpn::live().metered()));
+            win.stats.borrow_mut().refused = !started;
+            win.refresh();
         });
     });
     p.on_tick(|id| {
@@ -640,9 +660,22 @@ pub(super) fn left(win: &Win) {
     *g = Glue { data, read_for, read_at, seen: true, ..Glue::default() };
 }
 
+/// The live chart needs one-second samples: only the pages that show it ask for them, and a look at another one for a
+/// moment doesn't start its minute again.
+fn watch(win: &Win) {
+    let mut g = win.stats.borrow_mut();
+    if logic::shows_live_stats(&g.section) {
+        g.quiet = None;
+        stats::set_watching(true);
+    } else if g.quiet.is_none() && stats::watching() {
+        let t = slint::Timer::default();
+        t.start(slint::TimerMode::SingleShot, Duration::from_secs(3), || stats::set_watching(false));
+        g.quiet = Some(t);
+    }
+}
+
 pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
-    // Peaks and the live chart need one-second samples: only while Stats is on screen.
-    stats::set_watching(true);
+    watch(win);
     let now = chrono::Local::now().naive_local();
     read(win, now.date());
     let labels: IndexMap<String, String> =
@@ -683,6 +716,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
             unticked: &g.unticked,
             leave_out: &g.leave_out,
             tests_today: app::store().tests_today(),
+            refused: g.refused,
         },
     });
     let p = StatsPage::get(&win.w);

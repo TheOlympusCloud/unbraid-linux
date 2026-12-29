@@ -96,28 +96,22 @@ mod tests {
         w.live.state.send_modify(|v| v.phase = Phase::On);
         crate::vpn::live().tags.write().unwrap().insert("nl".into(), "test-nl".into());
         // Without the engine's way into the exit the test fails at once: no network is asked.
-        let r = std::thread::spawn({
+        let test = || {
             let ui = w.ui.clone();
-            move || {
-                answer(
-                    &ui,
-                    Request {
-                        cmd: Cmd::SpeedTest(SpeedTestArgs {
-                            route: Some("nl".into()),
-                            anywhere: false,
-                            agree_mlab: false,
-                        }),
-                        profile: None,
-                        over_limit: None,
-                    },
-                )
-            }
-        })
-        .join()
-        .expect("no panic on the request's thread");
+            let args = SpeedTestArgs { route: Some("nl".into()), anywhere: false, agree_mlab: false };
+            let request = Request { cmd: Cmd::SpeedTest(args), profile: None, over_limit: None };
+            std::thread::spawn(move || answer(&ui, request)).join().expect("no panic on the request's thread")
+        };
+        let r = test();
+        // The day's tests are used up: said before anything is asked, and nothing more is counted.
+        w.ui.store().set_tests_today(crate::speed_test::PER_DAY);
+        let over = test();
         crate::vpn::live().tags.write().unwrap().shift_remove("nl");
         assert_eq!(FAILED, r.code, "{}", r.text);
         assert!(r.text.contains("No test server can be reached through this route."), "{}", r.text);
+        assert_eq!(FAILED, over.code, "{}", over.text);
+        assert!(over.text.contains("M-Lab allows 40 tests a day. Try again tomorrow."), "{}", over.text);
+        assert_eq!(crate::speed_test::PER_DAY, w.ui.store().tests_today());
     }
 
     /// The M-Lab consent is kept only for a test that runs.

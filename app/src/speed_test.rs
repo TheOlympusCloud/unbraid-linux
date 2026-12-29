@@ -519,8 +519,9 @@ impl Leg {
     }
 }
 
-/// Several exits measured at the same time. `down` and `up` count only the stretch every remaining exit was running
-/// (`window_ms`, the shorter of the two); `now` is the exits' live rates added up. `metered`: the sheet said so.
+/// Several exits measured at the same time. `down` and `up` count only the stretch every remaining exit was running in
+/// that direction; `download_bytes` are each exit's in the download's, `window_ms` long. `now` is the exits' live rates
+/// added up. `metered`: the sheet said so.
 #[derive(Clone, Debug, PartialEq)]
 pub struct All {
     pub id: i64,
@@ -533,6 +534,19 @@ pub struct All {
     pub elapsed_ms: i64,
     pub window_ms: i64,
     pub error: Option<String>,
+    pub download_bytes: IndexMap<String, i64>,
+}
+
+impl All {
+    fn finish(&mut self, exits: &[String], download: &Overlap, upload: &Overlap) {
+        self.phase = Phase::Done;
+        self.down = Some(download.bps());
+        self.up = Some(upload.bps());
+        self.now = 0;
+        self.elapsed_ms = MAX_SECONDS as i64 * 1000;
+        self.window_ms = download.ms;
+        self.download_bytes = exits.iter().cloned().zip(download.bytes.iter().copied()).collect();
+    }
 }
 
 static TOGETHER: LazyLock<watch::Sender<Option<All>>> = LazyLock::new(|| watch::Sender::new(None));
@@ -547,6 +561,23 @@ pub fn go(nearest: IndexSet<String>) {
     if let Some((_, run)) = armed {
         run.start(nearest);
     }
+}
+
+/// The network turned metered: before the transfer the person can still be asked; one under way ends, and says why.
+pub fn on_metered() {
+    let g = lock();
+    TOGETHER.send_if_modified(|a| {
+        let Some(a) = a.as_mut().filter(|a| !a.metered && matches!(a.phase, Phase::Download | Phase::Upload)) else {
+            return false;
+        };
+        if let Some(n) = &g.ndt {
+            n.abort();
+        }
+        a.phase = Phase::Failed;
+        a.now = 0;
+        a.error = Some("Test stopped because the connection became metered. Start again to use it.".into());
+        true
+    });
 }
 
 /// Runs `f` for every exit at once, each on a thread of its own, and waits for all of them.
@@ -568,8 +599,9 @@ fn release() {
 }
 
 fn set_all(mine: i32, f: impl FnOnce(&mut All)) {
-    let _g = lock();
-    if !stopped(mine) {
+    let g = lock();
+    // Cancelled and still the current attempt: ended by [`on_metered`], whose word stands.
+    if !stopped(mine) && !g.ndt.as_ref().is_some_and(ndt7::Run::cancelled) {
         TOGETHER.send_if_modified(|a| a.as_mut().map(f).is_some());
     }
 }
@@ -591,8 +623,16 @@ fn failed(mine: i32, why: &str) {
     });
 }
 
-fn tag(exit: &str) -> Result<String> {
-    live().tag(exit).ok_or_else(|| Error::State("The route isn't connected".into()))
+/// The probe's user for `exit`.
+fn user(exit: &str) -> Result<String> {
+    let tags = live().tags();
+    let tag = tags.get(exit).ok_or_else(|| Error::State("The route isn't connected".into()))?;
+    Ok(combined_user(tag, exit, &tags))
+}
+
+/// A tunnel's usual probe user, with the route too when several use the tunnel: its traffic is then counted there.
+fn combined_user(tag: &str, exit: &str, tags: &IndexMap<String, String>) -> String {
+    if tags.values().filter(|t| *t == tag).count() > 1 { format!("{tag}/{exit}") } else { tag.into() }
 }
 
 fn missing() -> Error {
@@ -643,6 +683,7 @@ pub fn start_all(exits: &[String], metered: bool) -> bool {
             elapsed_ms: 0,
             window_ms: 0,
             error: None,
+            download_bytes: IndexMap::new(),
         };
         TOGETHER.send_replace(Some(all));
         ATTEMPT.fetch_add(1, Ordering::SeqCst) + 1
@@ -663,6 +704,31 @@ impl Combined {
         if !stopped(self.mine) {
             g.armed = Some((self.mine, self.clone()));
         }
+    }
+
+    /// Cancelled, taken over by a newer run, or ended by [`on_metered`].
+    fn ended(&self) -> bool {
+        stopped(self.mine) || self.ndt.cancelled()
+    }
+
+    /// Goes on with `next`, unless the run ended or the network turned metered since the person agreed: that is asked
+    /// first. Once it goes on with the transfer, [`on_metered`] stops it instead.
+    fn goes_on(self: &Arc<Self>, next: Phase) -> bool {
+        let mut g = lock();
+        if self.ended() {
+            return false;
+        }
+        let ask = live().metered() && TOGETHER.borrow().as_ref().is_some_and(|a| !a.metered);
+        if ask {
+            g.armed = Some((self.mine, self.clone()));
+        }
+        TOGETHER.send_modify(|a| {
+            if let Some(a) = a {
+                a.metered |= ask;
+                a.phase = if ask { Phase::Deciding } else { next };
+            }
+        });
+        !ask
     }
 
     /// Starts the measuring on a task of its own, never on the caller's (a tap on the sheet).
@@ -748,7 +814,7 @@ impl Combined {
         let (setup, ndt) = (self.setup.clone(), self.ndt.clone());
         parallel(legs, move |e| {
             let country = home(setup.route(Some(e)));
-            let locate = |strict| tag(e).and_then(|t| ndt7::locate(&ndt, &t, country.as_deref(), strict));
+            let locate = |strict| user(e).and_then(|t| ndt7::locate(&ndt, &t, country.as_deref(), strict));
             // None in its country: the nearest to it. Outside the lock: a slow answer mustn't hold up a cancel. When only
             // this second look fails, "none in its country" stands; M-Lab's limit still says so.
             let found = locate(true).and_then(|s| match s {
@@ -794,7 +860,6 @@ impl Combined {
         f: impl Fn(&str, &(dyn Fn(i64, i64) + Sync), &dyn Fn(i64)) -> Result<i64> + Send + Sync + 'static,
     ) -> IndexMap<String, Vec<(i64, i64)>> {
         let mine = self.mine;
-        set_all(mine, |a| a.phase = p);
         let samples = Arc::new(
             exits.iter().map(|e| (e.clone(), Mutex::new(Vec::<(i64, i64)>::new()))).collect::<IndexMap<_, _>>(),
         );
@@ -833,13 +898,7 @@ impl Combined {
 
     async fn measure(self: Arc<Self>, nearest: IndexSet<String>) -> Result<()> {
         let mine = self.mine;
-        // The network turned metered after GO: the person hasn't agreed to that yet.
-        if live().metered() && TOGETHER.borrow().as_ref().is_some_and(|a| !a.metered) {
-            set_all(mine, |a| {
-                a.metered = true;
-                a.phase = Phase::Deciding;
-            });
-            self.armed();
+        if !self.goes_on(Phase::Preparing) {
             return Ok(());
         }
         let legs = TOGETHER.borrow().as_ref().map(|a| a.legs.clone()).unwrap_or_default();
@@ -859,21 +918,18 @@ impl Combined {
             );
             return Ok(());
         }
-        set_all(mine, |a| {
-            a.legs = going.clone();
-            a.phase = Phase::Preparing;
-        });
+        set_all(mine, |a| a.legs = going.clone());
         let located: Arc<IndexMap<String, Server>> =
             Arc::new(going.iter().filter_map(|l| Some((l.exit.clone(), l.server.clone()?))).collect());
         let exits: Vec<String> = going.iter().map(|l| l.exit.clone()).collect();
         let (servers, ndt) = (located.clone(), self.ndt.clone());
         parallel(exits.clone(), move |e| {
-            if let Ok(p) = tag(e).and_then(|t| ndt7::ping(&ndt, &t, &servers[e])) {
+            if let Ok(p) = user(e).and_then(|t| ndt7::ping(&ndt, &t, &servers[e])) {
                 leg(mine, e, |l| l.ping = Some(p));
             }
         })
         .await;
-        if stopped(mine) {
+        if !self.goes_on(Phase::Download) {
             return Ok(());
         }
         // The server keeps this with each result, so M-Lab's data shows the line was shared. Nothing that ties the
@@ -896,7 +952,7 @@ impl Combined {
             .phase(Phase::Download, exits, t0, &flowed, move |e, sample, rate| {
                 let first = || if held(&got).insert(e.to_string()) { reserve(mine) } else { Ok(()) };
                 let (s, r) = any_of(&servers[e], |s| {
-                    ndt7::download(&ndt, &tag(e)?, &s.download, || stopped(mine), &x, sample, first, rate)
+                    ndt7::download(&ndt, &user(e)?, &s.download, || stopped(mine), &x, sample, first, rate)
                 })?;
                 // Another of Locate's servers took the test: its ping wasn't measured, and the card names it.
                 if s != servers[e] {
@@ -909,7 +965,7 @@ impl Combined {
                 Ok(r)
             })
             .await;
-        if stopped(mine) {
+        if self.ended() {
             return Ok(());
         }
         let both = ok();
@@ -918,22 +974,23 @@ impl Combined {
         } else {
             vec![]
         };
-        let Some((bps, ms)) = combined(&together) else {
+        let Some(shared) = combined(&together) else {
             failed(mine, &apart(ok().len()));
             return Ok(());
         };
         set_all(mine, |a| {
-            a.down = Some(bps);
-            a.window_ms = ms;
+            a.down = Some(shared.bps());
+            a.window_ms = shared.ms;
+            a.phase = Phase::Upload;
         });
         let ndt = self.ndt.clone();
         let up = self
             .phase(Phase::Upload, ok(), t0, &flowed, move |e, sample, rate| {
                 let s = held(&used).get(e).cloned().ok_or_else(missing)?;
-                ndt7::upload(&ndt, &tag(e)?, &s.upload, || stopped(mine), &extra, sample, rate)
+                ndt7::upload(&ndt, &user(e)?, &s.upload, || stopped(mine), &extra, sample, rate)
             })
             .await;
-        if stopped(mine) {
+        if self.ended() {
             return Ok(());
         }
         // An exit moved to another provider or server meanwhile: its numbers belong to neither.
@@ -955,14 +1012,7 @@ impl Combined {
             failed(mine, &apart(last.len()));
             return Ok(());
         };
-        set_all(mine, |a| {
-            a.phase = Phase::Done;
-            a.down = Some(d.0);
-            a.up = Some(u.0);
-            a.window_ms = d.1.min(u.1);
-            a.now = 0;
-            a.elapsed_ms = MAX_SECONDS as i64 * 1000;
-        });
+        set_all(mine, |a| a.finish(&last, &d, &u));
         let Some(done) = TOGETHER.borrow().clone().filter(|a| a.phase == Phase::Done) else { return Ok(()) };
         let servers = live().state().servers;
         let n = last.len() as i32;
@@ -972,8 +1022,8 @@ impl Combined {
             via: String::new(),
             server: String::new(),
             ip: String::new(),
-            down: d.0,
-            up: u.0,
+            down: d.bps(),
+            up: u.bps(),
             idle: 0,
             busy_down: 0,
             busy_up: 0,
@@ -1019,10 +1069,23 @@ fn apart(n: usize) -> String {
     .into()
 }
 
-/// bits/s through several exits counted only while all of them ran, and that stretch in ms: from the latest first
+/// What several exits moved while all of them ran: each one's bytes, and that stretch in ms.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Overlap {
+    pub bytes: Vec<i64>,
+    pub ms: i64,
+}
+
+impl Overlap {
+    pub(crate) fn bps(&self) -> i64 {
+        self.bytes.iter().sum::<i64>() * 8000 / self.ms
+    }
+}
+
+/// Each exit's bytes counted only while all of them ran, and that stretch: from the latest first
 /// sample to the earliest last one, each exit's bytes read off its (time, bytes) samples at both ends, linearly
 /// between samples. None when they overlapped less than [`MIN_OVERLAP_MS`].
-pub(crate) fn combined(legs: &[Vec<(i64, i64)>]) -> Option<(i64, i64)> {
+pub(crate) fn combined(legs: &[Vec<(i64, i64)>]) -> Option<Overlap> {
     if legs.is_empty() || legs.iter().any(Vec::is_empty) {
         return None;
     }
@@ -1031,7 +1094,7 @@ pub(crate) fn combined(legs: &[Vec<(i64, i64)>]) -> Option<(i64, i64)> {
     if to - from < MIN_OVERLAP_MS {
         return None;
     }
-    Some((legs.iter().map(|l| bytes_at(l, to) - bytes_at(l, from)).sum::<i64>() * 8000 / (to - from), to - from))
+    Some(Overlap { bytes: legs.iter().map(|l| bytes_at(l, to) - bytes_at(l, from)).collect(), ms: to - from })
 }
 
 pub(crate) fn bytes_at(s: &[(i64, i64)], t: i64) -> i64 {
@@ -1046,8 +1109,12 @@ pub(crate) fn bytes_at(s: &[(i64, i64)], t: i64) -> i64 {
 }
 
 /// The exit a running test measures through tunnel `tag`, so its traffic is counted there; none = none. `engine`: the
-/// engine the event came from.
-pub fn exit_on(tag: Option<&str>, engine: i32) -> Option<String> {
+/// engine the event came from. On a tunnel several routes share, the probe's `user` names the route ([`combined_user`]),
+/// also in an event read after the test.
+pub fn exit_on(tag: Option<&str>, engine: i32, user: &str) -> Option<String> {
+    if let Some(route) = tag.and_then(|t| user.strip_prefix(t)).and_then(|r| r.strip_prefix('/')) {
+        return Some(route.into());
+    }
     if !testing() {
         return None;
     }
@@ -1062,10 +1129,9 @@ pub fn exit_on(tag: Option<&str>, engine: i32) -> Option<String> {
         .map(|r| r.exit.clone())
         .filter(|e| !e.starts_with(NODE) && tag == tags.get(e).map(String::as_str));
     single.or_else(|| {
-        TOGETHER
-            .borrow()
-            .as_ref()
-            .and_then(|a| a.legs.iter().find(|l| tags.get(&l.exit).map(String::as_str) == tag).map(|l| l.exit.clone()))
+        let all = TOGETHER.borrow();
+        let mut on = all.iter().flat_map(|a| &a.legs).filter(|l| tags.get(&l.exit).map(String::as_str) == tag);
+        on.next().filter(|_| on.next().is_none()).map(|l| l.exit.clone())
     })
 }
 
@@ -1347,10 +1413,82 @@ mod tests {
         // A moves 5_500_000 - 4_000_000 = 1_500_000 B, B moves 600_000 B: 2_100_000 * 8000 / 6000 = 2_800_000 bit/s.
         let a = vec![(0, 0), (2000, 4_000_000), (10_000, 6_000_000)];
         let b = vec![(2000, 0), (8000, 600_000)];
-        let r = combined(&[a, b]);
-        assert_eq!(Some((2_800_000, 6000)), r);
+        let r = combined(&[a, b]).unwrap();
+        assert_eq!((2_800_000, 6000), (r.bps(), r.ms));
         // Summing each leg's whole-run average would give 4_800_000 + 800_000 = 5_600_000.
-        assert_ne!(5_600_000, r.unwrap().0);
+        assert_ne!(5_600_000, r.bps());
+    }
+
+    /// The total, the shares and the time shown come from the same stretch of the download, not the whole runs.
+    #[test]
+    fn download_shares_use_the_same_eight_seconds_as_the_total() {
+        // Each route moves an extra 25 MB alone. Whole-run rates would split the bar 30/70.
+        let a = vec![(0, 0), (2000, 25_000_000), (10_000, 45_000_000)];
+        let b = vec![(2000, 0), (10_000, 80_000_000), (12_000, 105_000_000)];
+        let down = combined(&[a, b]).unwrap();
+        let up = combined(&[leg_of(0, 10_000, 10), leg_of(4000, 14_000, 10)]).unwrap();
+        assert_eq!(6000, up.ms);
+        let mut all = all_of(Phase::Upload, false);
+        all.finish(&["a".into(), "b".into()], &down, &up);
+        assert_eq!((Phase::Done, 8000, Some(100_000_000)), (all.phase, all.window_ms, all.down));
+        assert_eq!(vec![("a", 20_000_000), ("b", 80_000_000)], {
+            all.download_bytes.iter().map(|(e, b)| (e.as_str(), *b)).collect::<Vec<_>>()
+        });
+    }
+
+    fn all_of(phase: Phase, metered: bool) -> All {
+        All {
+            id: 1,
+            legs: vec![],
+            metered,
+            phase,
+            now: 5,
+            down: None,
+            up: None,
+            elapsed_ms: 0,
+            window_ms: 0,
+            error: None,
+            download_bytes: IndexMap::new(),
+        }
+    }
+
+    /// A transfer nobody agreed to on a metered network ends, and says why; what was agreed to or only prepares goes on.
+    #[test]
+    fn a_metered_network_stops_what_was_not_agreed_to() {
+        use Phase::*;
+        for phase in [Preparing, Deciding, Download, Upload, Done, Failed] {
+            for agreed in [false, true] {
+                let (ndt, before) = (ndt7::Run::default(), all_of(phase, agreed));
+                lock().ndt = Some(ndt.clone());
+                TOGETHER.send_replace(Some(before.clone()));
+                on_metered();
+                let after = TOGETHER.borrow().clone().unwrap();
+                let stops = !agreed && matches!(phase, Download | Upload);
+                assert_eq!(stops, ndt.cancelled(), "{phase:?} {agreed}");
+                if stops {
+                    assert_eq!((Failed, 0), (after.phase, after.now));
+                    assert!(after.error.as_ref().unwrap().contains("metered"));
+                    // What its routes say as they stop doesn't replace that.
+                    failed(ATTEMPT.load(Ordering::SeqCst), "The test couldn't finish.");
+                    assert_eq!(Some(after), *TOGETHER.borrow());
+                } else {
+                    assert_eq!(before, after);
+                }
+            }
+        }
+        lock().ndt = None;
+        TOGETHER.send_replace(None);
+    }
+
+    /// Routes that share a tunnel are told apart by the probe's user; one alone on its tunnel keeps the tunnel's.
+    #[test]
+    fn a_combined_test_counts_each_route_on_a_shared_tunnel() {
+        let tags: IndexMap<String, String> =
+            [("a", "r-a"), ("b", "r-a"), ("c", "r-c")].map(|(route, tag)| (route.to_string(), tag.to_string())).into();
+        for (route, user, exit) in [("a", "r-a/a", Some("a")), ("b", "r-a/b", Some("b")), ("c", "r-c", None)] {
+            assert_eq!(user, combined_user(&tags[route], route, &tags));
+            assert_eq!(exit.map(String::from), exit_on(Some(&tags[route]), 3, user));
+        }
     }
 
     /// An overlap under 3 s is too short to report; exactly 3 s is enough.
@@ -1358,7 +1496,7 @@ mod tests {
     fn a_short_overlap_gives_nothing() {
         let a = leg_of(0, 5000, 10);
         assert_eq!(None, combined(&[a.clone(), leg_of(2001, 5000, 10)]));
-        assert_eq!(Some(3000), combined(&[a, leg_of(2000, 5000, 10)]).map(|r| r.1));
+        assert_eq!(Some(3000), combined(&[a, leg_of(2000, 5000, 10)]).map(|r| r.ms));
     }
 
     /// No legs, or a leg that never got a sample, gives nothing.
@@ -1373,7 +1511,7 @@ mod tests {
     fn three_staggered_legs_add_up() {
         let r =
             combined(&[leg_of(0, 10_000, 50_000), leg_of(150, 10_150, 25_000), leg_of(300, 10_300, 12_500)]).unwrap();
-        assert_eq!(9700, r.1);
-        assert!((693_000_000..=707_000_000).contains(&r.0), "{r:?}");
+        assert_eq!(9700, r.ms);
+        assert!((693_000_000..=707_000_000).contains(&r.bps()), "{r:?}");
     }
 }

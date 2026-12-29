@@ -881,7 +881,7 @@ fn routes_connected() {
     .collect();
     let mut live = unbraid::stats::Live { down_now: 48_300_000, up_now: 3_100_000, ..Default::default() };
     for (id, bps) in [("nl", 31_200_000.0), ("us", 12_800_000.0), ("it", 4_300_000.0)] {
-        live.down.insert(unbraid::stats::id_of(s.route(Some(id)).unwrap()), vec![bps]);
+        live.down.insert(unbraid::stats::id_in(id, &s), vec![bps]);
     }
     let setting_up = HashSet::new();
     let apps = listed();

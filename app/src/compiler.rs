@@ -322,6 +322,12 @@ pub fn compile(i: &Input) -> Result<String> {
     if ts {
         probe_tags.entry(TS_TAG.into()).or_insert_with(|| default_dns.clone());
     }
+    // On a tunnel several routes share, each of them also has a user of its own ([`crate::speed_test::combined_user`]).
+    let probe_users = |t: &str| -> Vec<String> {
+        let on: Vec<&&Route> = active.iter().filter(|r| tag(&r.id) == t).collect();
+        let own = on.iter().filter(|_| on.len() > 1).map(|r| format!("{t}/{}", r.id));
+        std::iter::once(t.to_string()).chain(own).collect()
+    };
     // Apps with their own route, grouped. Direct only appears here under lockdown (otherwise left out by the system); also
     // on the Direct default while that asks the filter, as those apps' lookups go to the computer's DNS.
     let mut per_app: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -594,7 +600,11 @@ pub fn compile(i: &Input) -> Result<String> {
     if let Some((port, password)) = &i.probe
         && !probe_tags.is_empty()
     {
-        let users: Vec<Value> = probe_tags.keys().map(|t| json!({"username": t, "password": password})).collect();
+        let users: Vec<Value> = probe_tags
+            .keys()
+            .flat_map(|t| probe_users(t))
+            .map(|u| json!({"username": u, "password": password}))
+            .collect();
         inbounds
             .push(json!({"type": "mixed", "tag": PROBE, "listen": "127.0.0.1", "listen_port": port, "users": users}));
     }
@@ -726,8 +736,9 @@ pub fn compile(i: &Input) -> Result<String> {
     // The app's own tests: each proxy user goes out through its exit only, names resolved there too.
     if i.probe.is_some() {
         for (t, dns) in &probe_tags {
-            rules.push(json!({"inbound": PROBE, "auth_user": [t], "action": "resolve", "server": dns}));
-            rules.push(json!({"inbound": PROBE, "auth_user": [t], "outbound": t}));
+            let users = probe_users(t);
+            rules.push(json!({"inbound": PROBE, "auth_user": users, "action": "resolve", "server": dns}));
+            rules.push(json!({"inbound": PROBE, "auth_user": users, "outbound": t}));
         }
     }
     rules.extend(network.iter().cloned());

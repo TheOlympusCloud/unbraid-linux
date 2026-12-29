@@ -145,7 +145,7 @@ pub struct Live {
     pub running: RwLock<Option<Setup>>,
     /// Loopback port and password of the app's own way into each exit ([`crate::compiler::PROBE`]); see [`crate::probe`].
     pub probe: RwLock<Option<(u16, String)>>,
-    /// The computer's own network is metered; Linux doesn't say so to the app, so a combined speed test never asks first.
+    /// The computer's own network is metered, as NetworkManager says ([`networks`]): a combined speed test asks first.
     pub metered: AtomicBool,
     /// Servers ("provider|ip") that failed the last health check: the next connect, even a manual one, avoids them.
     pub failing: RwLock<IndexSet<String>>,

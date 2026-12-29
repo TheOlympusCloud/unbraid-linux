@@ -3,8 +3,9 @@
 //! stay in the app and its settings: never in the engine's config, the log or a notification.
 
 use crate::model::{CABLE, Home, Setup, WIFI, wifi_name};
-use crate::vpn;
+use crate::{speed_test, vpn};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio_stream::StreamExt;
@@ -89,6 +90,7 @@ pub fn start() {
                 let _ = follow(&bus, &vpn::live().network).await;
             }
             vpn::live().network.send_replace(Status { missing: true, net: None });
+            vpn::live().metered.store(false, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });
@@ -103,6 +105,11 @@ async fn follow(bus: &Connection, now: &watch::Sender<Status>) -> zbus::Result<(
     let owner = signal().sender("org.freedesktop.DBus").member("NameOwnerChanged").arg(0, NM);
     let mut owner = MessageStream::for_match_rule(owner.build()?, bus, None).await?;
     loop {
+        let limited = metered(bus).await;
+        vpn::live().metered.store(limited, Ordering::Relaxed);
+        if limited {
+            speed_test::on_metered();
+        }
         let look = look(bus).await;
         // Changed under the look (an access point gone, a restart): the same network, no longer known by name, until the
         // next look, soon.
@@ -130,13 +137,19 @@ async fn follow(bus: &Connection, now: &watch::Sender<Status>) -> zbus::Result<(
 
 /// Whether a change is one [`look`] reads. A Wi-Fi's strength and speed change every few seconds.
 fn matters(m: &Message) -> bool {
-    const READ: [&str; 7] =
-        ["PrimaryConnection", "Type", "Devices", "Interface", "ActiveAccessPoint", "Ssid", "RsnFlags"];
+    const READ: [&str; 8] =
+        ["PrimaryConnection", "Metered", "Type", "Devices", "Interface", "ActiveAccessPoint", "Ssid", "RsnFlags"];
     let body = m.body();
     let Ok((_, now, gone)) = body.deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>() else {
         return false;
     };
     now.keys().chain(&gone).any(|k| READ.contains(&k.as_str()))
+}
+
+/// Whether the network in use is metered: set so by the person (1), or guessed, as for a phone's hotspot (3).
+async fn metered(bus: &Connection) -> bool {
+    let says = get(bus, ROOT, "", "Metered").await.ok().and_then(|v| u32::try_from(v).ok());
+    matches!(says, Some(1 | 3))
 }
 
 async fn look(bus: &Connection) -> zbus::Result<Status> {
@@ -287,6 +300,17 @@ mod tests {
             let wlan = nm.join(1, b"Home 5G", PSK).await;
             let home = until("home", &|s| named(s, "Home 5G")).await.net.unwrap();
             assert_eq!((Some(WIFI), true, "wlan0"), (home.kind, home.secure, home.interface.as_str()));
+
+            // Metered, or guessed to be, and back.
+            for (says, metered) in [(3u32, true), (4, false), (1, true), (2, false)] {
+                nm.set(ROOT, "", "Metered", says.into()).await;
+                let known = async {
+                    while vpn::live().metered() != metered {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                assert!(tokio::time::timeout(Duration::from_secs(10), known).await.is_ok(), "{says}");
+            }
 
             // Another access point of the same network: the same stay. An open one of that name isn't secured, nor is one
             // that has only the first WPA; one with WPA2 beside it is.

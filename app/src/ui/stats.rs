@@ -12,9 +12,10 @@ use crate::stats::{self, Bytes, Exit, Live, Test};
 use crate::ui::routes::used_by;
 use crate::ui::websites;
 use crate::vpn::{Phase, TsNode, VpnState};
-use crate::{APP, catalog, providers};
-use chrono::{Datelike, Local, Months, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike};
+use crate::{APP, catalog, link_picker, providers};
+use chrono::{Datelike, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Timelike};
 use indexmap::{IndexMap, IndexSet};
+use std::collections::HashSet;
 
 const GB: f64 = 1e9;
 const HOUR_MS: f32 = 3_600_000.0;
@@ -28,6 +29,8 @@ pub const INK_FAINT: i32 = -3;
 /// Neutral bars and meters: the text's ink at 75 %.
 pub const INK_NEUTRAL: i32 = -4;
 pub const INK_ACCENT: i32 = -5;
+/// No ink: Direct's share of a bar stays empty.
+pub const INK_NONE: i32 = -6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Period {
@@ -250,11 +253,22 @@ fn days(d: NaiveDate, n: i64) -> NaiveDate {
     d + TimeDelta::days(n)
 }
 
-/// Local midnight of `d`, in epoch ms; where a clock change skips midnight, the first time the day has.
-pub fn start_ms(d: NaiveDate) -> i64 {
+/// The clock time `t` in `zone`, in epoch ms; where a clock change skips it, the first time after it.
+fn local_ms<Tz: TimeZone>(t: NaiveDateTime, zone: &Tz) -> i64 {
     (0..3)
-        .find_map(|h| Local.from_local_datetime(&d.and_hms_opt(h, 0, 0)?).earliest())
+        .find_map(|h| zone.from_local_datetime(&(t + TimeDelta::hours(h))).earliest())
         .map_or(0, |t| t.timestamp_millis())
+}
+
+/// Local midnight of `d`, in epoch ms.
+pub fn start_ms(d: NaiveDate) -> i64 {
+    local_ms(d.and_time(NaiveTime::MIN), &Local)
+}
+
+/// 00, 06, 12, 18 and 24 o'clock of `d`, in epoch ms: the Journal's hours and spans share the same two midnights, even
+/// on a day of 23 or 25 hours.
+fn journal_ticks<Tz: TimeZone>(d: NaiveDate, zone: &Tz) -> Vec<i64> {
+    (0..=24).step_by(6).map(|h| local_ms(d.and_time(NaiveTime::MIN) + TimeDelta::hours(h), zone)).collect()
 }
 
 fn monday(d: NaiveDate) -> NaiveDate {
@@ -273,11 +287,12 @@ pub fn range(p: Period, today: NaiveDate) -> (NaiveDate, NaiveDate) {
     }
 }
 
-/// "TODAY · 11 NOV", "9–15 NOV", "1–30 NOV".
+/// "TODAY · 11 NOV", "9–15 NOV", "30 NOV–6 DEC".
 pub fn range_label(p: Period, today: NaiveDate) -> String {
     let (a, b) = range(p, today);
     match p {
         Period::Day => format!("Today · {}", today.format("%-d %b")),
+        _ if a.month() != b.month() => format!("{}–{}", a.format("%-d %b"), b.format("%-d %b")),
         _ => format!("{}–{}", a.day(), b.format("%-d %b")),
     }
     .to_uppercase()
@@ -345,7 +360,8 @@ pub struct Inputs<'a> {
     pub data: Option<&'a Data>,
     pub period: Period,
     /// The section open: "" for the hub, or "usage", "live", "flows", "journal", "tunnels", "tunnel:<id>", "speed",
-    /// "history"; the last two also as "speed:<id>" and "history:<id>", opened from that route's page ([`opened`]).
+    /// "history"; Flows and the last two also as "flows:<id>", "speed:<id>" and "history:<id>", opened from that route's
+    /// page ([`opened`]).
     pub section: &'a str,
     /// The computer's clock: today, and the hour the Day view marks.
     pub now: NaiveDateTime,
@@ -399,15 +415,107 @@ pub struct SpeedInputs<'a> {
     pub leave_out: &'a [String],
     /// Tests counted today on this computer ([`crate::store::Store::tests_today`]).
     pub tests_today: i32,
+    /// The last GO for a combined run didn't start one ([`speed_test::start_all`]).
+    pub refused: bool,
 }
 
 /// An exit as stats show it: the route's current look if it still exists, else the label it had when used.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Ex {
     code: String,
-    name: String,
+    title: String,
     via: String,
     hue: i32,
+    /// An earlier history of a route: said beside its name, or it would read as the current one.
+    older: bool,
+    /// A pinned server whose host other servers share, so its history may hold their tests.
+    shared_pin: bool,
+    /// No route has this id now: the look is the last one stored.
+    stored: bool,
+}
+
+impl Ex {
+    fn name(&self) -> String {
+        self.label(&self.title)
+    }
+
+    fn label(&self, server: &str) -> String {
+        if self.older { format!("{server} (older data)") } else { server.into() }
+    }
+
+    /// `t` measured another server than the one pinned now.
+    fn other_pin(&self, t: &Test) -> bool {
+        self.shared_pin && !t.server.is_empty() && t.server != self.title
+    }
+
+    /// The exit as `t` had it: a stored exit keeps only its last label, each test the server it measured.
+    fn for_test(&self, t: &Test) -> Ex {
+        let shared = || {
+            providers::all().into_iter().any(|p| link_picker::shared_host(p.id()) && providers::short(p.id()) == t.via)
+        };
+        if self.other_pin(t) || self.stored && !t.server.is_empty() && shared() {
+            Ex { title: t.server.clone(), ..self.clone() }
+        } else {
+            self.clone()
+        }
+    }
+}
+
+/// Every exit's look by stats id. During a reload the saved and the running copy of a route can go through different
+/// first tunnels, so each is looked up in its own setup.
+fn stats_exits(setup: &Setup, running: Option<&Setup>, stored: &IndexMap<String, Exit>) -> IndexMap<String, Ex> {
+    let mut current: IndexMap<String, &Route> = IndexMap::new();
+    for s in [Some(setup), running].into_iter().flatten() {
+        for r in &s.routes {
+            current.insert(stats::id_in(&r.id, s), r);
+        }
+    }
+    let named: HashSet<(&str, String)> = current.values().map(|r| (r.id.as_str(), r.choice_name())).collect();
+    let ids: IndexSet<String> = stored.keys().chain(current.keys()).cloned().chain([DIRECT.to_string()]).collect();
+    ids.into_iter()
+        .map(|id| {
+            let ex = match (current.get(&id), stored.get(&id)) {
+                (Some(r), _) => Ex {
+                    code: r.code(),
+                    title: r.choice_name(),
+                    via: stats::via(r),
+                    hue: r.hue,
+                    shared_pin: !r.imported()
+                        && r.via.is_none()
+                        && r.loc.pinned.is_some()
+                        && link_picker::shared_host(&r.loc.provider),
+                    ..Ex::default()
+                },
+                _ if id == DIRECT => Ex {
+                    code: "··".into(),
+                    title: "Direct".into(),
+                    via: "outside the VPN".into(),
+                    hue: INK_DIRECT,
+                    ..Ex::default()
+                },
+                (None, Some(s)) => {
+                    let legacy = stats::legacy(&id);
+                    let route = id.split('@').next().unwrap_or_default();
+                    Ex {
+                        code: s.code.clone(),
+                        title: s.name.clone(),
+                        via: if legacy { "Unknown (older data)".into() } else { s.via.clone() },
+                        hue: if s.hue < 0 { INK_TEXT } else { s.hue },
+                        older: legacy || named.contains(&(route, s.name.clone())),
+                        stored: true,
+                        ..Ex::default()
+                    }
+                }
+                (None, None) => Ex { code: "?".into(), title: id.clone(), hue: INK_FAINT, ..Ex::default() },
+            };
+            (id, ex)
+        })
+        .collect()
+}
+
+/// What each exit is called, by stats id, as the page names them.
+pub fn exit_names(setup: &Setup, running: Option<&Setup>, stored: &IndexMap<String, Exit>) -> IndexMap<String, String> {
+    stats_exits(setup, running, stored).into_iter().map(|(id, e)| (id, e.name())).collect()
 }
 
 /// Everything the hub and the sections read for one period.
@@ -434,7 +542,7 @@ impl Loaded<'_> {
     }
 
     fn name(&self, id: &str) -> String {
-        self.ex(id).map_or_else(|| id.to_string(), |e| e.name.clone())
+        self.ex(id).map_or_else(|| id.to_string(), Ex::name)
     }
 
     fn code(&self, id: &str) -> String {
@@ -443,6 +551,11 @@ impl Loaded<'_> {
 
     fn hue(&self, id: &str) -> i32 {
         self.ex(id).map_or(INK_FAINT, |e| e.hue)
+    }
+
+    /// Whose test `t` was: the server it measured, where the exit's name may say another one now.
+    fn tested(&self, t: &Test) -> String {
+        self.ex(&t.exit).map_or_else(|| t.exit.clone(), |e| e.for_test(t).name())
     }
 
     /// An exit's speed in the period: its best speed test. Speeds seen in use are not shown.
@@ -465,7 +578,8 @@ impl Loaded<'_> {
 /// Who carried an exit's data: its provider's name, whatever the protocol beside it, "Own servers" for imported configs
 /// (only their protocol is known), Tailscale, or the home network.
 fn provider_of(id: &str, ex: Option<&Ex>) -> String {
-    let via = ex.and_then(|e| e.via.split(" · ").next()).unwrap_or_default();
+    let via = ex.map(|e| e.via.as_str()).unwrap_or_default();
+    let short = via.split(" · ").next().unwrap_or_default();
     match ex {
         // Apps following a Direct default, and Direct apps under lockdown.
         _ if id == DIRECT => "Direct, no VPN".into(),
@@ -477,7 +591,7 @@ fn provider_of(id: &str, ex: Option<&Ex>) -> String {
         }
         Some(_) => providers::all()
             .into_iter()
-            .find(|p| providers::short(p.id()) == via)
+            .find(|p| providers::short(p.id()) == short)
             .map_or_else(|| via.into(), |p| p.name().to_string()),
     }
 }
@@ -487,34 +601,7 @@ fn load<'a>(d: &'a Data, i: &Inputs) -> Loaded<'a> {
     let (a, b) = range(i.period, today);
     let (from, to) = (epoch_day(a), epoch_day(b));
     // History is keyed by what carried it: today's routes label only their own ids, older ones keep their stored label.
-    let mut current: IndexMap<String, &Route> = IndexMap::new();
-    for r in i.setup.routes.iter().chain(i.running.map_or(&[][..], |s| &s.routes[..])) {
-        current.insert(stats::id_of(r), r);
-    }
-    let ids: IndexSet<String> = d.exits.keys().chain(current.keys()).cloned().chain([DIRECT.to_string()]).collect();
-    let exits = ids
-        .into_iter()
-        .map(|id| {
-            let stored = d.exits.get(&id);
-            let hue = |s: &Exit| if s.hue < 0 { INK_TEXT } else { s.hue };
-            let ex = match (current.get(&id), stored) {
-                (Some(r), _) => Ex { code: r.code(), name: r.name(), via: stats::via(r), hue: r.hue },
-                _ if id == DIRECT => {
-                    Ex { code: "··".into(), name: "Direct".into(), via: "outside the VPN".into(), hue: INK_DIRECT }
-                }
-                // Older rows of a route sit beside its new history: their name says so, or both would read the same.
-                (None, Some(s)) if stats::legacy(&id) => Ex {
-                    code: s.code.clone(),
-                    name: format!("{} (older data)", s.name),
-                    via: "Unknown (older data)".into(),
-                    hue: hue(s),
-                },
-                (None, Some(s)) => Ex { code: s.code.clone(), name: s.name.clone(), via: s.via.clone(), hue: hue(s) },
-                (None, None) => Ex { code: "?".into(), name: id.clone(), via: String::new(), hue: INK_FAINT },
-            };
-            (id, ex)
-        })
-        .collect();
+    let exits = stats_exits(i.setup, i.running, &d.exits);
     let mut by_exit: IndexMap<String, Bytes> = IndexMap::new();
     for day in d.days.values() {
         for (e, v) in day {
@@ -531,10 +618,12 @@ fn load<'a>(d: &'a Data, i: &Inputs) -> Loaded<'a> {
     } else {
         (from..=to).map(|e| d.days.get(&e).cloned().unwrap_or_default()).collect()
     };
-    // Solo tests only: an exit sharing the line with others in a combined run reads lower than it is.
+    // Solo tests only: an exit sharing the line with others in a combined run reads lower than it is. Nor another
+    // server's that shares the pinned one's host.
     let (lo, hi) = (start_ms(a), start_ms(days(b, 1)));
     let mut tests: IndexMap<String, &Test> = IndexMap::new();
-    for t in d.tests.iter().filter(|t| t.grp == 0 && t.at >= lo && t.at < hi) {
+    let own = |t: &&Test| t.grp == 0 && t.at >= lo && t.at < hi && !exits.get(&t.exit).is_some_and(|e| e.other_pin(t));
+    for t in d.tests.iter().filter(own) {
         let best = tests.entry(t.exit.clone()).or_insert(t);
         if t.down > best.down {
             *best = t;
@@ -682,14 +771,15 @@ pub struct Series {
     pub hue: i32,
 }
 
-/// One exit in Live: its mark, name and provider, and its download now.
+/// One exit in Live: its mark, name and provider, its download over the last minute and that in words.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveRow {
     pub code: String,
     pub hue: i32,
     pub name: String,
     pub via: String,
-    pub now: NumPart,
+    pub spark: Vec<f32>,
+    pub line: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -771,11 +861,13 @@ pub struct FlowsView {
     pub sites: bool,
     /// No app used an exit in the period.
     pub empty: bool,
-    /// The exits' shares of all data, as one thin bar.
+    /// The exits' shares of all data, as one thin bar; Direct's stays empty.
     pub share: Vec<Part>,
     pub lanes: Vec<Lane>,
     pub pills: Vec<Pill>,
     pub rows: Vec<FlowRow>,
+    /// The exit chosen has no data in the period: said under the pills.
+    pub none: String,
     /// "Show all 14" or "Show fewer"; empty when the list is short.
     pub more: String,
 }
@@ -817,6 +909,8 @@ pub struct JournalView {
     pub has_prev: bool,
     pub has_next: bool,
     pub spans: Vec<DaySpan>,
+    /// Where 00, 06, 12, 18 and 24 o'clock stand, as fractions of the day.
+    pub ticks: Vec<f32>,
     pub summary: String,
     pub facts: Vec<Fact>,
 }
@@ -893,6 +987,8 @@ pub struct Member {
     pub down: String,
     pub up: String,
     pub ping: String,
+    /// All of it in words.
+    pub label: String,
 }
 
 /// One test in History: alone, or a combined run (`all`) with its exits under it.
@@ -907,6 +1003,8 @@ pub struct HistoryRow {
     pub ping: String,
     /// The provider and VPN server, or "3 routes together".
     pub line: String,
+    /// All of it in words, but its exits'.
+    pub label: String,
     pub members: Vec<Member>,
 }
 
@@ -968,24 +1066,30 @@ pub struct StatsView {
 }
 
 /// `section` apart from the exit whose page it was opened from: "speed:nl@1" is ("speed", "nl@1"). The others stay whole.
+/// "flows:nl@1" shows that exit's apps.
 pub fn opened(section: &str) -> (&str, &str) {
     match section.split_once(':') {
-        Some((s @ ("speed" | "history"), from)) => (s, from),
+        Some((s @ ("flows" | "speed" | "history"), from)) => (s, from),
         _ => (section, ""),
     }
 }
 
 /// Where Back (and Esc) goes from `section`: History to the speed test, the speed test to the route's page it was opened
-/// from, else to Live, a route's page to Routes, the rest to the hub ("").
+/// from, else to Live, a route's apps to its page, a route's page to Routes, the rest to the hub ("").
 pub fn back(section: &str) -> String {
     match opened(section) {
         ("history", "") => "speed".into(),
         ("history", from) => format!("speed:{from}"),
         ("speed", "") => "live".into(),
-        ("speed", from) => format!("tunnel:{from}"),
+        ("speed" | "flows", from) if !from.is_empty() => format!("tunnel:{from}"),
         (s, _) if s.starts_with("tunnel:") => "tunnels".into(),
         _ => String::new(),
     }
+}
+
+/// Only the hub and Live show one-second samples.
+pub fn shows_live_stats(section: &str) -> bool {
+    matches!(section, "" | "live")
 }
 
 /// The Stats page as `i` has it.
@@ -1194,11 +1298,23 @@ fn usage(v: &Loaded, p: Period, div: f64) -> UsageView {
     }
 }
 
+/// A route's last reading and its peak of the last minute, even after it has gone quiet.
+fn live_summary(samples: &[f32]) -> String {
+    let speed = |bps: f32| {
+        let (n, u) = rate(bps as i64);
+        format!("{n} {u}")
+    };
+    let (at, peak) =
+        samples.iter().enumerate().fold((0, 0.0), |b: (usize, f32), (k, s)| if *s > b.1 { (k, *s) } else { b });
+    let ago = samples.len().saturating_sub(at + 1);
+    let when = if ago > 0 && peak > 0.0 { format!(" {ago} s ago") } else { String::new() };
+    format!("Now {} · peak {}{when}", speed(samples.last().copied().unwrap_or(0.0)), speed(peak))
+}
+
 fn live(i: &Inputs, v: &Loaded) -> LiveView {
     let down = &i.live.down;
     let mut ids: Vec<&String> = down.keys().filter(|id| *id != DIRECT).collect();
-    ids.sort_by_key(|id| v.ex(id).map(|e| e.name.clone()));
-    let last = |id: &str| down.get(id).and_then(|s| s.last()).copied().unwrap_or(0.0) as i64;
+    ids.sort_by_key(|id| v.name(id));
     let empty = if !i.setup.prefs.stats {
         "Live speeds are measured while statistics are on.".into()
     } else if i.vpn.phase != Phase::On {
@@ -1225,22 +1341,30 @@ fn live(i: &Inputs, v: &Loaded) -> LiveView {
         cap: nice_ceil(max_total / 1e6).max(1.0) as f32,
         summary: format!(
             "Download per route, last minute: {}",
-            ids.iter().map(|id| format!("{} {} Mbps", v.name(id), mbps(last(id)))).collect::<Vec<_>>().join(", ")
+            ids.iter().map(|id| format!("{}: {}", v.name(id), live_summary(&down[*id]))).collect::<Vec<_>>().join(", ")
         ),
         rows: shown
             .iter()
-            .map(|id| {
-                let (n, u) = rate(last(id));
-                LiveRow {
-                    code: v.code(id),
-                    hue: v.hue(id),
-                    name: v.name(id),
-                    via: v.ex(id).map(|e| e.via.clone()).unwrap_or_default(),
-                    now: part(n, u),
-                }
+            .map(|id| LiveRow {
+                code: v.code(id),
+                hue: v.hue(id),
+                name: v.name(id),
+                via: v.ex(id).map(|e| e.via.clone()).unwrap_or_default(),
+                spark: down[*id].clone(),
+                line: live_summary(&down[*id]),
             })
             .collect(),
     }
+}
+
+/// Shares of all data as a bar's parts. Direct's comes last and stays empty, so each route takes the share printed
+/// beside it.
+fn flow_parts(by_exit: &[(String, Bytes)], hue: impl Fn(&str) -> i32) -> Vec<Part> {
+    let mut all: Vec<&(String, Bytes)> = by_exit.iter().filter(|e| e.1.total() > 0).collect();
+    all.sort_by_key(|e| e.0 == DIRECT);
+    all.iter()
+        .map(|(id, b)| Part { value: b.total() as f32, hue: if id == DIRECT { INK_NONE } else { hue(id) } })
+        .collect()
 }
 
 fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
@@ -1249,8 +1373,9 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
     let exits: Vec<&(String, Bytes)> = v.by_exit.iter().filter(|e| e.0 != DIRECT).collect();
     let total = v.total.total(); // of all the data, as in Usage
     let biggest = exits.first().map_or(1, |e| e.1.total().max(1));
-    // An exit with no data in this period filters nothing.
-    let only = i.flows_exit.filter(|id| exits.iter().any(|e| e.0 == *id));
+    // An exit with no data in this period filters nothing, but for the one whose page asked for its apps.
+    let from = opened(i.section).1;
+    let only = i.flows_exit.filter(|id| *id == from || exits.iter().any(|e| e.0 == *id));
     let distinct: IndexSet<&String> = apps.iter().map(|a| &a.0).collect();
     let (n, sites) = apps_and_sites(distinct.iter().copied());
     let shown: Vec<&&(String, String, i64)> = apps.iter().filter(|a| only.is_none_or(|o| a.1 == o)).collect();
@@ -1279,7 +1404,7 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
         ),
         sites: sites > 0,
         empty: apps.is_empty(),
-        share: exits.iter().map(|(e, b)| Part { value: b.total().max(1) as f32, hue: v.hue(e) }).collect(),
+        share: flow_parts(&v.by_exit, |id| v.hue(id)),
         lanes: exits
             .iter()
             .map(|(e, b)| {
@@ -1300,7 +1425,7 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
                     id: e.clone(),
                     code: v.code(e),
                     hue: v.hue(e),
-                    name: v.ex(e).map_or_else(|| "?".into(), |x| x.name.clone()),
+                    name: v.ex(e).map_or_else(|| "?".into(), Ex::name),
                     apps: used_by(n, sites),
                     bytes: bytes_text(b.total()),
                     pct: format!("{}%", share_pct(b.total(), total)),
@@ -1334,6 +1459,10 @@ fn flows(i: &Inputs, d: &Data, v: &Loaded) -> FlowsView {
                 }
             })
             .collect(),
+        none: only
+            .filter(|_| shown.is_empty())
+            .map(|id| format!("No data for {} in this period.", v.name(id)))
+            .unwrap_or_default(),
         more: match (shown.len() > LIST, i.flows_all) {
             (false, _) => String::new(),
             (true, true) => "Show fewer".into(),
@@ -1348,7 +1477,8 @@ fn journal(i: &Inputs, v: &Loaded) -> JournalView {
     let start = epoch_day(v.heat_start);
     let day = i.journal_day.map_or(last, |d| (d - start).clamp(0, last));
     let shown = days(v.heat_start, day);
-    let (lo, hi) = (start_ms(shown), start_ms(days(shown, 1))); // 23 or 25 h on DST days
+    let ticks = journal_ticks(shown, &Local);
+    let (lo, hi) = (ticks[0], ticks[4]); // 23 or 25 h on DST days
     let spans: Vec<(i64, i64, bool)> = i
         .data
         .map_or(&[][..], |d| &d.spans[..])
@@ -1360,6 +1490,7 @@ fn journal(i: &Inputs, v: &Loaded) -> JournalView {
     let on: Vec<i64> = spans.iter().filter(|s| !s.2).map(|s| s.1 - s.0).collect();
     let pauses: Vec<i64> = spans.iter().filter(|s| s.2).map(|s| s.1 - s.0).collect();
     let connected: i64 = on.iter().sum();
+    let pause = if pauses.len() == 1 { "pause" } else { "pauses" };
     // A month's name over the week it starts in; the first column only if no month starts in the next two.
     let starts: Vec<i64> = (0..13).filter(|w| days(v.heat_start, 7 * w).day() <= 7).collect();
     let mut weeks: IndexSet<i64> = IndexSet::new();
@@ -1385,17 +1516,14 @@ fn journal(i: &Inputs, v: &Loaded) -> JournalView {
             .iter()
             .map(|s| DaySpan { from: (s.0 - lo) as f32 / len, to: (s.1 - lo) as f32 / len, paused: s.2 })
             .collect(),
-        summary: format!("{} connected, {} pauses", hm(connected), pauses.len()),
+        ticks: ticks.iter().map(|t| (t - lo) as f32 / len).collect(),
+        summary: format!("{} connected, {} {pause}", hm(connected), pauses.len()),
         facts: vec![
             Fact { parts: hm_parts(connected), label: "connected".into() },
             Fact { parts: hm_parts(on.iter().copied().max().unwrap_or(0)), label: "longest".into() },
             Fact {
                 parts: vec![part(pauses.len().to_string(), "")],
-                label: if pauses.is_empty() {
-                    "pauses".into()
-                } else {
-                    format!("pauses · {}", hm(pauses.iter().sum()))
-                },
+                label: if pauses.is_empty() { pause.into() } else { format!("{pause} · {}", hm(pauses.iter().sum())) },
             },
         ],
     }
@@ -1478,8 +1606,8 @@ fn tunnel(i: &Inputs, v: &Loaded) -> TunnelView {
 /// What a provider can be asked about, or said of, the server that carried most of route `id`'s data. The history's id
 /// holds a digest of what carried it, so only a route that still goes the same way has a provider here.
 fn quality(i: &Inputs, id: &str, servers: &[(String, i64)]) -> QualityView {
-    let mut routes = i.setup.routes.iter().chain(i.running.map_or(&[][..], |s| &s.routes[..]));
-    let provider = routes.find(|r| stats::id_of(r) == id).filter(|r| !r.imported());
+    let route = |s: &'_ Setup| s.routes.iter().find(|r| stats::id_in(&r.id, s) == id).cloned();
+    let provider = route(i.setup).or_else(|| i.running.and_then(route)).filter(|r| !r.imported());
     let provider = provider.and_then(|r| providers::get(&r.loc.provider)).filter(|p| p.reports_quality());
     let (Some(p), Some((server, _))) = (provider, servers.first()) else { return QualityView::default() };
     let v = QualityView { provider: p.id().into(), server: server.clone(), ..QualityView::default() };
@@ -1524,14 +1652,25 @@ fn history_best(tests: &[Test]) -> Option<&Test> {
         .fold(None, |b: Option<&Test>, t| if b.is_none_or(|b| t.down > b.down) { Some(t) } else { b })
 }
 
+/// A test in words: whose it is (`label`), then its three readings with their units.
+fn history_summary(label: &str, t: &Test) -> String {
+    let ping = match t.idle {
+        ..=0 => "unavailable".into(),
+        1 => "1 millisecond".into(),
+        n => format!("{n} milliseconds"),
+    };
+    format!("{label}. Download {} Mbps, upload {} Mbps, ping {ping}", mbps(t.down), mbps(t.up))
+}
+
 fn history(d: &Data, v: &Loaded) -> HistoryView {
     let all = ALL;
     let best = history_best(&d.tests);
+    let ping = |t: &Test| if t.idle > 0 { t.idle.to_string() } else { "—".into() };
     HistoryView {
-        overline: format!("{} tests", d.tests.iter().filter(|t| t.exit != all).count()),
+        overline: plural(d.tests.iter().filter(|t| t.exit != all).count(), "test", "tests"),
         tested: best.is_some(),
         best: best.map(|t| mbps(t.down)).unwrap_or_default(),
-        sub: best.map(|t| format!("{} · {} · download", v.name(&t.exit), when(t.at))).unwrap_or_default(),
+        sub: best.map(|t| format!("{} · {} · download", v.tested(t), when(t.at))).unwrap_or_default(),
         // A combined run is one row with its exits listed under it; their own rows aren't repeated.
         rows: d
             .tests
@@ -1539,6 +1678,22 @@ fn history(d: &Data, v: &Loaded) -> HistoryView {
             .filter(|t| t.grp == 0 || t.exit == all)
             .map(|t| {
                 let together = t.exit == all;
+                let ex = v.ex(&t.exit).map(|e| e.for_test(t));
+                let title = ex.as_ref().map_or(&t.exit, |e| &e.title);
+                let line = if together {
+                    format!("{} routes together", t.n)
+                } else {
+                    let server = if t.server.is_empty() { title } else { &t.server };
+                    [t.via.clone(), ex.as_ref().map_or_else(|| server.clone(), |e| e.label(server))]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                };
+                // The route beside its server, where the line names only the server.
+                let route = Some(title).filter(|n| !together && !t.server.is_empty() && **n != t.server);
+                let said: Vec<String> =
+                    [Some(when(t.at)), route.cloned(), Some(line.clone())].into_iter().flatten().collect();
                 HistoryRow {
                     all: together,
                     code: if together { "ALL".into() } else { v.code(&t.exit) },
@@ -1546,16 +1701,9 @@ fn history(d: &Data, v: &Loaded) -> HistoryView {
                     when: when(t.at),
                     down: mbps(t.down),
                     up: mbps(t.up),
-                    ping: if t.idle > 0 { t.idle.to_string() } else { "—".into() },
-                    line: if together {
-                        format!("{} routes together", t.n)
-                    } else {
-                        [t.via.clone(), if t.server.is_empty() { v.name(&t.exit) } else { t.server.clone() }]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    },
+                    ping: ping(t),
+                    label: history_summary(&said.join(", "), t),
+                    line,
                     members: if together {
                         d.tests
                             .iter()
@@ -1563,10 +1711,11 @@ fn history(d: &Data, v: &Loaded) -> HistoryView {
                             .map(|m| Member {
                                 code: v.code(&m.exit),
                                 hue: v.hue(&m.exit),
-                                name: v.name(&m.exit),
+                                name: v.tested(m),
                                 down: mbps(m.down),
                                 up: mbps(m.up),
-                                ping: m.idle.to_string(),
+                                ping: ping(m),
+                                label: history_summary(&v.tested(m), m),
                             })
                             .collect()
                     } else {
@@ -1611,7 +1760,7 @@ pub struct Gauge {
 }
 
 /// The GO button: its word, size, colour and what screen readers hear; `working` shows the loading indicator in its
-/// place, `bloom` once a test succeeded.
+/// place, `bloom` once a test succeeded. It does nothing unless `enabled`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GoButton {
     pub text: String,
@@ -1620,6 +1769,7 @@ pub struct GoButton {
     pub label: String,
     pub working: bool,
     pub bloom: bool,
+    pub enabled: bool,
 }
 
 /// Where a test runs: the M-Lab server's place (or that one is being found), then its machine and the provider and VPN
@@ -1647,6 +1797,8 @@ pub struct LegResult {
     pub hue: i32,
     pub name: String,
     pub line: String,
+    /// "42% of shared download"; empty for one that measured none.
+    pub share: String,
     pub failed: bool,
     pub down: String,
     pub up: String,
@@ -1695,6 +1847,7 @@ pub struct Together {
     pub finished: bool,
     pub error: String,
     pub done: bool,
+    /// "Download share · 3 routes together for 8.0 s".
     pub window: String,
     pub share: Vec<Part>,
     pub results: Vec<LegResult>,
@@ -1705,6 +1858,8 @@ pub struct Together {
     pub picks: Vec<LegPick>,
     pub nodes: Vec<Choice>,
     pub go: GoButton,
+    /// The last GO started nothing: said over it.
+    pub start_error: String,
     pub note: String,
     /// What GO tests together: the ticked routes; it takes two.
     pub start: Vec<String>,
@@ -1776,7 +1931,7 @@ fn speed(i: &Inputs, v: &Loaded) -> SpeedView {
     let t = &i.speed;
     let setup = i.setup;
     let running = i.running.unwrap_or(setup);
-    let unknown = |id: &str| Ex { code: "?".into(), name: id.into(), via: String::new(), hue: INK_FAINT };
+    let unknown = |id: &str| Ex { code: "?".into(), title: id.into(), hue: INK_FAINT, ..Ex::default() };
     // Routed exits by name, then the tailnet's other exit nodes (tested by switching Tailscale to them for the test).
     // Tests start by route id; the label is that of the route's current history.
     let mut options: Vec<(String, Ex)> = i
@@ -1785,11 +1940,11 @@ fn speed(i: &Inputs, v: &Loaded) -> SpeedView {
         .filter(|id| *id != DIRECT)
         .map(|id| (id.clone(), v.ex(&stats::id_in(id, running)).cloned().unwrap_or_else(|| unknown(id))))
         .collect();
-    options.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    options.sort_by_key(|o| o.1.name());
     options.extend(t.nodes.iter().map(|n| {
         (
             format!("{}{}", speed_test::NODE, n.ip),
-            Ex { code: "TS".into(), name: n.name.clone(), via: "Tailscale".into(), hue: INK_TEXT },
+            Ex { code: "TS".into(), title: n.name.clone(), via: "Tailscale".into(), hue: INK_TEXT, ..Ex::default() },
         )
     }));
     // Every route at once once there are two, with apps or without (those connect for the run). Two routes by the same
@@ -1798,25 +1953,27 @@ fn speed(i: &Inputs, v: &Loaded) -> SpeedView {
         .routes
         .iter()
         .map(|r| {
-            let name = if setup.routes.iter().filter(|o| o.name() == r.name()).count() > 1 {
-                format!("{} · {}", r.name(), r.source())
+            let name = r.choice_name();
+            let title = if setup.routes.iter().filter(|o| o.choice_name() == name).count() > 1 {
+                format!("{name} · {}", r.source())
             } else {
-                r.name()
+                name
             };
-            (r.id.clone(), Ex { code: r.code(), name, via: r.source(), hue: r.hue })
+            (r.id.clone(), Ex { code: r.code(), title, via: r.source(), hue: r.hue, ..Ex::default() })
         })
         .collect();
-    routed.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    routed.sort_by(|a, b| a.1.title.cmp(&b.1.title));
     // Opened from an exit's page: that exit, once it runs; never another one in its place until one is picked.
     let from = opened(i.section).1;
     let first = || options.iter().find(|o| from.is_empty() || stats::id_in(&o.0, running) == from).map(|o| o.0.clone());
     let chosen = t.chosen.map(String::from).or_else(|| if t.all.is_some() { Some(ALL.into()) } else { first() });
-    let all_mode = routed.len() >= 2 && chosen.as_deref() == Some(ALL);
+    // With no route running they can still be tested together: they connect for it.
+    let all_mode = routed.len() >= 2 && (chosen.as_deref() == Some(ALL) || t.all.is_some() || options.is_empty());
     let want = t.run.map(|r| r.exit.clone()).or(chosen);
     let picked = options.iter().find(|o| Some(&o.0) == want.as_ref());
-    let empty = i.vpn.phase != Phase::On || options.is_empty();
+    let empty = i.vpn.phase != Phase::On || options.is_empty() && !all_mode;
     let (exit, ex) = picked.map_or((String::new(), None), |(id, e)| (id.clone(), Some(e)));
-    let name = ex.map(|e| e.name.clone()).unwrap_or_default();
+    let name = ex.map(Ex::name).unwrap_or_default();
     let node = exit.starts_with(speed_test::NODE);
     let busy = t.testing || t.all.is_some_and(|a| a.phase == Stage::Deciding);
     let server = if node { None } else { i.vpn.servers.get(&exit).map(|s| s.name.clone()) };
@@ -1837,17 +1994,21 @@ fn speed(i: &Inputs, v: &Loaded) -> SpeedView {
         overline: if all_mode {
             "All routes · together".into()
         } else {
-            [ex.map(|e| e.name.clone()), server.clone().or_else(|| ex.filter(|_| node).map(|e| e.via.clone()))]
+            [ex.map(Ex::name), server.clone().or_else(|| ex.filter(|_| node).map(|e| e.via.clone()))]
                 .into_iter()
                 .flatten()
+                .collect::<IndexSet<_>>()
+                .into_iter()
                 .collect::<Vec<_>>()
                 .join(" · ")
         },
         empty,
-        why: if empty {
+        why: if empty && i.vpn.phase == Phase::On {
+            "No route is running to test.".into()
+        } else if empty {
             off_text(i.vpn.phase, "test a route's speed")
         } else if ex.is_none() && !all_mode {
-            let name = v.ex(from).map_or("This route", |e| e.name.as_str());
+            let name = v.ex(from).map_or_else(|| "This route".into(), Ex::name);
             format!("{name} isn't running now. Choose a route to test.")
         } else {
             String::new()
@@ -1862,7 +2023,7 @@ fn speed(i: &Inputs, v: &Loaded) -> SpeedView {
                 id: id.clone(),
                 code: e.code.clone(),
                 hue: e.hue,
-                name: e.name.clone(),
+                name: e.name(),
                 on: *id == exit && !all_mode,
             })
             .collect(),
@@ -1907,6 +2068,7 @@ fn speed(i: &Inputs, v: &Loaded) -> SpeedView {
             label: format!("Start speed test through {name}"),
             working: preparing,
             bloom: done,
+            enabled: !preparing,
         },
         preparing: match (preparing, r) {
             (true, Some(r)) if node && r.server.is_none() => "Switching Tailscale".into(),
@@ -1917,7 +2079,7 @@ fn speed(i: &Inputs, v: &Loaded) -> SpeedView {
         server_shown: measuring || preparing || done,
         server: ServerCard {
             place: found.map_or_else(
-                || format!("Finding one in {}…", ex.map_or("the route's country", |e| e.name.as_str())),
+                || format!("Finding one in {}…", ex.map_or_else(|| "the route's country".into(), Ex::name)),
                 |s| place(&s.city, &s.country),
             ),
             line: [
@@ -1991,6 +2153,29 @@ pub fn toggled(off: &[String], now: &[String], id: &str) -> Vec<String> {
     shown
 }
 
+/// How many routes of a failed combined run measured anything.
+fn failed_run_count(legs: &[Leg]) -> usize {
+    legs.iter().filter(|l| l.ping.is_some() || l.down.is_some() || l.up.is_some()).count()
+}
+
+/// The data a combined run may use, from each route's best solo test between the epoch days `from` and `to`, ten
+/// seconds each way; `None` for a route without one.
+fn metered_estimate(tests: &[Option<&Test>], from: i64, to: i64) -> String {
+    let missing = tests.iter().filter(|t| t.is_none()).count();
+    let bps: i64 = tests.iter().map(|t| t.map_or(1_000_000_000, |t| t.down + t.up)).sum();
+    let day = |d: i64| date(d).format("%-d %b").to_string();
+    let dates = if from == to { day(from) } else { format!("{}–{}", day(from), day(to)) };
+    let assumed = format!("Assuming 500 Mbps each way for {}", plural(missing, "route", "routes"));
+    let basis = if missing == 0 {
+        format!("Based on each route's fastest solo test ({dates})")
+    } else if missing == tests.len() {
+        format!("No solo tests ({dates}). {assumed}")
+    } else {
+        format!("Based on the fastest solo tests ({dates}). {assumed} without one")
+    };
+    format!("About {} GB in 20 seconds on this metered connection. {basis}.", fixed((bps * 10 / 8) as f64 / GB, 1))
+}
+
 /// Every routed exit at once: tick the exits, GO finds a test server for each (no test data yet), a sheet asks about an
 /// exit without one at home or a metered network, then all download together and all upload together.
 fn together(i: &Inputs, v: &Loaded, exits: &[(String, Ex)], options: &[(String, Ex)]) -> Together {
@@ -2012,15 +2197,6 @@ fn together(i: &Inputs, v: &Loaded, exits: &[(String, Ex)], options: &[(String, 
     let ran: Vec<&speed_test::Leg> = legs.iter().filter(|l| l.error.is_none()).collect();
     let (d, u) = (a.and_then(|a| a.down).map(total), a.and_then(|a| a.up).map(total));
     let active = |id: &str| setup.active_routes().iter().any(|r| r.id == id);
-    // Data a run may use: each exit's best test this period both ways for ten seconds, else 500 Mbps each way.
-    let gb = |ids: &[String]| {
-        (ids.iter()
-            .map(|id| v.tests.get(&stats::id_in(id, running)).map_or(1_000_000_000, |t| t.down + t.up))
-            .sum::<i64>()
-            * 10
-            / 8) as f64
-            / 1e9
-    };
     let left = speed_test::PER_DAY - t.tests_today;
     let nearest: Vec<String> = legs
         .iter()
@@ -2036,15 +2212,26 @@ fn together(i: &Inputs, v: &Loaded, exits: &[(String, Ex)], options: &[(String, 
         setup
             .route(Some(id))
             .and_then(|r| r.loc.country.clone())
-            .or_else(|| ex(id).map(|e| e.name.clone()))
+            .or_else(|| ex(id).map(Ex::name))
             .unwrap_or_else(|| "its country".into())
     };
     let scale = a.map_or(1, |a| a.now.max(1)) as f32;
+    let ok = if failed { failed_run_count(legs) } else { ran.len() };
+    let bytes = a.map(|a| &a.download_bytes);
+    let shared: i64 = bytes.map_or(0, |b| b.values().sum());
+    let ready = picked.len() >= 2;
+    let estimate = if a.is_some_and(|a| a.metered) && !going.is_empty() {
+        let tests: Vec<Option<&Test>> =
+            going.iter().map(|id| v.tests.get(&stats::id_in(id, running)).copied()).collect();
+        metered_estimate(&tests, v.from, v.to) + " "
+    } else {
+        String::new()
+    };
     Together {
         cards: vec![
             card("Download", d.as_ref().map(|d| d.0.clone()), format!("{} total", d.as_ref().map_or("Gbps", |d| d.1.as_str())), stage == Some(Stage::Download)),
             card("Upload", u.as_ref().map(|u| u.0.clone()), format!("{} total", u.as_ref().map_or("Gbps", |u| u.1.as_str())), upload),
-            card("Routes", Some(if a.is_none() { picked.len() } else { ran.len() }.to_string()), if done || failed { format!("of {} ran", exits.len()) } else { format!("of {}", exits.len()) }, false),
+            card("Routes", Some(if a.is_none() { picked.len() } else { ok }.to_string()), if done || failed { format!("of {} ran", exits.len()) } else { format!("of {}", exits.len()) }, false),
         ],
         measuring,
         gauge: a
@@ -2060,14 +2247,15 @@ fn together(i: &Inputs, v: &Loaded, exits: &[(String, Ex)], options: &[(String, 
         finished: done || failed,
         error: a.and_then(|a| a.error.clone()).filter(|_| done || failed).unwrap_or_default(),
         done,
-        window: format!("{} routes, same {} s", ran.len(), a.map_or(0, |a| a.window_ms / 1000)),
-        share: ran.iter().map(|l| Part { value: l.down.unwrap_or(0).max(1) as f32, hue: look(&l.exit).1 }).collect(),
+        window: format!("Download share · {} routes together for {} s", bytes.map_or(0, IndexMap::len), fixed(a.map_or(0.0, |a| a.window_ms as f64 / 1000.0), 1)),
+        share: bytes.into_iter().flatten().filter(|b| *b.1 > 0).map(|(id, b)| Part { value: *b as f32, hue: look(id).1 }).collect(),
         results: legs
             .iter()
             .map(|l| LegResult {
                 code: look(&l.exit).0,
                 hue: look(&l.exit).1,
-                name: ex(&l.exit).map_or_else(|| l.exit.clone(), |e| e.name.clone()),
+                name: ex(&l.exit).map_or_else(|| l.exit.clone(), Ex::name),
+                share: bytes.and_then(|b| b.get(&l.exit)).map(|b| format!("{}% of shared download", share_pct(*b, shared))).unwrap_or_default(),
                 line: l.error.clone().unwrap_or_else(|| format!("M-Lab {}{}", l.server.as_ref().map_or("", |s| s.city.as_str()), if l.missing { " (nearest)" } else { "" })),
                 failed: l.error.is_some(),
                 down: l.down.map_or_else(|| "—".into(), mbps),
@@ -2095,7 +2283,7 @@ fn together(i: &Inputs, v: &Loaded, exits: &[(String, Ex)], options: &[(String, 
                     id: id.clone(),
                     code: e.code.clone(),
                     hue: e.hue,
-                    name: e.name.clone(),
+                    name: e.name(),
                     sub: [Some(e.via.clone()).filter(|v| !v.is_empty()), server].into_iter().flatten().collect::<Vec<_>>().join(" · "),
                     on: !unticked.contains(id),
                     state,
@@ -2103,14 +2291,23 @@ fn together(i: &Inputs, v: &Loaded, exits: &[(String, Ex)], options: &[(String, 
                 }
             })
             .collect(),
-        nodes: options.iter().filter(|o| o.0.starts_with(speed_test::NODE)).map(|(id, e)| Choice { id: id.clone(), code: e.code.clone(), hue: INK_FAINT, name: e.name.clone(), on: false }).collect(),
+        nodes: options.iter().filter(|o| o.0.starts_with(speed_test::NODE)).map(|(id, e)| Choice { id: id.clone(), code: e.code.clone(), hue: INK_FAINT, name: e.name(), on: false }).collect(),
         go: if done || failed {
-            GoButton { text: "AGAIN".into(), size: 150, hue: INK_TEXT, label: "Test all routes together again".into(), working: false, bloom: done }
+            GoButton { text: "AGAIN".into(), size: 150, hue: INK_TEXT, label: "Test all routes together again".into(), working: false, bloom: done, enabled: true }
         } else {
-            GoButton { text: "GO".into(), size: 150, hue: INK_TEXT, label: format!("Test {} routes together", picked.len()), working, bloom: false }
+            GoButton {
+                text: "GO".into(),
+                size: 150,
+                hue: if ready { INK_TEXT } else { INK_FAINT },
+                label: if ready { format!("Test {} routes together", picked.len()) } else { "Tick at least two routes".into() },
+                working,
+                bloom: false,
+                enabled: ready && !working,
+            }
         },
+        start_error: if t.refused { "The test couldn't start. Check the connection and try again.".into() } else { String::new() },
         note: if done {
-            format!("Combined throughput on this computer. {}", if setup.prefs.stats { format!("Saved: each route as a test marked \"with {} others\", and one History row.", ran.len().saturating_sub(1)) } else { "Not saved: statistics are off.".into() })
+            format!("Combined throughput on this computer. {}", if setup.prefs.stats { format!("Saved: each route as a test marked \"with {}\", and one History row.", plural(ok.saturating_sub(1), "other", "others")) } else { "Not saved: statistics are off.".into() })
         } else if failed {
             String::new()
         } else if working {
@@ -2130,7 +2327,7 @@ fn together(i: &Inputs, v: &Loaded, exits: &[(String, Ex)], options: &[(String, 
             .iter()
             .filter(|l| l.missing || !l.usable())
             .map(|l| {
-                let name = ex(&l.exit).map_or_else(|| l.exit.clone(), |e| e.name.clone());
+                let name = ex(&l.exit).map_or_else(|| l.exit.clone(), Ex::name);
                 let city = l.server.as_ref().map_or("", |s| s.city.as_str());
                 Decision {
                     exit: l.exit.clone(),
@@ -2157,8 +2354,7 @@ fn together(i: &Inputs, v: &Loaded, exits: &[(String, Ex)], options: &[(String, 
             })
             .collect(),
         cost: format!(
-            "{}Uses {} of about {left} tests left today, as counted on this computer. Leaving the page stops the test.",
-            if a.is_some_and(|a| a.metered) { format!("On a metered connection: about {} GB in 20 seconds, from each route's best test. ", fixed(gb(&going), 1)) } else { String::new() },
+            "{estimate}Uses {} of about {left} tests left today, as counted on this computer. Leaving the page stops the test.",
             going.len()
         ),
         yes: if going.len() < 2 {
@@ -2213,7 +2409,7 @@ mod tests {
     }
 
     fn id(s: &Setup, r: &str) -> String {
-        stats::id_of(s.route(Some(r)).unwrap())
+        stats::id_in(r, s)
     }
 
     fn test(at: i64, exit: &str, down: i64, up: i64, grp: i64) -> Test {
@@ -2335,8 +2531,10 @@ mod tests {
         assert_eq!("TODAY · 11 NOV", range_label(Period::Day, today));
         assert_eq!("9–15 NOV", range_label(Period::Week, today));
         assert_eq!("1–30 NOV", range_label(Period::Month, today));
-        // A week across two months says the second.
-        assert_eq!("30–6 DEC", range_label(Period::Week, NaiveDate::from_ymd_opt(2026, 12, 2).unwrap()));
+        // A week across two months, or two years, says both.
+        assert_eq!("28 DEC–3 JAN", range_label(Period::Week, NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()));
+        assert_eq!("21–27 DEC", range_label(Period::Week, NaiveDate::from_ymd_opt(2026, 12, 27).unwrap()));
+        assert_eq!("30 NOV–6 DEC", range_label(Period::Week, NaiveDate::from_ymd_opt(2026, 12, 2).unwrap()));
         assert_eq!(
             (NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()),
             range(Period::Month, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap())
@@ -2350,6 +2548,8 @@ mod tests {
         // Opened from a route's page, they go back to it.
         assert_eq!("speed:nl@0011223344", back("history:nl@0011223344"));
         assert_eq!("tunnel:nl@0011223344", back("speed:nl@0011223344"));
+        assert_eq!("tunnel:nl@0011223344", back("flows:nl@0011223344"));
+        assert_eq!("", back("flows"));
         assert_eq!("tunnels", back("tunnel:nl@0011223344"));
         assert_eq!("", back("tunnels"));
         assert_eq!("", back("usage"));
@@ -2357,14 +2557,17 @@ mod tests {
 
     #[test]
     fn providers_name_who_carried_the_data() {
-        let ex = |via: &str| Ex { code: "NL".into(), name: "x".into(), via: via.into(), hue: 0 };
+        let ex = |via: &str| Ex { via: via.into(), ..Ex::default() };
         assert_eq!("NordVPN", provider_of("nl@1", Some(&ex("Nord"))));
         assert_eq!(
             "NordVPN",
             provider_of("nl@2", Some(&ex("Nord · OpenVPN TCP"))),
             "one provider, whatever the protocol"
         );
+        assert_eq!("AirVPN", provider_of("nl@3", Some(&ex("AirVPN · Automatic"))));
+        assert_eq!("Other · OpenVPN", provider_of("nl@4", Some(&ex("Other · OpenVPN"))), "no provider of ours: whole");
         assert_eq!("Own servers", provider_of("lab@1", Some(&ex("WireGuard"))));
+        assert_eq!("Own servers", provider_of("lab@2", Some(&ex("OpenVPN"))));
         assert_eq!("Own servers", provider_of("office@1", Some(&ex("FortiGate"))));
         assert_eq!("Own servers", provider_of("tunnel@1", Some(&ex("SOCKS5"))));
         assert_eq!("Home network", provider_of(stats::HOME, None));
@@ -2419,6 +2622,58 @@ mod tests {
         assert_eq!(4, f.view("flows", Some("gone"), SpeedInputs::default()).flows.rows.len());
     }
 
+    /// Opened from a route's page Flows shows that route's apps, and says so when it had none.
+    #[test]
+    fn a_routes_page_opens_flows_for_it_alone() {
+        let f = fixture();
+        let (us, lab) = (id(&f.setup, "us"), id(&f.setup, "lab"));
+        let v = f.view(&format!("flows:{us}"), Some(&us), SpeedInputs::default());
+        assert_eq!(("flows", us.as_str(), format!("tunnel:{us}")), (v.section.as_str(), v.from.as_str(), v.back));
+        assert_eq!((2, ""), (v.flows.rows.len(), v.flows.none.as_str()));
+        let section = format!("flows:{lab}");
+        let v = f.view(&section, Some(&lab), SpeedInputs::default()).flows;
+        assert_eq!((0, "No data for Home lab in this period."), (v.rows.len(), v.none.as_str()));
+        assert!(!v.empty && !v.pills[0].on);
+        // Back to all of them from there.
+        assert_eq!(4, f.view(&section, None, SpeedInputs::default()).flows.rows.len());
+    }
+
+    #[test]
+    fn the_bar_leaves_directs_share_empty() {
+        let data = |up, down| Bytes { up, down };
+        let parts =
+            flow_parts(&[(DIRECT.into(), data(0, 90)), ("r1".into(), data(4, 6)), ("r2".into(), data(0, 0))], |_| 7);
+        assert_eq!(vec![Part { value: 10.0, hue: 7 }, Part { value: 90.0, hue: INK_NONE }], parts);
+    }
+
+    #[test]
+    fn live_names_an_earlier_burst_after_the_route_goes_quiet() {
+        let mut samples = vec![0.0; 60];
+        assert_eq!("Now 0 kbps · peak 0 kbps", live_summary(&samples));
+        samples[39] = 4_000_000.0;
+        assert_eq!("Now 0 kbps · peak 4.0 Mbps 20 s ago", live_summary(&samples));
+        samples[59] = 5_000_000.0;
+        assert_eq!("Now 5.0 Mbps · peak 5.0 Mbps", live_summary(&samples));
+
+        let mut f = fixture();
+        f.live.down =
+            [(id(&f.setup, "us"), samples.clone()), (id(&f.setup, "nl"), vec![0.0; 60])].into_iter().collect();
+        let v = f.view("live", None, SpeedInputs::default()).live;
+        assert_eq!(
+            "Download per route, last minute: Netherlands: Now 0 kbps · peak 0 kbps, United States: Now 5.0 Mbps · peak 5.0 Mbps",
+            v.summary
+        );
+        assert_eq!(("United States", &samples), (v.rows[1].name.as_str(), &v.rows[1].spark));
+    }
+
+    #[test]
+    fn only_the_hub_and_live_use_fast_samples() {
+        assert!(shows_live_stats("") && shows_live_stats("live"));
+        for page in ["flows", "journal", "usage", "tunnels", "speed:x", "history"] {
+            assert!(!shows_live_stats(page));
+        }
+    }
+
     /// The hub lists what is on Direct too, which Flows leaves out: its card is named after its own rows.
     #[test]
     fn a_website_on_direct_is_in_the_hubs_list_alone() {
@@ -2468,7 +2723,9 @@ mod tests {
         assert_eq!("Tuesday 10 November", v.journal.date);
         assert_eq!(vec![part("5", "h"), part("30", "m")], v.journal.facts[0].parts);
         assert_eq!(vec![part("4", "h"), part("0", "m")], v.journal.facts[1].parts);
-        assert_eq!("pauses · 30 m", v.journal.facts[2].label);
+        assert_eq!("pause · 30 m", v.journal.facts[2].label);
+        assert_eq!("5 h 30 m connected, 1 pause", v.journal.summary);
+        assert_eq!(vec![0.0, 0.25, 0.5, 0.75, 1.0], v.journal.ticks);
         assert!(v.journal.has_next && v.journal.has_prev);
         assert_eq!("1 of 7 days with at least 4 h connected", v.journal.sub);
         // Until a day is picked, the last with data: today. Tomorrow is not yet.
@@ -2476,6 +2733,17 @@ mod tests {
         assert_eq!(epoch_day(NaiveDate::from_ymd_opt(2026, 11, 11).unwrap()) as i32, v.journal.day);
         assert!(!v.journal.has_next);
         assert_eq!(-1.0, v.journal.heat[v.journal.index as usize + 1]);
+    }
+
+    #[test]
+    fn the_journals_hours_follow_clock_changes() {
+        let hours = |m, d| {
+            let ticks = journal_ticks(NaiveDate::from_ymd_opt(2025, m, d).unwrap(), &crate::clock::tests::NewYork);
+            ticks.iter().map(|t| (t - ticks[0]) / 3_600_000).collect::<Vec<_>>()
+        };
+        assert_eq!(vec![0, 6, 12, 18, 24], hours(3, 8));
+        assert_eq!(vec![0, 5, 11, 17, 23], hours(3, 9));
+        assert_eq!(vec![0, 7, 13, 19, 25], hours(11, 2));
     }
 
     fn inputs(f: &Fixture) -> Inputs<'_> {
@@ -2578,6 +2846,120 @@ mod tests {
         );
         assert_eq!("600", v.history.best, "the best download is one exit's own, not the run's sum");
         assert_eq!("Nord · nl1", v.history.rows[1].line);
+        let label = v.history.rows[1].label.as_str();
+        assert!(label.contains(", Netherlands, Nord · nl1. Download 500 Mbps, upload 50.0 Mbps"), "{label}");
+        f.data.tests.truncate(1);
+        f.data.tests[0].exit = nl;
+        assert_eq!("1 test", f.view("history", None, SpeedInputs::default()).history.overline);
+    }
+
+    #[test]
+    fn history_reads_direction_units_and_ping() {
+        let t = Test { idle: 85, ..test(1, "a", 42_500_000, 9_000_000, 0) };
+        assert_eq!("Home. Download 42.5 Mbps, upload 9.0 Mbps, ping 85 milliseconds", history_summary("Home", &t));
+        assert!(history_summary("Home", &Test { idle: 1, ..t.clone() }).ends_with("ping 1 millisecond"));
+        assert!(history_summary("Home", &Test { idle: 0, ..t }).ends_with("ping unavailable"));
+    }
+
+    fn pinned(route: &str, provider: &str, name: &str, host: &str) -> Route {
+        let server = crate::model::Server { name: name.into(), host: host.into(), ..Default::default() };
+        let country = if provider == "nord" { (153, "NL", "Netherlands") } else { (0, "US", "United States") };
+        let loc = Location::country(provider, country.0, country.1, country.2);
+        Route::new(route, Location { pinned: Some(server), ..loc })
+    }
+
+    fn only(routes: Vec<Route>) -> Setup {
+        Setup { routes, ..Setup::default() }
+    }
+
+    #[test]
+    fn pins_in_one_country_keep_their_own_names() {
+        let (one, two) = (
+            only(vec![pinned("r1", "nord", "nl1", "nl1.example")]),
+            only(vec![pinned("r1", "nord", "nl2", "nl2.example")]),
+        );
+        let exits = stats_exits(&one, Some(&two), &IndexMap::new());
+        assert_eq!("nl1", exits[&stats::id_in("r1", &one)].name());
+        assert_eq!("nl2", exits[&stats::id_in("r1", &two)].name());
+    }
+
+    /// AirVPN's servers of a country share a host, so pins of two of them share a history: each keeps its own tests.
+    #[test]
+    fn a_shared_host_pin_keeps_its_tests_without_another_servers_speed() {
+        let setup = |name: &str| only(vec![pinned("entry", "airvpn", name, "us.vpn.airdns.org")]);
+        let key = stats::id_in("entry", &setup("Aladfar"));
+        assert_eq!(key, stats::id_in("entry", &setup("Aquila")));
+        let old = Test { via: "AirVPN".into(), server: "Aladfar".into(), ..test(1, &key, 100_000_000, 1, 0) };
+        let current = |name: &str| stats_exits(&setup(name), None, &IndexMap::new())[&key].clone();
+        assert!(!current("Aladfar").other_pin(&old));
+        assert!(current("Aquila").other_pin(&old));
+        assert_eq!("Aladfar", current("Aquila").for_test(&old).name());
+
+        // The page: the other server's faster test is in History under its name, and not this route's best.
+        let mut f = fixture();
+        f.setup = setup("Aquila");
+        let at = at(10, 9, 0);
+        let slower = Test { at: at + 1, server: "Aquila".into(), down: 50_000_000, ..old.clone() };
+        f.data.tests = vec![slower.clone(), Test { at, ..old.clone() }];
+        let v = f.view("history", None, SpeedInputs::default());
+        assert_eq!(("50.0", "100"), (v.tunnels.best.as_str(), v.history.best.as_str()));
+        assert!(v.history.sub.starts_with("Aladfar · "), "{}", v.history.sub);
+
+        // Its route gone, or moved elsewhere, each test still says the server it measured.
+        let kept = Exit { id: key.clone(), code: "US".into(), name: "Aquila".into(), hue: 0, via: "AirVPN".into() };
+        let stored = |e: &Exit| [(key.clone(), e.clone())].into_iter().collect::<IndexMap<_, _>>();
+        let gone = stats_exits(&only(vec![]), None, &stored(&kept))[&key].clone();
+        assert_eq!("Aladfar", gone.for_test(&old).name());
+        assert_eq!("Aquila", gone.for_test(&slower).name());
+        assert_eq!("Aquila", gone.for_test(&Test { server: String::new(), ..old.clone() }).name());
+        // Where servers have hosts of their own, the route's name stays.
+        let nord =
+            stats_exits(&only(vec![]), None, &stored(&Exit { name: "Netherlands".into(), via: "Nord".into(), ..kept }));
+        assert_eq!("Netherlands", nord[&key].for_test(&Test { via: "Nord".into(), ..old }).name());
+    }
+
+    /// A route sent through another first starts a new history: the earlier ones under its name say they are older.
+    #[test]
+    fn earlier_paths_of_a_route_read_apart_from_the_current_one() {
+        let peer = |name: &str, end: &str| {
+            WgPeer::new(name, KEY, vec!["10.0.0.2/32".into()], KEY, end, vec!["0.0.0.0/0".into()])
+        };
+        let through = |entry: &str| {
+            let exit = Route {
+                wg: Some(peer("Exit", "192.0.2.9:51820")),
+                via: Some("entry".into()),
+                ..Route::new("exit", Location::default())
+            };
+            only(vec![Route { wg: Some(peer("Entry", entry)), ..Route::new("entry", Location::default()) }, exit])
+        };
+        let (running, saved) = (through("192.0.2.1:51820"), through("192.0.2.2:51820"));
+        let (before, after) = (stats::id_in("exit", &running), stats::id_in("exit", &saved));
+        assert_ne!(before, after);
+        let stored: IndexMap<String, Exit> = ["exit@54247ea22a", before.as_str()]
+            .map(|k| {
+                (
+                    k.into(),
+                    Exit { id: k.into(), code: "WG".into(), name: "Exit".into(), hue: 0, via: "WireGuard".into() },
+                )
+            })
+            .into_iter()
+            .collect();
+        // While the change is loading both are current.
+        let during = stats_exits(&saved, Some(&running), &stored);
+        assert_eq!(("Exit".into(), "Exit".into()), (during[&before].name(), during[&after].name()));
+        let settled = stats_exits(&saved, Some(&saved), &stored);
+        assert_eq!("Exit", settled[&after].name());
+        for old in ["exit@54247ea22a", before.as_str()] {
+            assert_eq!("Exit (older data)", settled[old].name());
+            assert_eq!("Server (older data)", settled[old].label("Server"));
+            assert_eq!("WireGuard", settled[old].via);
+        }
+        // Also once it goes alone again; another name already tells them apart.
+        let mut direct = saved.clone();
+        direct.routes[1].via = None;
+        assert_eq!("Exit (older data)", stats_exits(&direct, None, &stored)[&before].name());
+        direct.routes[1].wg.as_mut().unwrap().name = "Other".into();
+        assert_eq!("Exit", stats_exits(&direct, None, &stored)[&before].name());
     }
 
     #[test]
@@ -2600,6 +2982,8 @@ mod tests {
         let unticked = ["lab".to_string(), "us".to_string()];
         let v = f.view("speed", None, SpeedInputs { chosen: Some(ALL), unticked: &unticked, ..SpeedInputs::default() });
         assert_eq!("Tick at least two routes.", v.speed.together.note);
+        let go = &v.speed.together.go;
+        assert_eq!((false, "Tick at least two routes", INK_FAINT), (go.enabled, go.label.as_str(), go.hue));
         assert_eq!("Selected 1 of 3", v.speed.together.heading);
     }
 
@@ -2771,6 +3155,7 @@ mod tests {
             elapsed_ms: 0,
             window_ms: 0,
             error: None,
+            download_bytes: IndexMap::new(),
         };
         let v = f.view("speed", None, SpeedInputs { all: Some(&all), tests_today: 37, ..SpeedInputs::default() });
         let t = &v.speed.together;
@@ -2783,7 +3168,11 @@ mod tests {
         assert_eq!("The route isn't connected. It's left out of this run.", t.decisions[1].text);
         assert!(t.decisions[0].choice && !t.decisions[1].choice);
         // Netherlands' best test this week, and 1 Gbit/s for one never tested; 3 tests left of M-Lab's 40.
-        assert!(t.cost.starts_with("On a metered connection: about 2.4 GB in 20 seconds"), "{}", t.cost);
+        assert!(
+            t.cost.starts_with("About 2.4 GB in 20 seconds on this metered connection. Based on the fastest solo tests (9 Nov–15 Nov). Assuming 500 Mbps each way for 1 route without one. Uses 2"),
+            "{}",
+            t.cost
+        );
         assert!(t.cost.contains("Uses 2 of about 3 tests left today"), "{}", t.cost);
         assert_eq!(("Start 2 together", true), (t.yes.as_str(), t.can_go));
         // Left out, it doesn't go: one exit can't run together.
@@ -2796,5 +3185,77 @@ mod tests {
         assert_eq!(("Needs two routes", false), (v.speed.together.yes.as_str(), v.speed.together.can_go));
         let v = f.view("speed", None, SpeedInputs { all: Some(&all), tests_today: 39, ..SpeedInputs::default() });
         assert_eq!("Not enough tests left", v.speed.together.yes);
+    }
+
+    /// Nothing runs: the routes can still be tested together, which connects them; a single one says there is none.
+    #[test]
+    fn with_no_route_running_all_can_still_be_tested() {
+        let mut f = fixture();
+        f.tags.clear();
+        let v = f.view("speed", None, SpeedInputs::default()).speed;
+        assert_eq!((true, false, ""), (v.all_on, v.empty, v.why.as_str()));
+        f.setup.routes.truncate(1);
+        let v = f.view("speed", None, SpeedInputs::default()).speed;
+        assert_eq!((true, "No route is running to test."), (v.empty, v.why.as_str()));
+    }
+
+    #[test]
+    fn a_finished_combined_run_shows_each_share_of_the_same_seconds() {
+        let f = fixture();
+        let leg = |id: &str, down| Leg { down: Some(down), up: Some(1_000_000), ..Leg::new(id) };
+        let mut all = All {
+            id: 1,
+            legs: vec![
+                leg("nl", 900_000_000),
+                leg("us", 100_000_000),
+                Leg { error: Some("Stopped.".into()), ..Leg::new("lab") },
+            ],
+            metered: false,
+            phase: Stage::Done,
+            now: 0,
+            down: Some(1_000_000_000),
+            up: Some(2_000_000),
+            elapsed_ms: 20_000,
+            window_ms: 8_040,
+            error: None,
+            download_bytes: [("nl".to_string(), 750), ("us".to_string(), 250)].into_iter().collect(),
+        };
+        let t = f.view("speed", None, SpeedInputs { all: Some(&all), ..Default::default() }).speed.together;
+        assert_eq!("Download share · 2 routes together for 8.0 s", t.window);
+        assert_eq!(vec![750.0, 250.0], t.share.iter().map(|p| p.value).collect::<Vec<_>>());
+        assert_eq!(
+            vec!["75% of shared download", "25% of shared download", ""],
+            t.results.iter().map(|r| r.share.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(("2", "of 3 ran"), (t.cards[2].value.as_str(), t.cards[2].unit.as_str()));
+        assert!(t.note.contains("\"with 1 other\""), "{}", t.note);
+        // One refused before it measured anything ran no route.
+        all.phase = Stage::Failed;
+        all.legs = vec![Leg::new("nl"), Leg::new("us")];
+        let t =
+            f.view("speed", None, SpeedInputs { all: Some(&all), refused: true, ..Default::default() }).speed.together;
+        assert_eq!("0", t.cards[2].value);
+        assert_eq!("The test couldn't start. Check the connection and try again.", t.start_error);
+        assert_eq!(1, failed_run_count(&[Leg { ping: Some(Ping { median: 3, low: 2, high: 4 }), ..Leg::new("a") }]));
+    }
+
+    #[test]
+    fn the_metered_estimate_names_its_days_and_the_routes_never_tested() {
+        let day = |m, d| epoch_day(NaiveDate::from_ymd_opt(2026, m, d).unwrap());
+        let (from, to) = (day(12, 1), day(12, 31));
+        let a = test(1, "a", 20_000_000, 20_000_000, 0);
+        assert_eq!(
+            "About 2.5 GB in 20 seconds on this metered connection. No solo tests (1 Dec–31 Dec). Assuming 500 Mbps each way for 2 routes.",
+            metered_estimate(&[None, None], from, to)
+        );
+        let mixed = metered_estimate(&[Some(&a), None], from, to);
+        assert!(
+            mixed.contains("1.3 GB") && mixed.ends_with("Assuming 500 Mbps each way for 1 route without one."),
+            "{mixed}"
+        );
+        assert_eq!(
+            "About 0.1 GB in 20 seconds on this metered connection. Based on each route's fastest solo test (1 Dec).",
+            metered_estimate(&[Some(&a), Some(&a)], from, from)
+        );
     }
 }

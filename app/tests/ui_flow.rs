@@ -288,7 +288,7 @@ fn week_of_traffic(s: &Setup) {
         let r = route(id);
         db.execute(
             "INSERT OR REPLACE INTO exit VALUES(?,?,?,?,?)",
-            rusqlite::params![stats::id_of(r), r.code(), r.name(), r.hue, r.source()],
+            rusqlite::params![stats::id_in(&r.id, s), r.code(), r.name(), r.hue, r.source()],
         )
         .unwrap();
     }
@@ -308,7 +308,7 @@ fn week_of_traffic(s: &Setup) {
             ("discord", "it", 2e6, 9e6),
             ("signal-desktop", "nl", 1e6, 3e6),
         ] {
-            let exit = stats::id_of(route(exit));
+            let exit = stats::id_in(exit, s);
             let (up, down) = ((up * w) as i64, (down * w) as i64);
             let e = hourly.entry((stats::hour_of(at), exit.clone())).or_default();
             (e.0, e.1) = (e.0 + up, e.1 + down);

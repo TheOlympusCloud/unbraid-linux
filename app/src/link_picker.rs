@@ -96,11 +96,16 @@ pub fn alone(setup: &Setup, links: &IndexMap<String, Link>, id: &str) -> bool {
     mine.is_none() || links.keys().filter(|o| key(o) == mine).count() <= 1
 }
 
+/// Whether several of a provider's servers can answer at one host name.
+pub(crate) fn shared_host(provider: &str) -> bool {
+    ["airvpn", "proton", "proton-free"].contains(&provider)
+}
+
 /// A pinned server as its provider finds it again: by host name, and where many servers share one (AirVPN has one per
 /// country), by name too. Proton VPN also names several servers per host, but finds one again by its address too, so it
 /// isn't among the providers with `shared_hosts`.
-fn pin_key(provider: &str, s: &Server) -> String {
-    let name = if ["airvpn", "proton", "proton-free"].contains(&provider) { s.name.as_str() } else { "" };
+pub(crate) fn pin_key(provider: &str, s: &Server) -> String {
+    let name = if shared_host(provider) { s.name.as_str() } else { "" };
     format!("{provider}|{}|{name}", s.host)
 }
 

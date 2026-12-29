@@ -335,7 +335,9 @@ export component LiveArea {
     in property <string> unit;
     in property <string> summary;
     private property <int> n: self.series.length > 0 ? self.series[0].values.length : 0;
-    private property <length> plot-width: self.width - 48px;
+    private property <length> plot-width: self.width - 24px;
+    // Over the plot, for the scale's label.
+    private property <length> head: 20px;
     private property <float> drawn;
     // Drawn in once; all at once with the desktop's animations off, even if they go off mid-draw.
     private property <float> reveal: Motion.reduced ? 1 : self.drawn;
@@ -350,9 +352,9 @@ export component LiveArea {
         return Math.round(root.plot-width * i / max(root.n - 1, 1) / 1px) * 1px;
     }
     pure function py(v: float) -> length {
-        return root.height - root.height * clamp(v / max(root.cap, 0.000001), 0, 1);
+        return root.height - (root.height - root.head) * clamp(v / max(root.cap, 0.000001), 0, 1);
     }
-    height: 120px;
+    height: 140px;
     accessible-role: image;
     accessible-label: root.summary;
     // It sweeps in from the left once, like every chart; new samples then update in place.
@@ -370,6 +372,17 @@ export component LiveArea {
                 b0: root.py(Charts.stack-below(root.series, j, i));
                 b1: root.py(Charts.stack-below(root.series, j, i + 1));
                 ink: s.color.with-alpha(0.85);
+            }
+        }
+        // A thin line in the card's colour keeps one area from the next.
+        for s[j] in root.series: Rectangle {
+            for i in (j > 0 ? max(root.n - 1, 0) : 0): Segment {
+                x0: root.px(i);
+                y0: root.py(Charts.stack-below(root.series, j, i));
+                x1: root.px(i + 1);
+                y1: root.py(Charts.stack-below(root.series, j, i + 1));
+                ink: Ink.surface-top;
+                thickness: 1px;
             }
         }
         for i in max(root.n - 1, 0): Segment {
@@ -514,7 +527,22 @@ export component Heatmap {
     }
 }
 
-// A day as a 24 h track: protected in green, paused in the accent.
+// A stretch on a day's track: connected along its top, a pause lower and thinner, so shape tells them apart too.
+export component Interval {
+    in property <DaySpan> span;
+    // How much of it is drawn.
+    in property <float> p: 1;
+    Rectangle {
+        x: root.width * root.span.from;
+        y: root.height * (root.span.paused ? 0.7 : 0);
+        width: max(root.width * (root.span.to - root.span.from) * root.p, 2px);
+        height: root.height * (root.span.paused ? 0.3 : 0.6);
+        border-radius: min(self.height / 2, 6px);
+        background: root.span.paused ? Ink.accent : Ink.good;
+    }
+}
+
+// A day's track: connected in green, paused in the accent, off where neither is.
 export component Timeline inherits Rectangle {
     in property <[DaySpan]> spans;
     in property <string> summary;
@@ -533,13 +561,11 @@ export component Timeline inherits Rectangle {
     background: Ink.surface-top;
     accessible-role: image;
     accessible-label: root.summary;
-    for span in root.spans: Rectangle {
-        x: parent.width * span.from;
-        y: 0;
-        width: max(parent.width * (span.to - span.from) * root.p, 2px);
-        height: parent.height;
-        border-radius: 6px;
-        background: span.paused ? Ink.accent : Ink.good;
+    for span in root.spans: Interval {
+        width: root.width;
+        height: root.height;
+        span: span;
+        p: root.p;
     }
 }
 

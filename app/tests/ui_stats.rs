@@ -85,7 +85,15 @@ fn columns(page: &StatsPage, v: &[Vec<logic::Part>]) -> ModelRc<ModelRc<ChartPar
 }
 
 fn go_button(g: &logic::GoButton) -> GoButton {
-    GoButton { text: s(&g.text), size: g.size, hue: g.hue, label: s(&g.label), working: g.working, bloom: g.bloom }
+    GoButton {
+        text: s(&g.text),
+        size: g.size,
+        hue: g.hue,
+        label: s(&g.label),
+        working: g.working,
+        bloom: g.bloom,
+        enabled: g.enabled,
+    }
 }
 
 fn gauge(g: &logic::Gauge) -> Gauge {
@@ -157,6 +165,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
                         hue: r.hue,
                         name: s(&r.name),
                         line: s(&r.line),
+                        share: s(&r.share),
                         failed: r.failed,
                         down: s(&r.down),
                         up: s(&r.up),
@@ -183,6 +192,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
             ),
             nodes: choices(&t.nodes),
             go: go_button(&t.go),
+            start_error: s(&t.start_error),
             note: s(&t.note),
             start: strings(&t.start),
             deciding: t.deciding,
@@ -303,7 +313,14 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         rows: list(
             l.rows
                 .iter()
-                .map(|r| LiveRow { code: s(&r.code), hue: r.hue, name: s(&r.name), via: s(&r.via), now: num(&r.now) })
+                .map(|r| LiveRow {
+                    code: s(&r.code),
+                    hue: r.hue,
+                    name: s(&r.name),
+                    via: s(&r.via),
+                    spark: list(r.spark.clone()),
+                    line: s(&r.line),
+                })
                 .collect(),
         ),
     });
@@ -353,6 +370,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
                 })
                 .collect(),
         ),
+        none: s(&f.none),
         more: s(&f.more),
     });
     let j = &v.journal;
@@ -368,6 +386,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         has_prev: j.has_prev,
         has_next: j.has_next,
         spans: list(j.spans.iter().map(|x| DaySpan { from: x.from, to: x.to, paused: x.paused }).collect()),
+        ticks: list(j.ticks.clone()),
         summary: s(&j.summary),
         facts: list(j.facts.iter().map(|x| Fact { parts: nums(&x.parts), label: s(&x.label) }).collect()),
     });
@@ -432,6 +451,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
                     up: s(&r.up),
                     ping: s(&r.ping),
                     line: s(&r.line),
+                    label: s(&r.label),
                     members: list(
                         r.members
                             .iter()
@@ -442,6 +462,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
                                 down: s(&m.down),
                                 up: s(&m.up),
                                 ping: s(&m.ping),
+                                label: s(&m.label),
                             })
                             .collect(),
                     ),
@@ -477,7 +498,7 @@ fn now() -> NaiveDateTime {
 /// lighter at night; as the window reads it for `period`.
 fn week_of_traffic(s: &Setup, period: Period) -> Data {
     let now_ms = Local.from_local_datetime(&now()).earliest().expect("a local time").timestamp_millis();
-    let exit = |id: &str| stats::id_of(s.route(Some(id)).expect("a route"));
+    let exit = |id: &str| stats::id_in(id, s);
     let apps = [
         ("firefox", "us", 3e6, 60e6),
         ("spotify", "it", 1e6, 24e6),
@@ -579,7 +600,7 @@ impl World {
             live: &self.live,
             labels: &labels(),
             has_data: true,
-            flows_exit: None,
+            flows_exit: Some(logic::opened(section).1).filter(|e| section.starts_with("flows:") && !e.is_empty()),
             flows_all: false,
             asked: self.asked.as_ref(),
             journal_day,
@@ -622,7 +643,7 @@ fn test(at: i64, exit: &str, server: &str, down: f64, up: f64, ping: i32, run: (
 fn connected() -> World {
     let setup = set_up();
     let mut data = week_of_traffic(&setup, Period::Week);
-    let id = |r: &str| stats::id_of(setup.route(Some(r)).expect("a route"));
+    let id = |r: &str| stats::id_in(r, &setup);
     let (nl, us, it) = (id("nl"), id("us"), id("it"));
     let together = ms(10, 21, 0);
     data.tests = vec![
@@ -704,6 +725,7 @@ const SURFACE: [u8; 3] = [0x17, 0x1b, 0x1e];
 const SURFACE_TOP: [u8; 3] = [0x23, 0x2a, 0x2e];
 const ACCENT_CONTAINER: [u8; 3] = [0x3a, 0x2a, 0x1f];
 const ACCENT: [u8; 3] = [0xff, 0xa6, 0x6b];
+const GOOD: [u8; 3] = [0x8e, 0xe0, 0xa8];
 
 /// The hub, as approved: dark and light at the default size, and at the smallest window with the sidebar a rail.
 #[test]
@@ -754,9 +776,10 @@ fn sections() {
     headless();
     let dir = shots_dir();
     let w = connected();
-    let nl = stats::id_of(w.setup.route(Some("nl")).expect("a route"));
+    let nl = stats::id_in("nl", &w.setup);
     let tuesday = logic::epoch_day(NaiveDate::from_ymd_opt(2026, 11, 10).expect("a date"));
     let tunnel = format!("tunnel:{nl}");
+    let its_apps = format!("flows:{nl}");
     for (section, file, day) in [
         ("", "stats-connected.png", None),
         ("live", "stats-live.png", None),
@@ -764,6 +787,7 @@ fn sections() {
         ("journal", "stats-journal.png", Some(tuesday)),
         ("tunnels", "stats-tunnels.png", None),
         (tunnel.as_str(), "stats-tunnel.png", None),
+        (its_apps.as_str(), "stats-tunnel-flows.png", None),
         ("history", "stats-history.png", None),
     ] {
         let v = w.view(Period::Week, section, day);
@@ -787,7 +811,12 @@ fn sections() {
                     .map(|f| f.parts.iter().map(|p| format!("{} {}", p.value, p.unit)).collect::<Vec<_>>().join(" "))
                     .collect::<Vec<_>>()
             );
-            assert_eq!("pauses · 25 m", v.journal.facts[2].label);
+            assert_eq!("pause · 25 m", v.journal.facts[2].label);
+            assert_eq!(GOOD, at(&px, 1280, 305, 626), "{file}: connected in the key");
+            assert_eq!(ACCENT, at(&px, 1280, 410, 637), "{file}: paused in the key");
+            let row = |y: u32, ink: [u8; 3]| (296..1116).filter(|x| at(&px, 1280, *x, y) == ink).count();
+            assert!((440..470).contains(&row(574, GOOD)), "{file}: 13 h 20 m of the track: {}", row(574, GOOD));
+            assert!((8..18).contains(&row(585, ACCENT)), "{file}: 25 m of the track: {}", row(585, ACCENT));
         }
         if section == "history" {
             assert_eq!("6 tests", v.history.overline);
@@ -801,7 +830,7 @@ fn sections() {
 fn websites_in_flows() {
     headless();
     let mut w = connected();
-    let exit = |id: &str| stats::id_of(w.setup.route(Some(id)).expect("a route"));
+    let exit = |id: &str| stats::id_in(id, &w.setup);
     w.data.apps.extend([
         ("site:video.example".into(), exit("it"), 900_000_000),
         ("site:xn--bcher-kva.example".into(), exit("us"), 160_000_000),
@@ -820,7 +849,7 @@ fn a_servers_measurements() {
     let mut w = connected();
     w.setup.routes.iter_mut().find(|r| r.id == "nl").expect("a route").loc.provider = "airvpn".into();
     w.data.servers = vec![("Chara".into(), 820_000_000), ("Aladfar".into(), 310_000_000)];
-    let id = stats::id_of(w.setup.route(Some("nl")).expect("a route"));
+    let id = stats::id_in("nl", &w.setup);
     let section = format!("tunnel:{id}");
     let mut shown = |answer: Option<Option<Quality>>, asked: bool, file: &str| {
         w.asked = asked.then(|| logic::Asked { id: id.clone(), server: "Chara".into(), answer });
@@ -973,8 +1002,9 @@ fn combined(phase: Stage, legs: Vec<Leg>) -> All {
         down: None,
         up: None,
         elapsed_ms: 7_200,
-        window_ms: 9_400,
+        window_ms: 8_000,
         error: None,
+        download_bytes: IndexMap::new(),
     }
 }
 
@@ -1004,6 +1034,7 @@ fn speed() {
     let all_done = All {
         down: Some(1_284_000_000),
         up: Some(302_000_000),
+        download_bytes: [("nl", 611), ("us", 402), ("it", 270)].map(|(id, mb)| (id.to_string(), mb * 1_000_000)).into(),
         ..combined(
             Stage::Done,
             vec![
@@ -1071,7 +1102,9 @@ fn speed() {
                 click(&shot, 706.0, 660.0);
                 whole_sheet(&render(&shot, 1280, 800, &dir.join("stats-mlab.png")));
             }
-            "stats-speed-all-done.png" => assert_eq!("3 routes, same 9 s", v.speed.together.window),
+            "stats-speed-all-done.png" => {
+                assert_eq!("Download share · 3 routes together for 8.0 s", v.speed.together.window)
+            }
             "stats-speed-deciding.png" => {
                 assert_eq!(
                     vec!["lab"],
