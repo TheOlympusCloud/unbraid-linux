@@ -191,6 +191,7 @@ pub fn pick<'p>(
     let mut used = avoid.clone();
     let mut out: IndexMap<String, Link> = IndexMap::new();
     let mut blocked: IndexMap<String, Error> = IndexMap::new();
+    let other_nodes = setup.other_nodes();
     for r in setup.active_routes() {
         if let Some(e) = refused.get(&r.id) {
             blocked.insert(r.id.clone(), e.clone());
@@ -209,6 +210,11 @@ pub fn pick<'p>(
         // Before its provider is asked anything: PIA's set-up would contact the server directly.
         if let Some(why) = setup.via_problem_with(r, providers) {
             blocked.insert(r.id.clone(), Error::Via(why));
+            continue;
+        }
+        // As a refused sign-in: only an edit changes it, so it is never tried again, and one that ran stops at once.
+        if let Some(why) = other_nodes.get(&r.id) {
+            blocked.insert(r.id.clone(), Error::Auth { message: why.clone(), url: None });
             continue;
         }
         if let Some(why) = setup.proxy_problem(r) {
@@ -1507,6 +1513,26 @@ mod tests {
         );
         assert!(
             leaves_direct(Some(&one), &off, &IndexSet::new()) && !leaves_direct(Some(&one), &one, &IndexSet::new())
+        );
+    }
+
+    /// A route on another Tailscale exit node than the one in use is blocked with the reason, not tried again; the others
+    /// run.
+    #[test]
+    fn a_second_exit_node_is_blocked_with_the_reason() {
+        let ts = |id: &str, node: &str| Route { ts_exit: Some(node.into()), ..Route::new(id, Location::default()) };
+        let mut s = setup(vec![ts("pi", "100.64.0.1"), ts("nas", "100.64.0.2"), ts("pi2", "100.64.0.1")]);
+        s.default_route = "nas".into();
+        s.apps.insert("app.pi".into(), "pi".into());
+        let p = Fake::new(vec![]);
+        let out = pick_from(&s, &p, &none(), &[]);
+        assert_eq!(vec!["nas"], out.links.keys().collect::<Vec<_>>());
+        assert_eq!(vec!["pi", "pi2"], out.blocked.keys().collect::<Vec<_>>());
+        let Error::Auth { message, .. } = &out.blocked["pi"] else { panic!("{:?}", out.blocked["pi"]) };
+        let nas = s.route(Some("nas")).unwrap().name();
+        assert!(
+            message.contains(&format!("one exit node at a time, now the one of {nas}. Choose the same")),
+            "{message}"
         );
     }
 
