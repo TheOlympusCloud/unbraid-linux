@@ -34,7 +34,7 @@ use crate::model::{
 use crate::prefs::SharedPreferences;
 use crate::providers::nord_api::GroupPlaces;
 use crate::providers::proton::{self, ProtonVpn};
-use crate::providers::{self, Field, PROTECT, Provider, nord, proton_auth, proton_directory};
+use crate::providers::{self, DISGUISE_OPT, Field, PROTECT, Provider, mullvad, nord, proton_auth, proton_directory};
 use crate::store::Store;
 use crate::ts_login::{self, SignIn};
 use crate::ui::apps::AppInfo;
@@ -358,6 +358,12 @@ async fn count_due(shown: &mut watch::Receiver<bool>, due: i64) -> Result<(), wa
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The settings that decide which places `provider` lists: only Mullvad has any. It filters them by who owns the
+/// server, and has another list with Disguise on.
+fn country_opts(s: &Setup, provider: &str) -> [Option<String>; 2] {
+    [mullvad::OWNED, DISGUISE_OPT].map(|k| s.opt(provider, k).filter(|_| provider == "mullvad"))
 }
 
 fn now_ms() -> i64 {
@@ -1184,9 +1190,9 @@ impl Ui {
     /// Reads `provider`'s countries again; none while signed out of it. [`Ui::fetches`] says how it goes.
     pub fn refresh_countries(self: &Arc<Self>, provider: &str) {
         let Some(p) = providers::get(provider) else { return };
-        // What a list depends on: the account, and the provider page's settings (Mullvad-owned only).
+        // What a list depends on: the account, and some of Mullvad's settings.
         let id = p.id();
-        let wants = |ui: &Ui| (ui.store.current_accounts().get(id).cloned(), ui.store.current().opts.get(id).cloned());
+        let wants = |ui: &Ui| (ui.store.current_accounts().get(id).cloned(), country_opts(&ui.store.current(), id));
         let start = |f: &mut IndexMap<_, _>| f.insert(id.to_string(), Fetch::Loading) != Some(Fetch::Loading);
         // One at a time: a Retry while one is under way starts no second.
         if wants(self).0.is_none() || !self.fetches.send_if_modified(start) {
@@ -1199,8 +1205,7 @@ impl Ui {
                 let asked = wants(&ui);
                 // An empty reply is no list: it never takes the place of one read before.
                 let some = |c: Vec<Country>| {
-                    let none = || Error::Fail(format!("{} lists no servers right now. Try again later", p.name()));
-                    if c.is_empty() { Err(none()) } else { Ok(c) }
+                    if c.is_empty() { Err(Error::Fail("No locations returned.".into())) } else { Ok(c) }
                 };
                 let got = asked.0.as_ref().map(|account| p.countries(account).and_then(some));
                 if let Some(Ok(c)) = &got {
@@ -2238,19 +2243,21 @@ impl Ui {
         });
     }
 
-    /// One setting on `provider`'s page. A page setting can change which servers a provider lists (Mullvad-owned only),
-    /// so its countries are read again.
+    /// One setting on `provider`'s page. One that changes which servers a provider lists has its countries read again.
     pub fn set_opt(self: &Arc<Self>, provider: &str, key: &str, value: &str) {
         // Part of the account: signing out takes it along.
         if key == proton::SWITCH {
             return self.set_third_party_list(provider, value == "on");
         }
+        let before = country_opts(&self.store.current(), provider);
         self.store.edit(|s| {
             let mut n = s.clone();
             n.opts.entry(provider.into()).or_default().insert(key.into(), value.into());
             n
         });
-        self.refresh_countries(provider);
+        if country_opts(&self.store.current(), provider) != before {
+            self.refresh_countries(provider);
+        }
     }
 
     pub fn toggle_favorite(&self, loc: &Location) {
@@ -3202,7 +3209,23 @@ pub(crate) mod tests {
         assert_eq!(None, w.setup().routes[1].filter, "as NordVPN's page has it: the route follows the page");
     }
 
-    /// A server list that couldn't be read says why. One is read at a time, and again when a setting it depends on
+    /// Only what changes the places a provider lists has them read again.
+    #[test]
+    fn only_mullvads_list_depends_on_settings() {
+        let with = |provider: &str, key: &str, value: &str| {
+            let mut s = base();
+            s.opts.insert(provider.into(), IndexMap::from([(key.to_string(), value.to_string())]));
+            s
+        };
+        let changes = |provider: &str, key: &str, value: &str| {
+            country_opts(&base(), provider) != country_opts(&with(provider, key, value), provider)
+        };
+        assert!(changes("mullvad", mullvad::OWNED, "on") && changes("mullvad", DISGUISE_OPT, "shadowsocks"));
+        assert!(!changes("mullvad", mullvad::OWNED, "off") && !changes("mullvad", DISGUISE_OPT, "off"), "the defaults");
+        assert!(!changes("mullvad", PROTECT, "on") && !changes("ivpn", DISGUISE_OPT, "shadowsocks"));
+    }
+
+    /// A server list that couldn't be read says why. One is read at a time, and again when the account it depends on
     /// changed meanwhile.
     #[test]
     fn a_failed_list_says_why() {
@@ -3217,7 +3240,9 @@ pub(crate) mod tests {
         let n = reads.clone();
         *airvpn::STATUS.write().unwrap() = Arc::new(move || {
             if n.fetch_add(1, Ordering::SeqCst) == 0 {
-                ui.upgrade().unwrap().set_opt("airvpn", "a setting", "on");
+                let ui = ui.upgrade().unwrap();
+                ui.set_opt("airvpn", "a setting", "on"); // no list depends on it
+                ui.store.edit_account("airvpn", |a| Some(a.replace("1637", "1638")));
             }
             Ok(crate::providers::tests::fixture("providers/airvpn_status.json"))
         });
@@ -3231,7 +3256,7 @@ pub(crate) mod tests {
         *airvpn::STATUS.write().unwrap() = Arc::new(|| Ok(r#"{"servers":[]}"#.into()));
         *airvpn::CATALOGUE.write().unwrap() = Arc::new(|| Ok(vec![]));
         w.ui.refresh_countries("airvpn");
-        until("empty", || fetch() == Some(Fetch::Failed("AirVPN lists no servers right now. Try again later".into())));
+        until("empty", || fetch() == Some(Fetch::Failed("No locations returned.".into())));
         assert_eq!(read, list());
         w.ui.fetches.send_modify(IndexMap::clear);
         w.ui.refresh_countries("mullvad");
