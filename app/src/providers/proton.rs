@@ -1558,8 +1558,7 @@ pub(crate) mod tests {
         all
     }
 
-    /// The form's sign-in to Proton, its code asked for and turned down once, gives a bare key its servers without the
-    /// third-party list. A server of that list is used only as it is there now.
+    /// Two routes of one start read the list once; one that failed isn't kept.
     #[test]
     fn proton_routes_share_one_successful_list_read() {
         let body = format!(
@@ -1699,6 +1698,8 @@ pub(crate) mod tests {
         }
     }
 
+    /// The form's sign-in to Proton, its code asked for and turned down once, gives a bare key its servers without the
+    /// third-party list. A server of that list is used only as it is there now.
     #[test]
     fn verified_setup_imports_an_existing_bare_key_without_third_party_consent() {
         let uid = "uid-setup";

@@ -433,8 +433,7 @@ pub const IMPORTS: &[ImportGuide] = &[
 pub type Protocol = (Option<&'static str>, &'static str, &'static str);
 
 /// Provider id → when it was last signed in to or given a new key ([`elapsed_realtime`], which no change of the
-/// computer's time moves), in this process: that key may still be spreading
-/// ([`Provider::key_setup_ms`]).
+/// computer's time moves), in this process: that key may still be spreading ([`Provider::key_setup_ms`]).
 pub static SIGNED_IN_AT: LazyLock<Mutex<HashMap<String, i64>>> = LazyLock::new(Default::default);
 
 /// Providers whose key is still being set up at `now` ([`elapsed_realtime`]).

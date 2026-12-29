@@ -1626,7 +1626,6 @@ mod tests {
         assert_ne!(gone_key(&pin("Aladfar")), gone_key(&pin("Aquila")));
     }
 
-    /// Gone for its protocol only: a NordVPN server missing from one protocol's list leaves routes on another running.
     /// Nord routes of a server type that few servers have, picked with the tunnels kept by an earlier pick.
     fn nord_pick(
         loc: &Location,
@@ -1735,6 +1734,7 @@ mod tests {
         assert!(matches!(&out.blocked["quic"], Error::Unsupported(m) if m.contains("WebSocket")));
     }
 
+    /// Gone for its protocol only: a NordVPN server missing from one protocol's list leaves routes on another running.
     #[test]
     fn a_server_is_gone_for_its_protocol() {
         let nord = |protocol: Option<&str>, name: &str| {

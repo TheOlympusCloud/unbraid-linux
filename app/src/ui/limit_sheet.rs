@@ -17,24 +17,20 @@ pub fn view(text: &str, server: Option<&str>) -> LimitSheetView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::{Over, warning};
 
     /// The warning as written, and the offer only with a server to share.
     #[test]
     fn question_and_offer() {
-        let text = {
-            use crate::limits::{Over, warning};
-            warning(
-                "NordVPN",
-                &Over {
-                    provider: "nord".into(),
-                    limit: 10,
-                    n: 11,
-                    unit: "connection".into(),
-                    others: 0,
-                    no_fixed_cap: false,
-                },
-            )
+        let over = Over {
+            provider: "nord".into(),
+            limit: 10,
+            n: 11,
+            unit: "connection".into(),
+            others: 0,
+            no_fixed_cap: false,
         };
+        let text = warning("NordVPN", &over);
         assert_eq!(
             LimitSheetView { text: text.clone(), share: "Use nl1256 for both routes".into() },
             view(&text, Some("nl1256"))
