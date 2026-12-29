@@ -570,7 +570,8 @@ each app, route and server carried and when you were connected. They count each 
 and no other site.
 
 A route keeps one history for as long as the same thing carries it. Moved to another provider or server, or sent through
-another route first, it starts a new one, and the earlier figures stay beside it as *(older data)*.
+another route first, it starts a new one. The earlier figures stay beside it, marked *(older data)* if both would have
+the same name.
 
 Statistics from version 2.8.2 left websites out. If you turned them on there, Stats asks once whether to record these
 websites as well. Until you answer, and after a no, their data counts under the app that opened them and no website is
