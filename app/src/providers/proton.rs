@@ -803,7 +803,7 @@ impl KeyProvider for ProtonVpn {
     }
 
     fn entries(&self, _a: &Account) -> Result<Vec<Entry>> {
-        Ok(self.filtered(catalog::fetch("protonvpn", "wireguard")?))
+        Ok(self.filtered(catalog::proton_servers()?))
     }
 }
 
@@ -1560,6 +1560,31 @@ pub(crate) mod tests {
 
     /// The form's sign-in to Proton, its code asked for and turned down once, gives a bare key its servers without the
     /// third-party list. A server of that list is used only as it is there now.
+    #[test]
+    fn proton_routes_share_one_successful_list_read() {
+        let body = format!(
+            r#"{{"servers":[{{"vpn":"wireguard","country":"Germany","server_name":"DE#1","hostname":"one.example","wgpubkey":"{SERVER_KEY}","ips":["203.0.113.1"]}}]}}"#
+        );
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        let answer = move |_: &str| {
+            count.set(count.get() + 1);
+            if count.get() == 1 { (503, String::new()) } else { (200, body.clone()) }
+        };
+        crate::http::fake::answering(answer, || {
+            assert!(catalog::proton_servers().is_err());
+            assert_eq!(1, catalog::proton_servers().unwrap().len());
+            assert_eq!(1, catalog::proton_servers().unwrap().len());
+            assert_eq!(2, reads.get(), "a failed read is asked for again, a list isn't");
+            let mut recent = catalog::recent().lock().unwrap();
+            let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31)).unwrap();
+            recent.as_mut().unwrap().0 = long_ago;
+            drop(recent);
+            catalog::proton_servers().unwrap();
+            assert_eq!(3, reads.get());
+        });
+    }
+
     #[test]
     fn configured_and_catalogue_favourites_keep_separate_identities() {
         for p in both() {

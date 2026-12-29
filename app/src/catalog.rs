@@ -11,7 +11,8 @@ use indexmap::IndexMap;
 use rand::seq::SliceRandom;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::{LazyLock, PoisonError, RwLock};
+use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 const BASE: &str = "https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/";
 
@@ -81,6 +82,34 @@ static PUBLISHED: RwLock<Option<Published>> = RwLock::new(None);
 /// returns nothing: a date never fails a lookup.
 pub fn set_published(f: impl Fn(&str, i64) + Send + Sync + 'static) {
     *PUBLISHED.write().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(f));
+}
+
+type Recent = Mutex<Option<(Instant, Vec<Entry>)>>;
+
+#[cfg(not(test))]
+fn recent() -> &'static Recent {
+    static PROTON: Recent = Mutex::new(None);
+    &PROTON
+}
+
+/// Each test its own: they answer with lists of their own.
+#[cfg(test)]
+pub(crate) fn recent() -> &'static Recent {
+    thread_local!(static PROTON: &'static Recent = Box::leak(Box::default()));
+    PROTON.with(|p| *p)
+}
+
+/// Proton VPN's WireGuard servers. A list read in the last 30 s is used again: every route of a start asks for it.
+pub fn proton_servers() -> Result<Vec<Entry>> {
+    let recent = || recent().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, list)) = recent().as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(30)) {
+        return Ok(list.clone());
+    }
+    let list = fetch("protonvpn", "wireguard")?;
+    if !list.is_empty() {
+        *recent() = Some((Instant::now(), list.clone()));
+    }
+    Ok(list)
 }
 
 /// `name` is the gluetun file name, e.g. "protonvpn". `vpn` keeps "wireguard" or "openvpn" servers with an IPv4.
