@@ -55,9 +55,9 @@ index b649daf..c9cb2db 100644
 -	TaildropReceive            bool                       `json:"taildrop_receive,omitempty"`
 +	TaildropReceive            *bool                      `json:"taildrop_receive,omitempty"` // Unbraid: on unless false
  	TaildropMinFreeBytes       int64                      `json:"taildrop_min_free_bytes,omitempty"`
+ 	Inbound                    bool                       `json:"inbound,omitempty"`
  }
- 
-@@ -75,6 +75,8 @@ type TailscaleDNSServerOptions struct {
+@@ -76,6 +76,8 @@ type TailscaleDNSServerOptions struct {
  	Endpoint               string `json:"endpoint,omitempty"`
  	AcceptDefaultResolvers bool   `json:"accept_default_resolvers,omitempty"`
  	AcceptSearchDomain     bool   `json:"accept_search_domain,omitempty"`
@@ -217,17 +217,19 @@ index fd71166..fd66794 100644
  			t.Fatalf("%s: got %d, want 403", setup.name, w.Code)
 diff --git a/protocol/tailscale/unbraid_linux_test.go b/protocol/tailscale/unbraid_linux_test.go
 new file mode 100644
-index 0000000..f73c0e8
+index 0000000..97739b2
 --- /dev/null
 +++ b/protocol/tailscale/unbraid_linux_test.go
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,260 @@
 +//go:build with_gvisor
 +
 +package tailscale
 +
 +import (
 +	"context"
++	"fmt"
 +	"net/http"
++	"net/http/httptest"
 +	"net/netip"
 +	"os"
 +	"path/filepath"
@@ -241,12 +243,26 @@ index 0000000..f73c0e8
 +	"github.com/sagernet/sing-box/option"
 +	"github.com/sagernet/sing/common/control"
 +	"github.com/sagernet/sing/common/json"
++	N "github.com/sagernet/sing/common/network"
 +	"github.com/sagernet/sing/service"
++	"github.com/sagernet/tailscale/control/controlclient"
++	"github.com/sagernet/tailscale/ipn/ipnlocal"
++	"github.com/sagernet/tailscale/ipn/store/mem"
 +	"github.com/sagernet/tailscale/net/dns"
++	"github.com/sagernet/tailscale/net/netmon"
++	"github.com/sagernet/tailscale/net/tsdial"
 +	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/tsd"
 +	"github.com/sagernet/tailscale/tsnet"
 +	"github.com/sagernet/tailscale/types/dnstype"
++	"github.com/sagernet/tailscale/types/key"
++	tsLogger "github.com/sagernet/tailscale/types/logger"
++	"github.com/sagernet/tailscale/types/logid"
++	"github.com/sagernet/tailscale/types/netmap"
++	"github.com/sagernet/tailscale/types/views"
 +	"github.com/sagernet/tailscale/util/dnsname"
++	"github.com/sagernet/tailscale/wgengine"
++	"github.com/sagernet/tailscale/wgengine/filter"
 +	"github.com/sagernet/tailscale/wgengine/router"
 +
 +	mDNS "github.com/miekg/dns"
@@ -283,6 +299,103 @@ index 0000000..f73c0e8
 +				t.Fatalf("saved %q, %v", saved, err)
 +			}
 +		})
++	}
++}
++
++// tailnetPeer is a node of a real list, as Tailscale's own handler sees the one that sends.
++type tailnetPeer struct {
++	*fakePeerAPI
++	node tailcfg.NodeView
++}
++
++func (p tailnetPeer) Peer() tailcfg.NodeView { return p.node }
++func (p tailnetPeer) IsSelfUntagged() bool   { return !p.node.IsTagged() && p.node.User() == 11 }
++func (p tailnetPeer) PeerCaps() tailcfg.PeerCapMap {
++	return p.backend.PeerCaps(p.node.Addresses().At(0).Addr())
++}
++
++// Unbraid: while files are received, every packet's source is checked against the list of nodes. A tagged server the
++// tailnet's rules let send files belongs to nobody, and still passes both that check and the one for the file. Another
++// device can't pass as it.
++func TestUnbraidTaildropFromTaggedDeviceWithSourceCheck(t *testing.T) {
++	system := tsd.NewSystem()
++	monitor, err := netmon.New(system.Bus.Get(), tsLogger.Discard, N.SystemDialer)
++	if err != nil {
++		t.Fatal(err)
++	}
++	system.Set(monitor)
++	system.Set(&tsdial.Dialer{Logf: tsLogger.Discard})
++	system.Dialer.Get().SetNetMon(monitor)
++	system.Dialer.Get().SetBus(system.Bus.Get())
++	system.Set(new(mem.Store))
++	engine, err := wgengine.NewUserspaceEngine(tsLogger.Discard, wgengine.Config{
++		NetMon: monitor, Dialer: system.Dialer.Get(), SetSubsystem: system.Set, HealthTracker: system.HealthTracker.Get(),
++		Metrics: system.UserMetricsRegistry(), EventBus: system.Bus.Get(),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(engine.Close)
++	system.Set(engine)
++	backend, err := ipnlocal.NewLocalBackend(tsLogger.Discard, logid.PublicID{}, system, 0, nil, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(backend.Shutdown)
++
++	node := func(id tailcfg.NodeID, user tailcfg.UserID, tags ...string) *tailcfg.Node {
++		return &tailcfg.Node{
++			ID: id, StableID: tailcfg.StableNodeID(fmt.Sprint(id)), Key: key.NewNode().Public(), User: user, Tags: tags,
++			Addresses: inPrefixes(int(id)), AllowedIPs: inPrefixes(int(id)), MachineAuthorized: true, HomeDERP: 1, Hostinfo: (&tailcfg.Hostinfo{}).View(),
++		}
++	}
++	server, other := node(3, 0, "tag:server"), node(4, 0, "tag:server")
++	rules := []tailcfg.FilterRule{{
++		SrcIPs:   []string{inAddress(3, false).String()},
++		CapGrant: []tailcfg.CapGrant{{Dsts: inPrefixes(1), CapMap: tailcfg.PeerCapMap{tailcfg.PeerCapabilityFileSharingSend: nil}}},
++	}}
++	matches, err := filter.MatchesFromFilterRules(rules)
++	if err != nil {
++		t.Fatal(err)
++	}
++	backend.SetControlClientStatus(nil, controlclient.Status{NetMap: &netmap.NetworkMap{
++		SelfNode: node(1, 11).View(), Peers: []tailcfg.NodeView{server.View(), other.View()},
++		PacketFilterRules: views.SliceOf(rules), PacketFilter: matches,
++	}})
++
++	f := newReceiveFixture(t, true)
++	checked := new(inEngine)
++	(&Endpoint{wgEngine: checked, taildrop: f.manager}).prepareInbound(backend)
++	if checked.source == nil {
++		t.Fatal("no source check while receiving")
++	}
++	registerTaildropEndpoint(backend, &Endpoint{taildrop: f.manager})
++	t.Cleanup(func() { unregisterTaildropEndpoint(backend) })
++	f.handler.backend = backend
++	for _, sender := range []struct {
++		node *tailcfg.Node
++		want int
++	}{{server, http.StatusOK}, {other, http.StatusForbidden}} {
++		for _, prefix := range sender.node.Addresses {
++			if !checked.source(sender.node.Key, prefix.Addr()) {
++				t.Errorf("node %d: its packets from %s are dropped", sender.node.ID, prefix)
++			}
++		}
++		from, known := backend.InboundPeer(sender.node.Addresses[0].Addr())
++		if !known || !from.IsTagged() {
++			t.Fatalf("node %d: known %v", sender.node.ID, known)
++		}
++		request := httptest.NewRequest(http.MethodPut, "/v0/put/"+testFileName, strings.NewReader("hello"))
++		answer := httptest.NewRecorder()
++		handleTaildropRequest(tailnetPeer{f.handler, from}, answer, request)
++		if answer.Code != sender.want {
++			t.Errorf("node %d: got %d, want %d", sender.node.ID, answer.Code, sender.want)
++		}
++	}
++	for _, prefix := range server.Addresses {
++		if checked.source(other.Key, prefix.Addr()) {
++			t.Error("another device sends from", prefix)
++		}
 +	}
 +}
 +

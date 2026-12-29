@@ -1,0 +1,2300 @@
+diff --git a/constant/dns.go b/constant/dns.go
+index d026880..4962bdf 100644
+--- a/constant/dns.go
++++ b/constant/dns.go
+@@ -28,6 +28,7 @@ const (
+ 	DNSTypeDHCP        = "dhcp"
+ 	DNSTypeMDNS        = "mdns"
+ 	DNSTypeTailscale   = "tailscale"
++	DNSTypeNetbird     = "netbird"
+ 	DNSTypeOpenConnect = "openconnect"
+ 	DNSTypeOpenVPN     = "openvpn"
+ )
+diff --git a/constant/proxy.go b/constant/proxy.go
+index d42e5d9..d99c29c 100644
+--- a/constant/proxy.go
++++ b/constant/proxy.go
+@@ -30,6 +30,7 @@ const (
+ 	TypeOpenVPNClient      = "openvpn-client"
+ 	TypeOpenVPNServer      = "openvpn-server"
+ 	TypeTailscale          = "tailscale"
++	TypeNetbird            = "netbird"
+ 	TypeCloudflared        = "cloudflared"
+ 	TypeDERP               = "derp"
+ 	TypeResolved           = "resolved"
+@@ -108,6 +109,8 @@ func ProxyDisplayName(proxyType string) string {
+ 		return "OpenVPN Client"
+ 	case TypeOpenVPNServer:
+ 		return "OpenVPN Server"
++	case TypeNetbird:
++		return "NetBird"
+ 	case TypeTailscale:
+ 		return "Tailscale"
+ 	case TypeCloudflared:
+diff --git a/experimental/libbox/netbird.go b/experimental/libbox/netbird.go
+new file mode 100644
+index 0000000..2008181
+--- /dev/null
++++ b/experimental/libbox/netbird.go
+@@ -0,0 +1,68 @@
++package libbox
++
++import (
++	"context"
++	"time"
++
++	"github.com/sagernet/sing-box/protocol/netbird"
++
++	"github.com/netbirdio/netbird/client/embed"
++)
++
++// NetbirdStatus describes the running NetBird endpoint as JSON (state, this device, peers, exit nodes).
++func NetbirdStatus() string {
++	return netbird.StatusJSON()
++}
++
++// NetworkChanged handles a new network on the same interface. Keep established
++// connections and look up names again, even when NetBird isn't running.
++func NetworkChanged(listener InterfaceUpdateListener) {
++	if m, ok := listener.(*platformDefaultInterfaceMonitor); ok {
++		m.defaultInterfaceAccess.Lock()
++		manager := m.manager
++		m.defaultInterfaceAccess.Unlock()
++		if retiring, ok := manager.(interface{ RetireDNSAnswers() }); ok {
++			retiring.RetireDNSAnswers()
++		}
++	}
++	netbird.NetworkChanged()
++}
++
++// NetbirdPing sends one echo request to a peer through the running endpoint; the answer's time in milliseconds.
++func NetbirdPing(address string, timeoutMs int32) (float64, error) {
++	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
++	defer cancel()
++	took, err := netbird.Ping(ctx, address)
++	return float64(took) / float64(time.Millisecond), err
++}
++
++// NetbirdSignInHandler shows the sign-in page: its address, and the code it must repeat ("" when there is none).
++type NetbirdSignInHandler interface {
++	OnPage(url string, code string)
++}
++
++// NetbirdSignIn is one browser sign-in to a NetBird management server; it needs no running endpoint.
++type NetbirdSignIn struct {
++	ctx    context.Context
++	cancel context.CancelFunc
++}
++
++func NewNetbirdSignIn() *NetbirdSignIn {
++	ctx, cancel := context.WithCancel(context.Background())
++	return &NetbirdSignIn{ctx, cancel}
++}
++
++// Run blocks until the user confirmed in the browser and the server registered this device under privateKey (or
++// renewed its login).
++func (s *NetbirdSignIn) Run(managementURL string, privateKey string, hostname string, handler NetbirdSignInHandler) error {
++	return embed.SignIn(s.ctx, managementURL, privateKey, hostname, handler.OnPage)
++}
++
++func (s *NetbirdSignIn) Cancel() {
++	s.cancel()
++}
++
++// NetbirdSignOut removes this device from its management server.
++func NetbirdSignOut(managementURL string, privateKey string) error {
++	return embed.SignOut(context.Background(), managementURL, privateKey)
++}
+diff --git a/experimental/libbox/network_changed_test.go b/experimental/libbox/network_changed_test.go
+new file mode 100644
+index 0000000..f22f0f1
+--- /dev/null
++++ b/experimental/libbox/network_changed_test.go
+@@ -0,0 +1,104 @@
++package libbox
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing/service"
++
++	mDNS "github.com/miekg/dns"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++type wifiDNS struct {
++	adapter.DNSTransport
++	address netip.Addr
++	release chan struct{}
++	calls   int
++}
++
++func (d *wifiDNS) Tag() string           { return "local" }
++func (d *wifiDNS) Type() string          { return "local" }
++func (d *wifiDNS) Environment() []string { return nil }
++
++func (d *wifiDNS) Exchange(_ context.Context, msg *mDNS.Msg) (*mDNS.Msg, error) {
++	d.calls++
++	if d.release != nil {
++		<-d.release
++	}
++	if !d.address.IsValid() {
++		reply := dns.FixedResponseStatus(msg, mDNS.RcodeNameError)
++		reply.Ns = []mDNS.RR{&mDNS.SOA{Hdr: mDNS.RR_Header{Name: "lan.", Rrtype: mDNS.TypeSOA, Class: mDNS.ClassINET, Ttl: 300}, Minttl: 300}}
++		return reply, nil
++	}
++	return dns.FixedResponse(msg.Id, msg.Question[0], []netip.Addr{d.address}, 300), nil
++}
++
++func TestLocalNamesOnNewWiFi(t *testing.T) {
++	server, platform := newRetainingServer(t)
++	require.NoError(t, server.StartOrReloadService(`{
++		"dns":{"reverse_mapping":true,"optimistic":{"enabled":true},
++			"servers":[{"type":"hosts","tag":"hosts"},{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/18"}]},
++		"route":{"auto_detect_interface":true},
++		"experimental":{"cache_file":{"enabled":true,"store_fakeip":true}}
++	}`, &OverrideOptions{}))
++	require.Len(t, platform.listeners, 1)
++	ctx := server.Instance().Context()
++	router := service.FromContext[adapter.DNSRouter](ctx)
++	pipe, peer := net.Pipe()
++	defer peer.Close()
++	conn := service.FromContext[adapter.ConnectionManager](ctx).TrackConn(pipe)
++	defer conn.Close()
++	cache := service.FromContext[adapter.CacheFile](ctx)
++	require.False(t, cache.StoreDNS())
++	store := service.FromContext[adapter.DNSTransportManager](ctx).FakeIP().Store()
++	standIn, err := store.Create("app.example", false)
++	require.NoError(t, err)
++
++	synctest.Test(t, func(t *testing.T) {
++		ask := func(name string, server *wifiDNS) netip.Addr {
++			t.Helper()
++			reply, err := router.Exchange(ctx, new(mDNS.Msg).SetQuestion(name, mDNS.TypeA), adapter.DNSQueryOptions{Transport: server})
++			require.NoError(t, err)
++			if reply.Rcode == mDNS.RcodeNameError {
++				return netip.Addr{}
++			}
++			return dns.MessageToAddresses(reply)[0]
++		}
++		first := &wifiDNS{address: netip.MustParseAddr("192.0.2.1")}
++		next := &wifiDNS{address: first.address.Next()}
++		refresh := &wifiDNS{address: first.address, release: make(chan struct{})}
++		require.Equal(t, first.address, ask("busy.lan.", first))
++		time.Sleep(301 * time.Second)
++		require.Equal(t, first.address, ask("busy.lan.", refresh))
++		synctest.Wait()
++		require.Equal(t, 1, refresh.calls)
++		require.Equal(t, first.address, ask("printer.lan.", first))
++		require.False(t, ask("scanner.lan.", &wifiDNS{}).IsValid())
++		require.False(t, ask("scanner.lan.", next).IsValid())
++		_, found := router.LookupReverseMapping(first.address)
++		require.True(t, found)
++
++		NetworkChanged(platform.listeners[0])
++		_, found = router.LookupReverseMapping(first.address)
++		assert.False(t, found)
++		for _, name := range []string{"printer.lan.", "scanner.lan.", "busy.lan."} {
++			assert.Equal(t, next.address, ask(name, next), name)
++		}
++		close(refresh.release)
++		synctest.Wait()
++		require.Equal(t, next.address, ask("busy.lan.", next))
++		require.Equal(t, 3, next.calls)
++	})
++	require.NoError(t, conn.SetDeadline(time.Time{}))
++	name, found := cache.FakeIPLoad(standIn)
++	require.True(t, found)
++	require.Equal(t, "app.example", name)
++}
+diff --git a/experimental/libbox/netbird_test.go b/experimental/libbox/netbird_test.go
+new file mode 100644
+index 0000000..93e17aa
+--- /dev/null
++++ b/experimental/libbox/netbird_test.go
+@@ -0,0 +1,18 @@
++package libbox
++
++import (
++	"testing"
++
++	"google.golang.org/protobuf/reflect/protoreflect"
++	"google.golang.org/protobuf/reflect/protoregistry"
++)
++
++// NetBird's protocol files and the engine's own are both in the library: under one package name their types clash,
++// and Go's protobuf stops the app as the library loads.
++func TestProtoNames(t *testing.T) {
++	for _, name := range []string{"daemon.LogLevel", "netbrd.LogLevel"} {
++		if _, err := protoregistry.GlobalTypes.FindEnumByName(protoreflect.FullName(name)); err != nil {
++			t.Error(name, err)
++		}
++	}
++}
+diff --git a/include/registry.go b/include/registry.go
+index 9bb9220..6dcd4c6 100644
+--- a/include/registry.go
++++ b/include/registry.go
+@@ -27,6 +27,7 @@ import (
+ 	"github.com/sagernet/sing-box/protocol/http"
+ 	"github.com/sagernet/sing-box/protocol/mixed"
+ 	"github.com/sagernet/sing-box/protocol/naive"
++	"github.com/sagernet/sing-box/protocol/netbird"
+ 	"github.com/sagernet/sing-box/protocol/redirect"
+ 	"github.com/sagernet/sing-box/protocol/shadowsocks"
+ 	"github.com/sagernet/sing-box/protocol/shadowtls"
+@@ -114,6 +115,7 @@ func EndpointRegistry() *endpoint.Registry {
+ 	registerOpenConnectEndpoint(registry)
+ 	registerOpenVPNEndpoints(registry)
+ 	registerTailscaleEndpoint(registry)
++	netbird.RegisterEndpoint(registry)
+ 
+ 	return registry
+ }
+@@ -134,6 +136,7 @@ func DNSTransportRegistry() *dns.TransportRegistry {
+ 	registerQUICTransports(registry)
+ 	registerDHCPTransport(registry)
+ 	registerTailscaleTransport(registry)
++	netbird.RegisterTransport(registry)
+ 	registerOpenConnectDNSTransport(registry)
+ 	registerOpenVPNDNSTransport(registry)
+ 
+diff --git a/option/netbird.go b/option/netbird.go
+new file mode 100644
+index 0000000..3c5b50c
+--- /dev/null
++++ b/option/netbird.go
+@@ -0,0 +1,16 @@
++package option
++
++type NetbirdEndpointOptions struct {
++	ManagementURL string `json:"management_url,omitempty"`
++	// SetupKey registers this peer when management doesn't know it yet; not needed once it is registered.
++	SetupKey string `json:"setup_key,omitempty"`
++	// PrivateKey is this peer's WireGuard key (base64), kept by the app: NetBird itself keeps nothing on disk.
++	PrivateKey string `json:"private_key,omitempty"`
++	Hostname   string `json:"hostname,omitempty"`
++	// ExitNode is the network ID of the exit node to use, as `netbird networks list` shows it.
++	ExitNode string `json:"exit_node,omitempty"`
++}
++
++type NetbirdDNSServerOptions struct {
++	Endpoint string `json:"endpoint,omitempty"`
++}
+diff --git a/protocol/netbird/dns.go b/protocol/netbird/dns.go
+new file mode 100644
+index 0000000..1bba8b6
+--- /dev/null
++++ b/protocol/netbird/dns.go
+@@ -0,0 +1,135 @@
++package netbird
++
++import (
++	"context"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/service"
++
++	mDNS "github.com/miekg/dns"
++)
++
++func RegisterTransport(registry *dns.TransportRegistry) {
++	dns.RegisterTransport[option.NetbirdDNSServerOptions](registry, C.DNSTypeNetbird, NewDNSTransport)
++}
++
++var _ adapter.DNSTransport = (*DNSTransport)(nil)
++
++// DNSTransport answers the DNS names of NetBird peers (peer.netbird.cloud or a self-hosted domain) with their
++// addresses, and other names from the records kept in management. NetBird's nameserver groups are asked by the app's own
++// rules, not here.
++type DNSTransport struct {
++	dns.TransportAdapter
++	ctx         context.Context
++	endpointTag string
++	endpoint    *Endpoint
++}
++
++func NewDNSTransport(ctx context.Context, logger log.ContextLogger, tag string, options option.NetbirdDNSServerOptions) (adapter.DNSTransport, error) {
++	if options.Endpoint == "" {
++		return nil, E.New("missing endpoint")
++	}
++	return &DNSTransport{
++		TransportAdapter: dns.NewTransportAdapter(C.DNSTypeNetbird, tag, nil),
++		ctx:              ctx,
++		endpointTag:      options.Endpoint,
++	}, nil
++}
++
++func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	if stage != adapter.StartStateInitialize {
++		return nil
++	}
++	found, loaded := service.FromContext[adapter.EndpointManager](t.ctx).Get(t.endpointTag)
++	if !loaded {
++		return E.New("endpoint not found: ", t.endpointTag)
++	}
++	ep, ok := found.(*Endpoint)
++	if !ok {
++		return E.New("endpoint is not NetBird: ", t.endpointTag)
++	}
++	t.endpoint = ep
++	return nil
++}
++
++func (t *DNSTransport) Close() error { return nil }
++
++func (t *DNSTransport) Reset() {}
++
++func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++	if len(message.Question) == 0 {
++		return nil, E.New("empty DNS question")
++	}
++	question := message.Question[0]
++	hosts, ok := t.endpoint.hosts()
++	if !ok {
++		return nil, E.New("NetBird is not connected yet") // not an answer: nothing is cached as missing
++	}
++	addresses, known := hosts[mDNS.CanonicalName(question.Name)]
++	switch {
++	case !known:
++		client, err := t.endpoint.ready()
++		if err != nil {
++			return nil, err
++		}
++		answer, err := client.ExchangeDNS(message)
++		if err != nil {
++			return nil, err
++		}
++		return t.follow(ctx, question, answer)
++	case question.Qtype == mDNS.TypeA && len(addresses) > 0:
++		return dns.FixedResponse(message.Id, question, addresses, 0), nil // a name can pass to another peer on the next map
++	default: // a peer's name, asked for another type (AAAA, HTTPS…) or with no IPv4 address: it exists, with no record
++		return reply(message, mDNS.RcodeSuccess), nil
++	}
++}
++
++// follow finishes an answer from NetBird's records, on a copy: NetBird's resolver answers others with the same ones.
++// NetBird keeps A addresses as 16 bytes, which sing-box would read as IPv6 (::ffff:…) that no IPv4 rule matches. And a
++// CNAME to a name outside the records is completed: the app's own rules say who answers that one. As that depends on the
++// app asking, the completed answer is never kept for another one (its resolver keeps its own).
++func (t *DNSTransport) follow(ctx context.Context, question mDNS.Question, answer *mDNS.Msg) (*mDNS.Msg, error) {
++	answer = answer.Copy()
++	for _, record := range answer.Answer {
++		if a, ok := record.(*mDNS.A); ok {
++			a.A = a.A.To4()
++		}
++	}
++	if question.Qtype != mDNS.TypeA || answer.Rcode != mDNS.RcodeServerFailure || len(answer.Answer) == 0 {
++		return answer, nil
++	}
++	alias, ok := answer.Answer[len(answer.Answer)-1].(*mDNS.CNAME)
++	if !ok {
++		return answer, nil
++	}
++	addresses, err := t.endpoint.dnsRouter.Lookup(ctx, alias.Target, adapter.DNSQueryOptions{})
++	if err != nil {
++		return nil, E.Cause(err, "resolve ", alias.Target)
++	}
++	for _, a := range addresses {
++		if a = a.Unmap(); a.Is4() {
++			answer.Answer = append(answer.Answer, &mDNS.A{
++				Hdr: mDNS.RR_Header{Name: alias.Target, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET},
++				A:   a.AsSlice(),
++			})
++		}
++	}
++	for _, record := range answer.Answer {
++		record.Header().Ttl = 0
++	}
++	answer.Rcode = mDNS.RcodeSuccess
++	return answer, nil
++}
++
++func reply(message *mDNS.Msg, rcode int) *mDNS.Msg {
++	return &mDNS.Msg{MsgHdr: mDNS.MsgHdr{Id: message.Id, Rcode: rcode, Response: true}, Question: []mDNS.Question{message.Question[0]}}
++}
++
++func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
++	callback(t.Exchange(ctx, message))
++}
+diff --git a/protocol/netbird/dns_test.go b/protocol/netbird/dns_test.go
+new file mode 100644
+index 0000000..c8dcfc3
+--- /dev/null
++++ b/protocol/netbird/dns_test.go
+@@ -0,0 +1,397 @@
++package netbird
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net"
++	"net/netip"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/netbirdio/netbird/client/embed"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++
++	mDNS "github.com/miekg/dns"
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++)
++
++func TestPeerNames(t *testing.T) {
++	e := &Endpoint{hostsAt: time.Now(), hostsCache: map[string][]netip.Addr{
++		"nas.netbird.cloud.":  {netip.MustParseAddr("100.101.0.7")},
++		"bare.netbird.cloud.": nil,
++	}}
++	tr := &DNSTransport{endpoint: e}
++	ask := func(name string, qtype uint16) *mDNS.Msg {
++		m := new(mDNS.Msg)
++		m.SetQuestion(name, qtype)
++		r, err := tr.Exchange(context.Background(), m)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return r
++	}
++	if r := ask("NAS.netbird.cloud.", mDNS.TypeA); len(r.Answer) != 1 || r.Answer[0].(*mDNS.A).A.String() != "100.101.0.7" {
++		t.Fatalf("A: %v", r)
++	}
++	// A known name has no other records: empty, not "no such name", so the app doesn't drop its IPv4 address.
++	for _, q := range []struct {
++		name  string
++		qtype uint16
++	}{{"nas.netbird.cloud.", mDNS.TypeAAAA}, {"nas.netbird.cloud.", mDNS.TypeHTTPS}, {"bare.netbird.cloud.", mDNS.TypeA}} {
++		if r := ask(q.name, q.qtype); r.Rcode != mDNS.RcodeSuccess || len(r.Answer) != 0 {
++			t.Fatalf("%s %d: %v", q.name, q.qtype, r)
++		}
++	}
++	// Any other name is for NetBird's own resolver: an error while it doesn't run, never "no such name".
++	if _, err := tr.Exchange(context.Background(), new(mDNS.Msg).SetQuestion("other.netbird.cloud.", mDNS.TypeA)); err == nil {
++		t.Fatal("answered a name NetBird's resolver has to answer")
++	}
++	// Not started and nothing cached: an error, never an answer that could be cached as "no such name".
++	if _, err := (&DNSTransport{endpoint: &Endpoint{}}).Exchange(context.Background(), new(mDNS.Msg).SetQuestion("nas.netbird.cloud.", mDNS.TypeA)); err == nil {
++		t.Fatal("answered before NetBird started")
++	}
++	if bareIP("100.101.0.7/16") != "100.101.0.7" || bareIP("100.101.0.7") != "100.101.0.7" {
++		t.Fatal("bareIP")
++	}
++}
++
++// A name has passed to another peer. The next question reaches the new list.
++func TestPeerNameChangesHands(t *testing.T) {
++	client := dns.NewClient(dns.ClientOptions{Context: context.Background(), Logger: log.NewNOPFactory().NewLogger("dns")})
++	e := &Endpoint{}
++	tr := &DNSTransport{endpoint: e}
++	for _, ip := range []string{"100.101.0.7", "100.101.0.8"} {
++		e.hostsCache = map[string][]netip.Addr{"nas.netbird.cloud.": {netip.MustParseAddr(ip)}}
++		m := new(mDNS.Msg).SetQuestion("nas.netbird.cloud.", mDNS.TypeA)
++		r, err := client.Exchange(context.Background(), tr, m, adapter.DNSQueryOptions{}, nil)
++		if err != nil || len(r.Answer) != 1 || r.Answer[0].(*mDNS.A).A.String() != ip {
++			t.Fatalf("want %s, got %v, %v", ip, r, err)
++		}
++	}
++}
++
++type fixedRouter struct {
++	adapter.DNSRouter
++	asked string
++}
++
++func (r *fixedRouter) Lookup(_ context.Context, domain string, _ adapter.DNSQueryOptions) ([]netip.Addr, error) {
++	r.asked = domain
++	return []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")}, nil
++}
++
++// A CNAME that leads outside NetBird's records is resolved by the app's own rules.
++func TestFollow(t *testing.T) {
++	router := &fixedRouter{}
++	tr := &DNSTransport{endpoint: &Endpoint{dnsRouter: router}}
++	message := new(mDNS.Msg).SetQuestion("out.example.com.", mDNS.TypeA)
++	answer := new(mDNS.Msg).SetRcode(message, mDNS.RcodeServerFailure)
++	answer.Answer = []mDNS.RR{&mDNS.CNAME{Hdr: mDNS.RR_Header{Name: "out.example.com.", Ttl: 300}, Target: "elsewhere.test."}}
++	got, err := tr.follow(context.Background(), message.Question[0], answer)
++	if err != nil || router.asked != "elsewhere.test." || got.Rcode != mDNS.RcodeSuccess || len(got.Answer) != 2 ||
++		got.Answer[1].(*mDNS.A).A.String() != "192.0.2.1" {
++		t.Fatalf("%v %v, asked %q", got, err, router.asked)
++	}
++	// Whoever asks next may have another resolver for that name: no record of this answer is kept.
++	for _, record := range got.Answer {
++		if record.Header().Ttl != 0 {
++			t.Fatalf("kept: %v", record)
++		}
++	}
++	missing := new(mDNS.Msg).SetRcode(message, mDNS.RcodeNameError)
++	if got, _ := tr.follow(context.Background(), message.Question[0], missing); got.Rcode != mDNS.RcodeNameError || len(got.Answer) != 0 {
++		t.Fatalf("a missing name: %v", got)
++	}
++}
++
++// NetBird keeps the A records from management as 16 bytes. Read as they are, that is an IPv6 address (::ffff:…), which
++// no IPv4 rule matches, so the connection is refused.
++func TestRecordAddresses(t *testing.T) {
++	tr := &DNSTransport{endpoint: &Endpoint{dnsRouter: &fixedRouter{}}}
++	for _, c := range []struct {
++		asked   string
++		records []string
++		rcode   int
++	}{
++		{"intra.lab.example.", []string{"intra.lab.example. 30 IN A 172.31.50.10"}, mDNS.RcodeSuccess},
++		// A wildcard's record, under the name asked for.
++		{"x.apps.lab.example.", []string{"x.apps.lab.example. 30 IN A 172.31.50.10"}, mDNS.RcodeSuccess},
++		{"web.lab.example.", []string{"web.lab.example. 30 IN CNAME intra.lab.example.", "intra.lab.example. 30 IN A 172.31.50.10"}, mDNS.RcodeSuccess},
++		// A name outside the records, filled in by follow.
++		{"out.lab.example.", []string{"out.lab.example. 30 IN CNAME elsewhere.test."}, mDNS.RcodeServerFailure},
++	} {
++		message := new(mDNS.Msg).SetQuestion(c.asked, mDNS.TypeA)
++		answer := new(mDNS.Msg).SetRcode(message, c.rcode)
++		for _, text := range c.records {
++			record, err := mDNS.NewRR(text) // as NetBird makes its own
++			if err != nil {
++				t.Fatal(err)
++			}
++			answer.Answer = append(answer.Answer, record)
++		}
++		got, err := tr.follow(context.Background(), message.Question[0], answer)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if a := adapter.DNSResponseAddresses(got); len(a) != 1 || !a[0].Is4() {
++			t.Errorf("%s: %v", c.asked, a)
++		}
++		// NetBird's own resolver hands out the same records: they are left as they are.
++		for _, record := range answer.Answer {
++			if a, ok := record.(*mDNS.A); ok && len(a.A) != net.IPv6len {
++				t.Errorf("%s: changed NetBird's record", c.asked)
++			}
++		}
++	}
++}
++
++// Closed, NetBird's names fail: the last list read is no answer any more.
++func TestNamesAfterClose(t *testing.T) {
++	e := &Endpoint{hostsAt: time.Now(), hostsCache: map[string][]netip.Addr{"nas.netbird.cloud.": {netip.MustParseAddr("100.101.0.7")}}}
++	_ = e.Close()
++	message := new(mDNS.Msg).SetQuestion("nas.netbird.cloud.", mDNS.TypeA)
++	if r, err := (&DNSTransport{endpoint: e}).Exchange(context.Background(), message); err == nil {
++		t.Fatalf("answered after closing: %v", r)
++	}
++}
++
++// A start that ends because the endpoint was closed leaves it closed: not an error to try again.
++func TestStartEndedByClose(t *testing.T) {
++	key, err := wgtypes.GeneratePrivateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	client, err := embed.New(embed.Options{PrivateKey: key.String(), ManagementURL: "https://127.0.0.1:1", DeviceName: "test"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	closed := errors.New("NetBird is closed")
++	e := &Endpoint{closed: true, err: closed, stopped: make(chan struct{})}
++	e.run(ctx, client)
++	if e.err != closed || e.retrying {
++		t.Fatalf("%v, retrying %v", e.err, e.retrying)
++	}
++}
++
++// loopTransport answers every name with a CNAME to the other one, which the router sends back to it.
++type loopTransport struct {
++	*DNSTransport
++	client *dns.Client
++	asked  int
++}
++
++func (t *loopTransport) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
++	return t.client.Lookup(ctx, t, domain, options, nil)
++}
++
++func (t *loopTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
++	t.asked++
++	name, target := message.Question[0].Name, "a.test."
++	if name == target {
++		target = "b.test."
++	}
++	answer := new(mDNS.Msg).SetRcode(message, mDNS.RcodeServerFailure)
++	answer.Answer = []mDNS.RR{&mDNS.CNAME{Hdr: mDNS.RR_Header{Name: name, Rrtype: mDNS.TypeCNAME, Class: mDNS.ClassINET}, Target: target}}
++	return t.follow(ctx, message.Question[0], answer)
++}
++
++type dnsRouterFunc struct {
++	adapter.DNSRouter
++	lookup func(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error)
++}
++
++func (r dnsRouterFunc) Lookup(ctx context.Context, domain string, options adapter.DNSQueryOptions) ([]netip.Addr, error) {
++	return r.lookup(ctx, domain, options)
++}
++
++// A CNAME chain that comes back to NetBird's resolver ends there: the engine refuses a lookup through the transport
++// that is already asking.
++func TestFollowLoop(t *testing.T) {
++	client := dns.NewClient(dns.ClientOptions{Context: context.Background(), Logger: log.NewNOPFactory().NewLogger("dns")})
++	client.Start()
++	loop := &loopTransport{client: client}
++	loop.DNSTransport = &DNSTransport{
++		TransportAdapter: dns.NewTransportAdapter(C.DNSTypeNetbird, "nb", nil),
++		endpoint:         &Endpoint{dnsRouter: dnsRouterFunc{lookup: loop.Lookup}},
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	_, err := client.Lookup(ctx, loop, "a.test", adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv4Only}, nil)
++	if err == nil || !strings.Contains(err.Error(), "loopback") || loop.asked != 1 {
++		t.Fatalf("asked %d times: %v", loop.asked, err)
++	}
++}
++
++func TestLastHeard(t *testing.T) {
++	e := &Endpoint{}
++	if e.lastHeard("a", 0) != 0 || e.lastHeard("a", 5) != 5 || e.lastHeard("a", 0) != 5 {
++		t.Fatal("last heard")
++	}
++}
++
++func TestRefused(t *testing.T) {
++	if refused(context.DeadlineExceeded) {
++		t.Fatal("a network error is not a refusal")
++	}
++}
++
++// With an exit node set, its traffic never leaves through another peer, nor a routed network's through the exit node.
++func TestCheck(t *testing.T) {
++	e := &Endpoint{options: option.NetbirdEndpointOptions{ExitNode: "A"}, local: map[netip.Prefix][]string{
++		netip.MustParsePrefix("100.101.0.0/16"):  nil,
++		netip.MustParsePrefix("100.101.7.0/24"):  {"down"},
++		netip.MustParsePrefix("192.168.0.0/16"):  {"up"},
++		netip.MustParsePrefix("192.168.77.0/24"): {"down"},
++		netip.MustParsePrefix("10.1.0.0/24"):     {"down", "up"},
++		netip.MustParsePrefix("fd12:1::/64"):     nil,
++	}}
++	for _, exitOK := range []bool{true, false} {
++		e.exitOK = exitOK
++		// Private addresses in no network of NetBird's (one it just lost, say) are never the exit node's to carry.
++		for ip, want := range map[string]bool{"100.101.0.9": true, "100.101.7.9": true, "192.168.1.1": true, "192.168.77.53": false, "10.1.0.5": true, "9.9.9.9": exitOK,
++			"224.0.0.251": false, "255.255.255.255": false, "127.0.0.1": false, "0.0.0.0": false, "10.9.0.53": false, "172.16.4.4": false, "100.102.0.1": false, "169.254.1.1": false, "fd99::1": false, "fd12:1::9": true, "2001:db8::1": exitOK} {
++			if err := e.check(netip.MustParseAddr(ip), nil, func(key string) bool { return key == "up" }); (err == nil) != want {
++				t.Errorf("exit in use %v, %s: %v", exitOK, ip, err)
++			}
++		}
++	}
++}
++
++type written struct {
++	net.PacketConn
++	to []string
++}
++
++func (w *written) WriteTo(p []byte, to net.Addr) (int, error) {
++	w.to = append(w.to, to.String())
++	return len(p), nil
++}
++
++// A UDP socket opened for one address is held to the same rules for every other one it writes to.
++func TestCheckedConn(t *testing.T) {
++	e := &Endpoint{options: option.NetbirdEndpointOptions{ExitNode: "A"}, exitOK: true}
++	under := &written{}
++	conn := &checkedConn{PacketConn: under, check: func(a netip.Addr) error { return e.check(a, nil, func(string) bool { return true }) }}
++	for _, to := range []string{"9.9.9.9:53", "192.168.1.1:53", "9.9.9.9:53", "192.168.1.1:53", "8.8.8.8:53"} {
++		if n, err := conn.WriteTo([]byte("q"), net.UDPAddrFromAddrPort(netip.MustParseAddrPort(to))); n != 1 || err != nil {
++			t.Fatal(to, n, err)
++		}
++	}
++	if got := strings.Join(under.to, " "); got != "9.9.9.9:53 9.9.9.9:53 8.8.8.8:53" {
++		t.Fatal(got)
++	}
++}
++
++// A network change while the client starts reaches it at once, and ends a wait for the next try.
++func TestNetworkChangeWhileStarting(t *testing.T) {
++	told := 0
++	e := &Endpoint{wake: make(chan struct{}, 1), changed: func() { told++ }}
++	e.InterfaceUpdated(context.Background())
++	if told != 1 || len(e.wake) != 1 {
++		t.Fatalf("told %d, woken %d", told, len(e.wake))
++	}
++	<-e.wake
++	e.client = new(embed.Client)
++	e.InterfaceUpdated(context.Background())
++	if told != 2 || len(e.wake) != 0 {
++		t.Fatalf("once up: told %d, woken %d", told, len(e.wake))
++	}
++}
++
++func TestRegistrationWhileStarting(t *testing.T) {
++	check := func(state string, registered bool) {
++		t.Helper()
++		var s Status
++		raw := StatusJSON()
++		if err := json.Unmarshal([]byte(raw), &s); err != nil || s.State != state || s.Registered != registered {
++			t.Fatal(raw)
++		}
++	}
++	accepted := false
++	first := &Endpoint{registered: func() bool { return accepted }}
++	register(first)
++	defer unregister(first)
++	check("starting", false)
++	accepted = true
++	check("starting", true)
++	first.err, first.retrying = errors.New("signal unavailable"), true
++	check("starting", true)
++
++	next := &Endpoint{}
++	register(next)
++	defer unregister(next)
++	unregister(first)
++	check("starting", false)
++	unregister(next)
++	check("off", false)
++}
++
++// An unusable nameserver reads "" in its place; NetBird's own network is not one of the routed ones.
++func TestStatusLists(t *testing.T) {
++	b, err := json.Marshal([]DNSRoute{dnsRoute(embed.DNSRoute{Domain: "corp.lan", Servers: []netip.AddrPort{{}, netip.MustParseAddrPort("10.1.0.53:53")}}),
++		dnsRoute(embed.DNSRoute{Domain: "nas.lan"})})
++	if err != nil || string(b) != `[{"names":"corp.lan","servers":["","10.1.0.53:53"]},{"names":"nas.lan","servers":[]}]` {
++		t.Fatal(string(b), err)
++	}
++	routed := map[netip.Prefix][]string{}
++	for _, p := range []string{"192.168.1.0/24", "100.101.0.0/16", "10.0.0.0/8", "100.101.7.0/24"} {
++		routed[netip.MustParsePrefix(p)] = nil
++	}
++	if got := strings.Join(routedOnly(routed, "100.101.0.0/16"), " "); got != "10.0.0.0/8 100.101.7.0/24 192.168.1.0/24" {
++		t.Fatal(got)
++	}
++}
++
++// NetBird restarted its engine: what was read from the last one opens nothing, and is read again at once.
++func TestCheckAfterRestart(t *testing.T) {
++	e := &Endpoint{options: option.NetbirdEndpointOptions{ExitNode: "A"}, exitOK: true, engine: 1, stale: make(chan struct{}, 1),
++		local: map[netip.Prefix][]string{netip.MustParsePrefix("10.50.0.0/24"): {"up"}}}
++	up := func(string) bool { return true }
++	for _, ip := range []string{"10.50.0.5", "9.9.9.9"} {
++		if err := e.check(netip.MustParseAddr(ip), 1, up); err != nil {
++			t.Fatal(ip, err)
++		}
++		if err := e.check(netip.MustParseAddr(ip), 2, up); err == nil {
++			t.Fatal(ip, "passed on what the engine before reached")
++		}
++	}
++	if len(e.stale) != 1 {
++		t.Fatal("not read again")
++	}
++}
++
++// An exit served by two peers keeps the same label whichever is connected.
++func TestSharedExit(t *testing.T) {
++	names := map[string]string{"a": "one.example", "b": "two.example"}
++	nodes := []embed.ExitNode{{ID: "home", Peers: []string{"a", "b"}, Selected: true}, {ID: "office", Peers: []string{"a"}}}
++	for _, up := range []string{"a", "b", ""} {
++		s := Status{}
++		s.addExitNodes(nodes, names, map[string]bool{up: true})
++		if s.ExitNodes[0] != (ExitNode{ID: "home", Selected: true, Online: up != ""}) || s.ExitNodes[1].Name != names["a"] {
++			t.Fatalf("connected %q: %+v", up, s.ExitNodes)
++		}
++	}
++}
++
++// The first map comes after the engine starts. Only the chosen exit opens the route.
++func TestFirstMap(t *testing.T) {
++	nodes := []embed.ExitNode{{ID: "A", Selected: true}, {ID: "B"}}
++	list := func() ([]embed.ExitNode, error) { return nodes, nil }
++	if ok, pause := exitSelected("A", 1, nil, list); ok || pause > time.Second {
++		t.Fatalf("before the map: selected %v, next check in %v", ok, pause)
++	}
++	for _, c := range []struct{ a, b, want bool }{{true, false, true}, {false, true, false}, {true, true, false}, {false, false, false}} {
++		nodes[0].Selected, nodes[1].Selected = c.a, c.b
++		if ok, pause := exitSelected("A", 1, 1, list); ok != c.want || pause != 5*time.Second {
++			t.Fatalf("%+v: selected %v, next check in %v", nodes, ok, pause)
++		}
++	}
++}
+diff --git a/protocol/netbird/endpoint.go b/protocol/netbird/endpoint.go
+new file mode 100644
+index 0000000..d9edef9
+--- /dev/null
++++ b/protocol/netbird/endpoint.go
+@@ -0,0 +1,595 @@
++// Package netbird runs NetBird's embeddable client (userspace network stack) as a sing-box endpoint: connections
++// sent to it go to NetBird peers, their routed networks, or the selected exit node.
++package netbird
++
++import (
++	"cmp"
++	"context"
++	"fmt"
++	"net"
++	"net/netip"
++	"net/url"
++	"os"
++	"slices"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/netbirdio/netbird/client/embed"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/endpoint"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
++	tun "github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/bufio"
++	"github.com/sagernet/sing/common/control"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++
++	"google.golang.org/grpc/codes"
++	gstatus "google.golang.org/grpc/status"
++)
++
++func RegisterEndpoint(registry *endpoint.Registry) {
++	endpoint.Register[option.NetbirdEndpointOptions](registry, C.TypeNetbird, NewEndpoint)
++}
++
++// sharedRange is the carrier-grade NAT range overlay networks number their devices from.
++var sharedRange = netip.MustParsePrefix("100.64.0.0/10")
++
++var (
++	_ adapter.Endpoint                = (*Endpoint)(nil)
++	_ adapter.InterfaceUpdateListener = (*Endpoint)(nil)
++)
++
++type Endpoint struct {
++	endpoint.Adapter
++	ctx       context.Context
++	logger    logger.ContextLogger
++	dnsRouter adapter.DNSRouter
++	network   adapter.NetworkManager
++	platform  adapter.PlatformInterface
++	options   option.NetbirdEndpointOptions
++
++	access   sync.Mutex
++	client   *embed.Client // set once the engine is up
++	err      error         // why it isn't up: the last start error, final unless retrying
++	retrying bool
++	closed   bool
++	cancel   context.CancelFunc
++	stopped  chan struct{}
++	wake     chan struct{} // a network change ends a wait between start attempts
++	// changed tells the client about a network change, from before its start is over.
++	changed func()
++	// registered reads the login result while Start is still waiting for signal.
++	registered func() bool
++	// pings holds a slot for every app's ping still waiting for its answer ([maxPings]).
++	pings chan struct{}
++	// What the engine reaches without an exit node (its network and routed networks, by their routing peers' keys), and whether the configured
++	// exit node is the one in use; kept by [keep].
++	local  map[netip.Prefix][]string
++	exitOK bool
++	engine any           // the engine those two were read from ([embed.Client.EngineToken])
++	stale  chan struct{} // has [keep] read them again at once
++
++	hostsCache map[string][]netip.Addr
++	hostsAt    time.Time
++	hostsToken any // the engine the cache was read from ([embed.Client.MapToken])
++	dnsCache   []DNSRoute
++	dnsToken   any
++	// heard is when each peer was last heard from: NetBird forgets it as the peer disconnects.
++	heard map[string]int64
++	// Where answers to apps' pings go ([WritePackets]).
++	returnPaths []tun.Return
++}
++
++func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.NetbirdEndpointOptions) (adapter.Endpoint, error) {
++	// Over plain HTTP NetBird talks gRPC without TLS: anyone on the path could act as the management server.
++	u, err := url.Parse(options.ManagementURL)
++	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
++		return nil, E.New("management_url must be an https:// address")
++	}
++	if options.PrivateKey == "" {
++		return nil, E.New("missing private_key")
++	}
++	return &Endpoint{
++		Adapter:   endpoint.NewAdapter(C.TypeNetbird, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, nil),
++		ctx:       ctx,
++		logger:    logger,
++		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
++		network:   service.FromContext[adapter.NetworkManager](ctx),
++		platform:  service.FromContext[adapter.PlatformInterface](ctx),
++		options:   options,
++		stopped:   make(chan struct{}),
++		wake:      make(chan struct{}, 1),
++		pings:     make(chan struct{}, maxPings),
++		stale:     make(chan struct{}, 1),
++	}, nil
++}
++
++func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
++	if stage != adapter.StartStateStart {
++		return nil
++	}
++	var discover embed.InterfaceDiscover
++	// On Android NetBird can't list the interfaces itself: without them it finds no direct path to its peers.
++	if e.platform != nil && e.platform.UsePlatformNetworkInterfaces() {
++		if err := e.network.UpdateInterfaces(); err != nil {
++			return E.Cause(err, "list interfaces for NetBird")
++		}
++		discover = interfaces{e.network}
++	}
++	// With a real version the management server could turn on NetBird's own metrics upload: set, its word is ignored.
++	// Set only when it differs: the app's C code reads the environment without a lock.
++	if os.Getenv("NB_METRICS_PUSH_ENABLED") != "false" {
++		if err := os.Setenv("NB_METRICS_PUSH_ENABLED", "false"); err != nil {
++			return E.Cause(err, "turn off NetBird metrics")
++		}
++	}
++	client, err := embed.New(embed.Options{
++		// NetBird itself never selects another exit node, nor one while this one isn't offered or none is set.
++		PinnedExitNode:    cmp.Or(e.options.ExitNode, embed.NoExitNode),
++		InterfaceDiscover: discover,
++		DeviceName:        e.options.Hostname,
++		// The key names this peer; a setup key, while the app still has one, registers it when management doesn't
++		// know it yet. No config path: the settings live in memory and the key stays sealed in the app.
++		PrivateKey:    e.options.PrivateKey,
++		SetupKey:      e.options.SetupKey,
++		ManagementURL: e.options.ManagementURL,
++		LogOutput:     processLog{},
++		LogLevel:      "warn",
++		// Only outgoing connections for now: peers can't open connections to apps on this device.
++		BlockInbound: true,
++	})
++	if err != nil {
++		return E.Cause(err, "create NetBird client")
++	}
++	setLogOwner(e)
++	// Tied to the box: closing it (a stop or a reload) closes this endpoint and ends a start in progress.
++	ctx, cancel := context.WithCancel(scope.Context())
++	e.access.Lock()
++	e.cancel, e.changed, e.registered = cancel, client.NetworkChanged, client.Registered
++	e.access.Unlock()
++	scope.Add(e.Close)
++	if discover != nil {
++		if monitor := e.network.InterfaceMonitor(); monitor != nil {
++			followNetwork(scope, monitor, client.SetNetworkAvailable)
++		}
++	}
++	register(e)
++	go e.run(ctx, client)
++	return nil
++}
++
++// A missing default interface pauses the box without calling InterfaceUpdated.
++func followNetwork(scope *adapter.Scope, monitor tun.DefaultInterfaceMonitor, available func(bool)) {
++	// One lock for both sources, each publishing the interface as it is then, so an older state never lands last. No
++	// deadlock: the monitor holds none of its own locks while it runs callbacks.
++	var access sync.Mutex
++	publish := func() {
++		access.Lock()
++		defer access.Unlock()
++		available(monitor.DefaultInterface() != nil)
++	}
++	change := monitor.RegisterCallback(func(*control.Interface, int) { publish() })
++	scope.Add(func() error {
++		monitor.UnregisterCallback(change)
++		return nil
++	})
++	publish()
++}
++
++// run starts the engine, which waits for the management server: the box starts without it. A start that fails for
++// the network is tried again with a growing pause (sooner after a network change); one its server refuses is final.
++func (e *Endpoint) run(ctx context.Context, client *embed.Client) {
++	defer close(e.stopped)
++	pause := 5 * time.Second
++	for {
++		err := client.Start(ctx)
++		e.access.Lock()
++		closed := e.closed
++		final := err == nil || refused(err)
++		if err == nil && !closed {
++			e.client, e.err, e.retrying = client, nil, false
++		} else if err != nil && !closed {
++			e.err, e.retrying = err, !final
++		}
++		e.access.Unlock()
++		if err == nil && closed { // Close didn't wait for this start: the engine it brought up goes here
++			stop(client)
++			return
++		}
++		if err == nil {
++			break
++		}
++		if ctx.Err() != nil {
++			return
++		}
++		e.logger.Error("start NetBird: ", err)
++		if final {
++			return
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-e.wake:
++		case <-time.After(pause):
++		}
++		pause = min(pause*2, 2*time.Minute)
++	}
++	e.logger.Info("NetBird connected")
++	e.keep(ctx, client)
++}
++
++// refused: the management server turned the login down (a revoked key, a used or wrong setup key), so trying again
++// can't help.
++func refused(err error) bool {
++	st, ok := gstatus.FromError(err) // finds a status wrapped in NetBird's own errors
++	if !ok {
++		return false
++	}
++	switch st.Code() {
++	case codes.PermissionDenied, codes.Unauthenticated, codes.InvalidArgument, codes.NotFound:
++		return true
++	}
++	return false
++}
++
++// keep tracks what the engine reaches on its own (its network and routed networks) and whether the configured exit
++// node is the one in use, for [check].
++func (e *Endpoint) keep(ctx context.Context, client *embed.Client) {
++	if e.options.ExitNode == "" {
++		return
++	}
++	var mapped any // the engine seen with a network map applied: until then its routes may not all be in place
++	var seen any   // the engine whose age counts, and when it was first seen
++	var since time.Time
++	for {
++		// NetBird selects the pinned exit node itself, on every map; this only follows whether it is in use.
++		engine := client.EngineToken()
++		if engine != seen {
++			seen, since = engine, time.Now()
++		}
++		if client.MapToken() != nil {
++			mapped = engine
++		}
++		ok, pause := exitSelected(e.options.ExitNode, engine, mapped, client.ExitNodes)
++		pause = slowDown(pause, time.Since(since))
++		var local map[netip.Prefix][]string
++		if engine != nil && engine == mapped {
++			local = reached(client)
++		}
++		if client.EngineToken() != engine { // restarted while being read
++			engine, local, ok = nil, nil, false
++		}
++		e.access.Lock()
++		e.local, e.exitOK, e.engine = local, ok, engine
++		e.access.Unlock()
++		select {
++		case <-ctx.Done():
++			return
++		case <-time.After(pause):
++		case <-e.stale:
++		}
++	}
++}
++
++// slowDown keeps a short pause only for the first [fastPeriod] of an engine: one that has no map by then gets the
++// usual pause, and a map that comes later is still seen.
++func slowDown(pause, age time.Duration) time.Duration {
++	if age >= fastPeriod {
++		return max(pause, usualPause)
++	}
++	return pause
++}
++
++const (
++	fastPeriod = 10 * time.Second
++	usualPause = 5 * time.Second
++)
++
++// exitSelected: [id] is the exit node in use, and no other one is.
++// Until this engine has its first map, look again soon: it can arrive just after the client starts.
++func exitSelected(id string, engine, mapped any, list func() ([]embed.ExitNode, error)) (bool, time.Duration) {
++	const usual = usualPause
++	if engine == nil {
++		return false, usual
++	}
++	if engine != mapped {
++		return false, 200 * time.Millisecond
++	}
++	nodes, err := list()
++	if err != nil {
++		return false, usual
++	}
++	found := false
++	for _, n := range nodes {
++		if n.Selected && n.ID != id {
++			return false, usual
++		}
++		found = found || n.Selected && n.ID == id
++	}
++	return found, usual
++}
++
++// reached lists NetBird's own networks (no routing peers) and the networks its routing peers serve, with their keys.
++func reached(client *embed.Client) map[netip.Prefix][]string {
++	local := map[netip.Prefix][]string{}
++	if routes, err := client.RoutedNetworks(); err == nil {
++		local = routes
++	}
++	self := client.LocalPeerState()
++	for _, own := range []string{self.IP, self.IPv6} {
++		if p, err := netip.ParsePrefix(own); err == nil {
++			local[p.Masked()] = nil
++		}
++	}
++	return local
++}
++
++func (e *Endpoint) Close() error {
++	unregister(e)
++	clearLogOwner(e)
++	e.access.Lock()
++	if e.closed {
++		e.access.Unlock()
++		return nil
++	}
++	e.closed = true
++	cancel, client := e.cancel, e.client
++	e.client, e.changed, e.registered = nil, nil, nil
++	e.err, e.retrying = E.New("NetBird is closed"), false
++	e.access.Unlock()
++	if cancel == nil { // never started
++		return nil
++	}
++	cancel() // ends a login or engine start in progress
++	if client != nil {
++		stop(client)
++	}
++	// A start that is still finishing stops its own engine; a reload doesn't wait for it longer than this.
++	select {
++	case <-e.stopped:
++	case <-time.After(10 * time.Second):
++		e.logger.Warn("NetBird is still starting while closed: it stops once started")
++	}
++	return nil
++}
++
++func stop(client *embed.Client) {
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	_ = client.Stop(ctx)
++}
++
++// InterfaceUpdated: the phone switched networks. NetBird's connections redial on the new one, also those of a start
++// still under way; one waiting to be tried again goes now.
++func (e *Endpoint) InterfaceUpdated(ctx context.Context) {
++	e.access.Lock()
++	changed, up := e.changed, e.client != nil
++	e.access.Unlock()
++	if !up {
++		select {
++		case e.wake <- struct{}{}:
++		default:
++		}
++	}
++	if changed != nil {
++		changed()
++	}
++}
++
++func (e *Endpoint) ready() (*embed.Client, error) {
++	e.access.Lock()
++	defer e.access.Unlock()
++	if e.client != nil {
++		return e.client, nil
++	}
++	if e.err != nil {
++		return nil, E.Cause(e.err, "NetBird")
++	}
++	return nil, E.New("NetBird is not connected yet")
++}
++
++// check refuses an address that would leave through an exit node while the configured one isn't in use: another
++// one, or none yet, must never carry a route's internet traffic. NetBird's network passes, and so do routed networks,
++// unless every routing peer of one is still connecting ([routable] by key): the exit node would get its traffic.
++// A private address in none of them is never the exit node's to carry: it may be that of a network NetBird reached
++// until a moment ago, and the exit node's side has other devices, or other resolvers, under the same numbers. Neither
++// is an address that names no one host (multicast, loopback). What was read from an engine that [engine] has since
++// replaced counts for nothing.
++func (e *Endpoint) check(addr netip.Addr, engine any, routable func(string) bool) error {
++	if e.options.ExitNode == "" {
++		return nil
++	}
++	e.access.Lock()
++	defer e.access.Unlock()
++	local, exitOK := e.local, e.exitOK
++	if engine != e.engine {
++		local, exitOK = nil, false
++		select {
++		case e.stale <- struct{}{}:
++		default:
++		}
++	}
++	var network netip.Prefix
++	for p, peers := range local {
++		if len(peers) == 0 && p.Contains(addr) {
++			return nil // NetBird's own network: a peer that isn't there gets nothing, and neither does the exit node
++		}
++		if p.Contains(addr) && (!network.IsValid() || p.Bits() > network.Bits()) {
++			network = p
++		}
++	}
++	if network.IsValid() {
++		if !slices.ContainsFunc(local[network], routable) {
++			return E.New("no NetBird routing peer for ", network, " is connected yet")
++		}
++		return nil
++	}
++	if !addr.IsGlobalUnicast() || addr.IsPrivate() || sharedRange.Contains(addr) {
++		return E.New(addr, " is a private address outside NetBird's networks: not sent to the exit node")
++	}
++	if !exitOK {
++		return E.New("NetBird exit node ", e.options.ExitNode, " is not in use yet")
++	}
++	return nil
++}
++
++func (e *Endpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	client, err := e.ready()
++	if err != nil {
++		return nil, err
++	}
++	if destination.IsDomain() {
++		addresses, err := e.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
++		if err != nil {
++			return nil, err
++		}
++		return N.DialSerial(ctx, e, network, destination, addresses)
++	}
++	if err := e.check(destination.Addr.Unmap(), client.EngineToken(), client.Routable); err != nil {
++		return nil, err
++	}
++	e.logger.InfoContext(ctx, "outbound ", network, " connection to ", destination)
++	switch N.NetworkName(network) {
++	case N.NetworkTCP, N.NetworkUDP:
++		return client.DialContext(ctx, N.NetworkName(network), destination.String())
++	default:
++		return nil, E.Extend(N.ErrUnknownNetwork, network)
++	}
++}
++
++// ListenPacket opens UDP on this peer's IPv4 address (NetBird's stack binds there), so IPv4 destinations only.
++func (e *Endpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	client, err := e.ready()
++	if err != nil {
++		return nil, err
++	}
++	e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
++	if destination.IsDomain() {
++		addresses, err := e.dnsRouter.Lookup(ctx, destination.Fqdn, adapter.DNSQueryOptions{})
++		if err != nil {
++			return nil, err
++		}
++		var to netip.Addr
++		for _, a := range addresses {
++			if a.Unmap().Is4() {
++				to = a.Unmap()
++				break
++			}
++		}
++		if !to.IsValid() {
++			return nil, E.New("no IPv4 address for ", destination.Fqdn)
++		}
++		if err := e.check(to, client.EngineToken(), client.Routable); err != nil {
++			return nil, err
++		}
++		conn, err := e.listen(client)
++		if err != nil {
++			return nil, err
++		}
++		// The app writes to the name; the stack only knows addresses.
++		return bufio.NewNATPacketConn(bufio.NewPacketConn(conn), M.SocksaddrFrom(to, destination.Port), destination), nil
++	}
++	if !destination.Addr.Unmap().Is4() {
++		return nil, E.New("NetBird carries UDP to IPv4 addresses only")
++	}
++	if err := e.check(destination.Addr.Unmap(), client.EngineToken(), client.Routable); err != nil {
++		return nil, err
++	}
++	return e.listen(client)
++}
++
++// listen opens a UDP socket that holds every later destination to [Endpoint.check] too: an app's socket may write to
++// more addresses than the one it was opened for.
++func (e *Endpoint) listen(client *embed.Client) (net.PacketConn, error) {
++	conn, err := client.ListenUDP(":0")
++	if err != nil {
++		return nil, err
++	}
++	return &checkedConn{PacketConn: conn, check: func(a netip.Addr) error { return e.check(a, client.EngineToken(), client.Routable) }}, nil
++}
++
++// checkedConn drops what is written to an address [check] refuses, as a full queue would: an error would end the
++// whole socket. An address is checked when the socket turns to it.
++type checkedConn struct {
++	net.PacketConn
++	check func(netip.Addr) error
++	last  atomic.Pointer[netip.Addr] // the last one let through
++}
++
++func (c *checkedConn) WriteTo(p []byte, to net.Addr) (int, error) {
++	u, ok := to.(*net.UDPAddr)
++	if !ok {
++		return 0, E.New("not a UDP address: ", to)
++	}
++	a := u.AddrPort().Addr().Unmap()
++	if last := c.last.Load(); last == nil || *last != a {
++		if c.check(a) != nil {
++			return len(p), nil
++		}
++		c.last.Store(&a)
++	}
++	return c.PacketConn.WriteTo(p, to)
++}
++
++// The endpoint whose logger gets NetBird's log: logrus is process-wide, and a closed box's logger must not be kept.
++var logOwner struct {
++	sync.Mutex
++	endpoint *Endpoint
++}
++
++func setLogOwner(e *Endpoint) {
++	logOwner.Lock()
++	logOwner.endpoint = e
++	logOwner.Unlock()
++}
++
++func clearLogOwner(e *Endpoint) {
++	logOwner.Lock()
++	if logOwner.endpoint == e {
++		logOwner.endpoint = nil
++	}
++	logOwner.Unlock()
++}
++
++// processLog hands NetBird's log entries (one per write) to the current endpoint's logger, or drops them.
++type processLog struct{}
++
++func (processLog) Write(p []byte) (int, error) {
++	logOwner.Lock()
++	e := logOwner.endpoint
++	logOwner.Unlock()
++	if e != nil {
++		e.logger.Warn("netbird: ", strings.TrimSpace(string(p)))
++	}
++	return len(p), nil
++}
++
++// interfaces lists the phone's networks (Android reports them, the VPN's own left out) in NetBird's Android format.
++type interfaces struct{ network adapter.NetworkManager }
++
++func (i interfaces) IFaces() (string, error) {
++	// Addresses can change while the default interface stays the same.
++	if err := i.network.UpdateInterfaces(); err != nil {
++		return "", err
++	}
++	var b strings.Builder
++	for _, it := range i.network.InterfaceFinder().Interfaces() {
++		f := it.Flags
++		fmt.Fprintf(&b, "%s %d %d %t %t %t %t %t |", it.Name, it.Index, it.MTU, f&net.FlagUp != 0, f&net.FlagBroadcast != 0,
++			f&net.FlagLoopback != 0, f&net.FlagPointToPoint != 0, f&net.FlagMulticast != 0)
++		for _, a := range it.Addresses {
++			b.WriteString(" " + a.String())
++		}
++		b.WriteString("\n")
++	}
++	return b.String(), nil
++}
+diff --git a/protocol/netbird/ping.go b/protocol/netbird/ping.go
+new file mode 100644
+index 0000000..db61fed
+--- /dev/null
++++ b/protocol/netbird/ping.go
+@@ -0,0 +1,144 @@
++package netbird
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"slices"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	tun "github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing-tun/gtcpip/checksum"
++	"github.com/sagernet/sing-tun/gtcpip/header"
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// Apps' pings go to the device they name, and only its own answer comes back: for an endpoint that doesn't take them
++// the engine answers itself, also for a device that is off or doesn't exist. TCP and UDP stay connections.
++var _ adapter.FlowOutbound = (*Endpoint)(nil)
++
++func (e *Endpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
++	switch {
++	case network != N.NetworkICMP:
++		return adapter.PreMatchContinue
++	case destination.IsValid() && !destination.Is4(): // IPv4 only, as UDP
++		return adapter.PreMatchReject
++	default: // a name's address isn't known yet: the router asks again with it
++		return adapter.PreMatchFlow
++	}
++}
++
++// PortAddresses is the sender the engine puts into a ping, to know the answer by. Never sent, but Direct has the unspecified
++// one: sharing it, an answer to its ping could end up with the app that pinged through NetBird.
++func (e *Endpoint) PortAddresses() (netip.Addr, netip.Addr) {
++	return netip.AddrFrom4([4]byte{127, 0, 0, 1}), netip.Addr{}
++}
++
++func (e *Endpoint) PortMTU() uint32 { return 0 }
++
++// maxPings apps' pings may wait for an answer at once, each up to [C.ICMPTimeout]: one more is lost, as on a full
++// queue, so pinging a device that never answers can't take the memory every route shares.
++const maxPings = 128
++
++func (e *Endpoint) AttachReturn(returnPath tun.Return) error {
++	e.access.Lock()
++	defer e.access.Unlock()
++	if !slices.Contains(e.returnPaths, returnPath) {
++		e.returnPaths = append(slices.Clip(e.returnPaths), returnPath)
++	}
++	return nil
++}
++
++func (e *Endpoint) DetachReturn(returnPath tun.Return) error {
++	e.access.Lock()
++	defer e.access.Unlock()
++	e.returnPaths = slices.DeleteFunc(slices.Clone(e.returnPaths), func(r tun.Return) bool { return r == returnPath })
++	return nil
++}
++
++func (e *Endpoint) WritePackets(packets [][]byte) error {
++	client, err := e.ready()
++	if err != nil {
++		return err
++	}
++	for _, p := range packets {
++		h := header.IPv4(p)
++		if !h.IsValid(len(p)) || h.TransportProtocol() != header.ICMPv4ProtocolNumber || h.PayloadLength() < header.ICMPv4MinimumSize ||
++			header.ICMPv4(h.Payload()).Type() != header.ICMPv4Echo {
++			continue
++		}
++		if err := e.check(h.DestinationAddr(), client.EngineToken(), client.Routable); err != nil {
++			return err
++		}
++		e.ping(client.DialContext, p)
++	}
++	return nil
++}
++
++type dialFunc = func(ctx context.Context, network, address string) (net.Conn, error)
++
++// ping answers one request in the background, unless too many are waiting already.
++func (e *Endpoint) ping(dial dialFunc, request []byte) {
++	select {
++	case e.pings <- struct{}{}:
++	default:
++		return
++	}
++	packet := slices.Clone(request) // answered later: the caller reuses its own
++	go func() {
++		defer func() { <-e.pings }()
++		ctx, cancel := context.WithTimeout(e.ctx, C.ICMPTimeout)
++		defer cancel()
++		if reply, err := echo(ctx, dial, packet); err == nil {
++			e.returnPacket(reply)
++		}
++	}()
++}
++
++func (e *Endpoint) returnPacket(packet []byte) {
++	e.access.Lock()
++	returnPaths := e.returnPaths
++	e.access.Unlock()
++	for _, r := range returnPaths {
++		headroom := r.ReturnHeadroom()
++		if len(r.ReturnPackets([][]byte{append(make([]byte, headroom, headroom+len(packet)), packet...)})) == 0 {
++			return
++		}
++	}
++}
++
++// echo sends the request in an IPv4 [packet] through [dial] and returns the answer as the packet the sender waits for.
++func echo(ctx context.Context, dial dialFunc, packet []byte) ([]byte, error) {
++	request := header.IPv4(packet)
++	conn, err := dial(ctx, "ping4", request.DestinationAddr().String())
++	if err != nil {
++		return nil, err
++	}
++	defer conn.Close()
++	deadline, _ := ctx.Deadline()
++	if err := conn.SetDeadline(deadline); err != nil {
++		return nil, err
++	}
++	// NetBird's stack puts in an identifier of its own and hands this connection only the answers to it.
++	if _, err := conn.Write(request.Payload()); err != nil {
++		return nil, err
++	}
++	answer := make([]byte, len(request.Payload()))
++	n, err := conn.Read(answer)
++	if err != nil {
++		return nil, err
++	}
++	sent, got := header.ICMPv4(request.Payload()), header.ICMPv4(answer[:n])
++	if n != len(answer) || got.Type() != header.ICMPv4EchoReply {
++		return nil, E.New("unexpected answer to a ping")
++	}
++	got.SetIdent(sent.Ident())
++	got.SetChecksum(header.ICMPv4Checksum(got[:header.ICMPv4MinimumSize], checksum.Checksum(got[header.ICMPv4MinimumSize:], 0)))
++	reply := header.IPv4(append(slices.Clone(packet[:request.HeaderLength()]), got...))
++	reply.SetSourceAddr(request.DestinationAddr())
++	reply.SetDestinationAddr(request.SourceAddr())
++	reply.SetChecksum(^reply.CalculateChecksum())
++	return reply, nil
++}
+diff --git a/protocol/netbird/ping_test.go b/protocol/netbird/ping_test.go
+new file mode 100644
+index 0000000..5f2f851
+--- /dev/null
++++ b/protocol/netbird/ping_test.go
+@@ -0,0 +1,131 @@
++package netbird
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"os"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/netbirdio/wireguard-go/tun"
++	"github.com/netbirdio/wireguard-go/tun/netstack"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-tun/gtcpip/checksum"
++	"github.com/sagernet/sing-tun/gtcpip/header"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// Only pings are taken as packets: by address, or by a name whose address comes later. An IPv6 one is refused, not answered here.
++func TestPreMatchPing(t *testing.T) {
++	e := &Endpoint{}
++	for _, c := range []struct {
++		network, to string
++		want        adapter.PreMatchAction
++	}{
++		{N.NetworkICMP, "100.64.0.2", adapter.PreMatchFlow}, {N.NetworkICMP, "", adapter.PreMatchFlow}, {N.NetworkICMP, "fd00::2", adapter.PreMatchReject},
++		{N.NetworkTCP, "100.64.0.2", adapter.PreMatchContinue}, {N.NetworkUDP, "", adapter.PreMatchContinue},
++	} {
++		to, _ := netip.ParseAddr(c.to)
++		if got := e.PreMatchFlow(c.network, to); got != c.want {
++			t.Fatalf("%s to %q: %v, want %v", c.network, c.to, got, c.want)
++		}
++	}
++	if v4, _ := e.PortAddresses(); v4.IsUnspecified() {
++		t.Fatal("Direct's answers are told apart by the address")
++	}
++}
++
++// Two network stacks joined like two peers: a ping is answered by the one it names, and by nobody else.
++func TestEcho(t *testing.T) {
++	stack := func(ip string) (tun.Device, *netstack.Net) {
++		dev, n, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr(ip)}, nil, 1280)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { dev.Close() })
++		return dev, n
++	}
++	devA, netA := stack("100.64.0.1")
++	devB, _ := stack("100.64.0.2")
++	carry := func(from, to tun.Device) {
++		buf, sizes := [][]byte{make([]byte, 2048)}, []int{0}
++		for {
++			n, err := from.Read(buf, sizes, 0)
++			if err != nil {
++				return
++			}
++			if n > 0 {
++				_, _ = to.Write([][]byte{buf[0][:sizes[0]]}, 0)
++			}
++		}
++	}
++	go carry(devA, devB)
++	go carry(devB, devA)
++
++	app := netip.MustParseAddr("172.19.0.1")
++	ping := func(to string, wait time.Duration) (header.IPv4, error) {
++		p := header.IPv4(make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize+56))
++		p.Encode(&header.IPv4Fields{TotalLength: uint16(len(p)), TTL: 64, Protocol: uint8(header.ICMPv4ProtocolNumber)})
++		p.SetSourceAddr(app)
++		p.SetDestinationAddr(netip.MustParseAddr(to))
++		icmp := header.ICMPv4(p.Payload())
++		icmp.SetType(header.ICMPv4Echo)
++		icmp.SetIdent(4711)
++		icmp.SetSequence(3)
++		copy(icmp[header.ICMPv4MinimumSize:], "unbraid")
++		// As an app sends it, both checksums filled in: the answer's are its own.
++		icmp.SetChecksum(header.ICMPv4Checksum(icmp[:header.ICMPv4MinimumSize], checksum.Checksum(icmp[header.ICMPv4MinimumSize:], 0)))
++		p.SetChecksum(^p.CalculateChecksum())
++		ctx, cancel := context.WithTimeout(context.Background(), wait)
++		defer cancel()
++		return echo(ctx, netA.DialContext, p)
++	}
++	for _, to := range []string{"100.64.0.2", "100.64.0.1"} { // a peer, and this device itself
++		r, err := ping(to, 5*time.Second)
++		if err != nil {
++			t.Fatal(to, err)
++		}
++		icmp := header.ICMPv4(r.Payload())
++		if r.SourceAddr().String() != to || r.DestinationAddr() != app || icmp.Type() != header.ICMPv4EchoReply ||
++			icmp.Ident() != 4711 || icmp.Sequence() != 3 || string(icmp[header.ICMPv4MinimumSize:][:7]) != "unbraid" {
++			t.Fatalf("%s: %x", to, []byte(r))
++		}
++		if checksum.Checksum(r[:r.HeaderLength()], 0) != 0xffff || checksum.Checksum(icmp, 0) != 0xffff {
++			t.Fatalf("%s: wrong checksum: %x", to, []byte(r))
++		}
++	}
++	if _, err := ping("100.64.0.9", 200*time.Millisecond); err == nil {
++		t.Fatal("a device that doesn't exist answered")
++	}
++}
++
++// Pings to a device that never answers don't pile up.
++func TestPingsBounded(t *testing.T) {
++	e := &Endpoint{ctx: context.Background(), pings: make(chan struct{}, maxPings)}
++	release := make(chan struct{})
++	var dials atomic.Int32
++	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
++		dials.Add(1)
++		<-release
++		return nil, os.ErrDeadlineExceeded
++	}
++	request := make([]byte, header.IPv4MinimumSize+header.ICMPv4MinimumSize)
++	header.IPv4(request).Encode(&header.IPv4Fields{TotalLength: uint16(len(request)), Protocol: uint8(header.ICMPv4ProtocolNumber), DstAddr: netip.MustParseAddr("100.64.0.9"), SrcAddr: netip.MustParseAddr("172.19.0.1")})
++	for range 10 * maxPings {
++		e.ping(dial, request)
++	}
++	for start := time.Now(); dials.Load() < maxPings && time.Since(start) < 5*time.Second; time.Sleep(time.Millisecond) {
++	}
++	time.Sleep(50 * time.Millisecond)
++	if n := dials.Load(); n != maxPings {
++		t.Fatalf("%d pings waiting, want %d", n, maxPings)
++	}
++	close(release)
++	for start := time.Now(); len(e.pings) > 0; time.Sleep(time.Millisecond) {
++		if time.Since(start) > 5*time.Second {
++			t.Fatal("slots not given back")
++		}
++	}
++}
+diff --git a/protocol/netbird/status.go b/protocol/netbird/status.go
+new file mode 100644
+index 0000000..74dd158
+--- /dev/null
++++ b/protocol/netbird/status.go
+@@ -0,0 +1,352 @@
++package netbird
++
++import (
++	"context"
++	"encoding/json"
++	"maps"
++	"net/netip"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++
++	E "github.com/sagernet/sing/common/exceptions"
++
++	"github.com/netbirdio/netbird/client/embed"
++)
++
++// The running endpoint, for the app's status screen: unbraid runs at most one.
++var current struct {
++	sync.Mutex
++	endpoint *Endpoint
++}
++
++func register(e *Endpoint) {
++	current.Lock()
++	current.endpoint = e
++	current.Unlock()
++}
++
++func unregister(e *Endpoint) {
++	current.Lock()
++	if current.endpoint == e {
++		current.endpoint = nil
++	}
++	current.Unlock()
++}
++
++// NetworkChanged passes a network change on to the running endpoint, if any.
++func NetworkChanged() {
++	current.Lock()
++	e := current.endpoint
++	current.Unlock()
++	if e != nil {
++		// The new network's addresses first: with the interface's name unchanged nothing else has read them yet.
++		if e.platform != nil && e.platform.UsePlatformNetworkInterfaces() {
++			if err := e.network.UpdateInterfaces(); err != nil {
++				e.logger.Warn("list interfaces for NetBird: ", err)
++			}
++		}
++		e.InterfaceUpdated(context.Background())
++	}
++}
++
++type Status struct {
++	// State is "off", "starting", "running" or "failed".
++	State string `json:"state"`
++	Error string `json:"error,omitempty"`
++	// Registered: management has accepted this device, even before its first network map.
++	Registered bool `json:"registered"`
++	// NeedsLogin: the management server doesn't accept this device's key (its login expired, or it was removed there).
++	NeedsLogin bool   `json:"needs_login,omitempty"`
++	IP         string `json:"ip,omitempty"`
++	IPv6       string `json:"ipv6,omitempty"`
++	FQDN       string `json:"fqdn,omitempty"`
++	// Network is the NetBird network this device is in (100.64.0.0/10 or a part of it).
++	Network string `json:"network,omitempty"`
++	// Routes are the networks behind routing peers that this device reaches, never Network itself.
++	Routes     []string   `json:"routes"`
++	Management bool       `json:"management"`
++	Peers      []Peer     `json:"peers"`
++	ExitNodes  []ExitNode `json:"exit_nodes"`
++	DNS        []DNSRoute `json:"dns"`
++}
++
++// DNSRoute: names ending in Names are answered by Servers ("ip:port"), in the administrator's order; "" is one that
++// can't be used, kept in its place so its names are never asked elsewhere. Without any it is a record that NetBird
++// answers itself (its DNS transport here): that name alone, or with "*." in front the names under it.
++type DNSRoute struct {
++	Names   string   `json:"names"`
++	Servers []string `json:"servers"`
++}
++
++type Peer struct {
++	Key       string `json:"key"`
++	FQDN      string `json:"fqdn"`
++	IP        string `json:"ip"`
++	IPv6      string `json:"ipv6,omitempty"`
++	Connected bool   `json:"connected"`
++	Relayed   bool   `json:"relayed"`
++	// Handshake is when this device last heard from it, in Unix seconds; 0 when it hasn't yet.
++	Handshake int64 `json:"handshake,omitempty"`
++	// Exit: it serves an exit node.
++	Exit bool `json:"exit,omitempty"`
++}
++
++type ExitNode struct {
++	ID string `json:"id"`
++	// Name is the routing peer's DNS name, empty when several serve the same exit node.
++	Name     string `json:"name"`
++	Selected bool   `json:"selected"`
++	// Online: a routing peer that serves it is connected.
++	Online bool `json:"online"`
++}
++
++// StatusJSON describes the running NetBird endpoint, or {"state":"off"}.
++func StatusJSON() string {
++	current.Lock()
++	e := current.endpoint
++	current.Unlock()
++	s := Status{State: "off"}
++	if e != nil {
++		s = e.status()
++	}
++	b, _ := json.Marshal(s)
++	return string(b)
++}
++
++func (e *Endpoint) status() (s Status) {
++	e.access.Lock()
++	client, startErr, retrying := e.client, e.err, e.retrying
++	registered := e.registered != nil && e.registered()
++	if registered {
++		e.options.SetupKey = ""
++	}
++	setup := e.options.SetupKey != ""
++	e.access.Unlock()
++	defer func() { s.Registered = registered }()
++	if client == nil {
++		switch {
++		case startErr == nil:
++			return Status{State: "starting"}
++		case retrying: // a network problem: tried again soon
++			return Status{State: "starting", Error: startErr.Error()}
++		default:
++			// With a setup key the server judged that key; without one, this device.
++			return Status{State: "failed", Error: startErr.Error(), NeedsLogin: !setup && refused(startErr)}
++		}
++	}
++	if client.Exited() {
++		if client.NeedsLogin() {
++			return Status{State: "failed", Error: "the management server no longer accepts this phone", NeedsLogin: true}
++		}
++		return Status{State: "failed", Error: "NetBird stopped. Connect again; if it keeps stopping, this phone may have been removed from your NetBird network"}
++	}
++	// Running only with the current engine's network map: while it reconnects NetBird clears what it reported, and
++	// the app must keep the networks it routes, not take an empty map for the real one.
++	token := client.MapToken()
++	if token == nil {
++		return Status{State: "starting"}
++	}
++	// The recorder's state, without the health probes Status runs: polling must not wait on the network.
++	full := client.Snapshot()
++	s = Status{
++		State:      "running",
++		IP:         bareIP(full.LocalPeerState.IP),
++		IPv6:       bareIP(full.LocalPeerState.IPv6),
++		FQDN:       strings.TrimSuffix(full.LocalPeerState.FQDN, "."),
++		Management: full.ManagementState.Connected,
++		Peers:      []Peer{},
++		ExitNodes:  []ExitNode{},
++		Routes:     []string{},
++	}
++	if p, err := netip.ParsePrefix(full.LocalPeerState.IP); err == nil {
++		s.Network = p.Masked().String()
++	}
++	networks, err := client.RoutedNetworks()
++	if err != nil || s.Network == "" {
++		return Status{State: "starting"}
++	}
++	s.Routes = routedOnly(networks, s.Network)
++	names := map[string]string{}
++	connected := map[string]bool{}
++	for _, p := range full.Peers {
++		fqdn := strings.TrimSuffix(p.FQDN, ".")
++		names[p.PubKey] = fqdn
++		connected[p.PubKey] = p.ConnStatus == embed.PeerStatusConnected
++		peer := Peer{Key: p.PubKey, FQDN: fqdn, IP: bareIP(p.IP), IPv6: bareIP(p.IPv6), Connected: connected[p.PubKey], Relayed: p.Relayed}
++		var at int64
++		if !p.LastWireguardHandshake.IsZero() {
++			at = p.LastWireguardHandshake.Unix()
++		}
++		peer.Handshake = e.lastHeard(p.PubKey, at)
++		s.Peers = append(s.Peers, peer)
++	}
++	if s.DNS, err = e.dnsRoutes(client, token); err != nil {
++		return Status{State: "starting"}
++	}
++	nodes, err := client.ExitNodes()
++	// Read last, then the same engine with its map checked again: never a mix of two engines' state.
++	if err != nil || client.MapToken() != token {
++		return Status{State: "starting"}
++	}
++	e.access.Lock()
++	maps.DeleteFunc(e.heard, func(key string, _ int64) bool { _, listed := names[key]; return !listed })
++	e.access.Unlock()
++	s.addExitNodes(nodes, names, connected)
++	return s
++}
++
++func (s *Status) addExitNodes(nodes []embed.ExitNode, names map[string]string, connected map[string]bool) {
++	// The recorder iterates a map. The app compares the finished peer lists in order.
++	slices.SortFunc(s.Peers, func(a, b Peer) int { return strings.Compare(a.Key, b.Key) })
++	for _, n := range nodes {
++		x := ExitNode{ID: n.ID, Selected: n.Selected}
++		for _, k := range n.Peers {
++			if len(n.Peers) == 1 {
++				x.Name = names[k]
++			}
++			x.Online = x.Online || connected[k]
++			for i := range s.Peers {
++				s.Peers[i].Exit = s.Peers[i].Exit || s.Peers[i].Key == k
++			}
++		}
++		s.ExitNodes = append(s.ExitNodes, x)
++	}
++}
++
++// lastHeard remembers when a peer was heard from ([at], 0 for not in this connection) and returns the last time known.
++func (e *Endpoint) lastHeard(key string, at int64) int64 {
++	e.access.Lock()
++	defer e.access.Unlock()
++	if at == 0 {
++		return e.heard[key]
++	}
++	if e.heard == nil {
++		e.heard = map[string]int64{}
++	}
++	e.heard[key] = at
++	return at
++}
++
++// dnsRoutes reads the map [token] names once: the client copies all of it for every read.
++func (e *Endpoint) dnsRoutes(client *embed.Client, token any) ([]DNSRoute, error) {
++	e.access.Lock()
++	routes, cached := e.dnsCache, e.dnsToken == token
++	e.access.Unlock()
++	if cached {
++		return routes, nil
++	}
++	found, err := client.DNSRoutes()
++	if err != nil {
++		return nil, err
++	}
++	routes = []DNSRoute{}
++	for _, r := range found {
++		routes = append(routes, dnsRoute(r))
++	}
++	e.access.Lock()
++	e.dnsCache, e.dnsToken = routes, token
++	e.access.Unlock()
++	return routes, nil
++}
++
++func dnsRoute(r embed.DNSRoute) DNSRoute {
++	servers := []string{}
++	for _, a := range r.Servers {
++		s := ""
++		if a.IsValid() {
++			s = a.String()
++		}
++		servers = append(servers, s)
++	}
++	return DNSRoute{Names: r.Domain, Servers: servers}
++}
++
++// routedOnly lists [networks] but NetBird's [own], which the app treats apart. Sorted: it compares lists, and the same
++// networks always read the same.
++func routedOnly(networks map[netip.Prefix][]string, own string) []string {
++	routes := []string{}
++	for p := range networks {
++		if p.String() != own {
++			routes = append(routes, p.String())
++		}
++	}
++	slices.Sort(routes)
++	return routes
++}
++
++// hosts maps the DNS names of this device and its peers to their IPv4 addresses (the app looks names up for IPv4
++// only), from a snapshot at most a few seconds old; false while NetBird has no network map yet.
++func (e *Endpoint) hosts() (map[string][]netip.Addr, bool) {
++	e.access.Lock()
++	cache, at, cachedToken, client, closed := e.hostsCache, e.hostsAt, e.hostsToken, e.client, e.closed
++	e.access.Unlock()
++	if closed || client != nil && client.Exited() { // gone for good: its names fail rather than answer from the old list
++		return nil, false
++	}
++	var token any
++	if client != nil {
++		token = client.MapToken()
++	}
++	// Fresh and from the map running now; or, while a map is being applied (or NetBird reconnects), the last one read,
++	// however old: the names it knew beat an error for every lookup during a sync.
++	if cache != nil && (token == nil || token == cachedToken && at.After(time.Now().Add(-5*time.Second))) {
++		return cache, true
++	}
++	if token == nil {
++		return nil, false
++	}
++	full := client.Snapshot() // no network calls; built outside the lock, which dials and closes wait on
++	h := map[string][]netip.Addr{}
++	add := func(fqdn, ip string) {
++		if fqdn == "" {
++			return
++		}
++		name := strings.ToLower(strings.TrimSuffix(fqdn, ".")) + "."
++		if a, err := netip.ParseAddr(bareIP(ip)); err == nil && a.Is4() {
++			h[name] = append(h[name], a)
++		} else if _, ok := h[name]; !ok {
++			h[name] = nil // a known name without an IPv4 address: answered empty, not as unknown
++		}
++	}
++	add(full.LocalPeerState.FQDN, full.LocalPeerState.IP)
++	for _, p := range full.Peers {
++		add(p.FQDN, p.IP)
++	}
++	if client.MapToken() != token { // the engine changed meanwhile: this snapshot may mix two of them
++		return nil, false
++	}
++	e.access.Lock()
++	e.hostsCache, e.hostsAt, e.hostsToken = h, time.Now(), token
++	e.access.Unlock()
++	return h, true
++}
++
++// bareIP drops a prefix length: NetBird reports this peer's address as "100.64.0.1/16".
++func bareIP(s string) string {
++	ip, _, _ := strings.Cut(s, "/")
++	return ip
++}
++
++// Ping sends one echo request to a peer of the running endpoint and returns the answer's time.
++func Ping(ctx context.Context, address string) (time.Duration, error) {
++	addr, err := netip.ParseAddr(address)
++	if err != nil {
++		return 0, err
++	}
++	current.Lock()
++	e := current.endpoint
++	current.Unlock()
++	if e == nil {
++		return 0, E.New("NetBird is not running")
++	}
++	client, err := e.ready()
++	if err != nil {
++		return 0, err
++	}
++	if err := e.check(addr.Unmap(), client.EngineToken(), client.Routable); err != nil { // a ping is traffic too
++		return 0, err
++	}
++	return client.Ping(ctx, addr)
++}
+diff --git a/protocol/netbird/endpoint_test.go b/protocol/netbird/endpoint_test.go
+new file mode 100644
+index 0000000..dc071b9
+--- /dev/null
++++ b/protocol/netbird/endpoint_test.go
+@@ -0,0 +1,213 @@
++package netbird
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"slices"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/netbirdio/netbird/client/embed"
++	"github.com/sagernet/sing-box/adapter"
++	tun "github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/control"
++	"github.com/sagernet/sing/common/x/list"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++func TestExitWatchBeforeMap(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel() // one pass at most
++	for _, id := range []string{"", "pinned"} {
++		e := &Endpoint{}
++		e.options.ExitNode = id
++		// No engine, no recorder: neither case should ask for a snapshot.
++		e.keep(ctx, &embed.Client{})
++		if e.engine != nil || e.local != nil || e.exitOK {
++			t.Fatal("published routes without a map")
++		}
++	}
++}
++
++type networkMonitor struct {
++	tun.DefaultInterfaceMonitor
++	callbacks list.List[tun.DefaultInterfaceUpdateCallback]
++	current   atomic.Pointer[control.Interface]
++	during    func() // runs once, after the first reading is taken and before it is returned
++}
++
++func (m *networkMonitor) DefaultInterface() *control.Interface {
++	current := m.current.Load()
++	if during := m.during; during != nil {
++		m.during = nil
++		during()
++	}
++	return current
++}
++
++// update is what a monitor does: it stores the interface, then tells the callbacks.
++func (m *networkMonitor) update(i *control.Interface) {
++	m.current.Store(i)
++	for _, cb := range m.callbacks.Array() {
++		cb(i, 0)
++	}
++}
++
++func (m *networkMonitor) RegisterCallback(cb tun.DefaultInterfaceUpdateCallback) *list.Element[tun.DefaultInterfaceUpdateCallback] {
++	return m.callbacks.PushBack(cb)
++}
++
++func (m *networkMonitor) UnregisterCallback(cb *list.Element[tun.DefaultInterfaceUpdateCallback]) {
++	m.callbacks.Remove(cb)
++}
++
++func TestFollowNetwork(t *testing.T) {
++	scope := adapter.NewScope(context.Background(), nil)
++	monitor := new(networkMonitor)
++	var states []bool
++	followNetwork(scope, monitor, func(up bool) { states = append(states, up) })
++	monitor.update(&control.Interface{Index: 1})
++	monitor.update(nil)
++	monitor.update(&control.Interface{Index: 2})
++	if !slices.Equal(states, []bool{false, true, false, true}) {
++		t.Fatal(states)
++	}
++	if err := scope.Close(); err != nil || len(monitor.callbacks.Array()) != 0 {
++		t.Fatal("still watching", err)
++	}
++}
++
++// An update that arrives while the first reading is taken is newer than it: it must be the last one published.
++func TestFollowNetworkFirstReadingIsNotLast(t *testing.T) {
++	scope := adapter.NewScope(context.Background(), nil)
++	monitor := new(networkMonitor)
++	var states []bool
++	var delivered sync.WaitGroup
++	monitor.during = func() {
++		done := make(chan struct{})
++		delivered.Add(1)
++		go func() {
++			defer delivered.Done()
++			defer close(done)
++			monitor.update(&control.Interface{Index: 1})
++		}()
++		select { // the update is published at once when nothing holds it back
++		case <-done:
++		case <-time.After(200 * time.Millisecond):
++		}
++	}
++	followNetwork(scope, monitor, func(up bool) { states = append(states, up) })
++	delivered.Wait()
++	if !slices.Equal(states, []bool{false, true}) {
++		t.Fatal(states)
++	}
++	_ = scope.Close()
++}
++
++// A callback that runs late, with an interface already replaced, must publish the present state.
++func TestFollowNetworkLateCallback(t *testing.T) {
++	scope := adapter.NewScope(context.Background(), nil)
++	monitor := new(networkMonitor)
++	var states []bool
++	followNetwork(scope, monitor, func(up bool) { states = append(states, up) })
++	monitor.current.Store(&control.Interface{Index: 1})
++	for _, cb := range monitor.callbacks.Array() {
++		cb(nil, 0)
++	}
++	if !slices.Equal(states, []bool{false, true}) {
++		t.Fatal(states)
++	}
++	_ = scope.Close()
++}
++
++func TestSlowDown(t *testing.T) {
++	const fast, usual = 200 * time.Millisecond, 5 * time.Second
++	for _, c := range []struct{ pause, age, want time.Duration }{
++		{fast, 0, fast},
++		{fast, 9 * time.Second, fast},
++		{fast, 10 * time.Second, usual},
++		{fast, time.Hour, usual},
++		{usual, 0, usual},
++		{usual, time.Hour, usual},
++	} {
++		if got := slowDown(c.pause, c.age); got != c.want {
++			t.Fatalf("%v at %v: %v, want %v", c.pause, c.age, got, c.want)
++		}
++	}
++	// Before a map, an engine in its fast period is checked soon.
++	if _, pause := exitSelected("A", 1, nil, nil); slowDown(pause, time.Second) > time.Second {
++		t.Fatal(pause)
++	}
++}
++
++type phoneNetworks struct {
++	adapter.NetworkManager
++	finder *control.DefaultInterfaceFinder
++	rows   []control.Interface
++	err    error
++}
++
++func (n *phoneNetworks) InterfaceFinder() control.InterfaceFinder { return n.finder }
++
++func (n *phoneNetworks) UpdateInterfaces() error {
++	if n.err == nil {
++		n.finder.UpdateInterfaces(n.rows)
++	}
++	return n.err
++}
++
++func TestCurrentInterfaces(t *testing.T) {
++	wifi := func(address string) control.Interface {
++		return control.Interface{Name: "wlan0", Index: 2, MTU: 1500, Flags: net.FlagUp, Addresses: []netip.Prefix{netip.MustParsePrefix(address)}}
++	}
++	n := &phoneNetworks{finder: control.NewDefaultInterfaceFinder()}
++	n.finder.UpdateInterfaces([]control.Interface{wifi("192.168.1.7/24"), {Name: "mobile", Index: 3}})
++	n.rows = []control.Interface{wifi("10.2.0.7/16")}
++	discover := interfaces{n}
++	if got, err := discover.IFaces(); err != nil || got != "wlan0 2 1500 true false false false false | 10.2.0.7/16\n" {
++		t.Fatalf("changed networks: %q, %v", got, err)
++	}
++	n.err = errors.New("unavailable")
++	if got, err := discover.IFaces(); err != n.err || got != "" {
++		t.Fatalf("failed refresh: %q, %v", got, err)
++	}
++}
++
++func TestPeerOrder(t *testing.T) {
++	a, b := Peer{Key: "a", Connected: true}, Peer{Key: "b", Handshake: 123}
++	for _, peers := range [][]Peer{{b, a}, {a, b}} {
++		s := Status{Peers: peers}
++		s.addExitNodes(nil, nil, nil)
++		if !slices.Equal(s.Peers, []Peer{a, b}) {
++			t.Fatalf("no exits: %v", s.Peers)
++		}
++		s.addExitNodes([]embed.ExitNode{{Peers: []string{"b"}}}, nil, nil)
++		if s.Peers[0].Exit || !s.Peers[1].Exit {
++			t.Fatalf("with exit: %v", s.Peers)
++		}
++	}
++}
++
++func TestSetupKeyAccepted(t *testing.T) {
++	accepted := false
++	e := &Endpoint{registered: func() bool { return accepted }}
++	e.options.SetupKey = "setup"
++	e.err = status.Error(codes.PermissionDenied, "denied")
++	if s := e.status(); s.Registered || s.NeedsLogin {
++		t.Fatal("the setup key itself was refused")
++	}
++	e.err = nil
++	accepted = true
++	if s := e.status(); !s.Registered || s.State != "starting" || e.options.SetupKey != "" {
++		t.Fatal("the accepted key stayed with the endpoint")
++	}
++	e.err = status.Error(codes.PermissionDenied, "denied")
++	if !e.status().NeedsLogin {
++		t.Fatal("the registered phone was refused")
++	}
++}
