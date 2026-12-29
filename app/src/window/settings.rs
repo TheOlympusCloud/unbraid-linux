@@ -6,6 +6,7 @@ use super::{
     SettingsTone, SettingsTyped, Win, list, post, text, with,
 };
 use crate::autostart::Autostart;
+use crate::clock::elapsed_realtime;
 use crate::desktop_settings::{self as ds, Theme};
 use crate::limits::LIMIT_OPT;
 use crate::model::{OwnServer, Setup, Socks5Profile};
@@ -546,7 +547,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         g.copied = None;
     }
     read_provider(&mut g, stack.last().map(String::as_str), &accounts);
-    let setting_up = providers::setting_up(now);
+    let setting_up = providers::setting_up(elapsed_realtime());
     // A key's setup minute ends while Providers & servers may stay open.
     let ticking = stack.last().is_none_or(|p| p == "providers") && !setting_up.is_empty();
     if ticking != g.tick.is_some() {

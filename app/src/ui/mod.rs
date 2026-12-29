@@ -854,7 +854,7 @@ impl Ui {
             (self.slots.list.sign_in(id, &blob), p.first(&blob))
         };
         self.slots.ask();
-        held(&providers::SIGNED_IN_AT).insert(id.into(), now_ms());
+        held(&providers::SIGNED_IN_AT).insert(id.into(), elapsed_realtime());
         // First provider on a fresh install: its placeholder route goes there. Nothing else moves.
         let before: Vec<String> = self.store.current_accounts().into_keys().filter(|k| k != id).collect();
         self.store.update(|s| s.signed_in(&first, &before));

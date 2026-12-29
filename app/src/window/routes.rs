@@ -5,6 +5,7 @@ use super::{
     ProfileSheetView, ProfilesPage, Question, RouteAction, RouteCard, RoutesPage, SETTINGS, Sheet, TypedWifi,
     UseBarView, Win, list, phase, sync, text, with,
 };
+use crate::clock::elapsed_realtime;
 use crate::model::{PREVIOUS, Setup, eq_ignore_case};
 use crate::ui::{limit_sheet, profiles as plogic, routes as logic};
 use crate::vpn::{self, VpnState};
@@ -341,7 +342,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     // Right after a sign-in a provider's new key may not reach all its servers for a minute: Routes says so.
     let setting_up: HashSet<String> = if on {
         let active = setup.active_routes();
-        providers::setting_up(now)
+        providers::setting_up(elapsed_realtime())
             .into_iter()
             .filter(|p| active.iter().any(|r| !r.imported() && r.loc.provider == *p))
             .collect()

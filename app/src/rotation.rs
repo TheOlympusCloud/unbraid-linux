@@ -1,6 +1,7 @@
 //! New keys for the providers that can give this computer's device one: when due (its page's [`ROTATE_OPT`]), before any
 //! tunnel is built with the old one.
 
+use crate::clock::elapsed_realtime;
 use crate::model::Setup;
 use crate::providers::{self, ROTATE_OPT, SIGNED_IN_AT};
 use crate::store::Store;
@@ -43,7 +44,7 @@ pub fn run(store: &Store, setup: &Setup, now: i64, finish_only: bool) {
         };
         match p.rotate(&account, days.map(i64::from), now, finish_only, &mut save) {
             Ok(true) => {
-                SIGNED_IN_AT.lock().unwrap_or_else(PoisonError::into_inner).insert(p.id().into(), now);
+                SIGNED_IN_AT.lock().unwrap_or_else(PoisonError::into_inner).insert(p.id().into(), elapsed_realtime());
             }
             Ok(false) => {}
             Err(e) => log::w("Unbraid", &format!("new key for {}: {}", p.id(), redact::log(&e))),
