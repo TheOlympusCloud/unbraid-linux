@@ -94,13 +94,14 @@ pub fn parse(text: &str) -> Option<TailnetDns> {
 /// A sign-in or an admin's approval wanted (the device was removed, its key expired) leaves the copy unconfirmed, its names
 /// refused, until a running Tailscale reports it again: the user may sign in on the same server as another account.
 /// `parsed`, of a running Tailscale from the control server the app is set to, replaces it. An answer that can't tell never
-/// clears it; signing out and changing the server do.
+/// clears it; signing out and changing the server do, and a report that comes late then isn't kept.
 pub fn publish(h: &Home, parsed: Option<TailnetDns>, backend: &str) -> Option<TailnetDns> {
     let next = if matches!(backend, "NeedsLogin" | "NeedsMachineAuth") {
         TailnetDns { confirmed: false, ..h.ts_dns.clone()? }
     } else {
         let new = parsed
-            .filter(|p| backend == "Running" && same_server(h.ts_control_url.as_deref(), Some(&p.control_url)))?;
+            .filter(|_| h.tailscale && backend == "Running")
+            .filter(|p| same_server(h.ts_control_url.as_deref(), Some(&p.control_url)))?;
         sticky(h.ts_dns.as_ref(), new)
     };
     (h.ts_dns.as_ref() != Some(&next)).then_some(next)
@@ -353,6 +354,16 @@ mod tests {
         }
         let nameless = TailnetDns { tailnet: String::new(), user: String::new(), ..doubt };
         assert_eq!(Some(withdrawn.clone()), next(Some(&nameless), Some(withdrawn), "Running"));
+    }
+
+    /// The engine may still report the tailnet's rules after a sign-out: they stay forgotten. A sign-in wanted counts all
+    /// the same, for a copy kept while only an exit node uses Tailscale.
+    #[test]
+    fn a_late_report_is_not_kept_once_tailscale_is_off() {
+        let off = |stored| Home { tailscale: false, ..home(None, stored) };
+        assert_eq!(None, publish(&off(None), Some(corp()), "Running"));
+        assert_eq!(Some(corp()), publish(&home(None, None), Some(corp()), "Running"));
+        assert!(!publish(&off(Some(&corp())), None, "NeedsLogin").unwrap().confirmed);
     }
 
     /// In doubt while Tailscale wants a sign-in or an admin's approval, and in no other state.
