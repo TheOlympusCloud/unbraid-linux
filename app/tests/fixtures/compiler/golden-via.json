@@ -156,11 +156,7 @@
                 ]
             },
             "type": "openconnect",
-            "username": "ana",
-            "domain_resolver": {
-                "server": "local",
-                "strategy": "prefer_ipv4"
-            }
+            "username": "ana"
         },
         {
             "address": [

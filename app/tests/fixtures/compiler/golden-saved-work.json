@@ -814,11 +814,7 @@
                 "server_name_type": "name-prefix"
             },
             "type": "openvpn-client",
-            "username": "user",
-            "domain_resolver": {
-                "server": "local",
-                "strategy": "prefer_ipv4"
-            }
+            "username": "user"
         },
         {
             "address": [
@@ -851,11 +847,7 @@
                 ]
             },
             "type": "openconnect",
-            "username": "ana",
-            "domain_resolver": {
-                "server": "local",
-                "strategy": "prefer_ipv4"
-            }
+            "username": "ana"
         },
         {
             "accept_routes": true,

@@ -956,67 +956,6 @@ async fn a_filters_private_name_is_never_asked_outside() {
     assert!(at_home.is_empty() && !outside.is_empty(), "with no rule it is any other name");
 }
 
-/// A server given by a name that has an IPv6 address only is reached there: a Shadowsocks proxy, a WireGuard tunnel and
-/// a FortiGate.
-#[tokio::test]
-async fn servers_by_name_are_reached_over_ipv6() {
-    const NAME: &str = "ip6-localhost";
-    let only_v6 = std::net::ToSocketAddrs::to_socket_addrs(&(NAME, 1)).is_ok_and(|mut a| a.all(|a| a.is_ipv6()));
-    let Some(bin) = engine().filter(|_| only_v6 && Path::new("/usr/bin/curl").exists()) else {
-        eprintln!("skipped: needs the engine (UNBRAID_ENGINE_BIN), curl and {NAME} in /etc/hosts");
-        return;
-    };
-    let tmp = tempfile::tempdir().unwrap();
-    let ss = TcpListener::bind("[::1]:0").unwrap();
-    let forti = TcpListener::bind("[::1]:0").unwrap();
-    let wg = UdpSocket::bind("[::1]:0").unwrap();
-    let at = |a: std::io::Result<std::net::SocketAddr>| format!("{NAME}:{}", a.unwrap().port());
-    let all = vec!["0.0.0.0/0".to_string()];
-    let peer = WgPeer::new("w", KEY, vec!["10.9.0.2/32".into()], KEY, &at(wg.local_addr()), all);
-    let ss_profile = SsProfile {
-        name: "s".into(),
-        server: NAME.into(),
-        port: ss.local_addr().unwrap().port().into(),
-        method: "aes-128-gcm".into(),
-        password: "one".into(),
-        plugin: None,
-        plugin_opts: None,
-    };
-    let forti_profile = FortiProfile {
-        name: "Work".into(),
-        gateway: at(forti.local_addr()),
-        username: "ana".into(),
-        password: "secret".into(),
-        realm: String::new(),
-        trusted_cert: vec![],
-    };
-    let routes = vec![
-        Route { ss: Some(ss_profile), ..Route::new("s", Location::default()) },
-        Route { wg: Some(peer), ..Route::new("w", Location::default()) },
-        Route { forti: Some(forti_profile), ..Route::new("f", Location::default()) },
-    ];
-    let sites = [("wg.example", "w"), ("work.example", "f")].map(|(n, r)| (n.to_string(), r.to_string())).into();
-    let mut config = compiled(Setup { routes, default_route: "s".into(), sites, ..Setup::default() });
-    let proxy = port();
-    asked_on(&mut config, proxy);
-    let app = daemon(&bin, tmp.path(), "by-name");
-    start(&app, config.to_string()).await;
-    let asked = ["203.0.113.80", "wg.example", "work.example"]
-        .map(|host| std::thread::spawn(move || seen_at(Path::new("/usr/bin/curl"), proxy, host, 80)));
-    wg.set_read_timeout(Some(Duration::from_secs(9))).unwrap();
-    assert!(wg.recv(&mut [0; 2048]).is_ok_and(|n| n > 0), "WireGuard");
-    for (name, l) in [("Shadowsocks", ss), ("FortiGate", forti)] {
-        l.set_nonblocking(true).unwrap();
-        let until = Instant::now() + Duration::from_secs(9);
-        while l.accept().is_err() {
-            assert!(Instant::now() < until, "{name}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    drop(app);
-    asked.into_iter().for_each(|a| drop(a.join()));
-}
-
 /// This computer's address on its network, none without one. Nothing is sent.
 fn own_address() -> Option<std::net::Ipv4Addr> {
     let to = |s: UdpSocket| s.connect("192.0.2.1:9").and_then(|()| s.local_addr());

@@ -269,11 +269,7 @@
                     "action": "ignore",
                     "text": "block-outside-dns"
                 }
-            ],
-            "domain_resolver": {
-                "server": "local",
-                "strategy": "prefer_ipv4"
-            }
+            ]
         }
     ],
     "outbounds": [

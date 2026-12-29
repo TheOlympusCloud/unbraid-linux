@@ -121,11 +121,7 @@
                     ],
                     "persistent_keepalive_interval": 15
                 }
-            ],
-            "domain_resolver": {
-                "server": "local",
-                "strategy": "prefer_ipv4"
-            }
+            ]
         }
     ],
     "outbounds": [
