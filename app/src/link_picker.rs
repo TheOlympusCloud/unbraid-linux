@@ -151,6 +151,13 @@ pub fn cache_key(r: &Route) -> String {
     }
 }
 
+/// The fallback cache's key for `r`'s tunnel by one transport. On the Automatic protocol WireGuard is tried again on each
+/// network: the last OpenVPN TCP tunnel is kept through that attempt.
+fn transport_key(r: &Route, tcp: bool) -> String {
+    let key = cache_key(r);
+    if automatic(r) { key + if tcp { "|tcp" } else { "|wg" } } else { key }
+}
+
 fn server_id(s: &Server) -> String {
     if s.ip.is_empty() { s.host.clone() } else { s.ip.clone() }
 }
@@ -160,13 +167,22 @@ fn pin_id(s: &Server) -> String {
     if s.ip.is_empty() { format!("{}|{}", s.host, s.name) } else { s.ip.clone() }
 }
 
-/// `r`'s saved tunnel; a pinned route's only while it is that very server's.
-fn saved<'l>(r: &Route, last: &'l IndexMap<String, Link>) -> Option<&'l Link> {
-    let same = |l: &&Link| {
-        let key = |s| pin_key(&r.loc.provider, s);
-        r.loc.pinned.as_ref().is_none_or(|pin| key(pin) == key(l.server()))
-    };
-    last.get(&cache_key(r)).filter(same)
+/// `r`'s saved tunnel of the protocol it uses now. The record without a transport is the newest.
+fn saved<'l>(r: &Route, last: &'l IndexMap<String, Link>, tcp: bool) -> Option<&'l Link> {
+    let fits = |l: &&Link| of_pin(r, l) && of_protocol(r, l, tcp) && l.hop_entry().is_none();
+    let of = |key: String| last.get(&key).filter(fits);
+    of(cache_key(r)).or_else(|| of(transport_key(r, tcp)))
+}
+
+/// The tunnel with the latest details of `r`'s server, by whichever transport they were read.
+fn latest<'l>(r: &Route, last: &'l IndexMap<String, Link>) -> Option<&'l Link> {
+    last.get(&cache_key(r)).filter(|l| of_pin(r, l))
+}
+
+/// Whether `l` is the very server `r` is pinned to, if it is.
+fn of_pin(r: &Route, l: &Link) -> bool {
+    let key = |s| pin_key(&r.loc.provider, s);
+    r.loc.pinned.as_ref().is_none_or(|pin| key(pin) == key(l.server()))
 }
 
 /// The part of `s` before its last `c`, or all of it.
@@ -203,6 +219,9 @@ pub fn pick<'p>(
     let mut out: IndexMap<String, Link> = IndexMap::new();
     let mut blocked: IndexMap<String, Error> = IndexMap::new();
     let other_nodes = setup.other_nodes();
+    // Whether route `r` is on Automatic's OpenVPN TCP. An account that can't use that is on WireGuard, whatever was noted
+    // with the one before.
+    let on_tcp = |r: &Route| step.contains_key(&tcp_key(r)) && falls_back(r, accounts, providers);
     for r in setup.active_routes() {
         if let Some(e) = refused.get(&r.id) {
             blocked.insert(r.id.clone(), e.clone());
@@ -279,10 +298,13 @@ pub fn pick<'p>(
         } else {
             let unchanged = applied.and_then(|a| a.route(Some(&r.id))).is_some_and(|a| !a.imported() && a.loc == r.loc)
                 && same_account(&r.loc.provider, applied_accounts.get(&r.loc.provider), accounts.get(&r.loc.provider));
-            // An account that can't use OpenVPN TCP is on WireGuard, whatever was noted with the one before.
-            let tcp = step.contains_key(&tcp_key(r)) && falls_back(r, accounts, providers);
+            let tcp = on_tcp(r);
             let same = |l: &&Link| {
-                unchanged && trusted(l, r, accounts, providers) && addr::usable_link(l) && fits(setup, r, l, tcp)
+                unchanged
+                    && trusted(l, r, accounts, providers)
+                    && addr::usable_link(l)
+                    && fits(setup, r, l, tcp)
+                    && same_hop(setup, applied, r, l)
             };
             match keep.get(&r.id).filter(same) {
                 Some(l) => Ok(l.clone()),
@@ -309,7 +331,7 @@ pub fn pick<'p>(
         }
     }
     // A server no longer offered is gone for every route pinned to it, not only the one that asked.
-    let gone: IndexMap<String, Error> = blocked
+    let mut gone: IndexMap<String, Error> = blocked
         .iter()
         .filter(|(_, e)| matches!(e, Error::NoLongerOffered(_)))
         .filter_map(|(id, e)| Some((gone_key(&setup.route(Some(id))?.loc)?, e.clone())))
@@ -333,10 +355,11 @@ pub fn pick<'p>(
     }
     // The provider's own multi-hop: the tunnel goes to its server's forwarding port at the first server. That one needs no
     // tunnel of its own: its server is asked for when nothing uses it. Anything missing blocks the route.
-    let mut straight: IndexMap<String, Link> = IndexMap::new(); // as picked, for the fallback cache: a multi-hop is never reused
+    // As picked, for the fallback cache: a multi-hop is never kept there.
+    let mut straight: IndexMap<String, Link> = IndexMap::new();
     for r in setup.active_routes().into_iter().filter(|r| r.via_native) {
         let Some(l) = out.get(&r.id).cloned() else { continue };
-        match multi_hop(setup, r, &l, &out, accounts, refused, offline, providers) {
+        match multi_hop(setup, r, &l, &out, accounts, refused, &mut gone, offline, providers) {
             Ok(hop) => {
                 out.insert(r.id.clone(), hop);
                 straight.insert(r.id.clone(), l);
@@ -345,6 +368,16 @@ pub fn pick<'p>(
                 out.shift_remove(&r.id);
                 blocked.insert(r.id.clone(), e);
             }
+        }
+    }
+    // A first server found gone just now is gone for every route on it, also those settled before it was asked for.
+    for r in setup.active_routes().into_iter().filter(|r| !r.imported()) {
+        let of = |r: &Route| gone.get(&gone_key(&r.loc)?).cloned();
+        let first = setup.route(r.via.as_deref()).filter(|_| r.via_native);
+        let why = of(r).or_else(|| first.and_then(|e| Some(entry_gone(r, e, &of(e)?))));
+        if let Some(e) = why.filter(|_| out.contains_key(&r.id)) {
+            out.shift_remove(&r.id);
+            blocked.insert(r.id.clone(), e);
         }
     }
     // A provider that refused its account refuses it for every route: none of them keeps a tunnel on it.
@@ -399,16 +432,22 @@ pub fn pick<'p>(
         out.shift_remove(&r.id);
         blocked.insert(r.id.clone(), Error::Via(why));
     }
-    let remember = setup
-        .active_routes()
-        .into_iter()
-        .filter(|r| !r.imported())
-        .filter_map(|r| {
-            let l = out.get(&r.id)?;
-            let unproven = matches!(l, Link::Wg { ways, .. } if ways.ss_unproven);
-            (!unproven).then(|| (cache_key(r), straight.get(&r.id).unwrap_or(l).clone()))
-        })
-        .collect();
+    let mut remember = IndexMap::new();
+    for r in setup.active_routes().into_iter().filter(|r| !r.imported()) {
+        let Some(l) = out.get(&r.id).map(|l| straight.get(&r.id).unwrap_or(l)) else { continue };
+        if l.hop_entry().is_some() || matches!(l, Link::Wg { ways, .. } if ways.ss_unproven) {
+            continue;
+        }
+        let own = |l: &Link| (transport_key(r, matches!(l, Link::Ovpn { .. })), l.clone());
+        // Each transport's last tunnel, and without a transport the one with the server's latest details. One kept, or
+        // used again from these records, brings no news of the server.
+        let newest = last.get(&cache_key(r));
+        remember.extend(newest.map(own));
+        remember.extend([own(l)]);
+        if newest.is_none() || ![keep.get(&r.id), saved(r, last, on_tcp(r))].contains(&Some(l)) {
+            remember.insert(cache_key(r), l.clone());
+        }
+    }
     Picked { links: out, remember, blocked }
 }
 
@@ -580,7 +619,8 @@ fn ported_one(setup: &Setup, p: Option<&str>, l: &Link, lists: &IndexMap<Option<
 }
 
 /// `l`, route `r`'s straight tunnel, by its provider's own multi-hop: to its server's forwarding port at the server of
-/// the route it goes through first.
+/// the route it goes through first. One that runs that way already ([`same_hop`]) goes on, unless the first route's own
+/// tunnel is on another server now. A first server found no longer offered is added to `gone` ([`gone_key`]).
 #[allow(clippy::too_many_arguments)]
 fn multi_hop<'p>(
     setup: &Setup,
@@ -589,6 +629,7 @@ fn multi_hop<'p>(
     links: &IndexMap<String, Link>,
     accounts: &IndexMap<String, String>,
     refused: &IndexMap<String, Error>,
+    gone: &mut IndexMap<String, Error>,
     offline: bool,
     providers: &dyn Fn(&str) -> Option<&'p dyn Provider>,
 ) -> Result<Link> {
@@ -603,16 +644,17 @@ fn multi_hop<'p>(
             server.name
         )));
     };
-    let gone = |server: &str| Error::EntryGone {
-        message: format!(
-            "{name}: its entry {0} is on a server that's no longer offered. Choose another for {0}",
-            e.name()
-        ),
-        server: server.into(),
-    };
-    // Found gone once, it stays gone: also while the list can't be read and the saved pin would stand in.
-    if let Some(Error::NoLongerOffered(s)) = refused.get(&e.id) {
-        return Err(gone(s));
+    // Found gone once, it stays gone: also while the list can't be read and the saved pin would stand in, or when another
+    // route's own use of it found that just now.
+    let key = gone_key(&e.loc);
+    let found = refused.get(&e.id).filter(|x| matches!(x, Error::NoLongerOffered(_)));
+    if let Some(x) = found.or_else(|| gone.get(key.as_ref()?)) {
+        return Err(entry_gone(r, e, x));
+    }
+    if let Some(at) = l.hop_entry()
+        && links.get(&e.id).is_none_or(|first| first.server().ip == at)
+    {
+        return Ok(l.clone());
     }
     let first = match links.get(&e.id) {
         Some(Link::Wg { server, .. }) => server.clone(),
@@ -620,11 +662,14 @@ fn multi_hop<'p>(
         _ => {
             let p = providers(&e.loc.provider).zip(accounts.get(&e.loc.provider));
             let (p, acc) = p.ok_or_else(|| Error::State(format!("Unknown provider {}", e.loc.provider)))?;
-            let l = p.connect(&e.loc, acc).and_then(usable).map_err(|x| match x {
-                Error::NoLongerOffered(s) => gone(&s),
-                x => x,
-            })?;
-            l.server().clone()
+            match p.connect(&e.loc, acc).and_then(usable) {
+                Err(x @ Error::NoLongerOffered(_)) => {
+                    let why = entry_gone(r, e, &x);
+                    gone.extend(key.map(|k| (k, x)));
+                    return Err(why);
+                }
+                l => l?.server().clone(),
+            }
         }
     };
     if first.ip == server.ip {
@@ -648,6 +693,28 @@ fn multi_hop<'p>(
         port_entry: port_entry.clone(),
         ways: Ways { hop_entry: Some(first.ip), ..ways.clone() },
     })
+}
+
+/// Why `r` can't go through `e` by their provider's own multi-hop: `e`'s server is gone, as `found` says.
+fn entry_gone(r: &Route, e: &Route, found: &Error) -> Error {
+    let message = format!(
+        "{}: its entry {1} is on a server that's no longer offered. Choose another for {1}",
+        r.name(),
+        e.name()
+    );
+    let server = if let Error::NoLongerOffered(s) = found { s.clone() } else { String::new() };
+    Error::EntryGone { message, server }
+}
+
+/// Whether `l`, which runs for route `r`, still goes the way `r` asks for: a multi-hop one only while `r` goes by it
+/// through the same route, to the same place, as in `applied`.
+fn same_hop(setup: &Setup, applied: Option<&Setup>, r: &Route, l: &Link) -> bool {
+    let place = |s: &Setup| s.route(r.via.as_deref()).map(|e| e.loc.clone());
+    let ran = |a: &Setup| {
+        let was = a.route(Some(&r.id)).map(|was| (was.via_native, &was.via));
+        was == Some((true, &r.via)) && place(a) == place(setup)
+    };
+    l.hop_entry().is_none() || r.via_native && applied.is_some_and(ran)
 }
 
 /// Whether `new` sends the default, an app or a website to route `id` that `old` sent elsewhere.
@@ -697,10 +764,10 @@ pub fn exposed_routes(saved: &Setup, ran: Option<&Setup>, links: &IndexMap<Strin
     broken.iter().chain(through).cloned().collect()
 }
 
-/// Whether `l`, kept or saved, can stand in for route `r` as it is now: on the protocol it uses, in the disguise its
-/// provider's page asks for, and not a multi-hop one, which is made again each time for its first route.
+/// Whether `l`, kept or saved, can stand in for route `r` as it is now: on the protocol it uses, and in the disguise its
+/// provider's page asks for.
 fn fits(setup: &Setup, r: &Route, l: &Link, tcp: bool) -> bool {
-    of_protocol(r, l, tcp) && in_disguise(setup, r, l) && l.hop_entry().is_none()
+    of_protocol(r, l, tcp) && in_disguise(setup, r, l)
 }
 
 /// With a disguise on its provider's page, a WireGuard tunnel must come with it: never a plain one instead.
@@ -724,7 +791,7 @@ fn disguised<'p>(
     }
     let stands_in = |c: &&Link| fits(setup, r, c, tcp) && trusted(c, r, accounts, providers) && addr::usable_link(c);
     if r.loc.pinned.is_some()
-        && let Some(c) = saved(r, last).filter(stands_in)
+        && let Some(c) = saved(r, last, tcp).filter(stands_in)
     {
         return Ok(c.clone());
     }
@@ -867,10 +934,10 @@ fn fresh<'p>(
         .get(p.id())
         .ok_or_else(|| Error::Auth { message: format!("Sign in to {} for {}", p.name(), r.name()), url: None })?;
     let pinned = r.loc.pinned.as_ref();
-    let cached = saved(r, last).filter(|c| allowed(c, r, p, accounts));
+    let cached = saved(r, last, tcp).filter(|c| allowed(c, r, p, accounts));
     // A pinned server starts from its last refreshed copy, so going offline never brings back older details.
     let loc = resolved(r, tcp);
-    let loc = match (pinned, cached.map(Link::server)) {
+    let loc = match (pinned, latest(r, last).filter(|c| allowed(c, r, p, accounts)).map(Link::server)) {
         (Some(_), Some(s)) => Location { pinned: Some(s.clone()), ..loc },
         _ => loc,
     };
@@ -917,7 +984,8 @@ fn fresh<'p>(
 
 /// An unpinned route's last WireGuard server once more, while the provider still lists it among its ten best and it
 /// isn't avoided: NordVPN gives an account one key ([`Provider::one_key`]), and moving it can leave the tunnel dead for
-/// minutes. None, also when that fails for any reason but the account, picks as usual.
+/// minutes. None picks as usual, also when that fails for any reason but the account; but when Nord's list can't be
+/// reached, that would only wait for it a second time before the saved tunnel is used.
 fn again(
     p: &dyn Provider,
     r: &Route,
@@ -928,15 +996,21 @@ fn again(
     if !p.one_key() || r.loc.pinned.is_some() {
         return Ok(None);
     }
-    let Some(Link::Wg { server, .. }) = last.get(&cache_key(r)) else { return Ok(None) };
+    let Some(cached @ Link::Wg { server, .. }) = last.get(&cache_key(r)) else { return Ok(None) };
     let id = server_id(server);
     if used.contains(&format!("{}|{id}", p.id())) {
         return Ok(None);
     }
-    let found = p.servers(&r.loc, acc, 10).and_then(|list| match list.into_iter().find(|s| server_id(s) == id) {
-        Some(s) => p.connect(&Location { pinned: Some(s), ..r.loc.clone() }, acc).map(Some),
-        None => Ok(None),
-    });
+    let usable = || {
+        let standard = p.id() == "nord" && [None, Some(nord::STANDARD)].contains(&r.loc.group.as_deref());
+        standard && nord::tech(&r.loc) == "wireguard_udp" && addr::usable_link(cached) && p.trusts(cached, acc)
+    };
+    let listed = match p.servers(&r.loc, acc, 10) {
+        Err(e @ Error::Io(_)) if usable() => return Err(e),
+        list => list.map(|l| l.into_iter().find(|s| server_id(s) == id)),
+    };
+    let found =
+        listed.and_then(|s| s.map(|s| p.connect(&Location { pinned: Some(s), ..r.loc.clone() }, acc)).transpose());
     match found {
         Err(e @ Error::Auth { .. }) => Err(e),
         other => Ok(other.unwrap_or(None)),
@@ -947,7 +1021,7 @@ fn again(
 mod tests {
     use super::*;
     use crate::compiler::tests::{opts, pairs, strs};
-    use crate::model::{Country, Disguise, DnsRule, Home, Prefs, Socks5Profile, SsHop, Vmess};
+    use crate::model::{Country, Disguise, DnsRule, Home, OvpnProfile, Prefs, Socks5Profile, SsHop, Vmess};
     use crate::providers::{Field, encode, key_provider};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1369,6 +1443,72 @@ mod tests {
         assert_ne!(air(a()), air(b()));
     }
 
+    /// A network change starts with WireGuard again: the last OpenVPN TCP tunnel stays saved through that attempt, beside
+    /// WireGuard's, and what either learned of a pinned server counts for both.
+    #[test]
+    fn automatic_keeps_tcp_through_the_next_wireguard_attempt() {
+        let here = Server { host: "here.example".into(), ..a() };
+        let there = Server { host: "there.example".into(), ..b() };
+        let moved = Server { ip: b().ip, ..here.clone() };
+        let ovpn = |sv: &Server| {
+            let (name, config) = (sv.name.clone(), format!("client\nremote {} 443", sv.ip));
+            let profile = OvpnProfile { name, config, username: "u".into(), password: "p".into() };
+            Link::Ovpn { server: sv.clone(), profile }
+        };
+        let r = Route::new("1", Location { protocol: Some(AUTO_PROTOCOL.into()), ..pinned("NL", &here) });
+        let s = setup(vec![r.clone()]);
+        type Last = IndexMap<String, Link>;
+        // `listed`: the server as its list has it, else the pin the picker gives; or why it can't be read.
+        let run = |keep: &Last, last: &Last, tcp: bool, listed: Result<Option<Server>>| {
+            let p = Fake {
+                connect: Some(Box::new(move |l| {
+                    let sv = listed.clone()?.or(l.pinned.clone()).unwrap();
+                    Ok(if l.protocol.is_some() { ovpn(&sv) } else { link(&sv) })
+                })),
+                ..Fake::new(vec![])
+            };
+            let (a, step) = (acc(), if tcp { steps(&[(&tcp_key(&r), 1)]) } else { none() });
+            pick(&s, keep, Some(&s), &a, &a, last, &IndexSet::new(), &none(), false, &step, &|_| Some(&p))
+        };
+        let up = |last: &Last, tcp| run(&none(), last, tcp, Ok(None));
+        let down = |last: &Last, tcp| run(&none(), last, tcp, Err(Error::Io("timeout".into())));
+        let and = |a: &Last, b: Last| -> Last { a.clone().into_iter().chain(b).collect() };
+        let (plain, wg) = (cache_key(&r), cache_key(&r) + "|wg");
+        let only = |l: Link| Last::from([(plain.clone(), l)]);
+
+        let first = up(&none(), true).remember;
+        let old = only(ovpn(&here)); // as written before the two were kept apart
+        assert_eq!(link(&here), up(&old, false).links["1"]);
+        let wireguard = up(&first, false).remember;
+        assert_eq!(link(&here), wireguard[&plain]);
+        assert!(down(&first, false).links.is_empty() && down(&old, false).links.is_empty());
+        assert_eq!(link(&here), down(&only(link(&here)), false).links["1"]);
+        let both = and(&first, wireguard);
+        assert_eq!(link(&here), down(&both, false).links["1"]);
+        assert_eq!(ovpn(&here), down(&both, true).links["1"]);
+        assert_eq!(ovpn(&here), down(&and(&old, up(&old, false).remember), true).links["1"]);
+        // Only that server's, at an address that can be used, and never against its provider's own word.
+        let other: Last = first.keys().map(|k| (k.clone(), ovpn(&there))).collect();
+        assert!(down(&other, true).links.is_empty());
+        let home = Server { ip: "127.0.0.1".into(), ..here.clone() };
+        let bad: Last = first.keys().map(|k| (k.clone(), ovpn(&home))).collect();
+        assert!(down(&bad, true).links.is_empty());
+        for e in [Error::Auth { message: "Device removed".into(), url: None }, Error::NoLongerOffered("a".into())] {
+            assert_eq!(e.to_string(), run(&none(), &both, true, Err(e)).blocked["1"].to_string());
+        }
+        // The server moved, and only one transport's round learned it.
+        let by_tcp: Last = first.keys().map(|k| (k.clone(), ovpn(&moved))).collect();
+        assert_eq!(link(&moved), up(&and(&both, by_tcp), false).links["1"]);
+        let known = and(&both, Last::from([(plain.clone(), link(&moved)), (wg, link(&moved))]));
+        let reused = down(&known, true);
+        assert_eq!(ovpn(&here), reused.links["1"]);
+        assert_eq!(link(&moved), and(&known, reused.remember)[&plain]);
+        let kept = run(&Last::from([("1".to_string(), ovpn(&here))]), &known, true, Ok(None));
+        assert_eq!(link(&moved), and(&known, kept.remember)[&plain]);
+        // A version from before wrote only the plain record since.
+        assert_eq!(link(&moved), up(&and(&both, only(link(&moved))), false).links["1"]);
+    }
+
     #[test]
     fn pinned_and_unpinned_have_different_cache_keys() {
         assert_ne!(cache_key(&Route::new("1", loc("NL"))), cache_key(&Route::new("1", pinned("NL", &a()))));
@@ -1406,6 +1546,85 @@ mod tests {
                 "1"
             )
         );
+    }
+
+    /// When Nord can't be reached, a standard WireGuard route goes to its saved tunnel at once, if it may be used.
+    #[test]
+    fn nord_uses_an_eligible_cached_tunnel_after_one_recommendation_timeout() {
+        struct Nord {
+            fails: Option<Error>,
+            offered: Vec<Server>,
+            trusted: bool,
+            calls: Mutex<Vec<&'static str>>,
+        }
+        impl Provider for Nord {
+            fn id(&self) -> &'static str {
+                "nord"
+            }
+            fn name(&self) -> &'static str {
+                "NordVPN"
+            }
+            fn fields(&self) -> Vec<Field> {
+                vec![]
+            }
+            fn help(&self) -> String {
+                String::new()
+            }
+            fn sign_in(&self, _: &IndexMap<String, String>) -> Result<String> {
+                Ok("acc".into())
+            }
+            fn countries(&self, _: &str) -> Result<Vec<Country>> {
+                Ok(vec![])
+            }
+            fn connect(&self, loc: &Location, _: &str) -> Result<Link> {
+                let pin = loc.pinned.is_some();
+                self.calls.lock().unwrap().push(if pin { "pin" } else { "fresh" });
+                if pin { Err(Error::Io("timeout".into())) } else { Ok(link(&a())) }
+            }
+            fn servers(&self, _: &Location, _: &str, _: usize) -> Result<Vec<Server>> {
+                self.calls.lock().unwrap().push("list");
+                self.fails.clone().map_or_else(|| Ok(self.offered.clone()), Err)
+            }
+            fn one_key(&self) -> bool {
+                true
+            }
+            fn trusts(&self, _: &Link, _: &str) -> bool {
+                self.trusted
+            }
+        }
+        let timeout = || Some(Error::Io("timeout".into()));
+        let nord = |fails: Option<Error>| Nord { fails, offered: vec![a()], trusted: true, calls: Mutex::default() };
+        let standard = Location { country_code: Some("NL".into()), ..Location::of("nord") };
+        let run = |p: Nord, loc: &Location, saved: Option<Server>| {
+            let r = Route::new("1", loc.clone());
+            let last = saved.map(|s| cached(&r, &s)).unwrap_or_default();
+            let (s, accounts) = (setup(vec![r]), pairs(&[("nord", "acc")]));
+            let got =
+                pick(&s, &none(), None, &none(), &accounts, &last, &IndexSet::new(), &none(), false, &none(), &|_| {
+                    Some(&p as &dyn Provider)
+                });
+            let calls = p.calls.lock().unwrap().join(" ");
+            (got.links.get("1").map(|l| l.server().name.clone()), calls)
+        };
+        let got = |name: &str, calls: &str| (Some(name.to_string()), calls.to_string());
+        assert_eq!(got("bb", "list"), run(nord(timeout()), &standard, Some(b())));
+        let said =
+            Location { group: Some(nord::STANDARD.into()), protocol: Some("wireguard_udp".into()), ..standard.clone() };
+        assert_eq!(got("bb", "list"), run(nord(timeout()), &said, Some(b())));
+        assert_eq!(got("a", "fresh"), run(nord(timeout()), &standard, None));
+        let home = Server { ip: "127.0.0.1".into(), ..b() };
+        assert_eq!(got("a", "list fresh"), run(nord(timeout()), &standard, Some(home)));
+        let untrusted = Nord { trusted: false, ..nord(timeout()) };
+        assert_eq!(got("a", "list fresh"), run(untrusted, &standard, Some(b())));
+        let p2p = Location { group: Some("legacy_p2p".into()), ..standard.clone() };
+        assert_eq!(got("a", "list fresh"), run(nord(timeout()), &p2p, Some(b())));
+        // Reached, whatever it answers: picked as usual.
+        assert_eq!(got("a", "list fresh"), run(nord(Some(Error::Status { code: 503 })), &standard, Some(b())));
+        assert_eq!(got("a", "list fresh"), run(nord(None), &standard, Some(b())));
+        let still = Nord { offered: vec![b()], ..nord(None) };
+        assert_eq!(got("a", "list pin fresh"), run(still, &standard, Some(b())));
+        let refused = Error::Auth { message: "Refused".into(), url: None };
+        assert_eq!(None, run(nord(Some(refused)), &standard, Some(b())).0);
     }
 
     #[test]
@@ -2582,7 +2801,8 @@ mod tests {
     }
 
     /// The provider's own multi-hop: one tunnel to the exit's forwarding port at the first server, moved by no setting,
-    /// made again each time and never remembered. What it needs and doesn't have blocks it, never sends it straight.
+    /// kept only while nothing about it changes and never remembered. What it needs and doesn't have blocks it, never
+    /// sends it straight.
     #[test]
     fn a_multi_hop_goes_to_the_first_server() {
         let se = || Server { country: "SE".into(), public_key: "its own".into(), ..b() };
@@ -2613,16 +2833,42 @@ mod tests {
         let installed = peer(&ported(&set, &r.links, &none())["se"]).clone();
         assert_eq!(("203.0.113.1:4000", 1400, 5), (installed.endpoint.as_str(), installed.mtu, installed.junk));
 
-        // Not kept: a changed or removed Via never lingers. Offline, it waits rather than go straight.
+        // Kept as it runs while nothing about it changed, also when its first route has no tunnel of its own.
+        let next = |now: &Setup, keep: &IndexMap<String, Link>, refused: &IndexMap<String, Error>| {
+            pick(now, keep, Some(&s), &acc(), &acc(), &none(), &IndexSet::new(), refused, true, &none(), &|_| {
+                Some(&p as &dyn Provider)
+            })
+        };
+        let elsewhere = Setup { favorites: vec![loc("SE")], ..s.clone() };
+        let runs = next(&elsewhere, &r.links, &none());
+        assert_eq!((&r.links, true), (&runs.links, runs.remember.is_empty()));
+        // Another first server, two tunnels instead, or no Via: never the old path. Offline, it waits.
+        let with = |nl: Location, se: Route| Setup { routes: vec![Route::new("nl", nl), se], ..s.clone() };
+        for (changed, first) in [
+            (with(loc("US"), hop.clone()), false),
+            (with(loc("NL"), Route { via_native: false, ..hop.clone() }), false),
+            (with(loc("NL"), Route { via_native: false, via: None, ..hop.clone() }), true),
+        ] {
+            let got = next(&changed, &r.links, &none()).blocked;
+            assert!(waiting(&got["se"]) || !first && got.contains_key("nl"), "{got:?}");
+        }
+        // Its first route's own tunnel is on another server: through that one.
+        let used = Setup { apps: pairs(&[("x", "nl")]), ..s.clone() };
+        let other = Server { ip: "203.0.113.77".into(), ..a() };
+        let both = IndexMap::from([("nl".to_string(), link(&other)), ("se".to_string(), r.links["se"].clone())]);
+        let moved = next(&used, &both, &none());
+        let l = &moved.links["se"];
+        assert_eq!(("203.0.113.77:4000", Some("203.0.113.77")), (peer(l).endpoint.as_str(), l.hop_entry()));
+        assert!(!moved.remember.contains_key(&cache_key(&hop)));
+
+        // Offline, a new one waits rather than go straight.
         let offline = |s: &Setup, keep: &IndexMap<String, Link>, refused: &IndexMap<String, Error>| {
             pick(s, keep, Some(s), &acc(), &acc(), &none(), &IndexSet::new(), refused, true, &none(), &|_| {
                 Some(&p as &dyn Provider)
             })
         };
-        assert!(waiting(&offline(&s, &r.links, &none()).blocked["se"]));
         let straight = IndexMap::from([("se".to_string(), forwards(&se())), ("nl".to_string(), link(&a()))]);
         assert!(waiting(&offline(&s, &straight, &none()).blocked["se"]), "its first server isn't known");
-        let used = Setup { apps: pairs(&[("x", "nl")]), ..s.clone() };
         assert_eq!(Some("203.0.113.1"), offline(&used, &straight, &none()).links["se"].hop_entry());
 
         // The first server no longer offered: also when the saved pin would stand in.
@@ -2649,6 +2895,54 @@ mod tests {
                 .contains("two routes of the same provider"),
             "a provider without multi-hop"
         );
+    }
+
+    /// A multi-hop that runs stops too once another route's own use of its first server finds that gone; also when
+    /// another multi-hop does, whichever comes first.
+    #[test]
+    fn a_shared_first_server_has_one_status_per_pass() {
+        let exit = |code: &str, ip: &str| Server {
+            country: code.into(),
+            host: format!("{code}.example"),
+            ip: ip.into(),
+            public_key: code.into(),
+            ..a()
+        };
+        let (one, two) = (exit("SE", "203.0.113.9"), exit("DE", "203.0.113.10"));
+        let p = Fake {
+            hops: true,
+            connect: Some(Box::new(|l| match l.pinned.as_ref().unwrap() {
+                s if *s == a() => Err(Error::NoLongerOffered("nl #1".into())),
+                s => Ok(by(s, Ways { hop_port: Some(2050), ..Ways::default() })),
+            })),
+            ..Fake::new(vec![])
+        };
+        let hop = |id: &str, s: &Server| Route { via_native: true, ..via(Route::new(id, pinned(&s.country, s)), "in") };
+        let (entry, x, y) = (Route::new("in", pinned("NL", &a())), hop("x", &one), hop("y", &two));
+        let mut running = by(&one, Ways { hop_port: Some(2049), hop_entry: Some(a().ip), ..Ways::default() });
+        if let Link::Wg { peer, .. } = &mut running {
+            peer.endpoint = format!("{}:2049", a().ip);
+        }
+        let keep = IndexMap::from([("x".to_string(), running.clone())]);
+        let next = |ran: &Setup, used: Option<&str>| {
+            let now =
+                Setup { apps: used.map(|id| ("app".to_string(), id.to_string())).into_iter().collect(), ..ran.clone() };
+            pick(&now, &keep, Some(ran), &acc(), &acc(), &none(), &IndexSet::new(), &none(), false, &none(), &|_| {
+                Some(&p as &dyn Provider)
+            })
+        };
+        for routes in [[&entry, &x, &y], [&entry, &y, &x], [&y, &x, &entry]] {
+            let routes = routes.map(Route::clone).to_vec();
+            let ran = Setup { routes, default_route: "x".into(), ..Setup::default() };
+            assert_eq!(keep, next(&ran, None).links, "nothing asks for its first server: it runs on");
+            for (used, first) in [("in", 1), ("y", 0)] {
+                let r = next(&ran, Some(used));
+                assert!(r.links.is_empty(), "{used}: {:?}", r.links);
+                let of = |f: fn(&Error) -> bool| r.blocked.values().filter(|e| f(e)).count();
+                assert_eq!(first, of(|e| matches!(e, Error::NoLongerOffered(_))));
+                assert_eq!(2 - first, of(|e| matches!(e, Error::EntryGone { server, .. } if server == "nl #1")));
+            }
+        }
     }
 
     /// A tunnel through `ss`, with `candidates` to try after it.
