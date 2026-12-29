@@ -305,7 +305,11 @@
       ],
       "private_key": "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI=",
       "tag": "home-wg",
-      "type": "wireguard"
+      "type": "wireguard",
+      "domain_resolver": {
+        "server": "local",
+        "strategy": "prefer_ipv4"
+      }
     },
     {
       "accept_routes": true,

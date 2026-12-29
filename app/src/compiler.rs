@@ -618,14 +618,16 @@ pub fn compile(i: &Input) -> Result<String> {
                 endpoints.push(wg(&t, peer, &r.name(), first)?);
             }
             Link::Ovpn { profile, .. } => {
-                let e = manual::ovpn_endpoint(&t, profile)?;
+                let e = resolve_server(manual::ovpn_endpoint(&t, profile)?);
                 // Keeps the pushed DNS if any route on this tunnel uses it, not only the route that owns it.
                 let pushed = active.iter().any(|a| {
                     tag(&a.id) == t && (ovpn_dns(&a.id) || ovpn_boot(&a.id) || (keeps_dns(a) && pushed_dns(a)))
                 });
                 endpoints.push(Value::Object(if pushed { open_vpn(e) } else { e }));
             }
-            Link::Forti { profile, .. } => endpoints.push(Value::Object(fortinet::endpoint(&t, profile)?)),
+            Link::Forti { profile, .. } => {
+                endpoints.push(Value::Object(resolve_server(fortinet::endpoint(&t, profile)?)));
+            }
             Link::Ss { .. } | Link::Socks5 { .. } | Link::Ts { .. } => {}
         }
     }
@@ -670,7 +672,7 @@ pub fn compile(i: &Input) -> Result<String> {
     for r in &owners {
         match i.links.get(&r.id) {
             Some(Link::Ss { profile, .. }) => {
-                let mut o = manual::ss_outbound(&tag(&r.id), profile);
+                let mut o = resolve_server(manual::ss_outbound(&tag(&r.id), profile));
                 if tcp_only(&r.id) {
                     o.insert("network".into(), json!("tcp"));
                 }
@@ -1265,6 +1267,24 @@ fn dns_server(s: &Setup, r: &Route, link: Option<&Link>) -> String {
         .unwrap_or_else(|| (if provider.is_some_and(|p| p == "nord") { NORD_DNS } else { "9.9.9.9" }).into())
 }
 
+/// `e`, a tunnel or proxy that connects straight to its server, looking up a server given by name for IPv6 too, IPv4
+/// first. Apps' lookups, and a server reached through another route, stay on IPv4.
+fn resolve_server(mut e: Map<String, Value>) -> Map<String, Value> {
+    let named = |o: &Map<String, Value>| {
+        let server = o.get("server").or(o.get("address")).and_then(Value::as_str).unwrap_or_default();
+        // A FortiGate's is a web address.
+        let host = url::Url::parse(server).ok().and_then(|u| u.host_str().map(String::from));
+        let host = host.unwrap_or_else(|| server.to_string());
+        let v4 = matches!(o.get("network").and_then(Value::as_str), Some("udp4" | "tcp4"));
+        !v4 && !host.is_empty() && !host.contains(':') && ipv4(&host).is_none()
+    };
+    let list = |k: &str| e.get(k).and_then(Value::as_array).map(|l| l.iter().filter_map(Value::as_object).any(named));
+    if list("servers").or(list("peers")).unwrap_or_else(|| named(&e)) {
+        e.insert("domain_resolver".into(), json!({"server": "local", "strategy": "prefer_ipv4"}));
+    }
+    e
+}
+
 /// The engine's error for a bad key quotes it, so every key is checked here and never named. `first`: the tunnel this one
 /// goes through ([`Route::via`]).
 fn wg(tag: &str, p: &WgPeer, name: &str, first: Option<&str>) -> Result<Value> {
@@ -1308,8 +1328,10 @@ fn wg(tag: &str, p: &WgPeer, name: &str, first: Option<&str>) -> Result<Value> {
     }
     if let Some(d) = detour {
         e["detour"] = json!(d);
+        return Ok(e);
     }
-    Ok(e)
+    let Value::Object(e) = e else { unreachable!("an object") };
+    Ok(Value::Object(resolve_server(e)))
 }
 
 /// The V2Ray hop a disguised tunnel ([`WgPeer::vmess`]) goes through: VMess over plain TCP with an HTTP request header, as
@@ -4840,6 +4862,51 @@ PersistentKeepalive = 25
         assert_eq!([1280, 1200], sizes("auto", "1400"));
         assert_eq!([1400, 1320], sizes("1400", "1400"));
         assert_eq!([1400, 1280], sizes("1400", "1280"));
+    }
+
+    /// The server's name, looked up on the computer's own network for IPv6 too: a tunnel that goes straight to it. Never
+    /// one through another route, and an address needs no lookup.
+    #[test]
+    fn servers_by_name_are_looked_up_for_both_families() {
+        let both = json!({"server": "local", "strategy": "prefer_ipv4"});
+        let at = |e: &str| WgPeer { endpoint: format!("{e}:51820"), ..home_peer() };
+        let home = |e: &str| {
+            compiled(&Setup { home: Home { wg: Some(at(e)), ..Home::default() }, ..example() })["endpoints"].clone()
+        };
+        let named = |l: &Value| -> Vec<Value> {
+            let l = l.as_array().unwrap().iter().filter(|e| e.get("domain_resolver").is_some());
+            l.map(|e| json!([e["tag"], e["domain_resolver"]])).collect()
+        };
+        assert_eq!(vec![json!(["home-wg", both])], named(&home("abc.myfritz.net")));
+        for e in ["192.0.2.1", "[2001:db8::1]", "[fd00::1]"] {
+            assert!(named(&home(e)).is_empty(), "{e}");
+        }
+        for (server, want) in [("h.example", true), ("192.0.2.1", false), ("2001:db8::1", false)] {
+            let c = ss_compiled(&SsProfile { server: server.into(), ..ss_plain() }, Filter::default());
+            assert_eq!(want, outbound(&c, "r-s").get("domain_resolver") == Some(&both), "{server}");
+        }
+        for (gateway, want) in [("vpn.example.com:10443", true), ("192.0.2.1", false)] {
+            let mut s = Setup { routes: vec![Route { forti: Some(forti()), ..nl() }], ..example() };
+            s.routes[0].forti.as_mut().unwrap().gateway = gateway.into();
+            assert_eq!(want, endpoint(&compiled(&s), "r-nl").get("domain_resolver") == Some(&both), "{gateway}");
+        }
+        let s = ovpn_setup(Prefs::default());
+        let config = s.routes[0].ovpn.clone().unwrap().config;
+        for (remotes, want) in [
+            ("remote 203.0.113.1 1194 udp\nremote vpn.example 1194 udp", true),
+            ("remote 203.0.113.1 1194 udp", false),
+            ("remote vpn.example 1194 udp4", false),
+        ] {
+            let rest = config.lines().filter(|l| !l.starts_with("remote ")).collect::<Vec<_>>().join("\n");
+            let mut s = s.clone();
+            s.routes[0].ovpn.as_mut().unwrap().config = format!("{rest}\n{remotes}\n");
+            let c = json(&Input { links: ovpn_links(&s, &["x"]), ..input(&s) });
+            assert_eq!(want, endpoint(&c, "r-x").get("domain_resolver") == Some(&both), "{remotes}");
+        }
+        let mut links = through_links();
+        links["a"] = peer_with(&links["a"], |p| p.endpoint = "a.example:51820".into());
+        let c = json(&with_links(&through(), links));
+        assert_eq!(vec![json!(["r-a", both])], named(&c["endpoints"]));
     }
 
     /// The second tunnel goes through the first, which runs with no app of its own and carries only that; its packets
