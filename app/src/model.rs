@@ -555,8 +555,8 @@ impl Route {
 
     /// [`Route::name`], or the server a provider's route is pinned to: two routes in one country read apart.
     pub fn choice_name(&self) -> String {
-        let pin = self.loc.pinned.as_ref().filter(|p| !self.imported() && !p.name.is_empty());
-        pin.map_or_else(|| self.name(), |p| p.name.clone())
+        let pin = self.loc.pin_name().filter(|n| !self.imported() && !n.is_empty());
+        pin.unwrap_or_else(|| self.name())
     }
 
     pub fn code(&self) -> String {

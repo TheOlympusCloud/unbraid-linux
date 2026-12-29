@@ -1707,6 +1707,7 @@ mod tests {
         let pin = Server { name: "shared".into(), city: "East".into(), ..Server::default() };
         let r = Route::new("pia", Location { pinned: Some(pin), ..Location::of("pia") });
         assert!(place(&r, None).ends_with(" · East · shared"), "{}", place(&r, None));
+        assert_eq!("East · shared", r.choice_name());
     }
 
     /// An own server's card says nothing its route's name doesn't: no made-up server name or load, a FortiGate's too.
