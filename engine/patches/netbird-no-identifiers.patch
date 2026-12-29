@@ -1,9 +1,59 @@
+diff --git a/client/internal/certproof/collect.go b/client/internal/certproof/collect.go
+index 310fd2b..c3383b0 100644
+--- a/client/internal/certproof/collect.go
++++ b/client/internal/certproof/collect.go
+@@ -10,6 +10,7 @@ import (
+ 	log "github.com/sirupsen/logrus"
+ 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+ 
++	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/shared/management/certposture"
+ 	"github.com/netbirdio/netbird/shared/management/proto"
+ )
+@@ -114,6 +115,10 @@ func HasChallenges(checks []*proto.Checks) bool {
+ }
+ 
+ func certificateChallenges(checks []*proto.Checks) []*proto.CertificateChallenge {
++	// None is answered: a certificate names this computer, and the engine around NetBird could read a key kept for root.
++	if netstack.IsEnabled() {
++		return nil
++	}
+ 	var challenges []*proto.CertificateChallenge
+ 	for _, check := range checks {
+ 		if challenge := check.GetCertificateChallenge(); challenge != nil {
+diff --git a/client/internal/certproof/unanswered_test.go b/client/internal/certproof/unanswered_test.go
+new file mode 100644
+index 0000000..2b6ab68
+--- /dev/null
++++ b/client/internal/certproof/unanswered_test.go
+@@ -0,0 +1,21 @@
++package certproof
++
++import (
++	"testing"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	"github.com/netbirdio/netbird/shared/management/certposture"
++	"github.com/netbirdio/netbird/shared/management/proto"
++)
++
++// A server that asks for a certificate gets none from a client embedded in an app.
++func TestCertificateIsNotShown(t *testing.T) {
++	checks := []*proto.Checks{{CertificateChallenge: &proto.CertificateChallenge{Nonce: make([]byte, certposture.NonceSize), CaCertificates: []string{"ca"}}}}
++	if !HasChallenges(checks) {
++		t.Fatal("the check asks for no certificate")
++	}
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	if HasChallenges(checks) {
++		t.Error("the certificate would be looked for")
++	}
++}
 diff --git a/client/system/identifiers_linux_test.go b/client/system/identifiers_linux_test.go
 new file mode 100644
-index 0000000..f748328
+index 0000000..da03fc5
 --- /dev/null
 +++ b/client/system/identifiers_linux_test.go
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,65 @@
 +//go:build linux && !android
 +
 +package system
@@ -11,8 +61,12 @@ index 0000000..f748328
 +import (
 +	"context"
 +	"net/netip"
++	"os"
 +	"sync"
 +	"testing"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	"github.com/netbirdio/netbird/shared/management/proto"
 +)
 +
 +// What names this computer isn't sent, although NetBird can read it here.
@@ -52,26 +106,44 @@ index 0000000..f748328
 +		}
 +	}
 +}
++
++// A server that asks about a file that is there gets no answer from a client embedded in an app.
++func TestInfoAnswersNoFileCheck(t *testing.T) {
++	file, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	info, err := GetInfoWithChecks(context.Background(), []*proto.Checks{{Files: []string{file}}})
++	if err != nil || len(info.Files) != 0 {
++		t.Errorf("answered %v, %v", info.Files, err)
++	}
++}
 diff --git a/client/system/info.go b/client/system/info.go
-index 544acd3..cb945bd 100644
+index 544acd3..068d012 100644
 --- a/client/system/info.go
 +++ b/client/system/info.go
-@@ -196,12 +196,9 @@ func extractDeviceName(ctx context.Context, defaultName string) string {
- // WireGuard overlay address, which otherwise churns the peer meta).
- func GetInfoWithChecks(ctx context.Context, checks []*proto.Checks, excludeIPs ...netip.Addr) (*Info, error) {
+@@ -11,6 +11,7 @@ import (
+ 	log "github.com/sirupsen/logrus"
+ 	"google.golang.org/grpc/metadata"
+ 
++	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/shared/management/certposture"
+ 	"github.com/netbirdio/netbird/shared/management/proto"
+ )
+@@ -198,7 +199,11 @@ func GetInfoWithChecks(ctx context.Context, checks []*proto.Checks, excludeIPs .
  	log.Debugf("gathering system information with checks: %d", len(checks))
--	processCheckPaths := make([]string, 0)
--	for _, check := range checks {
+ 	processCheckPaths := make([]string, 0)
+ 	for _, check := range checks {
 -		processCheckPaths = append(processCheckPaths, check.GetFiles()...)
--	}
--
--	files, err := checkFileAndProcess(ctx, processCheckPaths)
-+	// No file or program is looked for, as on Android: the engine around NetBird runs as root, so a server could ask
-+	// about those of every user.
-+	files, err := checkFileAndProcess(ctx, nil)
- 	if err != nil {
- 		return nil, err
++		// Embedded in an app, no file or program is looked for, as on Android: the engine around NetBird runs as root,
++		// so a server could ask about those of every user.
++		if !netstack.IsEnabled() {
++			processCheckPaths = append(processCheckPaths, check.GetFiles()...)
++		}
  	}
+ 
+ 	files, err := checkFileAndProcess(ctx, processCheckPaths)
 diff --git a/client/system/info_linux.go b/client/system/info_linux.go
 index 11773d9..53a3653 100644
 --- a/client/system/info_linux.go
@@ -146,19 +218,6 @@ index 11773d9..53a3653 100644
  func defaultSysInfoImplementation() SysInfo {
  	si := sysinfo.SysInfo{}
  	si.GetSysInfo()
-diff --git a/client/system/info_source_test.go b/client/system/info_source_test.go
-index 29183e1..6b07477 100644
---- a/client/system/info_source_test.go
-+++ b/client/system/info_source_test.go
-@@ -30,7 +30,7 @@ func TestInfoSource_CurrentReusesRefreshedFiles(t *testing.T) {
- 	var src InfoSource
- 	refreshed, ok := src.Refresh(context.Background(), 15*time.Second, checks)
- 	require.True(t, ok)
--	require.Equal(t, []File{{Path: path, Exist: true}}, refreshed.Files)
-+	require.Empty(t, refreshed.Files, "the file is there, but a server's question about it gets no answer")
- 
- 	info := src.Current(context.Background())
- 
 diff --git a/client/system/static_info_update.go b/client/system/static_info_update.go
 index 6a3b403..e28e1e2 100644
 --- a/client/system/static_info_update.go

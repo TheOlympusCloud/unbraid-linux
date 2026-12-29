@@ -213,6 +213,64 @@ index ddc8cf5..e5784f1 100644
  	if result.Rcode == dns.RcodeSuccess {
  		return resutil.IPsToRRs(dnsName, result.IPs, uint32(m.cacheTTL.Seconds())), nil
  	}
+diff --git a/client/internal/dns/outside_name_test.go b/client/internal/dns/outside_name_test.go
+new file mode 100644
+index 0000000..21837b6
+--- /dev/null
++++ b/client/internal/dns/outside_name_test.go
+@@ -0,0 +1,39 @@
++package dns
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/miekg/dns"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	nbdns "github.com/netbirdio/netbird/dns"
++)
++
++// A record that points to a name outside NetBird is left for the app's DNS rules, also by the server that Linux gets: the
++// system's resolver isn't asked.
++func TestOutsideNameIsLeftToTheApp(t *testing.T) {
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	previous := net.DefaultResolver
++	t.Cleanup(func() { net.DefaultResolver = previous })
++	asked := make(chan struct{}, 16)
++	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
++		asked <- struct{}{}
++		return nil, net.ErrClosed
++	}}
++	server, err := NewDefaultServer(context.Background(), DefaultServerConfig{WgInterface: &mocWGIface{}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	server.localResolver.Update([]nbdns.CustomZone{{Domain: "example.com", NonAuthoritative: true, Records: []nbdns.SimpleRecord{
++		{Name: "out.example.com.", Type: int(dns.TypeCNAME), Class: nbdns.DefaultClass, TTL: 60, RData: "elsewhere.test."},
++	}}})
++	answer := server.LocalAnswer(new(dns.Msg).SetQuestion("out.example.com.", dns.TypeA))
++	if len(asked) != 0 {
++		t.Error("the system's resolver was asked")
++	}
++	if answer.Rcode != dns.RcodeServerFailure || len(answer.Answer) != 1 || answer.Answer[0].Header().Rrtype != dns.TypeCNAME {
++		t.Errorf("want a server failure with the CNAME alone, got %v", answer)
++	}
++}
+diff --git a/client/internal/dns/server.go b/client/internal/dns/server.go
+index 2f55231..905b849 100644
+--- a/client/internal/dns/server.go
++++ b/client/internal/dns/server.go
+@@ -313,6 +313,8 @@ func newDefaultServer(
+ 		keepUpstreamOrder: keepUpstreamOrderFromEnv(),
+ 		healthRefresh:     make(chan struct{}, 1),
+ 	}
++	// Embedded in an app on Linux too: a record's outside target is for the app's own DNS rules to resolve.
++	defaultServer.localResolver.NoExternal = netstack.IsEnabled()
+ 	// Wire the local resolver against the peer status recorder so it can
+ 	// suppress A/AAAA answers that point at disconnected peers (typical
+ 	// case: synthesised private-service records pointing at an embedded
 diff --git a/client/internal/routemanager/dynamic/route.go b/client/internal/routemanager/dynamic/route.go
 index bb3b1c5..24bd0f0 100644
 --- a/client/internal/routemanager/dynamic/route.go
