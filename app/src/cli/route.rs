@@ -5,7 +5,7 @@ use super::serve::{as_shown, change, table};
 use super::*;
 use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Setup};
 use crate::ui::routes::{missing_apps_text, remove_text, unlisted_text};
-use crate::ui::{Ui, settings as logic};
+use crate::ui::{Ui, settings as logic, straight_exit};
 use crate::vpn::MISSING_SITES;
 use indexmap::IndexMap;
 use serde_json::json;
@@ -217,7 +217,7 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                         let s = ui.shown();
                         s.routes
                             .iter()
-                            .find(|r| r.ts_exit.as_deref() == Some(ip.as_str()))
+                            .find(|r| straight_exit(r) && r.ts_exit.as_deref() == Some(ip.as_str()))
                             .map(|r| r.id.clone())
                             .unwrap_or_default()
                     }
@@ -615,6 +615,26 @@ mod tests {
         drop(hold);
         assert_eq!(OK, ask(&w, Cmd::Route(default())).code);
         assert_eq!("ts", w.setup().default_route);
+    }
+
+    /// A new exit route is the one named and made the default, not one on the same node left with a Via, which can't run.
+    #[test]
+    fn a_new_exit_is_never_one_left_with_a_via() {
+        let mut s = base();
+        let stuck = Route {
+            ts_exit: Some("100.64.0.9".into()),
+            via: Some("nl".into()),
+            ..Route::new("ts", Location::default())
+        };
+        s.routes.push(stuck.clone());
+        let w = nord(s);
+        let place = Place { tailscale_exit: Some("100.64.0.9".into()), ..Place::default() };
+        let r = ask(&w, Cmd::Route(RouteCmd::Add { place, default: true }));
+        assert_eq!(OK, r.code, "{}", r.text);
+        let s = w.setup();
+        let new = s.route(r.data["id"].as_str()).unwrap();
+        assert_eq!((Some("100.64.0.9"), None), (new.ts_exit.as_deref(), new.via.as_deref()));
+        assert_eq!((&new.id, Some(&stuck)), (&s.default_route, s.route(Some("ts"))));
     }
 
     /// Taken out of the last profile that lists it, a route goes, and the answer says so, with what goes through it first.

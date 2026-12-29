@@ -201,7 +201,7 @@ pub fn compile(i: &Input) -> Result<String> {
         r if r.via == dns_rules::VIA_TAILNET && r.server == dns_rules::TAILNET_DNS => "dns-tailnet".to_string(),
         _ => format!("dns-rule-{n}"),
     };
-    // How each of its servers is reached.
+    // How each of the filter's servers is reached.
     let asked: Vec<Asked> = filter
         .iter()
         .map(|d| match home_via(s, d, &ts_domains) {
