@@ -4,6 +4,7 @@
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -894,6 +895,67 @@ fn asked_on(config: &mut Value, proxy: u16) {
     config["inbounds"] = json!([{"type": "mixed", "tag": "tun", "listen": "127.0.0.1", "listen_port": proxy}]);
 }
 
+/// A filter given by a private name, in the real engine: its name is asked only where the DNS rule for it says, through
+/// the home tunnel, and so is the filter; with a rule that can't run, nowhere. The home tunnel is a stand-in ([`Exits`]).
+#[tokio::test]
+async fn a_filters_private_name_is_never_asked_outside() {
+    let Some(bin) = engine() else {
+        eprintln!("skipped: the engine isn't built (UNBRAID_ENGINE_BIN)");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let exits = Exits::start(&bin, tmp.path(), "exits-filter").await;
+    // Who asked at home, who asked anywhere else, and who came to the filter.
+    let ask_with = async |rule: Option<&str>, name: &str| {
+        let mut setup = exits.setup(&[]);
+        let home = vec!["192.168.1.0/24".to_string()];
+        setup.home.wg = Some(WgPeer::new("Home", KEY, home.clone(), KEY, "127.0.0.1:51820", home));
+        let rule =
+            rule.map(|via| DnsRule { names: "corp.example".into(), server: "192.168.1.1".into(), via: via.into() });
+        setup.prefs.dns_rules = rule.into_iter().collect();
+        setup.prefs.filter =
+            Filter { id: Some(OWN.into()), value: "tls://dns.corp.example".into(), routes: true, ..Filter::default() };
+        let mut config = compiled(setup);
+        config["endpoints"] = json!([]);
+        config["outbounds"].as_array_mut().unwrap().push(exits.home.clone());
+        let ((at_home, by_home), (outside, by_outside)) = (answering([192, 168, 1, 53]), answering([192, 168, 1, 53]));
+        let filter = TcpListener::bind("127.0.0.1:0").unwrap();
+        filter.set_nonblocking(true).unwrap();
+        // The computer's own resolver is one that answers here too, which has no networks to ask about their names.
+        config["dns"]["rules"].as_array_mut().unwrap().retain(|r| !r.to_string().contains("preferred_by"));
+        for s in config["dns"]["servers"].as_array_mut().unwrap() {
+            if s["type"] == "tls" {
+                s["server_port"] = json!(filter.local_addr().unwrap().port());
+            } else if s["server"] == "192.168.1.1" {
+                *s = json!({"type": "udp", "tag": s["tag"], "server": "127.0.0.1", "server_port": at_home, "detour": s["detour"]});
+            } else if s["type"] == "local" || s["server"].is_string() {
+                *s = json!({"type": "udp", "tag": s["tag"], "server": "127.0.0.1", "server_port": outside});
+            }
+        }
+        let dns = port();
+        config["route"]["auto_detect_interface"] = json!(false);
+        config["inbounds"] = json!([lookups_at(dns)]);
+        let app = daemon(&bin, tmp.path(), name);
+        start(&app, config.to_string()).await;
+        // Not a stand-in address: its other records are asked of the filter, which hangs up here.
+        ask(dns, "example.org", 16);
+        let came: Vec<String> =
+            std::iter::from_fn(|| filter.accept().ok()).map(|(_, from)| from.ip().to_string()).collect();
+        let seen = |by: &Mutex<Vec<String>>| by.lock().unwrap().iter().cloned().collect::<HashSet<_>>();
+        (seen(&by_home), seen(&by_outside), came.into_iter().collect::<HashSet<_>>())
+    };
+    let home = HashSet::from(["127.0.0.4".to_string()]);
+    let none = HashSet::new();
+    assert_eq!((home.clone(), none.clone(), home), ask_with(Some("wg"), "filter-home").await);
+    assert_eq!(
+        (none.clone(), none.clone(), none.clone()),
+        ask_with(Some("ts"), "filter-off").await,
+        "Tailscale is off"
+    );
+    let (at_home, outside, _) = ask_with(None, "filter-any").await;
+    assert!(at_home.is_empty() && !outside.is_empty(), "with no rule it is any other name");
+}
+
 /// This computer's address on its network, none without one. Nothing is sent.
 fn own_address() -> Option<std::net::Ipv4Addr> {
     let to = |s: UdpSocket| s.connect("192.0.2.1:9").and_then(|()| s.local_addr());
@@ -953,7 +1015,8 @@ async fn pausing_the_home_tunnel_leaves_the_others_up() {
     let servers = Servers::start(&bin, tmp.path(), "servers-pause").await;
     let mut setup = servers.setup("a");
     let home = setup.routes.pop().unwrap().wg.unwrap();
-    setup.home.wg = Some(WgPeer { allowed_ips: vec![format!("{own}/32")], ..home });
+    // Tailscale's range is no Wi-Fi's: its addresses stay in the tunnel throughout.
+    setup.home.wg = Some(WgPeer { allowed_ips: vec![format!("{own}/32"), "100.80.0.0/16".into()], ..home });
     setup.home.pause_on_wifi = true;
     setup.prefs.dns_rules = vec![DnsRule { names: "lan".into(), server: own.clone(), via: "wg".into() }];
     let mut config = compiled(setup);
@@ -977,13 +1040,17 @@ async fn pausing_the_home_tunnel_leaves_the_others_up() {
     assert_eq!("127.0.0.3", first(&own, loopback), "home, through its tunnel");
     assert_eq!("127.0.0.3", first("printer.lan", loopback), "and by a name of its own");
     assert_eq!(Some("127.0.0.3"), asked.lock().unwrap().last().map(String::as_str), "asked through it");
+    assert_eq!("127.0.0.3", first("100.80.0.5", loopback));
     let mut other = held(proxy, [203, 0, 113, 80], mirrored);
+    let mut kept = held(proxy, [100, 80, 0, 5], mirrored);
     let mut at_home = held(proxy, ip, mirrored);
-    assert!(alive(&mut other) && alive(&mut at_home));
+    assert!(alive(&mut other) && alive(&mut kept) && alive(&mut at_home));
 
     let lan = home_lan(None);
     engine.select_outbound(HOME_SWITCH, &lan).await.unwrap();
     assert!(!alive(&mut at_home), "what was open through the tunnel closes");
+    assert!(alive(&mut kept), "but not what stays in it");
+    assert_eq!("127.0.0.3", get("100.80.0.5", loopback), "never outside the tunnel");
     // A name not asked for before: its server is asked straight on the network too.
     assert_eq!([own.as_str(); 2], [get(&own, web), get("scanner.lan", web)], "straight on the network");
     assert_eq!(Some(&own), asked.lock().unwrap().last());

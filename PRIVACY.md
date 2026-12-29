@@ -84,9 +84,9 @@ connects to, and why.
     before it can't resolve it, can't be reached or is slow. In the last two cases it is also asked first for up to 30
     seconds, so it sees the other names you look up in that time.
   - A name under one of your *Local names* is looked up by the server you chose for it, through the tunnel you chose,
-    and unbraid asks no other. One your tailnet's admin set a rule for is looked up by the admin's server: through
-    Tailscale when that is on your tailnet, else through your default route. *Use your tailnet's rules* turns this
-    second kind off.
+    and unbraid asks no other. That includes the name of your own DNS filter. One your tailnet's admin set a rule for is
+    looked up by the admin's server: through Tailscale when that is on your tailnet, else through your default route.
+    *Use your tailnet's rules* turns this second kind off.
   - A name under a domain one of your networks gives (your router's own, a work VPN's) is looked up by that network's
     resolver, through that network, for every app and whatever the filter: no other resolver knows it. Those domains are
     systemd-resolved's for each network, or else the `search` line of `/etc/resolv.conf`, which without one is the

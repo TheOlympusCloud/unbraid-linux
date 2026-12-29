@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::auto_switch::{WIFI_NAME, wifi_full};
-use crate::compiler::{canonical, destinations, is_private};
+use crate::compiler::{canonical, destinations, home_cidrs, is_private, lan_cidrs, pauses};
 use crate::model::{MAX_WIFI_RULES, WIFI};
 use crate::ui::profiles::NEEDS_NM;
 use regex::Regex;
@@ -99,6 +99,7 @@ fn pause(h: &Home, phase: Phase, now: &Status, paused_on: Option<&str>) -> Pause
     let p = |label, title: &str, text: &str| Pause { label, title: title.into(), text: text.into(), problem: false };
     const STAYS: &str = "Home tunnel stays on";
     const IN_USE: &str = "Home tunnel in use";
+    let kept = h.wg.as_ref().is_some_and(|w| home_cidrs(w).len() > lan_cidrs(w).len());
     match wifi.and_then(|n| n.name.as_deref()) {
         _ if !h.pause_on_wifi => p(
             "Before you turn it on",
@@ -119,10 +120,19 @@ fn pause(h: &Home, phase: Phase, now: &Status, paused_on: Option<&str>) -> Pause
             "Nothing is routed right now",
             "The home tunnel isn't running. Your trusted Wi-Fi list is kept for when you connect.",
         ),
+        _ if kept && !pauses(h) => p(
+            STAYS,
+            "Its addresses stay in the tunnel",
+            "They are all in Tailscale's range (100.64.0.0/10), which no Wi-Fi is the home of.",
+        ),
         _ if let Some(on) = paused_on => p(
             "Home tunnel paused",
             &format!("On {on}"),
-            "Home devices are reached directly. This traffic counts as Direct in Stats. The rest of the VPN stays on.",
+            &format!(
+                "Home devices are reached directly{}. This traffic counts as Direct in Stats. The rest of the VPN stays \
+                 on.",
+                if kept { ", but for addresses in 100.64.0.0/10, which stay in the tunnel" } else { "" }
+            ),
         ),
         Some(name) if wifi.is_some_and(|n| !n.secure) => Pause {
             problem: h.trusted_wifi.iter().any(|t| t == name),
@@ -368,6 +378,26 @@ mod tests {
         w.setup.home.pause_on_wifi = false;
         assert_eq!("Before you turn it on", stands(&w).0);
         assert_eq!(2, w.view().groups.len(), "no list while it is off");
+    }
+
+    /// A home tunnel's addresses in Tailscale's range never go to the Wi-Fi: with others it says so, and with none it says
+    /// that it stays on.
+    #[test]
+    fn the_pause_keeps_tailscales_range() {
+        let mut w = paused(&["My house"]);
+        w.network = wifi(Some("My house"), true);
+        w.paused_on = Some("My house".into());
+        let mut on = |nets: &[&str]| {
+            w.setup.home.wg.as_mut().unwrap().allowed_ips = nets.iter().map(|n| n.to_string()).collect();
+            let v = w.view();
+            (v.groups[0].label.clone(), v.groups[0].rows[0].title.clone(), v.groups[0].rows[0].sub.clone())
+        };
+        let (label, _, text) = on(&["192.168.1.0/24"]);
+        assert!(label == "Home tunnel paused" && !text.contains("100.64"), "{text}");
+        let (label, _, text) = on(&["192.168.1.0/24", "100.80.0.0/16"]);
+        assert!(label == "Home tunnel paused" && text.contains("but for addresses in 100.64.0.0/10"), "{text}");
+        let (label, title, _) = on(&["100.80.0.0/16"]);
+        assert_eq!(("Home tunnel stays on", "Its addresses stay in the tunnel"), (label.as_str(), title.as_str()));
     }
 
     /// The line on Local network: how many are trusted, where it is paused, or what is in the way.

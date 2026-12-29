@@ -398,7 +398,8 @@ switches by itself, and the page says so.
 At home your home WireGuard tunnel is a detour: the devices are next door. Settings, Local & home access, *Pause on
 trusted Wi-Fi* reaches them directly on the Wi-Fi networks you list, and through the tunnel everywhere else. The rest of
 the VPN stays on, and no other tunnel reconnects when the pause starts or ends; connections to home open again. *Local
-names* that are answered at home are asked directly there too.
+names* that are answered at home are asked directly there too. Addresses in 100.64.0.0/10, Tailscale's range, stay in
+the tunnel on any network, as they are never those of a Wi-Fi.
 
 It pauses only on Wi-Fi protected by WPA2 or newer whose name NetworkManager gives, and not while another VPN has
 replaced the computer's default route. Another protected network with the same name can't be told apart: if the computer
@@ -527,6 +528,10 @@ route the app is on, and the page says so beside it. So `192.168.1.53, https://d
 at home first and the public one while home doesn't answer. A server in a network that you send through a route (Domains
 and networks) is not asked at home: each route asks it through its own tunnel, so only apps on that route reach it. Apps
 on other routes need a second server.
+
+A server given by a name that one of your *Local names* covers (`tls://dns.corp.example` with a rule for `corp.example`)
+is looked up by that rule's server and reached through its tunnel. While the rule can't run, the filter doesn't answer:
+its name is asked nowhere else.
 
 If your only server is on your tailnet, apps on a VPN route can't look up Tailscale's sign-in page when it asks you to
 sign in again. Turn the filter off until you have, or keep a public server second.

@@ -169,7 +169,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::compiler::Input;
     use crate::compiler::tests::{forti, has, input, pairs, raw, strings, strs};
-    use crate::model::{DIRECT, Filter, Home, Location, Prefs, Route};
+    use crate::model::{DIRECT, DnsRule, Filter, Home, Location, Prefs, Route};
     use rand::prelude::*;
     use serde_json::Value;
     use std::io::Read;
@@ -826,6 +826,28 @@ pub(crate) mod tests {
                 assert_eq!(["none", "none"], [n.to_string(), format!("a.{n}")].map(|n| c.go("mail", &n)));
                 assert_eq!(None, why(&s, n, reported));
             }
+        }
+    }
+
+    /// A website that a DNS rule answers under a blocked one can itself have a blocked website under it.
+    #[test]
+    fn nested_website_rules_keep_their_order() {
+        let sites = [("example.org", BLOCK), ("home.example.org", DIRECT), ("ads.home.example.org", BLOCK)];
+        let rule = DnsRule { names: "home.example.org".into(), server: "100.64.0.1".into(), via: "ts".into() };
+        let s = Setup {
+            home: Home { tailscale: true, ..Home::default() },
+            prefs: Prefs { dns_rules: vec![rule], ..Prefs::default() },
+            ..base(&[], &sites)
+        };
+        let c = Compiled::of(&s, None, &[]);
+        for (name, goes) in [
+            ("example.org", "none"),
+            ("www.example.org", "none"),
+            ("box.home.example.org", "home-ts"),
+            ("ads.home.example.org", "none"),
+            ("x.ads.home.example.org", "none"),
+        ] {
+            assert_eq!(goes, c.go_to("mail", name, "100.64.0.9"), "{name}");
         }
     }
 

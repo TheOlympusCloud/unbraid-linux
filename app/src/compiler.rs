@@ -193,13 +193,33 @@ pub fn compile(i: &Input) -> Result<String> {
     // unbraid's filter, when set: on VPN routes (through each route's tunnel) it replaces their own DNS and blocking.
     let filter = s.prefs.filter.servers();
     let filter_routes = !filter.is_empty() && s.prefs.filter.routes;
-    // Each of its servers that is at home, by the home tunnel that reaches it ([`home_via`]).
-    let at_home: Vec<Option<&str>> = filter
+    // The user's own DNS rules, then the tailnet's: the DNS server and tunnel of each, never another tunnel that happens
+    // to cover the same address.
+    let names = Rules::new(s, i.ts_suffix.as_deref(), &blocked);
+    let named = &names.list;
+    let named_dns = |n: usize| match &named[n].rule {
+        r if r.via == dns_rules::VIA_TAILNET && r.server == dns_rules::TAILNET_DNS => "dns-tailnet".to_string(),
+        _ => format!("dns-rule-{n}"),
+    };
+    // How each of its servers is reached.
+    let asked: Vec<Asked> = filter
         .iter()
-        .map(|d| home_via(s, d, &ts_domains).map(|t| if t == HOME_WG { home_out(&s.home) } else { t }))
+        .map(|d| match home_via(s, d, &ts_domains) {
+            // Tailscale's own range is no local network's: it stays in the tunnel on trusted Wi-Fi.
+            Some(HOME_WG) if !within(&d.ip, TAILNET) => Asked { via: Some(home_out(&s.home)), boot: None },
+            Some(HOME_WG) => Asked { via: Some(HOME_WG), boot: None },
+            Some(t) => Asked { via: Some(t), boot: Some("dns-tailnet".into()) },
+            // Looked up as any app would look its name up: by the rule that answers it, or not at all while that can't
+            // run. On trusted Wi-Fi it stays in the rule's tunnel, as what address the name has isn't known here.
+            None => match names.which(&d.ip).filter(|_| by_name(d)) {
+                Some(n) if named[n].placed => Asked { via: rule_tunnel(&named[n]), boot: Some(named_dns(n)) },
+                Some(_) => Asked { via: None, boot: Some(NO_DNS.into()) },
+                None => Asked::default(),
+            },
+        })
         .collect();
     // Its other servers known by name are looked up through the tunnel that asks them.
-    let filter_named = filter.iter().zip(&at_home).any(|(d, home)| home.is_none() && by_name(d));
+    let filter_named = filter.iter().zip(&asked).any(|(d, a)| a.boot.is_none() && by_name(d));
     let mut direct: Vec<&String> = s.apps.iter().filter(|(_, v)| *v == DIRECT).map(|(k, _)| k).collect();
     direct.sort();
     // Direct apps that pass through unbraid for the filter: still straight out, but not left out of the VPN.
@@ -380,8 +400,16 @@ pub fn compile(i: &Input) -> Result<String> {
             None => json!({"ip_cidr": cidrs, "action": "reject", "no_drop": true}),
         });
     }
-    if let Some(cidrs) = home_wg.map(home_cidrs).filter(|c| !c.is_empty()) {
-        network.push(json!({"ip_cidr": cidrs, "outbound": home_out(&s.home)}));
+    if let Some(w) = home_wg {
+        // Paused, only what a trusted Wi-Fi can be the home of goes there.
+        let (away, lan) = if pauses(&s.home) {
+            home_cidrs(w).into_iter().partition(|c| within(c, TAILNET))
+        } else {
+            (home_cidrs(w), vec![])
+        };
+        for (cidrs, out) in [(lan, HOME_SWITCH), (away, HOME_WG)].into_iter().filter(|(c, _)| !c.is_empty()) {
+            network.push(json!({"ip_cidr": cidrs, "outbound": out}));
+        }
     }
     if home_ts {
         let cidrs = [vec![TAILNET.to_string()], home_subnets(s)].concat();
@@ -392,24 +420,13 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     let fake = fake_ranges();
     let block = &fake[i.fake_block as usize];
-    // The user's own DNS rules, then the tailnet's: the DNS server and tunnel of each, never another tunnel that happens
-    // to cover the same address.
-    let named = Rules::new(s, i.ts_suffix.as_deref(), &i.blocked).list;
-    let named_dns = |n: usize| match &named[n].rule {
-        r if r.via == dns_rules::VIA_TAILNET && r.server == dns_rules::TAILNET_DNS => "dns-tailnet".to_string(),
-        _ => format!("dns-rule-{n}"),
-    };
-    let named_out = |r: &Running| match r.rule.via.as_str() {
-        dns_rules::VIA_WG => HOME_WG.to_string(),
-        dns_rules::VIA_EXIT => tag(&s.default_route),
-        _ => TS_TAG.to_string(),
-    };
+    let named_out = |r: &Running| rule_tunnel(r).map_or_else(|| tag(&s.default_route), String::from);
     // A rule through the home tunnel whose server is in its ranges goes where they do while it is paused, for the answers
     // that are in them too. Any other server, and any other answer, only the tunnel reaches.
-    let pauses = |r: &DnsRule| {
+    let rule_pauses = |r: &DnsRule| {
         s.home.pause_on_wifi
             && r.via == dns_rules::VIA_WG
-            && home_wg.is_some_and(|w| home_cidrs(w).iter().any(|c| within(&r.server, c)))
+            && home_wg.is_some_and(|w| lan_cidrs(w).iter().any(|c| within(&r.server, c)))
     };
     let unnamed = json!({"package_name_regex": ["."], "invert": true});
 
@@ -417,7 +434,7 @@ pub fn compile(i: &Input) -> Result<String> {
         vec![json!({"type": "fakeip", "tag": "fake", "inet4_range": block}), json!({"type": "local", "tag": "local"})];
     for (n, r) in named.iter().enumerate().filter(|(n, r)| r.placed && named_dns(*n) != "dns-tailnet") {
         let tcp = r.rule.via == dns_rules::VIA_EXIT && tcp_only(&s.default_route); // as that route's own lookups go
-        let out = if pauses(&r.rule) { home_out(&s.home).to_string() } else { named_out(r) };
+        let out = if rule_pauses(&r.rule) { home_out(&s.home).to_string() } else { named_out(r) };
         servers.push(json!({"type": if tcp { "tcp" } else { "udp" }, "tag": named_dns(n), "server": r.rule.server, "detour": out}));
     }
     let mut boots = HashSet::new(); // one lookup server per tunnel: the engine allows one OpenVPN DNS server per endpoint
@@ -432,11 +449,17 @@ pub fn compile(i: &Input) -> Result<String> {
         if filter_named && boots.insert(boot.clone()) {
             servers.push(if ovpn_boot(&r.id) { ovpn_server(&boot, &t) } else { tunnel_server(r, &boot, &t) });
         }
-        servers.extend(filter_dns(&filter, &at_home, &own_tag, &t, &boot, tcp_only(&r.id)));
+        servers.extend(filter_dns(&filter, &asked, &own_tag, &t, &boot, tcp_only(&r.id)));
     }
     // Direct traffic the filter applies to goes to it straight, not through a route's tunnel.
     if direct_asks_filter {
-        servers.extend(filter_dns(&filter, &at_home, "dns-filter", "direct", "local", false));
+        servers.extend(filter_dns(&filter, &asked, "dns-filter", "direct", "local", false));
+    }
+    let unknown = |a: &Asked| a.boot.as_deref() == Some(NO_DNS);
+    let none: Map<String, Value> =
+        filter.iter().zip(&asked).filter(|(_, a)| unknown(a)).map(|(d, _)| (d.ip.clone(), json!([]))).collect();
+    if !none.is_empty() && (direct_asks_filter || filter_routes && !active.is_empty()) {
+        servers.push(json!({"type": "hosts", "tag": NO_DNS, "predefined": none}));
     }
     for t in active.iter().filter(|r| ovpn_dns(&r.id)).map(|r| tag(&r.id)).collect::<IndexSet<_>>() {
         servers.push(ovpn_server(&format!("dns-ovpn-{t}"), &t));
@@ -637,7 +660,7 @@ pub fn compile(i: &Input) -> Result<String> {
     if !proxies.is_empty() {
         outbounds.push(json!({"type": "block", "tag": CLOSED}));
     }
-    if home_wg.is_some() && s.home.pause_on_wifi {
+    if pauses(&s.home) {
         // The engine starts a switch where its cache says it was left, if that is still one of its sides: by its name of
         // this start only, the local network never is. What is open moves with the switch.
         let lan = home_lan(i.probe.as_ref());
@@ -728,7 +751,7 @@ pub fn compile(i: &Input) -> Result<String> {
             (dns_rules::VIA_EXIT, _) => None,
             _ => ts_exit.is_none().then(|| PRIVATE.iter().map(|c| c.to_string()).collect()),
         };
-        let at_home = home_wg.filter(|_| pauses(&r.rule)).map(|w| (home_cidrs(w), home_out(&s.home)));
+        let at_home = home_wg.filter(|_| rule_pauses(&r.rule)).map(|w| (lan_cidrs(w), home_out(&s.home)));
         let carries = carries.filter(|c| !c.contains("0.0.0.0/0"));
         rules.extend(not_its_own(r, json!({"action": "reject", "no_drop": true})));
         rules.extend(connections(r, &named_dns(n), &named_out(r), carries, at_home));
@@ -1086,7 +1109,12 @@ pub fn home_lan(probe: Option<&(u16, String)>) -> String {
 /// Where the home network's own addresses go. The names of the trusted networks are not in the config, so adding one
 /// leaves it as it is.
 fn home_out(h: &Home) -> &'static str {
-    if h.pause_on_wifi { HOME_SWITCH } else { HOME_WG }
+    if pauses(h) { HOME_SWITCH } else { HOME_WG }
+}
+
+/// Whether trusted Wi-Fi takes any network from the home tunnel ([`lan_cidrs`]), and so whether it has a switch.
+pub fn pauses(h: &Home) -> bool {
+    h.pause_on_wifi && h.wg.as_ref().is_some_and(|w| !lan_cidrs(w).is_empty())
 }
 
 /// The closed side of every proxy's switch: what goes there is refused.
@@ -1123,11 +1151,46 @@ pub fn home_cidrs(p: &WgPeer) -> Vec<String> {
     if allowed.is_empty() { private(&p.address) } else { allowed }
 }
 
+/// [`home_cidrs`] that a trusted Wi-Fi may be the home of: never Tailscale's own range, whose addresses stay in the tunnel
+/// on any network.
+pub fn lan_cidrs(p: &WgPeer) -> Vec<String> {
+    home_cidrs(p).into_iter().filter(|c| !within(c, TAILNET)).collect()
+}
+
+/// The home tunnel DNS rule `r` runs through; none for the default route's.
+fn rule_tunnel(r: &Running) -> Option<&'static str> {
+    match r.rule.via.as_str() {
+        dns_rules::VIA_WG => Some(HOME_WG),
+        dns_rules::VIA_EXIT => None,
+        _ => Some(TS_TAG),
+    }
+}
+
+/// [`home_via`], or the tunnel of the DNS rule that answers `d`'s name. `reported`: the tailnet's domain as Tailscale gave
+/// it.
+pub fn filter_via(s: &Setup, d: &Dns, reported: Option<&str>) -> Option<&'static str> {
+    home_via(s, d, &ts_domains(&s.home, reported)).or_else(|| {
+        let rules = Rules::new(s, reported, &IndexSet::new());
+        rules.answer(&d.ip).filter(|r| by_name(d) && r.placed).and_then(rule_tunnel)
+    })
+}
+
+/// How one of the filter's servers is asked: through `via`, else through the tunnel of whoever asks. `boot`: what looks up
+/// its name, else that tunnel's own resolver.
+#[derive(Default)]
+struct Asked {
+    via: Option<&'static str>,
+    boot: Option<String>,
+}
+
+/// Answers a filter's name with no address, while the DNS rule for it can't run: nothing else is asked for it.
+const NO_DNS: &str = "dns-none";
+
 /// The home tunnel that reaches DNS server `d`, none when it is elsewhere: the home WireGuard tunnel for an address inside
 /// it; Tailscale for one in the tailnet or a home subnet, or for a name the tailnet's DNS answers (`ts_domains`, and the
 /// home domains). An address on the local network only is left out: there it is whoever holds it. So is a server in a
 /// network or domain the user sends through a route, as those come before the home tunnels: each route asks it itself.
-pub fn home_via(s: &Setup, d: &Dns, ts_domains: &[String]) -> Option<&'static str> {
+fn home_via(s: &Setup, d: &Dns, ts_domains: &[String]) -> Option<&'static str> {
     let routed: Vec<&String> = s.with_destinations().into_iter().flat_map(|r| &r.destinations).collect();
     if routed.iter().any(|c| within(&d.ip, c)) {
         return None;
@@ -1145,18 +1208,16 @@ pub fn home_via(s: &Setup, d: &Dns, ts_domains: &[String]) -> Option<&'static st
 }
 
 /// The engine's DNS server `tag` for the filter: its one resolver, or several asked in their order (an engine patch).
-/// Each goes through its home tunnel (`at_home`, [`home_via`]), else through `detour`. `tcp`: that one carries nothing
-/// else.
-fn filter_dns(filter: &[Dns], at_home: &[Option<&str>], tag: &str, detour: &str, boot: &str, tcp: bool) -> Vec<Value> {
-    let server = |(d, home): (&Dns, &Option<&str>), tag: &str| match home {
-        Some(home) => filter_server(d, tag, home, "dns-tailnet", false),
-        None => filter_server(d, tag, detour, boot, tcp),
+/// Each goes as `asked` says, else through `detour`, looked up by `boot`. `tcp`: that one carries nothing else.
+fn filter_dns(filter: &[Dns], asked: &[Asked], tag: &str, detour: &str, boot: &str, tcp: bool) -> Vec<Value> {
+    let server = |(d, a): (&Dns, &Asked), tag: &str| {
+        filter_server(d, tag, a.via.unwrap_or(detour), a.boot.as_deref().unwrap_or(boot), tcp && a.via.is_none())
     };
-    if let ([d], [home]) = (filter, at_home) {
-        return vec![server((d, home), tag)];
+    if let ([d], [a]) = (filter, asked) {
+        return vec![server((d, a), tag)];
     }
     let tags: Vec<String> = (1..=filter.len()).map(|n| format!("{n}-{tag}")).collect();
-    let mut out: Vec<Value> = filter.iter().zip(at_home).zip(&tags).map(|(d, t)| server(d, t)).collect();
+    let mut out: Vec<Value> = filter.iter().zip(asked).zip(&tags).map(|(d, t)| server(d, t)).collect();
     out.push(json!({"type": "failover", "tag": tag, "servers": tags}));
     out
 }
@@ -2017,6 +2078,34 @@ PersistentKeepalive = 25
             assert_eq!("home-wg", own["detour"], "a server only the tunnel reaches");
             assert_eq!(off.to_string(), on.to_string().replace("\"wg-home\"", "\"home-wg\""));
         }
+    }
+
+    /// Tailscale's range is no Wi-Fi's: a home tunnel's networks in it stay in the tunnel on trusted Wi-Fi, for whatever
+    /// asks for them, and only the others go through the switch.
+    #[test]
+    fn trusted_wifi_never_takes_tailscales_range() {
+        let with = |allowed: &[&str], pause| {
+            let mut s = at_home("100.80.0.53, 192.168.178.53", pause, &[]);
+            s.home.tailscale = false;
+            s.home.wg = Some(WgPeer { allowed_ips: strs(allowed), ..home_peer() });
+            s.prefs.dns_rules[1].server = "100.80.0.1".into();
+            raw(&input(&s))
+        };
+        let both = ["192.168.178.0/24", "100.80.0.0/16"];
+        let c: Value = serde_json::from_str(&with(&both, true)).unwrap();
+        let to = |out: &str| -> Vec<&Value> { rules(&c).iter().filter(|r| r["outbound"] == out).collect() };
+        assert!(to(HOME_SWITCH).contains(&&json!({"ip_cidr": ["192.168.178.0/24"], "outbound": HOME_SWITCH})));
+        assert!(to(HOME_WG).contains(&&json!({"ip_cidr": ["100.80.0.0/16"], "outbound": HOME_WG})));
+        assert!(to(HOME_SWITCH).iter().all(|r| !r.to_string().contains("100.80")), "{:#?}", to(HOME_SWITCH));
+        let way = |tag: &str| dns_server(&c, tag)["detour"].clone();
+        assert_eq!([HOME_WG, HOME_SWITCH], ["1-dns-r-nl", "2-dns-r-nl"].map(way), "the filter's servers");
+        let rule = |ip: &str| {
+            single(servers(&c), |d| d["server"] == ip && d["tag"].as_str().unwrap().starts_with("dns-rule"))["detour"]
+                .clone()
+        };
+        assert_eq!([HOME_SWITCH, HOME_WG], ["192.168.178.1", "100.80.0.1"].map(rule), "the rules' servers");
+        // With nothing else at home there is nothing to pause.
+        assert_eq!(with(&both[1..], false), with(&both[1..], true));
     }
 
     /// No home peer, no switch: Tailscale isn't paused.
@@ -3328,6 +3417,127 @@ PersistentKeepalive = 25
         assert_eq!(3, boots(&c), "one per route's tunnel, for the public one");
         let c = asked("tls://box.tail1234.ts.net, 1.1.1.1", &ts, Some("tail1234.ts.net"));
         assert_eq!(0, boots(&c), "the one by name is the tailnet's");
+    }
+
+    /// The example with a home tunnel, DNS rules `rules` and a filter reached by name, on every route and for Direct apps.
+    fn named_filter(rules: &[(&str, &str, &str)]) -> Setup {
+        let mut s = at_home("tls://dns.corp.example", false, &[]);
+        let rule = |r: &(&str, &str, &str)| DnsRule { names: r.0.into(), server: r.1.into(), via: r.2.into() };
+        s.prefs.dns_rules = rules.iter().map(rule).collect();
+        s.prefs.filter.direct_apps = true;
+        s
+    }
+
+    const ASKERS: [&str; 4] = ["dns-r-nl", "dns-r-us", "dns-r-it", "dns-filter"];
+
+    /// The tags of the DNS servers a config has.
+    fn dns_tags(c: &Value) -> Vec<&str> {
+        servers(c).iter().map(|s| s["tag"].as_str().unwrap()).collect()
+    }
+
+    /// A filter's own name is looked up by the most specific DNS rule that answers it, whatever their order, and reached
+    /// as that rule goes: never by a route's resolver or the computer's.
+    #[test]
+    fn a_filter_a_rule_names_is_looked_up_by_that_rule() {
+        for (via, other, tunnel) in [("ts", "wg", TS_TAG), ("wg", "ts", HOME_WG)] {
+            let s = named_filter(&[("example", "192.168.178.9", other), ("corp.example", "192.168.178.1", via)]);
+            let c = compiled(&s);
+            for t in ASKERS {
+                assert_eq!(tunnel, dns_server(&c, t)["detour"], "{via} {t}");
+                let by = dns_server(&c, dns_server(&c, t)["domain_resolver"].as_str().unwrap());
+                assert_eq!((&json!("192.168.178.1"), &json!(tunnel)), (&by["server"], &by["detour"]), "{via} {t}");
+            }
+            assert!(dns_tags(&c).iter().all(|t| !t.starts_with("boot-") && *t != NO_DNS));
+        }
+        // Several servers: each by its own name.
+        let mut s = named_filter(&[("corp.example", "192.168.178.1", "wg")]);
+        s.prefs.filter.value = "tls://dns.corp.example, tls://dns.example.org".into();
+        let c = compiled(&s);
+        assert_eq!("dns-rule-0", dns_server(&c, "1-dns-r-us")["domain_resolver"]);
+        assert_eq!(("boot-r-us", "r-us"), {
+            let d = dns_server(&c, "2-dns-r-us");
+            (d["domain_resolver"].as_str().unwrap(), d["detour"].as_str().unwrap())
+        });
+    }
+
+    /// A rule for other names, or one under the filter's own, leaves the filter looked up in each route's tunnel.
+    #[test]
+    fn a_rule_for_other_names_leaves_the_filter_as_it_was() {
+        let without = compiled(&named_filter(&[]));
+        let boots = ASKERS.map(|t| dns_server(&without, t)["domain_resolver"].as_str().unwrap());
+        assert_eq!(["boot-r-nl", "boot-r-us", "boot-r-it", "local"], boots);
+        for names in ["lan", "x.dns.corp.example", "orp.example"] {
+            let c = compiled(&named_filter(&[(names, "192.168.178.1", "wg")]));
+            for d in servers(&without) {
+                assert_eq!(d, dns_server(&c, d["tag"].as_str().unwrap()), "{names}");
+            }
+        }
+    }
+
+    /// A rule that can't run refuses the filter's name as it does to every app: nothing else is asked for it, a broader
+    /// rule neither.
+    #[test]
+    fn a_filter_whose_rule_cannot_run_is_not_looked_up_elsewhere() {
+        let mut s = named_filter(&[("corp.example", "192.168.178.1", "ts"), ("example", "192.168.178.9", "wg")]);
+        s.home.tailscale = false;
+        let c = compiled(&s);
+        for t in ASKERS {
+            assert_eq!(NO_DNS, dns_server(&c, t)["domain_resolver"], "{t}");
+        }
+        let none = json!({"type": "hosts", "tag": NO_DNS, "predefined": {"dns.corp.example": []}});
+        assert_eq!(&none, dns_server(&c, NO_DNS));
+        assert!(dns_tags(&c).iter().all(|t| !t.starts_with("boot-")));
+        (s.prefs.filter.routes, s.prefs.filter.direct_apps) = (false, false);
+        assert!(!dns_tags(&compiled(&s)).contains(&NO_DNS), "a filter nothing asks");
+    }
+
+    /// The tailnet's own rules name it too: through the tailnet; or, for a public server, looked up through the default
+    /// route and then reached as before; or not at all while whose rules they are is in doubt.
+    #[test]
+    fn a_filter_a_tailnet_rule_names_is_looked_up_by_it() {
+        let with = |list: &[(&str, bool)], confirmed: bool| {
+            let mut s = named_filter(&[]);
+            let servers = list.iter().map(|(addr, tailnet)| TsDnsServer { addr: addr.to_string(), tailnet: *tailnet });
+            s.home.ts_dns = Some(TailnetDns {
+                control_url: "https://controlplane.tailscale.com".into(),
+                tailnet: "example.com".into(),
+                user: "u".into(),
+                routes: vec![TsDnsRoute { names: "corp.example".into(), servers: servers.collect(), applies: true }],
+                confirmed,
+            });
+            s.home.wg = None;
+            let c = compiled(&s);
+            ASKERS.map(|t| {
+                let (d, text) = (dns_server(&c, t), |v: &Value| v.as_str().unwrap_or_default().to_string());
+                let by = dns_server(&c, d["domain_resolver"].as_str().unwrap());
+                [text(&d["detour"]), text(&by["tag"]), text(&by["server"]), text(&by["detour"])]
+            })
+        };
+        assert_eq!([["home-ts", "dns-rule-0", "100.64.0.2", "home-ts"]; 4], with(&[("100.64.0.2", true)], true));
+        assert_eq!([["home-ts", "dns-tailnet", "", ""]; 4], with(&[], true));
+        assert!(with(&[("100.64.0.2", true)], false).iter().all(|d| d[1] == NO_DNS));
+        let public = with(&[("8.8.4.4", false)], true);
+        assert_eq!(["r-nl", "r-us", "r-it", ""], [0, 1, 2, 3].map(|n| public[n][0].as_str()));
+        assert!(public.iter().all(|d| d[1..] == ["dns-rule-0", "8.8.4.4", "r-nl"]));
+    }
+
+    /// A filter a home rule names stays in the home tunnel on trusted Wi-Fi too: its address isn't known, and may be one
+    /// only the tunnel reaches.
+    #[test]
+    fn a_filter_a_home_rule_names_stays_in_the_tunnel_on_trusted_wifi() {
+        for server in ["192.168.178.1", "9.9.9.9"] {
+            let mut s = named_filter(&[("corp.example", server, "wg")]);
+            s.home.pause_on_wifi = true;
+            let c = compiled(&s);
+            for t in ASKERS {
+                let d = dns_server(&c, t);
+                assert_eq!(
+                    (&json!(HOME_WG), &json!("dns-rule-0")),
+                    (&d["detour"], &d["domain_resolver"]),
+                    "{server} {t}"
+                );
+            }
+        }
     }
 
     /// A server in a network or domain sent through a route isn't at home, though a home tunnel covers it too: its
