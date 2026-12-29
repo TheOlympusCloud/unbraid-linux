@@ -123,8 +123,11 @@ fn sign_out_keeps_vpn(s: &Setup, vpn: &VpnState) -> bool {
 pub fn sign_out_text(s: &Setup, vpn: &VpnState) -> Option<String> {
     match vpn.phase {
         Phase::Off => None,
-        _ if sign_out_keeps_vpn(s, vpn) => Some("Your other routes stay on; connections start again once.".into()),
-        _ => Some(format!("{APP} also turns off: until you connect again, apps use your normal connection.")),
+        _ if !sign_out_keeps_vpn(s, vpn) => {
+            Some(format!("{APP} also turns off: until you connect again, apps use your normal connection."))
+        }
+        _ if s.tailscale() => Some("Your other routes stay on; connections start again once.".into()),
+        _ => Some("Your other routes stay on.".into()),
     }
 }
 
@@ -2917,6 +2920,7 @@ pub(crate) mod tests {
         assert_eq!((vec!["nl", "us"], IndexMap::new()), (ids(&s), s.apps.clone()));
         assert_eq!((false, None, None), (s.home.tailscale, s.home.ts_auth_key, s.home.ts_dns));
         assert_eq!((None, None), (*w.ui.store.ts_node.borrow(), w.ui.store.ts_suffix()));
+        assert_eq!("Your other routes stay on.", says(&w), "with Tailscale off already, nothing starts again");
 
         let (w, _) = on_tailscale();
         ctl::KEEPS_NODE.store(true, Ordering::SeqCst);
