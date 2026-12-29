@@ -228,7 +228,12 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             prompt(
                 "tsout",
                 "Sign out of Tailscale?",
-                gone.unwrap_or_else(|| "It isn't used by any route.".into()),
+                [
+                    gone.unwrap_or_else(|| "It isn't used by any route.".into()),
+                    crate::ui::sign_out_text(s, i.vpn).unwrap_or_default(),
+                ]
+                .join(" ")
+                .trim_end(),
                 row("Sign out", "").act(Act::SignOutTailscale, "").danger(),
             ),
         ),
@@ -538,6 +543,9 @@ mod tests {
         w.setup.apps.insert("steam".into(), "ts".into());
         let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
         assert_eq!((Act::SignOutTailscale, who.into()), ask(&w));
+        w.vpn = vpn(Phase::On, Some("Running"));
+        let (_, text) = ask(&w);
+        assert!(text.starts_with(&format!("{who} ")) && text.len() > who.len() + 1, "what the connection does: {text}");
         w.setup.default_route = "ts".into();
         assert_eq!(Act::ChooseDefault, ask(&w).0);
     }

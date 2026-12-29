@@ -5,7 +5,7 @@ use super::serve::{WAIT, on_off, table, until};
 use super::*;
 use crate::ts_devices::{self, TsDevice, TsDirectory};
 use crate::ts_login::{self, SignIn};
-use crate::ui::{Ui, server_change_text, settings as logic, tailscale_refused, tailscale_text};
+use crate::ui::{Ui, server_change_text, settings as logic, sign_out_text, tailscale_refused, tailscale_text};
 use crate::vpn::{Phase, TsNode, VpnState};
 use crate::{taildrop, ts_ping};
 use serde_json::json;
@@ -200,7 +200,7 @@ fn nodes_reply(nodes: &[TsNode], what: &str) -> Reply {
     Reply::ok(text).with(json!(data))
 }
 
-/// Waits for the `work` of `what`, which stops the VPN: what it leaves to do by hand, if anything, or why it changed
+/// Waits for the `work` of `what`, which may stop the VPN: what it leaves to do by hand, if anything, or why it changed
 /// nothing.
 fn ended(ui: &Ui, what: &str, work: JoinHandle<Result<&'static str, String>>) -> Reply {
     match ui.rt().block_on(async { tokio::time::timeout(WAIT, work).await }) {
@@ -337,8 +337,9 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 if r.code != OK {
                     return r;
                 }
-                // Who it affected, then what is left to do by hand, if anything.
-                Reply::ok(format!("{}\n{}", tailscale_text(&s).unwrap_or_default(), r.text).trim())
+                // Who it affected, whether the VPN is still on, then what is left to do by hand, if anything.
+                let said = [tailscale_text(&s), sign_out_text(&s, &v), Some(r.text).filter(|t| !t.is_empty())];
+                Reply::ok(said.into_iter().flatten().collect::<Vec<_>>().join("\n"))
             }
         },
         TailscaleCmd::Subnets { set, clear } => {
@@ -456,6 +457,11 @@ mod tests {
         let who = "The route through it is removed. 1 app chose it and follows the default route from now on.";
         assert_eq!((OK, format!("{who}\n{}", crate::ui::TAILSCALE_LEFT)), sign_out(false));
         assert!(w.setup().route(Some("ts")).is_none() && w.setup().apps.is_empty());
+
+        w.ui.store().update(|s| Setup { home: Home { tailscale: true, ..s.home.clone() }, ..s.clone() });
+        w.live.state.send_modify(|v| v.phase = Phase::On);
+        let text = "Your other routes stay on; connections start again once.";
+        assert_eq!((OK, text.to_string()), sign_out(false));
     }
 
     /// A tailnet with this computer, and a renamed device beside one that has its old name.

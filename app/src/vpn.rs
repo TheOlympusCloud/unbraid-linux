@@ -402,7 +402,7 @@ impl let_out::Connection for Out {
 }
 
 /// Deletes the Tailscale node the engine keeps for this user (its state is the engine's, in its root-only folder);
-/// only while stopped ([`while_stopped`]). An engine that never ran for this user has none to delete.
+/// refused while the engine runs Tailscale. An engine that never ran for this user has none to delete.
 pub async fn forget_tailscale(store: &Store) -> std::result::Result<(), tonic::Status> {
     if let Err(e) = engine::get().forget().await
         && e.code() != tonic::Code::Unknown
@@ -830,7 +830,8 @@ impl Session {
             Msg::Reconnect => self.reconnect().await,
             Msg::Rotate(start) => self.rotate(start).await,
             Msg::Tailscale(mine, ep, rules) => {
-                if mine == self.session {
+                // Not what was said before the engine started without Tailscale.
+                if mine == self.session && self.ts.is_some() {
                     self.tailscale(&ep, rules).await;
                 }
             }
@@ -1408,7 +1409,7 @@ impl Session {
     /// if that is the one still waiting (`ready`): never on their real address for the time it takes. A tunnel whose account
     /// was signed out or refused stops now too, not once the others are found. So does one whose server its provider's
     /// settings rule out, and one that goes another way now, through another route or in a disguise, and what moves onto
-    /// such a route leaves its old one.
+    /// such a route leaves its old one. A browser let out goes back at once too, and Tailscale stops as it is turned off.
     fn cant_wait(&self, setup: &Setup, ready: &Picked) -> bool {
         let was = self.applied.as_ref();
         let running = |id: &String| self.links.contains_key(id);
@@ -1422,6 +1423,7 @@ impl Session {
         let routes: IndexSet<String> = setup.active_routes().into_iter().map(|r| r.id.clone()).collect();
         ready.blocked.iter().any(blocked)
             || self.lets_out() != self.let_out_now()
+            || self.last_input.as_ref().is_some_and(|i| i.setup.tailscale()) && !setup.tailscale()
             || self.links.keys().any(|id| via(setup, id) != was.and_then(|w| via(w, id)))
             || !link_picker::exposed_routes(setup, was, &self.links).is_empty()
             || !link_picker::still_suits(setup, &self.links, &self.store.current_accounts(), &providers::get)
@@ -1521,8 +1523,10 @@ impl Session {
                     v.not_answering.retain(|id| setup.route(Some(id)).is_some_and(health::eligible));
                 });
                 self.notify(setup);
-                if setup.tailscale() && self.ts.is_none() {
-                    self.watch_tailscale();
+                match setup.tailscale() {
+                    true if self.ts.is_none() => self.watch_tailscale(),
+                    false if self.ts.is_some() => self.leave_tailscale(),
+                    _ => {}
                 }
                 return true;
             }
@@ -1953,6 +1957,19 @@ impl Session {
         self.ts = Some(tokio::spawn(async move {
             tokio::join!(status, taildrop::watch_inbox(e));
         }));
+    }
+
+    /// The engine runs without Tailscale now: nothing of what it said holds any more.
+    fn leave_tailscale(&mut self) {
+        cancel(&mut self.ts);
+        self.ts_login_pending = false;
+        self.live.let_out.send_replace(None);
+        self.live.state.send_modify(|v| {
+            (v.ts_login_url, v.ts_state, v.ts_suffix, v.ts_devices) = (None, None, None, None);
+            v.ts_files = false;
+            v.ts_exit_nodes.clear();
+            v.ts_targets.clear();
+        });
     }
 
     /// `rules`: the tailnet's own DNS rules, when a running Tailscale says them.
@@ -4620,6 +4637,88 @@ mod tests {
             s.edited(setup.clone(), accounts.clone()).await;
             assert_eq!((both.clone(), false), (runs(&s), s.reduced()), "{stops}");
         }
+    }
+
+    /// A browser let out for a Tailscale sign-in is out only in an engine that needs it, and one taken back doesn't come
+    /// back with the last good config. Turned off, Tailscale leaves a connection that goes on, and its node can go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tailscale_and_a_browser_let_out_leave_a_running_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((_engine, bin)) = daemon(dir.path()) else { return };
+        let mut engine = Engine::new(&dir.path().join("engine.sock"), &bin, dir.path());
+        // No TUN, and no packet leaves this computer.
+        engine.adapt = Some(Box::new(|config| {
+            let mut c: serde_json::Value = serde_json::from_str(config).unwrap();
+            c["inbounds"] = json!([]);
+            c["route"]["rules"] = json!([]);
+            for e in c["endpoints"].as_array_mut().into_iter().flatten() {
+                if e["type"] == "tailscale" {
+                    e["control_url"] = "http://127.0.0.1:9".into();
+                } else {
+                    (e["peers"][0]["address"], e["peers"][0]["port"]) = ("127.0.0.1".into(), 9.into());
+                }
+            }
+            c.to_string()
+        }));
+        let store = dir.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let mut s = session_on(&store, engine).0;
+        let exit = Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) };
+        let setup = Setup {
+            routes: vec![base().routes[0].clone(), exit],
+            default_route: "nl".into(),
+            apps: [("/x/browser".to_string(), "ts".to_string())].into(),
+            home: Home { tailscale: true, ..Home::default() },
+            ..Setup::default()
+        };
+        connected(&mut s, &setup);
+        s.store.update(|_| setup.clone());
+        let accounts = IndexMap::new();
+        let picked = |key: Option<&str>| {
+            let mut link = disguisable("194.0.0.1");
+            if let (Link::Wg { peer, .. }, Some(key)) = (&mut link, key) {
+                peer.private_key = key.into();
+            }
+            let links = [("nl".to_string(), link)].into();
+            Picked { links, remember: IndexMap::new(), blocked: IndexMap::new() }
+        };
+        let good = picked(None);
+        let out = |s: &Session| {
+            let config: serde_json::Value = serde_json::from_str(s.last_good.as_ref().unwrap()).unwrap();
+            let rule = |r: &serde_json::Value| *r == json!({"process_path": ["/x/browser"], "outbound": "direct"});
+            (s.lets_out().is_some(), config["route"]["rules"].as_array().unwrap().iter().any(rule))
+        };
+
+        assert!(s.install(&setup, &good, &accounts, false).await);
+        assert!(s.ts.is_some());
+        // Nothing waits for a sign-in: noted, with no rule and no new start.
+        let starts = s.starts;
+        s.live.let_out.send_replace(Some(LetOut::new("/x/browser".into())));
+        assert!(s.install(&setup, &good, &accounts, false).await);
+        assert_eq!(((true, false), starts), (out(&s), s.starts));
+        s.ts_login_pending = true;
+        assert!(s.install(&setup, &good, &accounts, false).await);
+        assert_eq!(((true, true), starts + 1), (out(&s), s.starts));
+
+        s.live.let_out.send_replace(None);
+        assert!(s.cant_wait(&setup, &good));
+        assert!(!s.install(&setup, &picked(Some("x")), &accounts, false).await, "the engine refuses that key");
+        assert_eq!((Phase::On, (false, false)), (s.phase(), out(&s)));
+
+        assert!(s.engine.forget().await.is_err(), "Tailscale runs");
+        s.live.state.send_modify(|v| {
+            (v.ts_state, v.ts_login_url) = (Some("NeedsLogin".into()), Some("https://x".into()));
+        });
+        let off =
+            Setup { routes: vec![setup.routes[0].clone()], apps: IndexMap::new(), home: Home::default(), ..setup };
+        s.store.update(|_| off.clone());
+        assert!(s.cant_wait(&off, &good));
+        assert!(s.install(&off, &good, &accounts, false).await);
+        let v = s.live.state();
+        assert_eq!((Phase::On, None, None), (v.phase, v.ts_state, v.ts_login_url));
+        assert!(s.ts.is_none() && !s.ts_login_pending);
+        s.engine.forget().await.unwrap();
+        assert_eq!(Phase::On, s.phase());
     }
 
     /// Signed in, or waiting only for an approval, the browser goes back; while it still has to sign in it stays out.

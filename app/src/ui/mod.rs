@@ -62,6 +62,12 @@ use tests::ctl;
 pub(crate) const TAILSCALE_LEFT: &str =
     "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.";
 
+/// The engine still had Tailscale [`LEAVES`] after a sign-out that leaves the VPN on.
+const TAILSCALE_STAYS: &str = "Signing out of Tailscale isn't finished: its sign-in is still on this computer. Sign out \
+                               of Tailscale again in a minute.";
+/// How long the engine may take to start without Tailscale.
+const LEAVES: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
 pub(crate) fn not_stopped(what: &str) -> String {
     format!("Couldn't stop the VPN to {what}. Try again.")
 }
@@ -95,6 +101,31 @@ pub fn server_refused(s: &Setup, id: &str) -> Option<CarriesDefault> {
 /// Who signing out of Tailscale affects, none when no route uses an exit node: asked before, said once a command did.
 pub fn tailscale_text(s: &Setup) -> Option<String> {
     routes::gone_text(s, &ts_routes(s))
+}
+
+/// `s` signed out of Tailscale: off, without its exit routes and its key.
+fn without_tailscale(s: &Setup) -> Setup {
+    let gone = ts_routes(s);
+    let mut s = without(s, &gone).tidy(&gone);
+    s.home.tailscale = false;
+    s.home.ts_auth_key = None;
+    s.home.ts_dns = None;
+    s
+}
+
+/// Whether a connected VPN stays on through a sign-out of Tailscale: something else of `s` still needs it, also a home
+/// tunnel that only pauses now.
+fn sign_out_keeps_vpn(s: &Setup, vpn: &VpnState) -> bool {
+    vpn.phase == Phase::On && !without_tailscale(s).direct_only(false, false)
+}
+
+/// What signing out of Tailscale does to the connection; none while there is none.
+pub fn sign_out_text(s: &Setup, vpn: &VpnState) -> Option<String> {
+    match vpn.phase {
+        Phase::Off => None,
+        _ if sign_out_keeps_vpn(s, vpn) => Some("Your other routes stay on; connections start again once.".into()),
+        _ => Some(format!("{APP} also turns off: until you connect again, apps use your normal connection.")),
+    }
 }
 
 /// What another control server takes, said before the change, none when nothing: this computer's place in the old one's
@@ -1123,32 +1154,29 @@ impl Ui {
     }
 
     /// Turns Tailscale off, drops its exit routes (their apps follow the default) and logs this device out of its tailnet.
+    /// A connected VPN that something else needs stays on: the engine starts again without Tailscale.
     /// Refused, changing nothing, while one of those routes is a default. The work ends as that of
     /// [`Ui::set_tailscale_server`] does.
     pub fn sign_out_tailscale(self: &Arc<Self>) -> Result<JoinHandle<Result<&'static str, String>>, CarriesDefault> {
         // Checked before anything that can't be undone (the log-out, the stop), and held: until the routes are gone, no
         // edit can make one of them a default.
         let hold = self.store.reserve(ts_routes, "Tailscale")?;
-        let tailscale = self.store.current().tailscale();
+        let s = self.store.current();
+        let tailscale = s.tailscale();
+        let stays = sign_out_keeps_vpn(&s, &self.live.state.borrow());
         let node = *self.store.ts_node.borrow();
         self.live.ts_try.send_replace(None);
         let ui = self.clone();
         Ok(self.rt.spawn(async move {
             let _hold = hold;
+            if stays {
+                return ui.leave_tailscale(tailscale, node).await;
+            }
             let logged_out = ui.stop_vpn(tailscale).await;
             let store = ui.store.clone();
             let off = ui.while_stopped("turn Tailscale off", async move {
                 let st = store.clone();
-                blocking(move || {
-                    st.update(|s| {
-                        let mut s = without(s, &ts_routes(s));
-                        s.home.tailscale = false;
-                        s.home.ts_auth_key = None;
-                        s.home.ts_dns = None;
-                        s
-                    })
-                })
-                .await;
+                blocking(move || st.update(without_tailscale)).await;
                 forget_node(&store, logged_out).await;
                 blocking(move || store.set_ts_suffix(None)).await;
             });
@@ -1159,6 +1187,28 @@ impl Ui {
             ui.reset_if_empty();
             Ok(left)
         }))
+    }
+
+    /// [`Ui::sign_out_tailscale`] with the VPN left on: once the engine runs without Tailscale, it deletes the node.
+    async fn leave_tailscale(&self, used: bool, node: Option<SignIn>) -> Result<&'static str, String> {
+        let logged_out = used && ctl::tailscale_logout().await;
+        let store = self.store.clone();
+        blocking(move || store.update(without_tailscale)).await;
+        let gone = async {
+            while ctl::forget_tailscale(&self.store).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        if tokio::time::timeout(LEAVES, gone).await.is_err() {
+            if logged_out && self.store.ts_node.borrow().is_some() {
+                self.store.set_ts_node(Some(SignIn::Asks));
+            }
+            self.warn(TAILSCALE_STAYS);
+            return Err(TAILSCALE_STAYS.into());
+        }
+        let store = self.store.clone();
+        blocking(move || store.set_ts_suffix(None)).await;
+        Ok(self.tailscale_left(node, logged_out))
     }
 
     /// Signs out of everything: back to the first-run screen. The work's handle, for who waits for its end.
@@ -2849,6 +2899,38 @@ pub(crate) mod tests {
         assert_eq!(Ok(""), leave(&w));
         assert!(!w.setup().home.tailscale);
         assert_eq!((vec!["nl", "us"], IndexMap::new()), (ids(&w.setup()), w.setup().apps));
+    }
+
+    /// Signing out of Tailscale leaves a connection on that has something else to carry; an engine that keeps Tailscale is
+    /// said, with nothing left that would bring it back. With Tailscale all there was, the VPN stops.
+    #[test]
+    fn signing_out_of_tailscale_keeps_the_other_routes_on() {
+        let _turn = signing_out();
+        let (w, _) = on_tailscale();
+        let says = |w: &World| sign_out_text(&w.setup(), &w.live.state.borrow()).unwrap();
+        assert!(says(&w).starts_with("Your other routes stay on"));
+        ctl::REFUSES.store(true, Ordering::SeqCst); // the VPN isn't asked to stop
+        let left = leave(&w);
+        ctl::REFUSES.store(false, Ordering::SeqCst);
+        assert_eq!((Ok(""), Phase::On), (left, w.live.state.borrow().phase));
+        let s = w.setup();
+        assert_eq!((vec!["nl", "us"], IndexMap::new()), (ids(&s), s.apps.clone()));
+        assert_eq!((false, None, None), (s.home.tailscale, s.home.ts_auth_key, s.home.ts_dns));
+        assert_eq!((None, None), (*w.ui.store.ts_node.borrow(), w.ui.store.ts_suffix()));
+
+        let (w, _) = on_tailscale();
+        ctl::KEEPS_NODE.store(true, Ordering::SeqCst);
+        let left = leave(&w);
+        ctl::KEEPS_NODE.store(false, Ordering::SeqCst);
+        assert_eq!(Err(TAILSCALE_STAYS.to_string()), left);
+        assert_eq!((false, Some(SignIn::Asks)), (w.setup().home.tailscale, *w.ui.store.ts_node.borrow()));
+        assert_eq!(Some(TAILSCALE_STAYS), w.ui.notice.borrow().as_deref());
+
+        let (w, _) = on_tailscale();
+        w.ui.store.update(|s| Setup { default_route: DIRECT.into(), ..s.clone() });
+        assert!(says(&w).contains("also turns off"));
+        w.live.state.send_modify(|v| v.phase = Phase::Off);
+        assert_eq!(None, sign_out_text(&w.setup(), &w.live.state.borrow()));
     }
 
     /// Signed in to Tailscale by key, with an exit route Firefox takes, connected; and a server of its own to go to.

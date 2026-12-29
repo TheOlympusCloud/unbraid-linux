@@ -286,6 +286,9 @@ connect before the change. `unbraid tailscale server` does the same and needs `-
 the same server changes nothing. If the saved sign-in can't be read, connecting says so and nothing is deleted: try
 again, or sign out of Tailscale and sign in again.
 
+Signing out removes the routes through its exit nodes too. Your other routes stay on: the connection starts again once,
+without Tailscale. If nothing else needs the VPN, it turns off, and the question says which of the two it will be.
+
 A browser that goes through a Tailscale exit node can't load another company's sign-in page (Google, GitHub) before this
 computer is signed in. If your default browser is one, unbraid asks to let it connect directly: it then uses your normal
 connection and your own IP address until you are signed in, take it back on the same page, disconnect or quit unbraid,
