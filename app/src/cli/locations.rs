@@ -38,26 +38,27 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
     };
     let source = Source::of(p, &account, a.list.as_deref());
     let read = source.and_then(|s| s.countries(ui, p.id(), a.refresh).map(|list| (list, s.group)));
-    let (mut list, group) = match read {
+    let (mut list, mut group) = match read {
         Ok(x) => x,
         Err(e) => return e,
     };
     if let Some(g) = &a.group {
-        let group = match nord_group(g) {
+        let nord = match nord_group(g) {
             Ok(Some(g)) if p.id() == "nord" => g,
             Ok(_) => return Reply::fail(USAGE, "--group is NordVPN's: p2p, dedicated-ip, double-vpn or onion"),
             Err(e) => return e,
         };
-        let Some(places) = ui.rt().block_on(ui.nord_group_places(&group, None)) else {
+        let Some(places) = ui.rt().block_on(ui.nord_group_places(&nord, None)) else {
             return Reply::fail(FAILED, "Couldn't read which countries have that server type");
         };
-        if group == DEDICATED_IP && places.hosts.is_empty() {
+        if nord == DEDICATED_IP && places.hosts.is_empty() {
             return Reply::fail(FAILED, "No Dedicated IP is available for this account");
         }
         list = places.countries(&list);
         if list.is_empty() {
-            return Reply::fail(FAILED, format!("No country offers {} right now", picker::group_label(Some(&group))));
+            return Reply::fail(FAILED, format!("No country offers {} right now", picker::group_label(Some(&nord))));
         }
+        group = Some(nord);
     }
     if list.is_empty() {
         return Reply::fail(FAILED, format!("{} lists no countries: unbraid provider refresh {}", p.name(), p.id()));
@@ -111,4 +112,38 @@ pub(super) fn locations(ui: &Arc<Ui>, a: &LocationsArgs) -> Reply {
         );
     }
     Reply::ok(text).with(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::serve::tests::{ask, nord};
+    use crate::http::fake;
+    use crate::ui::tests::base;
+
+    /// --servers asks for the server type of --group, not for standard ones.
+    #[test]
+    fn a_countrys_servers_are_of_the_type_asked_for() {
+        let w = nord(base());
+        let answer = |url: &str, _: &str| {
+            let ok = url.contains("/servers/recommendations") && url.contains("legacy_double_vpn");
+            let name = if ok { "Double" } else { "Standard" };
+            let at = r#""locations":[{"country":{"code":"DE","city":{"name":"Berlin"}}}]"#;
+            (200, format!(r#"[{{"name":"{name}","hostname":"de1.nordvpn.com","station":"203.0.113.1",{at}}}]"#))
+        };
+        let r = fake::elsewhere("https://api.nordvpn.com", answer, || {
+            ask(
+                &w,
+                Cmd::Locations(LocationsArgs {
+                    provider: "nord".into(),
+                    country: Some("DE".into()),
+                    servers: true,
+                    group: Some("double-vpn".into()),
+                    list: None,
+                    refresh: false,
+                }),
+            )
+        });
+        assert_eq!("Double", r.data["servers"][0]["name"], "{}", r.text);
+    }
 }
