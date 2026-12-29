@@ -303,7 +303,7 @@ pub(crate) fn link<P: KeyProvider + ?Sized>(
         Some(pinned) => refreshed(p, pinned, loc, a, entries)?,
         None => match p.usable(&entries()?, loc)?.into_iter().next() {
             Some(e) => (catalog::server(&e, None)?, Some(e)),
-            None => return Err(Error::Io(format!("No {} server for {}", p.name(), loc.label()))),
+            None => return Err(Error::Fail(format!("No {} server for {}", p.name(), loc.label()))),
         },
     };
     tunnel(p, sv, e.as_ref(), a)
@@ -934,6 +934,32 @@ mod tests {
             )
         }
 
+        /// A place none of whose servers has an address can't be used, so it isn't listed.
+        #[test]
+        fn surfshark_lists_only_places_with_server_addresses() {
+            let _held = offline();
+            let row = |country: &str, city: &str, host: &str| {
+                format!(
+                    r#"{{"country":"{country}","location":"{city}","connectionName":"{host}.prod.surfshark.com","pubKey":"{ACCOUNT_KEY}"}}"#
+                )
+            };
+            let body = format!(
+                "[{},{},{}]",
+                row("Germany", "East", "de-a"),
+                row("Germany", "West", "de-b"),
+                row("Cyprus", "South", "cy-a")
+            );
+            let rows = surfshark::parse(&body).unwrap();
+            *surfshark::LIVE.write().unwrap() = Arc::new(move || Ok(body.clone()));
+            surfshark_at(&rows[..1], "203.0.113.7");
+            let account = signed(&Surfshark, PRIV);
+            let listed = Surfshark.countries(&account).unwrap();
+            assert_eq!(["Germany"], listed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()[..]);
+            assert_eq!(["East"], listed[0].cities.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()[..]);
+            let why = Surfshark.connect(&by_country("surfshark", "Cyprus"), &account).unwrap_err();
+            assert!(matches!(&why, Error::Fail(m) if m == "No Surfshark server for Cyprus"), "{why:?}");
+        }
+
         #[test]
         fn surfshark_takes_only_addresses_from_the_catalogue() {
             let _held = offline();
@@ -995,10 +1021,10 @@ mod tests {
             let _held = offline();
             let blob = signed(&Surfshark, PRIV);
             *surfshark::LIVE.write().unwrap() = Arc::new(|| Ok(fixture("providers/surfshark_clusters.json")));
+            surfshark_at(&clusters(), "203.0.113.7");
             let fresh = Surfshark.countries(&blob).unwrap();
             assert_eq!(Some(live_body()), surfshark::SNAPSHOT.read().unwrap().read());
             *surfshark::LIVE.write().unwrap() = Arc::new(|| Err(Error::Io("down".into())));
-            surfshark::set_catalogue(|| Err(Error::State("the catalogue must not be read for keys".into())));
             assert_eq!(fresh, Surfshark.countries(&blob).unwrap());
         }
 
@@ -1017,6 +1043,7 @@ mod tests {
             let _held = offline();
             *surfshark::SNAPSHOT.write().unwrap() = Snapshot::memory(Some(&live_body()));
             *surfshark::LIVE.write().unwrap() = Arc::new(|| Ok("[]".into()));
+            surfshark_at(&clusters(), "203.0.113.7");
             assert!(!Surfshark.countries(&signed(&Surfshark, PRIV)).unwrap().is_empty());
             assert_eq!(Some(live_body()), surfshark::SNAPSHOT.read().unwrap().read());
         }
