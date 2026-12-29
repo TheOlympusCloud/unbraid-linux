@@ -2208,7 +2208,7 @@ mod tests {
                 assert!(renews() == 1 && new.renewing == 0 && new.private_key != a.private_key);
                 assert!(!same_account("airvpn", Some(&blob(&a)), s.current_accounts().get("airvpn")));
                 let at = crate::providers::SIGNED_IN_AT.lock().unwrap().remove("airvpn");
-                assert_eq!(Some(due), at);
+                assert!(at.is_some_and(|t| crate::clock::elapsed_realtime() - t < 60_000));
             }
         }
 

@@ -6,6 +6,7 @@
 //! (edits, health checks, the engine's and Tailscale's status, timers) tells that task what it saw.
 
 use crate::auto_switch::Auto;
+use crate::clock::elapsed_realtime;
 use crate::compiler::{self, Input, MISSING_DEFAULT, TS_TAG};
 use crate::engine::{self, Engine};
 use crate::engine_api::daemon::TailscaleEndpointStatus;
@@ -2167,7 +2168,7 @@ async fn watch_health(me: Inbox, live: &'static Live, net: Arc<NetMonitor>, stor
             blocking(move || rotation::run(&store, &store.current(), now_ms(), true)).await;
         }
         // A provider whose new key is still reaching its servers isn't judged yet.
-        let setting_up = providers::setting_up(now_ms());
+        let setting_up = providers::setting_up(elapsed_realtime());
         let running = live.running();
         let settling = |id: &String| {
             let route = running.as_ref().and_then(|s| s.route(Some(id)));
