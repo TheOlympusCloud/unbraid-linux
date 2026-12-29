@@ -6,7 +6,7 @@ use super::*;
 use crate::ts_devices::{self, TsDevice, TsDirectory};
 use crate::ts_login::{self, SignIn};
 use crate::ui::{Ui, server_change_text, settings as logic, tailscale_refused, tailscale_text};
-use crate::vpn::TsNode;
+use crate::vpn::{Phase, TsNode, VpnState};
 use crate::{taildrop, ts_ping};
 use serde_json::json;
 use std::sync::Arc;
@@ -342,7 +342,15 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             Reply::ok("")
         }
         TailscaleCmd::Send { device, files, wait } => {
-            let n = match find_node(&v.ts_targets, device) {
+            // A reload starts Tailscale again, and it lists nobody until it runs.
+            let starting = |v: &VpnState| {
+                v.phase == Phase::On && matches!(v.ts_state.as_deref(), None | Some("" | "NoState" | "Starting"))
+            };
+            if s.tailscale() && starting(&v) {
+                until(Duration::from_secs(20), || !starting(&ui.vpn().borrow()));
+            }
+            let targets = ui.vpn().borrow().ts_targets.clone();
+            let n = match find_node(&targets, device) {
                 Err(several) => return several,
                 Ok(None) => {
                     let none = format!("No device {device} takes files (unbraid tailscale devices)");

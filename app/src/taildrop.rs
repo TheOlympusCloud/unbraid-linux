@@ -11,6 +11,7 @@ use crate::engine_api::daemon::{
     taildrop_send_server_message::Message as In,
 };
 use crate::prefs::SharedPreferences;
+use crate::vpn::{self, Phase, VpnState};
 use crate::{desktop, log, paths, redact, ts_devices};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,12 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::Status;
 
 const TAG: &str = "Taildrop";
+
+/// The longest file name there is, in bytes.
+const NAME_MAX: usize = 255;
+
+/// How long a send waits for Tailscale to run again.
+const RELOAD: Duration = Duration::from_secs(20);
 
 /// A chunk of a file sent: the engine's own size, which keeps each one inside a single gRPC frame.
 const CHUNK: usize = 16 * 1024 - 64;
@@ -75,7 +82,7 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && name.len() <= 255
+        && name.len() <= NAME_MAX
         && !name.contains(['/', '\0'])
         && !name.ends_with(".partial")
         && !name.ends_with(".deleted")
@@ -114,6 +121,15 @@ pub fn cancel() {
     });
 }
 
+/// This computer's Tailscale ID, once Tailscale runs: a reload starts it again, which the send waits out.
+async fn own_id(state: &watch::Sender<VpnState>, limit: Duration) -> Option<String> {
+    let mut state = state.subscribe();
+    let id = |v: &VpnState| v.ts_devices.as_ref().filter(|_| v.ts_files)?.me.as_ref().map(|m| m.id.clone());
+    // An error is the time over, or one of the channel's: neither has an ID.
+    let ready = tokio::time::timeout(limit, state.wait_for(|v| id(v).is_some() || v.phase != Phase::On)).await;
+    ready.ok()?.ok().and_then(|v| id(&v))
+}
+
 async fn send_files(engine: &Engine, to: &str, paths: Vec<PathBuf>) -> Result<(), String> {
     let mut files = vec![];
     for p in &paths {
@@ -124,7 +140,10 @@ async fn send_files(engine: &Engine, to: &str, paths: Vec<PathBuf>) -> Result<()
         };
         files.push(TaildropOutgoingFile { name: name.into(), size: size as i64 });
     }
-    unique(&mut files);
+    let Some(me) = own_id(&vpn::live().state, RELOAD).await else {
+        return Err("Tailscale isn't running, or your tailnet doesn't let devices send files".into());
+    };
+    unique(&mut files, &me);
     let sizes: Vec<u64> = files.iter().map(|f| f.size as u64).collect();
     sending().send_modify(|s| {
         if let Some(s) = s {
@@ -154,11 +173,12 @@ async fn send_files(engine: &Engine, to: &str, paths: Vec<PathBuf>) -> Result<()
 }
 
 /// Files of one send with the same name, whatever its case, are numbered: "a.txt", "a (2).txt". The device might keep
-/// only the last one.
-fn unique(files: &mut [TaildropOutgoingFile]) {
+/// only the last one. A long name is shortened: while a file arrives, the device adds this computer's ID (`me`) to it.
+fn unique(files: &mut [TaildropOutgoingFile], me: &str) {
+    let limit = NAME_MAX - format!(".{me}.partial").len().min(NAME_MAX / 2);
     let mut taken = HashSet::new();
     for f in files {
-        let mut names = std::iter::once(f.name.clone()).chain((2..).map(|n| numbered(&f.name, n)));
+        let mut names = std::iter::once(0).chain(2..).map(|n| shortened(&f.name, n, limit));
         let name = names.find(|n| taken.insert(n.to_lowercase())).expect("a free number");
         f.name = name;
     }
@@ -244,25 +264,31 @@ fn download_dir(text: &str, home: &Path) -> Option<PathBuf> {
 
 /// `name`, or with " (n)" before its extension as Tailscale numbers a name that is taken: "a.tar.gz" → "a (1).tar.gz".
 fn numbered(name: &str, n: u32) -> String {
+    shortened(name, n, NAME_MAX)
+}
+
+/// [`numbered`], in `limit` bytes at most.
+fn shortened(name: &str, n: u32, limit: usize) -> String {
     static EXTENSION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(\.[a-zA-Z0-9]{0,3}[a-zA-Z][a-zA-Z0-9]{0,3})*$").unwrap());
-    if n == 0 {
+    if n == 0 && name.len() <= limit {
         return name.into();
     }
     // A leading dot is part of the name, never an extension.
     let skip = usize::from(name.starts_with('.'));
     let mut at = EXTENSION.find(&name[skip..]).map_or(name.len(), |m| m.start() + skip);
-    let number = format!(" ({n})");
-    // 255 bytes at most, as any file name: the number takes its room from the end of the stem (the whole name's, when
-    // the extension is too long to keep).
-    if name.len() - at + number.len() > 255 {
+    let number = if n == 0 { String::new() } else { format!(" ({n})") };
+    // The number takes its room from the end of the stem (the whole name's, when the extension is too long to keep).
+    if name.len() - at + number.len() >= limit {
         at = name.len();
     }
-    let mut end = at.min(255 - number.len() - (name.len() - at));
+    let mut end = at.min(limit - number.len() - (name.len() - at));
     while !name.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}{number}{}", &name[..end], &name[at..])
+    // No device takes a name that ends in a space, as a cut could leave it.
+    let stem = if end < at { name[..end].trim_end() } else { &name[..end] };
+    format!("{stem}{number}{}", &name[at..])
 }
 
 /// The name a received file gets here: the sender's, without the control and direction characters that make one read as
@@ -470,7 +496,8 @@ async fn receive(
     now: i64,
 ) -> Option<(&'static str, String)> {
     let key = arrival(f);
-    if later.get(&key).is_some_and(|due| now < *due) {
+    // Due later than one retry from now: the clock was set back, and the file is due.
+    if later.get(&key).is_some_and(|due| *due == i64::MAX || (now + 1..=now + RETRY).contains(due)) {
         return None;
     }
     let from = match ts_devices::label(&f.sender_name) {
@@ -579,7 +606,7 @@ mod tests {
         let sent = |names: &[&str]| {
             let mut files: Vec<_> =
                 names.iter().map(|n| TaildropOutgoingFile { name: n.to_string(), size: 0 }).collect();
-            unique(&mut files);
+            unique(&mut files, "node1");
             files.into_iter().map(|f| f.name).collect::<Vec<_>>()
         };
         assert_eq!(vec!["a.txt", "A (2).TXT", "a (3).txt", "B"], sent(&["a.txt", "A.TXT", "a.txt", "B"]));
@@ -587,7 +614,51 @@ mod tests {
         let long = format!("{}.txt", "y".repeat(251));
         let got = sent(&[&long, &long, &long]);
         assert_eq!(3, got.iter().collect::<HashSet<_>>().len());
-        assert!(got.iter().all(|n| n.len() <= 255 && n.ends_with(".txt") && valid_name(n)));
+        assert!(got.iter().all(|n| n.len() <= 241 && n.ends_with(".txt") && valid_name(n)));
+    }
+
+    /// The device writes a file as "name.ID.partial" until it has it all: the name leaves that room, in bytes, and is
+    /// shortened by whole characters.
+    #[test]
+    fn long_names_leave_the_receiver_room() {
+        let sent = |name: &str, n: usize, me: &str| {
+            let mut files = vec![TaildropOutgoingFile { name: name.into(), size: 0 }; n];
+            unique(&mut files, me);
+            files.into_iter().map(|f| f.name).collect::<Vec<_>>()
+        };
+        assert_eq!(vec!["я".repeat(120), format!("{} (2)", "я".repeat(118))], sent(&"я".repeat(127), 2, "ab文"));
+        assert_eq!(vec!["x".repeat(241)], sent(&"x".repeat(241), 1, "node1"));
+        for (stem, ext) in [("я".repeat(127), ""), ("文".repeat(83), ".txt"), ("😀".repeat(62), ".tar.gz")] {
+            let got = sent(&format!("{stem}{ext}"), 3, "node1");
+            for (n, name) in got.iter().enumerate() {
+                let end = if n == 0 { ext.to_string() } else { format!(" ({}){ext}", n + 1) };
+                assert!(name.strip_suffix(&end).is_some_and(|s| !s.is_empty() && stem.starts_with(s)), "{name}");
+                assert!(format!("{name}.node1.partial").len() <= NAME_MAX && valid_name(name), "{name}");
+            }
+        }
+        assert_eq!(
+            vec![format!("{}.txt", "x".repeat(200))],
+            sent(&format!("{}{}.txt", "x".repeat(200), " ".repeat(50)), 1, "node1")
+        );
+    }
+
+    /// A send waits for Tailscale to run again after a reload, but not for one that is off or never comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_waits_for_a_reload() {
+        let me = ts_devices::TsDevice { id: "me".into(), ..Default::default() };
+        let listed = Some(Arc::new(ts_devices::TsDirectory { me: Some(me), owners: vec![] }));
+        let state = watch::Sender::new(VpnState { phase: Phase::On, ts_files: true, ..VpnState::default() });
+        assert_eq!(None, own_id(&state, RELOAD).await, "Tailscale never came back");
+        let (id, ()) = tokio::join!(own_id(&state, RELOAD), async {
+            tokio::time::sleep(RELOAD / 2).await;
+            state.send_modify(|v| v.ts_devices = listed.clone());
+        });
+        assert_eq!(Some("me".into()), id);
+        state.send_modify(|v| v.ts_files = false);
+        assert_eq!(None, own_id(&state, RELOAD).await, "the tailnet doesn't let it");
+        state.send_replace(VpnState::default());
+        let from = tokio::time::Instant::now();
+        assert_eq!((None, Duration::ZERO), (own_id(&state, RELOAD).await, from.elapsed()));
     }
 
     /// A received name loses what makes it read as another, and nothing else.
@@ -695,6 +766,18 @@ mod tests {
         assert!(!h.kept("lost"));
         // Saved or deleted, a file leaves no trace of its name.
         assert_eq!([0; 3], ["big", "late", "lost"].map(|f| h.waiting().get_long(&arrival(&arrived(f, 1)), 0)));
+    }
+
+    /// A clock set back doesn't keep a file from its next try, nor another file's try from its own time.
+    #[tokio::test]
+    async fn a_clock_set_back_keeps_no_file_waiting() {
+        let mut h = Here::new(&[("a", "1"), ("b", "2")]);
+        let day = 10 * HOLD;
+        assert!(h.offer("a", FULL, day).await.is_some());
+        assert!(h.offer("b", FULL, day + RETRY - 5).await.is_some());
+        assert!(h.offer("a", ROOM, day + RETRY).await.is_some_and(|s| s.starts_with("File received")));
+        assert_eq!(None, h.offer("b", ROOM, day + RETRY).await, "its own time");
+        assert!(h.offer("b", ROOM, day - HOLD).await.is_some_and(|s| s.starts_with("File received")));
     }
 
     /// A file on the disk that has the engine's copy already only passes through: what the engine took there, this takes
