@@ -17,7 +17,8 @@ use crate::engine_api::desktop::{ConfigContent, DaemonOwnership, StartServiceReq
 use crate::engine_api::unbraid::engine_service_client::EngineServiceClient;
 use crate::engine_api::unbraid::sign_in_service_client::SignInServiceClient;
 use crate::engine_api::unbraid::{
-    KyberExchange, KyberKeyPair, ProtonProof, ProtonSignIn, TaildropReceive, TailscaleDnsRequest,
+    KyberExchange, KyberKeyPair, NetbirdAccount, NetbirdPingRequest, NetbirdSignInPage, NetbirdSignInRequest,
+    ProtonProof, ProtonSignIn, TaildropReceive, TailnetInbound, TailnetInboundArm, TailscaleDnsRequest,
 };
 use hyper_util::rt::TokioIo;
 use std::io::{BufRead, BufReader};
@@ -289,7 +290,42 @@ impl Engine {
         deadline(15, self.unbraid().set_taildrop_receive_allowed(timed(r, 15))).await.map(|_| ())
     }
 
-    /// Signing in to a provider, by the worker: it needs no connection yet, and keeps passwords in this user's processes.
+    /// What the running NetBird endpoint says of itself, as JSON; its state is "off" while there is none.
+    pub async fn netbird_status(&self) -> Result<String, Status> {
+        deadline(15, self.unbraid().netbird_status(timed((), 15))).await.map(|r| r.into_inner().json)
+    }
+
+    /// Pings the NetBird device at `address` once: how many milliseconds its answer took, waiting two seconds at most.
+    pub async fn netbird_ping(&self, address: &str) -> Result<f64, Status> {
+        let r = NetbirdPingRequest { address: address.into() };
+        deadline(2, self.unbraid().netbird_ping(timed(r, 2))).await.map(|r| r.into_inner().milliseconds)
+    }
+
+    /// Another network on the same interface (another Wi-Fi), which the engine doesn't notice: it looks names up again and
+    /// NetBird connects again. Established connections stay.
+    pub async fn network_changed(&self) -> Result<(), Status> {
+        deadline(15, self.unbraid().network_changed(timed((), 15))).await.map(|_| ())
+    }
+
+    /// The number to open incoming connections with, taken before looking at what must allow it, and the running engine's,
+    /// 0 when it can't let devices in.
+    pub async fn next_tailnet_inbound_arm(&self) -> Result<TailnetInboundArm, Status> {
+        deadline(15, self.unbraid().next_tailnet_inbound_arm(timed((), 15))).await.map(|r| r.into_inner())
+    }
+
+    /// Lets the tailnet's devices reach programs here, by the lists in `r`; false when that arm was closed meanwhile, or the
+    /// engine or the node is another one. The Tailscale status says whether it is open (`inbound`). It outlives this app.
+    pub async fn open_tailnet_inbound(&self, r: TailnetInbound) -> Result<bool, Status> {
+        deadline(15, self.unbraid().open_tailnet_inbound(timed(r, 15))).await.map(|r| r.into_inner().open)
+    }
+
+    /// Ends every incoming connection, and makes every arm taken so far worthless.
+    pub async fn close_tailnet_inbound(&self) -> Result<(), Status> {
+        deadline(15, self.unbraid().close_tailnet_inbound(timed((), 15))).await.map(|_| ())
+    }
+
+    /// Signing in to a provider or to NetBird, by the worker: it needs no connection yet, and keeps passwords in this
+    /// user's processes.
     fn sign_in(&self) -> Result<SignInServiceClient<Channel>, Status> {
         Ok(SignInServiceClient::new(self.worker()?))
     }
@@ -308,6 +344,17 @@ impl Engine {
     /// The proof that signs in to Proton without sending the password; refused if Proton didn't sign the modulus.
     pub async fn proton_sign_in_proof(&self, r: ProtonSignIn) -> Result<ProtonProof, Status> {
         deadline(30, self.sign_in()?.proton_sign_in_proof(timed(r, 30))).await.map(|r| r.into_inner())
+    }
+
+    /// Signs in to a NetBird server in the browser: gives the page to open, then ends without an error once the server has
+    /// registered this computer. Dropping it cancels the sign-in.
+    pub async fn netbird_sign_in(&self, r: NetbirdSignInRequest) -> Result<Streaming<NetbirdSignInPage>, Status> {
+        self.sign_in()?.netbird_sign_in(r).await.map(|r| r.into_inner())
+    }
+
+    /// Removes this computer from its NetBird server; one that doesn't know it is fine.
+    pub async fn netbird_sign_out(&self, account: NetbirdAccount) -> Result<(), Status> {
+        deadline(45, self.sign_in()?.netbird_sign_out(timed(account, 45))).await.map(|_| ())
     }
 }
 
