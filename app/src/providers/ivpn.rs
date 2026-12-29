@@ -509,6 +509,8 @@ impl Provider for Ivpn {
                 };
                 (left, Err(Error::Fail("IVPN didn't confirm the key change".into())))
             }
+            // Signed out: the key waits for a sign-in or an ordinary connect, out of the health rounds.
+            Err(Unchanged::Open(e @ Error::Auth { .. })) => (Some(Pending { postponed: true, ..p.clone() }), Err(e)),
             Err(Unchanged::Open(e)) => (Some(p.clone()), Err(e)),
         };
         if left.as_ref() != Some(&p) {
@@ -1683,12 +1685,11 @@ mod tests {
         assert_eq!(staged.private_key, account(&store).unwrap().private_key);
     }
 
-    /// Replies that say nothing for sure change nothing, and the tunnel made with the old key stays in use.
+    /// Replies that say nothing for sure change no key, and the tunnel made with the old key stays in use.
     #[test]
     fn uncertain_replies_keep_the_pending_key_and_the_old_tunnel() {
-        let mut store = blob(&keyed(1));
-        assert!(rekeying(200, r#"{"status":423}"#, || rotate(&mut store, NOW, false)).is_err());
-        let staged = store.clone();
+        let mut staged = blob(&keyed(1));
+        assert!(rekeying(200, r#"{"status":423}"#, || rotate(&mut staged, NOW, false)).is_err());
         assert!(account(&staged).unwrap().pending.is_some());
         for (code, body, signed_out) in [
             (202, r#"{"status":200,"kem_cipher1":"short"}"#, false),
@@ -1701,14 +1702,22 @@ mod tests {
             (401, "", true),
             (200, r#"{"status":601,"kem_cipher1":{"echo":"SECRET"}}"#, true),
         ] {
+            let mut store = staged.clone();
             let e = rekeying(code, body, || rotate(&mut store, NOW + 1, true)).unwrap_err();
             assert_eq!(signed_out, matches!(e, Error::Auth { .. }), "{code} {body}");
             assert!(!e.to_string().contains("SECRET"), "{e}");
-            assert_eq!(staged, store, "{code} {body}");
+            if !signed_out {
+                assert_eq!(staged, store, "{code} {body}");
+                continue;
+            }
+            // Signed out: the same key waits, and the health rounds ask IVPN nothing more.
+            let left = |s: &str| account(s).unwrap().pending.unwrap();
+            assert_eq!(Pending { postponed: true, ..left(&staged) }, left(&store));
+            assert!(!rekeying(500, "", || rotate(&mut store, NOW + 2, true)).unwrap());
         }
         let nl = Route::new("nl", by_code("ivpn", "NL"));
         let prior = link(Some(&list()), &nl.loc, &keyed(1)).unwrap();
-        let picked = picked(&[nl], &[], &[("nl", &prior)], &store);
+        let picked = picked(&[nl], &[], &[("nl", &prior)], &staged);
         assert!(picked.blocked.is_empty() && picked.links["nl"] == prior);
     }
 
