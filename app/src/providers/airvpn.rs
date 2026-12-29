@@ -308,7 +308,7 @@ impl Provider for AirVpn {
 
     /// Shown in the Client Area for every plan.
     fn limit(&self, _account: &str) -> Limit {
-        Limit { unit: "connection".into(), per_tunnel: true, value: Some(5) }
+        Limit { unit: "connection".into(), per_tunnel: true, value: Some(5), no_fixed_cap: false }
     }
 
     /// Block lists and anti-geolocation are set only in the Client Area and work through AirVPN's own DNS.

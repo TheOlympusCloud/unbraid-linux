@@ -772,7 +772,11 @@ impl Combined {
             } else if let Some(o) = over {
                 let name = providers::get(&o.provider).map_or_else(|| o.provider.clone(), |p| p.name().to_string());
                 leg(mine, e, |l| {
-                    l.error = Some(format!("{name} allows {}, all in use.", limits::units(o.limit, &o.unit)))
+                    let most = limits::units(o.limit, &o.unit);
+                    l.error = Some(match o.no_fixed_cap {
+                        true => format!("You set a warning at {most} for {name}, all in use."),
+                        false => format!("{name} allows {most}, all in use."),
+                    })
                 });
             } else {
                 up = more;

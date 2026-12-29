@@ -1632,7 +1632,7 @@ impl Ui {
             };
             (name, Box::new(share) as Box<dyn Fn() + Send + Sync>)
         });
-        let text = limits::warning(&name, o.limit, &o.unit, o.n, o.others);
+        let text = limits::warning(&name, &o);
         self.limit_ask.send_replace(Some(Arc::new(LimitAsk { text, apply: Box::new(apply), share })));
     }
 

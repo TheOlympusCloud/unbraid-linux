@@ -201,8 +201,17 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                 let live = ui.live();
                 let in_use =
                     live.counts.ask(p, account, || live.tunnels(p.id())).or(device.as_ref().and_then(|d| d.used));
+                let set = s.opt(p.id(), LIMIT_OPT);
+                let most = match (&set, limit.value) {
+                    (None, None) if limit.no_fixed_cap => "no fixed one".to_string(),
+                    (Some(n), _) if limit.no_fixed_cap => format!("no fixed one, warning at {n} {}s", limit.unit),
+                    _ => {
+                        let n = set.clone().or(limit.value.map(|v| v.to_string()));
+                        format!("{} {}s", n.as_deref().unwrap_or("unknown"), limit.unit)
+                    }
+                };
                 text = format!(
-                    "{text}\nSigned in{}{}{}{}\nConnection limit: {} {}s{}{}\n{}",
+                    "{text}\nSigned in{}{}{}{}\nConnection limit: {most}{}{}\n{}",
                     plan.as_ref().map_or(String::new(), |v| format!(" · {v}")),
                     quantum_safe.map_or("", |on| if on {
                         "\nQuantum-safe connection: on"
@@ -216,8 +225,6 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                         (Some(_), None) => "\nProton's own server list: signed in, not here yet".into(),
                         (Some(_), Some(n)) => format!("\nProton's own server list: signed in, {n} countries"),
                     },
-                    s.opt(p.id(), LIMIT_OPT).or(limit.value.map(|v| v.to_string())).unwrap_or_else(|| "unknown".into()),
-                    limit.unit,
                     if limit.per_tunnel { ", one per tunnel" } else { "" },
                     in_use.map_or(String::new(), |n| format!("; {n} in use now")),
                     table(&["SETTING", "VALUE", "CHOICES", "WHAT"], &rows),
@@ -226,7 +233,7 @@ pub(super) fn provider(ui: &Arc<Ui>, c: &ProviderCmd) -> Reply {
                     "choices": o.choices.iter().map(|(k, l)| json!({ "value": k, "label": l })).collect::<Vec<_>>(),
                     "ranges": typed_ports(p, o).iter().map(|r| json!([r.start(), r.end()])).collect::<Vec<_>>(), "advanced": o.advanced })).collect::<Vec<_>>());
                 data["quantum_safe"] = json!(quantum_safe);
-                data["limit"] = json!({ "unit": limit.unit, "per_tunnel": limit.per_tunnel, "provider_says": limit.value, "set": s.opt(p.id(), LIMIT_OPT) });
+                data["limit"] = json!({ "unit": limit.unit, "per_tunnel": limit.per_tunnel, "provider_says": limit.value, "no_fixed_cap": limit.no_fixed_cap, "set": set });
                 data["device"] = json!(device.map(|d| json!({ "line": d.line, "url": d.url, "used": d.used })));
                 data["plan"] = json!(plan);
                 data["in_use"] = json!(in_use);

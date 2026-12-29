@@ -11,7 +11,7 @@
 //! Surfshark assigns the address per key, so pasting the whole .conf is the safe route; the preshared key is not used.
 
 use super::key_provider::{self, Account, KeyProvider};
-use super::{Field, Provider, unless_io};
+use super::{Field, Limit, Provider, unless_io};
 use crate::catalog::{self, Entry};
 use crate::compiler;
 use crate::error::{Error, Result};
@@ -173,6 +173,11 @@ impl Provider for Surfshark {
     /// Each cluster in the live list carries its load in percent; the catalogue fallback has none.
     fn has_load(&self) -> bool {
         true
+    }
+
+    /// No plan has a connection limit; a number the user set still warns.
+    fn limit(&self, _account: &str) -> Limit {
+        Limit { unit: "connection".into(), per_tunnel: true, value: None, no_fixed_cap: true }
     }
 
     fn facts(&self, account: &str) -> Option<String> {

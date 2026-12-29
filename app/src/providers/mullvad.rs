@@ -496,7 +496,7 @@ impl Provider for Mullvad {
 
     /// Five device slots per account; unbraid registers one.
     fn limit(&self, _account: &str) -> Limit {
-        Limit { unit: "device".into(), per_tunnel: false, value: Some(SLOTS) }
+        Limit { unit: "device".into(), per_tunnel: false, value: Some(SLOTS), no_fixed_cap: false }
     }
 
     fn sign_in(&self, input: &IndexMap<String, String>) -> Result<String> {

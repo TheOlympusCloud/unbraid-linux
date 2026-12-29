@@ -72,7 +72,7 @@ impl Provider for Nord {
     }
 
     fn limit(&self, _account: &str) -> Limit {
-        Limit { unit: "connection".into(), per_tunnel: true, value: Some(10) }
+        Limit { unit: "connection".into(), per_tunnel: true, value: Some(10), no_fixed_cap: false }
     }
 
     fn blocking_dns(&self, _opts: &dyn Fn(&str) -> Option<String>) -> Option<String> {
