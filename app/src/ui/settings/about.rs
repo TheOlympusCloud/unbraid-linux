@@ -11,12 +11,13 @@ pub const PRIVACY: &str = "https://github.com/TheOlympusCloud/unbraid-linux/blob
 const GPL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 
 /// What the app re-uses, by name, licence and holder; the full texts are `notices.txt`.
-const CREDITS: [(&str, &str); 17] = [
+const CREDITS: [(&str, &str); 18] = [
     ("sing-box 1.14.7", "GPL-3.0-or-later · nekohasekai (SagerNet). The engine (its Linux daemon), with patches"),
     ("Tailscale", "BSD-3-Clause · Tailscale Inc. and contributors"),
+    ("NetBird", "BSD-3-Clause · NetBird GmbH & AUTHORS"),
     ("wireguard-go", "MIT · WireGuard LLC"),
     ("gVisor", "Apache-2.0 · The gVisor Authors"),
-    ("Go and about 100 more modules", "BSD, MIT, Apache-2.0, ISC and MPL-2.0, each listed in the full texts"),
+    ("Go and about 180 more modules", "BSD, MIT, Apache-2.0, ISC and MPL-2.0, each listed in the full texts"),
     ("Rust standard library", "Apache-2.0 or MIT · The Rust Project Developers"),
     ("About 350 more Rust crates", "MIT, Apache-2.0, Unicode-3.0, Zlib, BSD and ISC, each listed in the full texts"),
     ("Slint", "GPL-3.0 · SixtyFPS GmbH. Draws the app"),
@@ -40,7 +41,7 @@ const MLAB: (&str, &str) = ("Measurement Lab (M-Lab)", "Speed-test servers, used
 
 fn trademarks() -> String {
     format!(
-        "NordVPN, Mullvad, Proton VPN, Surfshark, ExpressVPN, Private Internet Access, IVPN, Windscribe, AirVPN, Tailscale, WireGuard, \
+        "NordVPN, Mullvad, Proton VPN, Surfshark, ExpressVPN, Private Internet Access, IVPN, Windscribe, AirVPN, Tailscale, NetBird, WireGuard, \
          Fortinet, FortiGate, FortiClient, \
          sing-box and M-Lab are names or trademarks of their owners, used only to say what {APP} works with. {APP} is independent: none \
          of them made, endorse or support it. Your provider accounts stay under their own terms. \"WireGuard\" and the \"WireGuard\" \
