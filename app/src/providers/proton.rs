@@ -620,7 +620,12 @@ impl Provider for ProtonVpn {
 
     /// Proton's plans: Free one connection at a time, Plus and Unlimited ten; a manual key counts per tunnel (tested live).
     fn limit(&self, _account: &str) -> Limit {
-        Limit { unit: "connection".into(), per_tunnel: true, value: Some(if self.free { 1 } else { 10 }) }
+        Limit {
+            unit: "connection".into(),
+            per_tunnel: true,
+            value: Some(if self.free { 1 } else { 10 }),
+            no_fixed_cap: false,
+        }
     }
 
     fn config_help(&self) -> Option<(String, String)> {

@@ -365,6 +365,21 @@ pub(super) mod tests {
         }
     }
 
+    /// Surfshark's plans have no connection limit: the number set there is only a warning.
+    #[test]
+    fn a_provider_without_a_fixed_cap_says_so() {
+        let w = world(base(), &[("surfshark", "{}")]);
+        let show = || ask(&w, Cmd::Provider(ProviderCmd::Show { provider: "surfshark".into() }));
+        let said = |text: &str| {
+            let r = show();
+            assert!(r.text.contains(&format!("\nConnection limit: {text}, one per tunnel")), "{}", r.text);
+            r.data["limit"]["no_fixed_cap"].clone()
+        };
+        assert_eq!(json!(true), said("no fixed one"));
+        w.ui.set_opt("surfshark", LIMIT_OPT, "3");
+        assert_eq!(json!(true), said("no fixed one, warning at 3 connections"));
+    }
+
     /// What is final asks for --yes; a provider's settings take only what its page offers.
     #[test]
     fn confirmations_and_settings() {

@@ -14,7 +14,7 @@
 //! (internal/provider/windscribe/connection.go: `NewConnectionDefaults(443, 1194, 1194)`). DNS is the pasted config's.
 //! `health` in the server list is read as a load figure (lower = better) and only used to order servers.
 
-use super::{Field, Provider, encode};
+use super::{Field, Limit, Provider, encode};
 use crate::error::{Error, Result};
 use crate::manual::{invalid, require};
 use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
@@ -146,6 +146,11 @@ impl Provider for Windscribe {
 
     fn name(&self) -> &'static str {
         "Windscribe"
+    }
+
+    /// No plan has a connection limit; a number the user set still warns.
+    fn limit(&self, _account: &str) -> Limit {
+        Limit { unit: "connection".into(), per_tunnel: true, value: None, no_fixed_cap: true }
     }
 
     fn fields(&self) -> Vec<Field> {

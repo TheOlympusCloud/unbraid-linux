@@ -178,12 +178,14 @@ pub struct Device {
 }
 
 /// How many `unit`s ("connection" or "device") an account may use at once, and how unbraid counts its own: one per
-/// separate tunnel (`per_tunnel`), or one for the whole account. `value` none = unknown.
+/// separate tunnel (`per_tunnel`), or one for the whole account. `value` none = unknown, unless `no_fixed_cap`: the
+/// plan has no such limit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limit {
     pub unit: String,
     pub per_tunnel: bool,
     pub value: Option<i32>,
+    pub no_fixed_cap: bool,
 }
 
 /// A VPN provider unbraid can sign in to. Every call may block on the network and runs off the window's thread.
@@ -334,7 +336,7 @@ pub trait Provider: Send + Sync {
         None
     }
     fn limit(&self, _account: &str) -> Limit {
-        Limit { unit: "connection".into(), per_tunnel: true, value: None }
+        Limit { unit: "connection".into(), per_tunnel: true, value: None, no_fixed_cap: false }
     }
     fn key_setup_ms(&self) -> u64 {
         0

@@ -17,8 +17,12 @@ pub fn units(n: i32, unit: &str) -> String {
 }
 
 /// The account's line on a provider page: `n` is what unbraid uses now, `limit` none when unknown, `all` what the
-/// provider counts in use.
-pub fn line(name: &str, limit: Option<i32>, unit: &str, n: i32, all: Option<i32>) -> String {
+/// provider counts in use. Without a fixed cap, `limit` is the user's own warning.
+pub fn line(name: &str, limit: Option<i32>, unit: &str, n: i32, all: Option<i32>, no_fixed_cap: bool) -> String {
+    let using = format!("{APP} is using {}.", units(n, unit).replacen(' ', &format!(" {name} "), 1));
+    if no_fixed_cap {
+        return limit.map_or(using.clone(), |l| format!("{using} Your warning is set to {l}."));
+    }
     // The provider can count late: never fewer than unbraid itself uses.
     match (limit, all.map(|all| all.max(n))) {
         (Some(limit), Some(all)) => format!(
@@ -30,19 +34,24 @@ pub fn line(name: &str, limit: Option<i32>, unit: &str, n: i32, all: Option<i32>
         (Some(limit), None) => {
             format!("{name} allows {}. {APP} is using {n}. Your other devices aren't counted.", units(limit, unit))
         }
-        (None, _) => format!(
-            "{APP} is using {}. Check how many your plan allows: over the limit, routes can stop working without an error.",
-            units(n, unit).replacen(' ', &format!(" {name} "), 1)
-        ),
+        (None, _) => {
+            format!(
+                "{using} Check how many your plan allows: over the limit, routes can stop working without an error."
+            )
+        }
     }
 }
 
-/// Before a change that would take `n` over `limit`; `others` of them are other apps' (the provider counted them).
-pub fn warning(name: &str, limit: i32, unit: &str, n: i32, others: i32) -> String {
-    let others = if others > 0 { format!(", {others} of them in your other apps") } else { String::new() };
+/// Before a change that would take `o`'s provider, `name`, over its limit.
+pub fn warning(name: &str, o: &Over) -> String {
+    let Over { limit, n, unit, others, .. } = o;
+    let units = units(*limit, unit);
+    if o.no_fixed_cap {
+        return format!("You set a warning at {units} for {name}. This would make it {n}.");
+    }
+    let others = if *others > 0 { format!(", {others} of them in your other apps") } else { String::new() };
     format!(
-        "{name} allows {}. This would make it {n}{others}. Over the limit, routes can stop working without an error.",
-        units(limit, unit)
+        "{name} allows {units}. This would make it {n}{others}. Over the limit, routes can stop working without an error."
     )
 }
 
@@ -55,8 +64,11 @@ pub fn full(name: &str, limit: Option<i32>, unit: &str) -> String {
 }
 
 /// A route that fails on and off.
-pub fn dropping(route: &str, name: &str, unit: &str) -> String {
-    format!("{route} keeps dropping. {name} may be over its {unit} limit.")
+pub fn dropping(route: &str, name: &str, plan: &Limit) -> String {
+    if plan.no_fixed_cap {
+        return format!("{route} keeps dropping.");
+    }
+    format!("{route} keeps dropping. {name} may be over its {} limit.", plan.unit)
 }
 
 /// The limit that applies: the user's own ([`LIMIT_OPT`]) before the provider's.
@@ -72,6 +84,7 @@ pub struct Over {
     pub n: i32,
     pub unit: String,
     pub others: i32,
+    pub no_fixed_cap: bool,
 }
 
 /// How long a provider's count is trusted (ms), so a change is checked without asking the provider.
@@ -191,7 +204,14 @@ pub fn over(
         let max = effective(&l, new.opt(&p, LIMIT_OPT).as_deref())?;
         let (mine, others) = (tunnels(new, &p), others(&p));
         let n = mine as i32 + others;
-        (n > max && mine > tunnels(old, &p)).then_some(Over { provider: p, limit: max, n, unit: l.unit, others })
+        (n > max && mine > tunnels(old, &p)).then_some(Over {
+            provider: p,
+            limit: max,
+            n,
+            unit: l.unit,
+            others,
+            no_fixed_cap: l.no_fixed_cap,
+        })
     })
 }
 
@@ -204,7 +224,26 @@ mod tests {
     use std::sync::Arc;
 
     fn limit(unit: &str, per_tunnel: bool, value: Option<i32>) -> Limit {
-        Limit { unit: unit.into(), per_tunnel, value }
+        Limit { unit: unit.into(), per_tunnel, value, no_fixed_cap: false }
+    }
+
+    fn over_at(limit: i32, n: i32, no_fixed_cap: bool) -> Over {
+        Over { provider: "x".into(), limit, n, unit: "connection".into(), others: 0, no_fixed_cap }
+    }
+
+    /// A provider without a fixed cap: only the user's own number warns, and nothing blames a plan's limit.
+    #[test]
+    fn no_fixed_cap_wording() {
+        let said = |limit, n| line("PIA", limit, "connection", n, None, true);
+        assert_eq!("unbraid is using 2 PIA connections.", said(None, 2));
+        assert_eq!("unbraid is using 1 PIA connection. Your warning is set to 3.", said(Some(3), 1));
+        assert_eq!(
+            "You set a warning at 3 connections for PIA. This would make it 4.",
+            warning("PIA", &over_at(3, 4, true))
+        );
+        let plan = Limit { no_fixed_cap: true, ..limit("connection", true, None) };
+        assert_eq!("Netherlands keeps dropping.", dropping("Netherlands", "PIA", &plan));
+        assert_eq!((None, Some(3)), (effective(&plan, None), effective(&plan, Some("3"))));
     }
 
     /// One wording for every provider: only the name, the numbers and the unit change.
@@ -212,40 +251,40 @@ mod tests {
     fn fixed_wording() {
         assert_eq!(
             "Proton VPN Free allows 1 connection. unbraid is using 2. Your other devices aren't counted.",
-            line("Proton VPN Free", Some(1), "connection", 2, None)
+            line("Proton VPN Free", Some(1), "connection", 2, None, false)
         );
         assert_eq!(
             "IVPN allows 5 devices. unbraid is using 1. Your other devices aren't counted.",
-            line("IVPN", Some(5), "device", 1, None)
+            line("IVPN", Some(5), "device", 1, None, false)
         );
         assert_eq!(
             "Mullvad allows 5 devices. 1 is in use, by unbraid.",
-            line("Mullvad", Some(5), "device", 1, Some(1))
+            line("Mullvad", Some(5), "device", 1, Some(1), false)
         );
         assert_eq!(
             "Mullvad allows 5 devices. 3 are in use, 1 of them by unbraid.",
-            line("Mullvad", Some(5), "device", 1, Some(3))
+            line("Mullvad", Some(5), "device", 1, Some(3), false)
         );
         assert_eq!(
             "Mullvad allows 5 devices. 2 are in use, by unbraid.",
-            line("Mullvad", Some(5), "device", 2, Some(1)),
+            line("Mullvad", Some(5), "device", 2, Some(1), false),
             "a count that lags behind"
         );
         assert_eq!(
             "AirVPN allows 5 connections. 4 are in use, 2 of them by unbraid.",
-            line("AirVPN", Some(5), "connection", 2, Some(4))
+            line("AirVPN", Some(5), "connection", 2, Some(4), false)
         );
         assert_eq!(
             "unbraid is using 2 PIA connections. Check how many your plan allows: over the limit, routes can stop working without an error.",
-            line("PIA", None, "connection", 2, None)
+            line("PIA", None, "connection", 2, None, false)
         );
         assert_eq!(
             "unbraid is using 1 Proton VPN connection. Check how many your plan allows: over the limit, routes can stop working without an error.",
-            line("Proton VPN", None, "connection", 1, None)
+            line("Proton VPN", None, "connection", 1, None, false)
         );
         assert_eq!(
             "NordVPN allows 10 connections. This would make it 11. Over the limit, routes can stop working without an error.",
-            warning("NordVPN", 10, "connection", 11, 0)
+            warning("NordVPN", &over_at(10, 11, false))
         );
         assert_eq!(
             "All 5 IVPN devices are in use. Sign out another device, then try again.",
@@ -257,7 +296,7 @@ mod tests {
         );
         assert_eq!(
             "Netherlands keeps dropping. Proton VPN Free may be over its connection limit.",
-            dropping("Netherlands", "Proton VPN Free", "connection")
+            dropping("Netherlands", "Proton VPN Free", &limit("connection", true, Some(1)))
         );
     }
 
@@ -280,12 +319,15 @@ mod tests {
         use crate::providers::Provider;
         use crate::providers::{
             ivpn::Ivpn, mullvad::Mullvad, nord::Nord, pia::Pia, proton::PROTON, proton::PROTON_FREE,
+            surfshark::Surfshark, windscribe::Windscribe,
         };
         assert_eq!(limit("connection", true, Some(10)), Nord.limit(""));
         assert_eq!(limit("connection", true, Some(1)), PROTON_FREE.limit(""));
         assert_eq!(limit("connection", true, Some(10)), PROTON.limit(""));
         assert_eq!(limit("device", false, Some(5)), Mullvad.limit(""));
-        assert_eq!(limit("connection", true, None), Pia.limit(""));
+        for p in [&Pia as &dyn Provider, &Surfshark, &Windscribe] {
+            assert_eq!(Limit { no_fixed_cap: true, ..limit("connection", true, None) }, p.limit(""), "{}", p.id());
+        }
         let ivpn = r#"{"accountId":"i-AAAA-BBBB-CCCC","sessionToken":"t","privateKey":"k","ipAddress":"10.0.0.2","device":"Tidy Falcon","limit":5}"#;
         assert_eq!(limit("device", false, Some(5)), Ivpn.limit(ivpn));
         assert_eq!(
@@ -395,7 +437,7 @@ mod tests {
         };
         let two = with(&one, "y", "b");
         assert_eq!(
-            Some(Over { provider: "proton-free".into(), limit: 1, n: 2, unit: "connection".into(), others: 0 }),
+            Some(Over { provider: "proton-free".into(), ..over_at(1, 2, false) }),
             over(&one, &two, |_| 0, limits)
         );
         assert_eq!(None, over(&two, &with(&two, "z", "b"), |_| 0, limits)); // already over: no new tunnel
@@ -415,12 +457,12 @@ mod tests {
         let second = with(&first, "x", "nl2");
         assert_eq!(None, over(&first, &second, |_| 0, limits));
         let nine = |p: &str| if p == "nord" { 9 } else { 0 };
-        let asked = Over { provider: "nord".into(), limit: 10, n: 11, unit: "connection".into(), others: 9 };
-        assert_eq!(Some(asked), over(&first, &second, nine, limits));
+        let asked = Over { provider: "nord".into(), others: 9, ..over_at(10, 11, false) };
+        assert_eq!(Some(asked.clone()), over(&first, &second, nine, limits));
         assert_eq!(None, over(&second, &with(&second, "y", "nl2"), nine, limits));
         assert_eq!(
             "NordVPN allows 10 connections. This would make it 11, 9 of them in your other apps. Over the limit, routes can stop working without an error.",
-            warning("NordVPN", 10, "connection", 11, 9)
+            warning("NordVPN", &asked)
         );
     }
 

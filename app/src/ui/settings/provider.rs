@@ -94,6 +94,7 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
             &lim.unit,
             if lim.per_tunnel { tunnels } else { 1 },
             i.in_use.or(i.device.and_then(|d| d.used)),
+            lim.no_fixed_cap,
         ),
     )
     .act(Act::Dialog, format!("limit:{id}"))
@@ -287,14 +288,27 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
         || format!("{name} doesn't tell {APP}, so leave empty if you don't know."),
         |v| format!("Leave empty for {name}'s own figure, {v}."),
     );
-    dialogs.push(Dialog {
-        inputs: vec![input(&plural, &lim.value.map_or_else(|| "e.g. 5".into(), |v| v.to_string()), s.opt(id, LIMIT_OPT).unwrap_or_default())],
-        ..prompt(
-            format!("limit:{id}"),
+    let (title, about) = match lim.no_fixed_cap {
+        true => (
+            "Connection warning",
+            format!(
+                "Choose how many {unit}s to use at once. {APP} warns before a change would go over that number. Leave empty for no warning."
+            ),
+        ),
+        false => (
             "Your plan's limit",
-            format!("How many {unit}s your {name} plan allows at once. {APP} warns before a change would go over it. {leave}"),
-            row("Save", "").act(Act::Limit, id),
-        )
+            format!(
+                "How many {unit}s your {name} plan allows at once. {APP} warns before a change would go over it. {leave}"
+            ),
+        ),
+    };
+    dialogs.push(Dialog {
+        inputs: vec![input(
+            &plural,
+            &lim.value.map_or_else(|| "e.g. 5".into(), |v| v.to_string()),
+            s.opt(id, LIMIT_OPT).unwrap_or_default(),
+        )],
+        ..prompt(format!("limit:{id}"), title, about, row("Save", "").act(Act::Limit, id))
     });
     dialogs.push(prompt(
         format!("signout:{id}"),
@@ -310,6 +324,20 @@ mod tests {
     use super::*;
     use crate::model::Server;
     use crate::ui::settings::tests::{World, titles};
+
+    /// A provider without a fixed cap has a warning of the user's own instead of a plan's limit.
+    #[test]
+    fn no_fixed_cap_asks_for_a_warning() {
+        let mut w = World::new().at(&["providers", "provider:surfshark"]);
+        w.accounts.insert("surfshark".into(), "{}".into());
+        w.opts = provider_opts(providers::get("surfshark").unwrap(), "{}");
+        let v = w.view();
+        let counted = v.groups[0].rows.iter().find(|r| r.arg == "limit:surfshark").unwrap();
+        assert_eq!("unbraid is using 0 Surfshark connections.", counted.sub);
+        let ask = v.dialogs.iter().find(|d| d.key == "limit:surfshark").unwrap();
+        assert_eq!("Connection warning", ask.title);
+        assert!(ask.text.ends_with("Leave empty for no warning."), "{}", ask.text);
+    }
 
     /// A provider's page: its account, limit and blocking; the routes on it with their marks; Advanced settings; and
     /// the sign-out, which says what it leaves.

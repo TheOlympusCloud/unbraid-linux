@@ -4,7 +4,7 @@
 //! TLS to a WireGuard server is by IP, pinned to PIA's CA, with the server's `cn` as host name.
 
 use super::mullvad::wg_keys;
-use super::{Field, Opt, PROTECT, Provider, encode, is_io};
+use super::{Field, Limit, Opt, PROTECT, Provider, encode, is_io};
 use crate::error::{Error, Result};
 use crate::manual::require;
 use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
@@ -135,6 +135,11 @@ impl Provider for Pia {
 
     fn defaults(&self) -> IndexMap<String, String> {
         IndexMap::from([(PROTECT.to_string(), "off".to_string())])
+    }
+
+    /// No plan has a connection limit; a number the user set still warns.
+    fn limit(&self, _account: &str) -> Limit {
+        Limit { unit: "connection".into(), per_tunnel: true, value: None, no_fixed_cap: true }
     }
 
     fn blocking_dns(&self, _opts: &dyn Fn(&str) -> Option<String>) -> Option<String> {

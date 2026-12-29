@@ -429,6 +429,7 @@ impl Provider for Ivpn {
             unit: "device".into(),
             per_tunnel: false,
             value: Some(account(blob).map_or(0, |a| a.limit)).filter(|n| *n > 0),
+            no_fixed_cap: false,
         }
     }
 

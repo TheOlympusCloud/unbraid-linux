@@ -28,10 +28,10 @@ pub(super) fn providers_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
                     i.vpn.servers.contains_key(&r.id)
                         && i.running.and_then(|run| run.route(Some(&r.id))).is_some_and(|x| x.loc == r.loc)
                 });
-            let unit = i.accounts.get(id).map_or_else(|| "connection".into(), |a| pr.limit(a).unit);
+            let plan = pr.limit(i.accounts.get(id).map_or("", String::as_str));
             let failing = |r: &&Route| match &r.id {
                 id if i.vpn.stalled.contains(id) => Some(format!("{} doesn't work on this network", r.name())),
-                id if i.vpn.dropping.contains(id) => Some(limits::dropping(&r.name(), pr.name(), &unit)),
+                id if i.vpn.dropping.contains(id) => Some(limits::dropping(&r.name(), pr.name(), &plan)),
                 _ => None,
             };
             let dropping = active.iter().filter(|_| on).find_map(failing);
