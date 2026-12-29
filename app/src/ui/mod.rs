@@ -1228,7 +1228,7 @@ impl Ui {
     }
 
     /// Where a Nord specialty group has servers for `protocol`; none if unknown (offline). A Dedicated IP is the
-    /// account's own, so it is read each time.
+    /// account's own, so it is read each time, and so is a list that came back empty.
     pub async fn nord_group_places(&self, group: &str, protocol: Option<&str>) -> Option<GroupPlaces> {
         let key = (group.to_string(), protocol.map(String::from));
         if let Some(known) = held(&self.group_places).get(&key) {
@@ -1238,7 +1238,7 @@ impl Ui {
         let (g, p) = key.clone();
         let read = move || nord::group_places(&g, p.as_deref(), &account).ok();
         let found = self.rt.spawn_blocking(read).await.ok().flatten()?;
-        if group != nord::DEDICATED_IP {
+        if group != nord::DEDICATED_IP && !found.hosts.is_empty() {
             held(&self.group_places).insert(key, found.clone());
         }
         Some(found)
