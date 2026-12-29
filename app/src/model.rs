@@ -106,14 +106,26 @@ impl Location {
     }
 
     pub fn label(&self) -> String {
-        if let Some(p) = &self.pinned {
-            return p.name.clone();
+        if let Some(name) = self.pin_name() {
+            return name;
         }
         match (&self.city, &self.country) {
             (Some(city), country) => format!("{} · {}", country.as_deref().unwrap_or("null"), city),
             (None, Some(country)) => country.clone(),
             (None, None) => self.anywhere().into(),
         }
+    }
+
+    /// The city of a pinned PIA server: servers in two of them can share a name.
+    pub fn pin_city(&self) -> Option<&str> {
+        let city = self.pinned.as_ref().filter(|_| self.provider == "pia").map(|p| p.city.as_str());
+        city.filter(|c| !c.trim().is_empty())
+    }
+
+    /// The pinned server's name, a PIA one's after its city.
+    pub fn pin_name(&self) -> Option<String> {
+        let name = &self.pinned.as_ref()?.name;
+        Some(self.pin_city().map_or_else(|| name.clone(), |c| format!("{c} · {name}")))
     }
 
     /// What a place without a country is called: one of Proton's says which of its servers it is.
@@ -142,7 +154,7 @@ impl Location {
                 ip: String::new(),
                 public_key: String::new(),
                 load: -1,
-                city: String::new(),
+                city: self.pin_city().unwrap_or_default().into(),
                 country: String::new(),
                 note: Note::default(),
             }),

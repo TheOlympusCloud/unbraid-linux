@@ -176,13 +176,16 @@ impl Counts {
 
 /// Separate tunnels `s` opens to `provider`: one per active route, since unpinned routes are spread over different
 /// servers ([`crate::link_picker`]); routes pinned to one server over the same protocol share its tunnel. A server is its
-/// host and name together: AirVPN gives every server in a country one host name.
+/// host and name together, as AirVPN gives every server in a country one host name, and on PIA its city too.
 pub fn tunnels(s: &Setup, provider: &str) -> usize {
     s.active_routes()
         .into_iter()
         .filter(|r| !r.imported() && r.loc.provider == provider)
         .map(|r| match &r.loc.pinned {
-            Some(p) => format!("{}|{}|{}", p.host, p.name, r.loc.protocol.as_deref().unwrap_or("null")),
+            Some(p) => {
+                let protocol = r.loc.protocol.as_deref().unwrap_or("null");
+                format!("{}|{}|{protocol}|{}", p.host, p.name, r.loc.pin_city().unwrap_or_default())
+            }
             None => r.id.clone(),
         })
         .collect::<IndexSet<_>>()
@@ -244,6 +247,27 @@ mod tests {
         let plan = Limit { no_fixed_cap: true, ..limit("connection", true, None) };
         assert_eq!("Netherlands keeps dropping.", dropping("Netherlands", "PIA", &plan));
         assert_eq!((None, Some(3)), (effective(&plan, None), effective(&plan, Some("3"))));
+    }
+
+    /// On PIA, servers in two cities share a name: each city's is a tunnel of its own.
+    #[test]
+    fn a_pia_pin_counts_once_per_city() {
+        let pin = |city: &str| Location {
+            pinned: Some(Server {
+                name: "shared".into(),
+                host: "shared".into(),
+                city: city.into(),
+                ..Server::default()
+            }),
+            ..Location::of("pia")
+        };
+        let with = |city: &str| Setup {
+            routes: vec![Route::new("a", pin("East")), Route::new("b", pin(city))],
+            default_route: "a".into(),
+            apps: IndexMap::from([("app".to_string(), "b".to_string())]),
+            ..Setup::default()
+        };
+        assert_eq!((1, 2), (tunnels(&with("East"), "pia"), tunnels(&with("West"), "pia")));
     }
 
     /// One wording for every provider: only the name, the numbers and the unit change.

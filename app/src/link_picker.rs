@@ -142,7 +142,7 @@ pub fn cache_key(r: &Route) -> String {
         text(&l.group),
         text(&l.protocol),
         l.pinned.as_ref().map(pin_id).unwrap_or_default()
-    )
+    ) + &l.pin_city().map_or_else(String::new, |city| format!("|{city}"))
 }
 
 fn server_id(s: &Server) -> String {
