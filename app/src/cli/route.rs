@@ -5,7 +5,7 @@ use super::serve::{as_shown, change, table};
 use super::*;
 use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Setup};
 use crate::ui::routes::{missing_apps_text, remove_text, unlisted_text};
-use crate::ui::{Ui, picker, settings as logic};
+use crate::ui::{Ui, settings as logic};
 use crate::vpn::MISSING_SITES;
 use indexmap::IndexMap;
 use serde_json::json;
@@ -210,8 +210,8 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                     Target::Loc(l) => ui.add_route(&l),
                     Target::Own(v) => ui.use_server("", &v),
                     Target::Node { ip, name } => {
-                        if let Some(r) = ui.ts_lock(&ip) {
-                            return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                        if let Some(why) = ui.ts_refused("", &ip) {
+                            return Reply::fail(FAILED, why);
                         }
                         ui.add_ts_exit("", &ip, name.as_deref());
                         let s = ui.shown();
@@ -248,8 +248,8 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                         ui.use_server(&own, &v);
                     }
                     Target::Node { ip, name } => {
-                        if let Some(r) = ui.ts_lock(&ip) {
-                            return Reply::fail(FAILED, picker::lock_note(&ui.store().current(), &r));
+                        if let Some(why) = ui.ts_refused(&own, &ip) {
+                            return Reply::fail(FAILED, why);
                         }
                         ui.add_ts_exit(&own, &ip, name.as_deref());
                     }
@@ -334,18 +334,14 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                     Err(e) => return e,
                 },
             };
-            let mut after = s.clone();
-            for x in after.routes.iter_mut().filter(|x| x.id == r.id) {
-                (x.via, x.via_native) = (via.clone(), *one_tunnel && via.is_some());
-            }
-            // Also one that goes through this route, which then no longer goes straight to its server.
-            let theirs = |x: &&Route| via.is_some() && (x.id == r.id || x.via.as_ref() == Some(&r.id));
-            if let Some(why) = after.routes.iter().filter(theirs).find_map(|x| after.via_problem(x)) {
+            if let Err(why) = s.with_via(&r.id, via.as_deref(), *one_tunnel) {
                 return Reply::fail(FAILED, why);
             }
             change(ui, req, || {
                 let own = ui.own_route(&r.id);
-                ui.set_via(&own, via.as_deref(), *one_tunnel);
+                if let Err(why) = ui.set_via(&own, via.as_deref(), *one_tunnel) {
+                    return Reply::fail(FAILED, why);
+                }
                 Reply::ok("").with(json!({ "id": own, "entry": via, "one_tunnel": *one_tunnel && via.is_some() }))
             })
         }

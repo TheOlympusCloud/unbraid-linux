@@ -4594,6 +4594,44 @@ PersistentKeepalive = 25
         Input { links, ..input(s) }
     }
 
+    /// A Via that can't work isn't saved, with the reason, nor one that takes the way from a route going through this one;
+    /// it can always be cleared.
+    #[test]
+    fn a_via_that_breaks_a_route_is_refused() {
+        let on = |id: &str| Route::new(id, Location::country("nord", 1, "NL", id));
+        let peer = WgPeer { endpoint: "vpn.example.com:51820".into(), ..home_peer() };
+        let named = Route { wg: Some(peer), ..Route::new("n", Location::default()) };
+        let s = Setup { routes: vec![on("a"), on("b"), on("c"), named], default_route: "b".into(), ..Setup::default() };
+        assert!(s.with_via("n", Some("a"), false).unwrap_err().contains("needs a server address, not a name"));
+        let two = s.with_via("b", Some("a"), false).unwrap();
+        assert_eq!(Some("a"), two.route(Some("b")).unwrap().via.as_deref());
+        let why = two.with_via("a", Some("c"), false).unwrap_err();
+        assert_eq!("b can go through a route that goes straight to its server only", why);
+        assert_eq!(s, two.with_via("b", None, true).unwrap());
+        // One that didn't work before isn't what the change breaks.
+        let mut bad = two.clone();
+        bad.routes[1].ts_exit = Some("100.64.0.1".into());
+        assert!(bad.with_via("a", Some("c"), false).is_ok());
+        bad.routes[3].via = Some("a".into());
+        assert!(bad.with_via("n", None, false).is_ok());
+    }
+
+    /// The exit's packets fit what its entry carries, by both routes' settings; in one that isn't WireGuard, the least.
+    #[test]
+    fn a_vias_size_follows_its_entry() {
+        let mut s = through();
+        s.routes[1].loc.provider = "mullvad".into();
+        let sizes = |entry: &str, exit: &str| {
+            let of = |v: &str| pairs(&[("mtu", v)]);
+            let s = Setup { opts: [("nord".into(), of(entry)), ("mullvad".into(), of(exit))].into(), ..s.clone() };
+            let c = json(&with_links(&s, ported(&s, &through_links())));
+            ["r-a", "r-b"].map(|t| endpoint(&c, t)["mtu"].as_i64().unwrap())
+        };
+        assert_eq!([1280, 1200], sizes("auto", "1400"));
+        assert_eq!([1400, 1320], sizes("1400", "1400"));
+        assert_eq!([1400, 1280], sizes("1400", "1280"));
+    }
+
     /// The second tunnel goes through the first, which runs with no app of its own and carries only that; its packets
     /// are smaller, to fit. A FortiGate can be the first.
     #[test]
