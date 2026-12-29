@@ -171,17 +171,14 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     // Blocked routes get no tunnel, DNS server or probe; their apps still match, to be refused. So do apps on a route
     // that no longer exists, and what is set to Block.
-    let refused = |id: &str| i.blocked.contains(id) || (id != DIRECT && id != FILTERED && s.route(Some(id)).is_none());
-    let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| !i.blocked.contains(&r.id)).collect();
-    let default_blocked = i.blocked.contains(&s.default_route);
-    let exits: HashSet<&String> = active.iter().filter_map(|r| r.ts_exit.as_ref()).collect();
-    require!(
-        exits.len() <= 1,
-        "Tailscale allows one exit node at a time. Use the same node for every Tailscale route."
-    );
+    // Tailscale has one exit node at a time: the routes on another one are refused with them.
+    let blocked: IndexSet<String> = i.blocked.iter().cloned().chain(s.other_nodes().into_keys()).collect();
+    let refused = |id: &str| blocked.contains(id) || (id != DIRECT && id != FILTERED && s.route(Some(id)).is_none());
+    let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| !blocked.contains(&r.id)).collect();
+    let default_blocked = blocked.contains(&s.default_route);
     // Tailscale-exit routes have no tunnel of their own: they ride the Tailscale endpoint, whose exit node is set below.
     // Routes that resolve to the same server with the same credentials share one tunnel: two with one key would fight over it.
-    let shared = shared(s, &i.links, &i.blocked)?;
+    let shared = shared(s, &i.links, &blocked)?;
     let on_ts = |id: &str| s.route(Some(id)).is_some_and(|r| r.ts_exit.is_some());
     let tag = |id: &str| -> String {
         if id == DIRECT || id == FILTERED {
@@ -340,7 +337,7 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     for r in s.with_destinations() {
         let (cidrs, domains) = r.destinations.iter().cloned().partition(|d| ipv4(d).is_some());
-        let out = (!i.blocked.contains(&r.id)).then(|| tag(&r.id));
+        let out = (!blocked.contains(&r.id)).then(|| tag(&r.id));
         let dns = if keeps_dns(r) { vpn_dns(r)["tag"].clone() } else { dns_for(&r.id).into() };
         carried.push(Carried { domains, cidrs, dns, out, site: None });
     }
@@ -2110,7 +2107,7 @@ PersistentKeepalive = 25
     fn a_blocked_tailscale_route_leaves_the_others_exit() {
         let two = plus(
             Setup { home: Home::default(), ..example() },
-            vec![ts_route("t1", "100.64.0.1", 3), ts_route("t2", "100.64.0.2", 4)],
+            vec![Route { via: Some("us".into()), ..ts_route("t1", "100.64.0.1", 3) }, ts_route("t2", "100.64.0.2", 4)],
             &[("com.t1", "t1"), ("com.t2", "t2")],
         );
         let c = with_blocked(&two, true, &["t1"]);
@@ -2120,6 +2117,37 @@ PersistentKeepalive = 25
         assert_eq!(None, endpoint(&with_blocked(&two, true, &["t1", "t2"])));
         let home = Setup { home: Home { tailscale: true, ..Home::default() }, ..two };
         assert!(endpoint(&with_blocked(&home, true, &["t1", "t2"])).unwrap().get("exit_node").is_none());
+    }
+
+    /// Tailscale has one exit node at a time: the default route's, else the first route's. A route on another one is
+    /// refused, with everything on it, and the rest runs.
+    #[test]
+    fn a_second_exit_node_is_refused_alone() {
+        let node = |c: &Value| endpoint(c, TS_TAG)["exit_node"].as_str().unwrap().to_string();
+        let mut s = plus(
+            example(),
+            vec![ts_route("t1", "100.64.0.1", 3), ts_route("t2", "100.64.0.2", 4), ts_route("t3", "100.64.0.1", 5)],
+            &[("com.t1", "t1"), ("com.t2", "t2"), ("com.t3", "t3")],
+        );
+        s.sites = pairs(&[("shop.example", "t2")]);
+        let of = |c: &Value, app: &str| {
+            let r = rules(c).iter().filter(|r| has(&r["package_name"], app) && r["action"] != "resolve");
+            r.map(|r| r["outbound"].as_str().unwrap_or("reject").to_string()).collect::<Vec<_>>()
+        };
+        let c = compiled(&s);
+        assert_eq!("100.64.0.1", node(&c));
+        assert_eq!(
+            vec!["home-ts", "reject", "home-ts", "r-us"],
+            ["com.t1", "com.t2", "com.t3", "com.a"].map(|a| of(&c, a)).concat()
+        );
+        let shop = single(rules(&c), |r| has(&r["domain_suffix"], "shop.example"));
+        assert_eq!("reject", shop["action"]);
+
+        s.default_route = "t2".into();
+        let c = compiled(&s);
+        assert_eq!(("100.64.0.2".to_string(), &json!("home-ts")), (node(&c), &c["route"]["final"]));
+        assert_eq!(vec!["reject"], of(&c, "com.t1"));
+        assert_eq!(vec!["t1", "t3"], s.other_nodes().keys().collect::<Vec<_>>());
     }
 
     /// What runs when neither a new setup nor the one before it starts: apps on Direct keep working, with their filter;

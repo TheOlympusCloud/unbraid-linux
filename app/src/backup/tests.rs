@@ -623,13 +623,13 @@ fn validation_reuses_the_import_checks() {
     refused(with(&|s| s.prefs.dns_rules[0].server = "127.0.0.1".into()));
     refused(with(&|s| s.prefs.dns_rules[0].names = "ts.net".into()));
     refused(with(&|s| drop(s.opts.insert("nord".into(), pairs(&[("x", &"y".repeat(300))])))));
-    // A profile that couldn't run would only fail once the user switches to it: Tailscale takes one exit node at a time.
+    // Routes on two exit nodes run: the second one is blocked.
     let exit = |id: &str, node: &str| Route { ts_exit: Some(node.into()), ..Route::new(id, Location::default()) };
-    let e = refused(with(&|s| {
+    valid(with(&|s| {
         s.routes.extend([exit("t1", "100.64.0.1"), exit("t2", "100.64.0.2")]);
         s.profiles.push(Profile::with_apps("Odd", "t1", &[("org.example.a", "t2")]));
-    }));
-    assert!(e.contains("profile Odd can't run"), "{e}");
+    }))
+    .unwrap();
     // A route still naming an own server that is gone keeps its config, no longer tied to it.
     let s = valid(with(&|s| drop(s.servers.remove(0)))).unwrap();
     assert_eq!((None, true), (s.routes[1].own.clone(), s.routes[1].wg.is_some()));

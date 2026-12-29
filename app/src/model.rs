@@ -1647,9 +1647,46 @@ impl Setup {
         v.socks5.as_ref()?.unnamed().filter(|_| target == "default" || self.whole(target))
     }
 
-    /// The Tailscale exit node in use, if any active route goes out through one (Tailscale allows one at a time).
+    /// `id` through route `via` first (none: straight to its server; `native`: by the provider's own multi-hop), or why
+    /// not: it can't, or a route that goes through `id` no longer could. A route may be another's first one in a profile
+    /// that isn't in use too.
+    pub fn with_via(&self, id: &str, via: Option<&str>, native: bool) -> Result<Setup, String> {
+        let mut s = self.clone();
+        for r in s.routes.iter_mut().filter(|r| r.id == id) {
+            (r.via, r.via_native) = (via.map(String::from), native && via.is_some());
+        }
+        let theirs = |r: &&Route| r.id == id || r.via.as_deref() == Some(id) && self.via_problem(r).is_none();
+        let broken = |r: &Route| s.via_problem(s.route(Some(&r.id))?);
+        match self.routes.iter().filter(theirs).find_map(broken).filter(|_| via.is_some()) {
+            Some(why) => Err(why),
+            None => Ok(s),
+        }
+    }
+
+    /// The active route whose Tailscale exit node is used, as Tailscale has one at a time: the default route, else the
+    /// first; one that can't run for its Via only when no other is there.
+    pub fn exit_route(&self) -> Option<&Route> {
+        let exits: Vec<&Route> = self.active_routes().into_iter().filter(|r| r.ts_exit.is_some()).collect();
+        let able: Vec<&Route> = exits.iter().copied().filter(|r| self.via_problem(r).is_none()).collect();
+        let of = if able.is_empty() { exits } else { able };
+        of.iter().find(|r| r.id == self.default_route).or(of.first()).copied()
+    }
+
+    /// The active routes on another exit node than the one used, with why each is blocked: never sent out through that one.
+    /// From the setup alone, so the link picker and the compiler always agree.
+    pub fn other_nodes(&self) -> IndexMap<String, String> {
+        let Some(used) = self.exit_route() else { return IndexMap::new() };
+        let why = |r: &Route| {
+            let (used, name) = (used.name(), r.name());
+            format!("Tailscale uses one exit node at a time, now the one of {used}. Choose the same node for {name}")
+        };
+        let other = |r: &&Route| r.ts_exit.is_some() && r.ts_exit != used.ts_exit;
+        self.active_routes().into_iter().filter(other).map(|r| (r.id.clone(), why(r))).collect()
+    }
+
+    /// The Tailscale exit node in use, if any active route goes out through one.
     pub fn ts_exit(&self) -> Option<String> {
-        self.active_routes().into_iter().find_map(|r| r.ts_exit.clone())
+        self.exit_route()?.ts_exit.clone()
     }
 
     /// Tailscale runs for home access or for an exit-node route.

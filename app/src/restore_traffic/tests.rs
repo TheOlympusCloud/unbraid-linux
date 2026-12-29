@@ -886,11 +886,28 @@ fn a_mullvad_setup_that_stops_its_disguise_is_said() {
 
 #[test]
 fn a_setup_that_can_not_be_compiled_is_said_so() {
+    let peer = WgPeer::new("Bad", "short", strs(&["10.0.0.2/32"]), "short", "203.0.113.9:51820", strs(&["0.0.0.0/0"]));
+    let mut bad = Setup { apps: pairs(&[("org.a", "bad")]), ..base() };
+    bad.routes.push(Route { wg: Some(peer), ..Route::new("bad", Location::default()) });
+    assert_eq!(vec![UNKNOWN], said(&bad, &base()));
+    assert_eq!(vec![UNKNOWN], said(&base(), &bad));
+}
+
+/// Of two Tailscale exits the second is blocked, so an app on it that the restored setup lets out is said.
+#[test]
+fn an_app_on_a_second_exit_node_counts_as_blocked() {
     let exit = |id: &str, node: &str| Route { ts_exit: Some(node.into()), ..Route::new(id, Location::default()) };
     let mut two = Setup { apps: pairs(&[("org.a", "t1"), ("org.b", "t2")]), ..base() };
     two.routes.extend([exit("t1", "100.64.0.1"), exit("t2", "100.64.0.2")]);
-    assert_eq!(vec![UNKNOWN], said(&two, &base()));
-    assert_eq!(vec![UNKNOWN], said(&base(), &two));
+    assert_eq!(vec!["1 app that is blocked now won't be."], said(&two, &base()));
+    // The other way, only the app on the exit in use is one that loses its blocking.
+    assert_eq!(
+        vec![
+            "While Tailscale waits for you to sign in, its sign-in pages go Direct.",
+            "1 app loses the provider's ad and tracker blocking it has now."
+        ],
+        said(&base(), &two)
+    );
 }
 
 /// Through a real file, with its keys and without: nothing changes, and nothing is said.

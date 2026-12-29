@@ -928,7 +928,7 @@ impl Session {
             setup
                 .active_routes()
                 .into_iter()
-                .filter(|r| r.ts_exit.is_some())
+                .filter(|r| r.ts_exit.is_some() && !blocked.contains(&r.id))
                 .map(|r| (r.id.clone(), TS_TAG.to_string())),
         );
         *self.live.tags.write().unwrap() = tags;

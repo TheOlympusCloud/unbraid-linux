@@ -285,6 +285,9 @@ connect before the change. `unbraid tailscale server` does the same and needs `-
 the same server changes nothing. If the saved sign-in can't be read, connecting says so and nothing is deleted: try
 again, or sign out of Tailscale and sign in again.
 
+Tailscale uses one exit node at a time. With routes on two, the default route's node is used, or else the first route's;
+the routes on the other one are blocked and say why, and the rest connects.
+
 ### Your tailnet's devices
 
 With Tailscale on and unbraid connected, Settings, Tailscale, Devices lists every device on your tailnet by owner, under
