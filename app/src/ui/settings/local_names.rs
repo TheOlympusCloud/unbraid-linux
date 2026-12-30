@@ -4,8 +4,8 @@
 use super::*;
 use crate::compiler::{ts_domains, ts_suffix};
 use crate::dns_rules::{
-    MAX, Refused, Rules, TAILNET_DNS, VIA_TAILNET, VIA_TS, VIA_WG, canonical, placeable, public_ending, refusal,
-    server, tailnet,
+    MAX, Refused, Rules, TAILNET_DNS, VIA_NB, VIA_TAILNET, VIA_TS, VIA_WG, canonical, placeable, public_ending,
+    refusal, server, tailnet,
 };
 use crate::model::{BLOCK, DIRECT, DnsRule, TailnetDns, TsDnsRoute};
 use crate::sites::{carried, under};
@@ -31,12 +31,17 @@ const NOTE: &str = "If you and your tailnet both have a rule for the same names,
 
 /// How a tunnel is named in a row and in the dialogs.
 pub fn via_name(via: &str) -> &'static str {
-    if via == VIA_WG { "Home WireGuard" } else { "Tailscale" }
+    match via {
+        VIA_WG => "Home WireGuard",
+        VIA_NB => "NetBird",
+        _ => "Tailscale",
+    }
 }
 
 /// The tunnels this computer has to answer local names with, in the order the dialogs offer them.
 pub fn home_tunnels(s: &Setup) -> Vec<&'static str> {
-    [(s.home.tailscale, VIA_TS), (s.home.wg.is_some(), VIA_WG)]
+    let netbird = s.home.netbird && s.home.netbird_ready();
+    [(s.home.tailscale, VIA_TS), (netbird, VIA_NB), (s.home.wg.is_some(), VIA_WG)]
         .into_iter()
         .filter_map(|(has, via)| has.then_some(via))
         .collect()
@@ -54,22 +59,33 @@ fn unusable(s: &Setup, v: &VpnState) -> IndexSet<String> {
     out
 }
 
-/// `via`'s tunnel comes up: Tailscale hasn't reported Running yet, as for the seconds after every engine start. The home
-/// tunnel has no state of its own, so it never is.
+/// `via`'s tunnel comes up: Tailscale or NetBird hasn't reported Running yet, as for the seconds after every engine
+/// start. The home tunnel has no state of its own, so it never is.
 fn starting(via: &str, s: &Setup, v: &VpnState) -> bool {
-    via != VIA_WG
-        && s.home.tailscale
-        && v.phase == Phase::On
-        && matches!(v.ts_state.as_deref(), None | Some("" | "Starting" | "NoState"))
+    v.phase == Phase::On
+        && match via {
+            VIA_WG => false,
+            VIA_NB => {
+                s.home.netbird
+                    && !s.home.nb_refused
+                    && v.nb.as_ref().is_none_or(|n| n.state == "starting" && !n.needs_login)
+            }
+            _ => s.home.tailscale && matches!(v.ts_state.as_deref(), None | Some("" | "Starting" | "NoState")),
+        }
 }
 
 /// A rule that can run, as it stands now: waiting for unbraid, its tunnel coming up or off, or [`APPLIED`].
 fn live_state(via: &str, s: &Setup, v: &VpnState) -> String {
+    let on = match via {
+        VIA_WG => true,
+        VIA_NB => v.nb.as_ref().is_some_and(|n| n.running()),
+        _ => v.ts_state.as_deref() == Some("Running"),
+    };
     if v.phase != Phase::On {
         WAITING.into()
     } else if starting(via, s, v) {
         format!("{} is starting", via_name(via))
-    } else if via != VIA_WG && v.ts_state.as_deref() != Some("Running") {
+    } else if !on {
         format!("{} is off, these names won't resolve", via_name(via))
     } else {
         APPLIED.into()
@@ -233,15 +249,20 @@ fn takeover(rule: &DnsRule, s: &Setup, reported: Option<&str>, unusable: &IndexS
         return None;
     }
     let runs = Rules::new(&after, reported, unusable);
-    let who = |r: &DnsRule| if r.server == TAILNET_DNS { "Tailscale".to_string() } else { r.server.clone() };
+    let who = |r: &DnsRule| match r.server.as_str() {
+        TAILNET_DNS => "Tailscale".to_string(),
+        "" => "NetBird".into(),
+        _ => r.server.clone(),
+    };
+    let whose = |r: &crate::dns_rules::Running| if r.netbird { "Your NetBird network's" } else { "Your tailnet's" };
     if let Some(next) = runs.answer(&rule.names) {
         return (next.tailnets && next.placed)
-            .then(|| format!("Your tailnet's rule ({}) will be used instead.", who(&next.rule)));
+            .then(|| format!("{} rule ({}) will be used instead.", whose(next), who(&next.rule)));
     }
     let narrower: Vec<&DnsRule> = runs
         .list
         .iter()
-        .filter(|r| r.tailnets && r.placed && under(&r.rule.names, &rule.names))
+        .filter(|r| r.tailnets && !r.netbird && r.placed && under(&r.rule.names, &rule.names))
         .map(|r| &r.rule)
         .collect();
     match narrower[..] {
@@ -259,10 +280,10 @@ fn takeover(rule: &DnsRule, s: &Setup, reported: Option<&str>, unusable: &IndexS
 fn local_names_summary(s: &Setup, v: &VpnState) -> String {
     let own = &s.prefs.dns_rules;
     let runs = Rules::new(s, v.ts_suffix.as_deref(), &unusable(s, v));
-    let theirs: Vec<&DnsRule> = runs.list.iter().filter(|r| r.tailnets).map(|r| &r.rule).collect();
+    let theirs: Vec<&DnsRule> = runs.list.iter().filter(|r| r.tailnets && !r.netbird).map(|r| &r.rule).collect();
     let coming = starting(VIA_TS, s, v);
     let failing = if v.phase == Phase::On {
-        own.iter().filter(|r| rule_state(r, s, v) != APPLIED && !(coming && r.via == VIA_TS)).count()
+        own.iter().filter(|r| rule_state(r, s, v) != APPLIED && !starting(&r.via, s, v)).count()
             + theirs.iter().filter(|r| !coming && !applies(r, s, v)).count()
     } else {
         0
@@ -430,7 +451,7 @@ pub(super) fn local_names_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         let names = editing.map_or("", |r| &r.names);
         // A rule whose tunnel is gone still shows it, so it can be renamed or moved to another.
         let mut offered = tunnels.clone();
-        if let Some(gone) = editing.map(|r| if r.via == VIA_WG { VIA_WG } else { VIA_TS })
+        if let Some(gone) = editing.map(|r| [VIA_WG, VIA_NB].into_iter().find(|v| *v == r.via).unwrap_or(VIA_TS))
             && !offered.contains(&gone)
         {
             offered.push(gone);

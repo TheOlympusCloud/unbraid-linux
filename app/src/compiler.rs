@@ -414,8 +414,6 @@ pub fn compile(i: &Input) -> Result<String> {
         let out = (!refused(id)).then(|| tag(id));
         carried.push(Carried { domains, cidrs: vec![], dns: dns.into(), out, site: Some(id.into()) });
     }
-    // One the network or the tailnet answers first must only stay out of a block above it. It has no exit here: nothing
-    // gets past their answer to be refused. Listed with the others, it also keeps a block below it a rule of its own.
     // With NetBird on, one on a route that can't run stays under the block too, where a rule or a NetBird domain answers it
     // or a name under it: the block would be left for NetBird's answer.
     let past_block = |name: &str, id: &str| {
@@ -425,6 +423,8 @@ pub fn compile(i: &Input) -> Result<String> {
             && (nb_names.domains.iter().any(|d| touches(d))
                 || named.iter().any(|r| touches(dns_rules::ending(&r.rule.names))))
     };
+    // One the network or the tailnet answers first must only stay out of a block above it. It has no exit here: nothing
+    // gets past their answer to be refused. Listed with the others, it also keeps a block below it a rule of its own.
     let answered = s.sites.iter().filter(|(name, id)| {
         let blocked = |(dot, _)| s.sites.get(&name[dot + 1..]).is_some_and(|id| id == BLOCK);
         *id != BLOCK
@@ -937,9 +937,6 @@ pub fn compile(i: &Input) -> Result<String> {
         }
         rules.extend(all);
     }
-    // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
-    // can't carry them before the sign-in. Other apps keep their own exits, and once signed in these sites follow the
-    // exit too (the engine's own control traffic never needs the rule).
     // A sign-in page's host as a rule names it. An address only when it truly is one (no lookup): "1hs.example.com" is a
     // name.
     let page = |h: &str| match h.strip_prefix('[') {
@@ -950,6 +947,9 @@ pub fn compile(i: &Input) -> Result<String> {
             .map(|a| ("ip_cidr", json!([format!("{a}/128")]))),
         None => Some(("domain", json!([h]))),
     };
+    // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
+    // can't carry them before the sign-in. Other apps keep their own exits, and once signed in these sites follow the
+    // exit too (the engine's own control traffic never needs the rule).
     let mut login_sites: Vec<(&str, Value)> = vec![];
     if ts && i.ts_login_pending {
         if ts_exit.is_some() && official_ts(&s.home) {

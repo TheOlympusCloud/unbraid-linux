@@ -235,7 +235,7 @@ fn server(c: &Compiled, tag: &str) -> (String, String) {
     (text("server"), text("detour"))
 }
 
-// The table of plan section 3.1, a row each. FortiGate and another VPN first.
+// What the user set up, and any other VPN, comes before NetBird: one test per case.
 
 /// FortiGate and NetBird name the same network or domain: the FortiGate has both, and the rest stays NetBird's.
 #[test]
@@ -259,7 +259,7 @@ fn a_fortigates_networks_and_domains_come_first() {
     assert_eq!("r-fg", kept(&c, "other.example", "10.20.0.9"));
     // Without its tunnel they are refused, never NetBird's.
     let down = read(&ran(&s, &nets(&["10.20.0.0/16"]), None, &["fg"]));
-    assert_eq!(["reject", "reject"], [dial(&down, "10.20.0.9"), asked(&down, "wiki.corp.example")].map(|x| x));
+    assert_eq!(["reject", "reject"], [dial(&down, "10.20.0.9"), asked(&down, "wiki.corp.example")]);
 }
 
 /// Another VPN on this computer, NetBird's own app included, keeps the names it gives: it is asked before NetBird here.
@@ -501,7 +501,7 @@ fn a_whole_ending_is_never_a_servers() {
 fn a_servers_own_domain_needs_the_users_yes() {
     let allowed = |d: &str| Home { nb_suffix_allowed: Some(d.into()), ..signed_in() };
     let look = |h: Home| asked(&with(&setup(h), &nets(&[])), "nas.mesh.example");
-    assert_eq!(["dns-r-nl", "dns-netbird"], [look(signed_in()), look(allowed("mesh.example"))].map(|x| x));
+    assert_eq!(["dns-r-nl", "dns-netbird"], [look(signed_in()), look(allowed("mesh.example"))]);
     for d in ["ts.net", "tail1.ts.net", "com", "bank", "co.uk", "not a name"] {
         assert_eq!(2, NbNames::new(&setup(allowed(d))).domains.len(), "{d}");
     }
@@ -714,11 +714,10 @@ fn a_sign_in_page_is_reached_past_the_exit() {
             c.dial(Asked { app, name: Some(name), kind: "tcp", ip: "198.18.0.5" }, "93.184.216.34")
         };
         let exit = if blocked.is_empty() { NB_TAG } else { "reject" };
-        assert_eq!(["direct", "direct"], [to("other", "login.netbird.io"), to("mail", "api.netbird.io")].map(|x| x));
+        assert_eq!(["direct", "direct"], [to("other", "login.netbird.io"), to("mail", "api.netbird.io")]);
         assert_eq!(
             [exit, exit, "direct"],
             [to("mail", "www.example.com"), to("other", "docs.netbird.io"), to("browser", "www.example.com")]
-                .map(|x| x)
         );
     }
     let closed = Setup { home: Home { nb_sign_in_host: None, ..s.home.clone() }, ..s };

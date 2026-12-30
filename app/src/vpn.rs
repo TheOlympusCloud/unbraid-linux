@@ -1632,19 +1632,19 @@ impl Session {
         log::e(TAG, &format!("reload: {}", redact::log(&e)));
         // The same broken pair isn't retried in a loop; `applied` stays what runs.
         self.rejected = Some((setup.clone(), accounts.clone()));
-        // The engine stops the old service before starting the new one: only then bring the last good config back. It
-        // comes back with a new probe pair too: the old password may have been seen while the old engine's port was free.
-        // One that kept running doesn't go on where that was taken back since.
-        // Nor on NetBird networks that changed meanwhile: the refused edit would keep the new ones out until it is undone.
+        // The way out to a sign-in page that is closed, and a domain NetBird may not answer any more.
         let page_closed = |i: &Input| {
             i.setup.home.nb_sign_in_host.is_some()
                 && i.setup.home.nb_sign_in() != self.store.current().home.nb_sign_in()
         };
-        // Nor does NetBird go on answering a domain it may not any more.
         let domain_closed = |i: &Input| {
             let ran = &i.setup.home.nb_suffix_allowed;
             ran.is_some() && *ran != self.store.current().home.nb_suffix_allowed
         };
+        // The engine stops the old service before starting the new one: only then bring the last good config back. It
+        // comes back with a new probe pair too: the old password may have been seen while the old engine's port was free.
+        // One that kept running doesn't go on where that was taken back since.
+        // Nor on NetBird networks that changed meanwhile: the refused edit would keep the new ones out until it is undone.
         let exposed = self.moved_nb()
             || self.last_input.as_ref().is_some_and(|i| {
                 !self.taken_back(i).is_empty() || self.stale_nb(i) || page_closed(i) || domain_closed(i)

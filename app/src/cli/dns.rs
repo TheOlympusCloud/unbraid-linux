@@ -2,7 +2,7 @@
 
 use super::serve::{on_off, table};
 use super::*;
-use crate::dns_rules::{VIA_TS, VIA_WG, canonical};
+use crate::dns_rules::{VIA_NB, VIA_TS, VIA_WG, canonical};
 use crate::model::{OWN, Setup, filters};
 use crate::ui::{Ui, settings as logic};
 use serde_json::json;
@@ -56,6 +56,7 @@ pub enum NamesCmd {
 #[serde(rename_all = "kebab-case")]
 pub enum Tunnel {
     Tailscale,
+    Netbird,
     /// The home WireGuard tunnel
     Home,
 }
@@ -145,7 +146,11 @@ fn names(ui: &Arc<Ui>, c: &NamesCmd) -> Reply {
             let (rows, data): (Vec<Vec<String>>, Vec<Value>) = own
                 .map(|(r, state)| {
                     let through = logic::via_name(&r.via);
-                    let tunnel = if r.via == VIA_WG { Tunnel::Home } else { Tunnel::Tailscale };
+                    let tunnel = match r.via.as_str() {
+                        VIA_WG => Tunnel::Home,
+                        VIA_NB => Tunnel::Netbird,
+                        _ => Tunnel::Tailscale,
+                    };
                     (
                         vec![r.names.clone(), r.server.clone(), through.into(), state.clone()],
                         json!({ "names": r.names, "server": r.server, "through": tunnel, "state": state }),
@@ -172,6 +177,7 @@ fn names(ui: &Arc<Ui>, c: &NamesCmd) -> Reply {
             let editing = old.map_or("", |r| &r.names);
             let vias: Vec<&str> = match through {
                 Some(Tunnel::Tailscale) => vec![VIA_TS],
+                Some(Tunnel::Netbird) => vec![VIA_NB],
                 Some(Tunnel::Home) => vec![VIA_WG],
                 None => old.map(|r| r.via.as_str()).into_iter().chain(logic::home_tunnels(&s)).collect(),
             };
@@ -290,5 +296,15 @@ mod tests {
         assert_eq!(OK, names(&w, NamesCmd::Remove { names: "Lan".into() }).code);
         assert!(w.setup().prefs.dns_rules.is_empty());
         assert_eq!("No local names yet", names(&w, NamesCmd::List).text);
+
+        let mut s = w.setup();
+        assert_eq!(FAILED, set(&w, "corp.example", "192.168.50.53", Some(Tunnel::Netbird)).code, "not signed in");
+        s.home.netbird = true;
+        s.home.nb_management_url = Some("https://nb.example.org".into());
+        s.home.nb_private_key = Some("k".into());
+        let w = nord(s);
+        assert_eq!(OK, set(&w, "corp.example", "192.168.50.53", Some(Tunnel::Netbird)).code);
+        assert_eq!([rule("corp.example", "192.168.50.53", VIA_NB)], w.setup().prefs.dns_rules[..]);
+        assert_eq!(json!("netbird"), names(&w, NamesCmd::List).data["names"][0]["through"]);
     }
 }
