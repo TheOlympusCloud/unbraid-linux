@@ -65,7 +65,7 @@ pub(super) fn restore(ui: &Arc<Ui>, a: &RestoreArgs) -> Reply {
         Err(e) => return Reply::fail(FAILED, e.to_string()),
     };
     let here = ui.store().current();
-    let r = backup::review(&here, &c, !a.no_keep, chrono::Utc::now().timestamp_millis());
+    let r = backup::review(&here, &c, !a.no_keep, chrono::Utc::now().timestamp_millis(), &ui.store().nb_nets(&here));
     if !a.no_keep && r.keep_as.is_none() && !here.untouched() {
         return Reply::fail(FAILED, format!("{}\nReplace it with --no-keep", logic::KEEP_TOO_MUCH));
     }
@@ -131,7 +131,7 @@ mod tests {
         let r = put(false, false, false, pass);
         assert!(r.code == ASK && r.text.contains("Again with --yes") && r.text.contains("Old setup"), "{}", r.text);
         // What would be less protected is said before it is asked.
-        let notes = backup::review(&base(), &backup::open(&sealed, pass).unwrap(), true, 0).notes;
+        let notes = backup::review(&base(), &backup::open(&sealed, pass).unwrap(), true, 0, &Default::default()).notes;
         assert!(!notes.is_empty() && notes.iter().all(|n| r.text.contains(n)), "{notes:?} in {}", r.text);
         assert_eq!(base(), to.setup());
         let r = put(true, false, false, pass);

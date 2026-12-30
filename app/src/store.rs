@@ -2,9 +2,11 @@
 //! keyring ([`crate::keyring`]). The folder and the key can be swapped for tests. The files are the ones the earlier
 //! app wrote: an IV of 12 bytes, then AES-256-GCM with a 128-bit tag, over the same JSON.
 
+use crate::compiler::NbNets;
 use crate::error::{Error, Result};
 use crate::keyring::Ask;
 use crate::model::{CarriesDefault, Country, Home, Link, Setup, VERSION, WITH_NETBIRD};
+use crate::nb_status::NbStatus;
 use crate::providers::{Provider, encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, proton, windscribe};
 use crate::ts_login::SignIn;
 use crate::updates::Updates;
@@ -709,6 +711,12 @@ impl Store {
         let text = self.unseal(NB_MAP).ok()??;
         let (of, status) = text.split_once('\n')?;
         (of == account).then(|| status.to_string())
+    }
+
+    /// The networks the NetBird account of `s` reported last ([`Store::nb_map`]); none without an account.
+    pub fn nb_nets(&self, s: &Setup) -> NbNets {
+        let status = s.home.nb_account().and_then(|a| self.nb_map(&a));
+        status.map(|t| NbStatus::parse(&t).networks()).unwrap_or_default()
     }
 
     pub fn save_nb_map(&self, account: &str, status: &str) -> bool {

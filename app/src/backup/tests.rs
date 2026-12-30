@@ -819,7 +819,7 @@ fn keeping_a_setup_keeps_each_via_entry() {
 fn a_server_saved_without_keys_waits_for_its_config() {
     let c = through_file(&full(), false);
     let r = restore(&Setup::fresh(), &c, false);
-    assert_eq!(5, review(&Setup::fresh(), &c, true, 0).missing);
+    assert_eq!(5, review(&Setup::fresh(), &c, true, 0, &NbNets::default()).missing);
     let back = r.refilled("s1", &own("", wg("A name"))).unwrap();
     assert_eq!((Some(wg("A name")), false), (back.servers[0].wg.clone(), back.servers[0].keyless));
     assert_eq!((Some(wg("A name")), false), (back.routes[1].wg.clone(), back.routes[1].keyless));
@@ -937,12 +937,12 @@ fn weak_own_servers_are_named_until_accepted() {
     s.routes.push(route("x", &v));
     s.servers.push(v.clone());
     let c = through_file(&s, true);
-    let said = review(&small(), &c, false, 0).weak;
+    let said = review(&small(), &c, false, 0, &NbNets::default()).weak;
     assert!(said.len() == 1 && said[0].starts_with("Old box: "), "{said:?}");
     // Already here, accepted at its import: not asked again. Saved without keys: its import will ask.
     let here = Setup { servers: vec![v], ..small() };
-    assert_eq!(Vec::<String>::new(), review(&here, &c, false, 0).weak);
-    assert_eq!(Vec::<String>::new(), review(&small(), &through_file(&s, false), false, 0).weak);
+    assert_eq!(Vec::<String>::new(), review(&here, &c, false, 0, &NbNets::default()).weak);
+    assert_eq!(Vec::<String>::new(), review(&small(), &through_file(&s, false), false, 0, &NbNets::default()).weak);
 }
 
 #[test]

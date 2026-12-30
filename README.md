@@ -598,10 +598,11 @@ Tailscale sign-in, trusted Wi-Fi and statistics never do. A lost passphrase can'
 
 Before a restore, unbraid says what the file holds and what would be less protected with it: apps, websites, domains and
 networks that would go from a VPN to Direct, stop being blocked or lose the DNS filter, and lookups that would go out
-Direct. It says when the default route would go to a proxy on this computer instead of a VPN, and when a route would no
-longer go through another one first (*Via*). It also names the DNS rules and own servers that change. The setups that
-switching by network would run, and the profiles both setups have, are compared too. Then it asks. If it is connected,
-it reconnects with the restored setup.
+Direct. It says when traffic would leave through another Tailscale or NetBird device, when the default route would go to
+a proxy on this computer instead of a VPN, and when a route would no longer go through another one first (*Via*), or
+would go through a proxy there. It also names the DNS rules and own servers that change. The setups that switching by
+network would run, and the profiles both setups have, are compared too. Then it asks. If it is connected, it reconnects
+with the restored setup.
 With *Keep my current setup* on, the setup in use stays as one more profile; your other profiles are replaced. Provider
 sign-ins on this computer stay; on a new one, sign in to each provider again. A server restored without its keys keeps
 its routes' apps offline until you give it its config again, in Settings, Providers & servers, or with `--for` as above.

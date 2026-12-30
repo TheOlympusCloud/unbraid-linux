@@ -25,7 +25,7 @@
 use crate::apps::Matchers;
 use crate::auto_switch::{self, Step as Switch};
 use crate::backup::{count, label, list, safe};
-use crate::compiler::{self, HOME_SWITCH, HOME_WG, Input, LOCAL_NAMES, TS_TAG, ipv4};
+use crate::compiler::{self, HOME_SWITCH, HOME_WG, Input, LOCAL_NAMES, NB_TAG, NbNames, NbNets, TS_TAG, ipv4};
 use crate::dns_rules::TAILNET_DNS;
 use crate::error::Error;
 use crate::model::{
@@ -154,10 +154,12 @@ impl Step {
 struct Situation {
     suffix: Option<String>,
     sign_in: bool,
+    /// The networks NetBird reported, the same in all: without them a server on one is taken for one on the internet.
+    nb_nets: NbNets,
 }
 
 /// Every situation a computer with `a` or `b` can be in: Tailscale's states, where they change the config.
-fn situations(a: &Setup, b: &Setup) -> Vec<Situation> {
+fn situations(a: &Setup, b: &Setup, nb_nets: &NbNets) -> Vec<Situation> {
     // Tailscale's own server: all of ts.net is the tailnet's anyway. A Headscale's domain counts only once reported, and
     // only the allowed one.
     let own = |s: &&Setup| s.home.tailscale && !compiler::official_ts(&s.home);
@@ -165,7 +167,9 @@ fn situations(a: &Setup, b: &Setup) -> Vec<Situation> {
     let suffixes: IndexSet<Option<String>> = [None].into_iter().chain(allowed.map(Some)).collect();
     let exits = a.ts_exit().is_some() || b.ts_exit().is_some();
     let sign_in: &[bool] = if exits { &[false, true] } else { &[false] };
-    let each = |suffix: Option<String>| sign_in.iter().map(move |x| Situation { suffix: suffix.clone(), sign_in: *x });
+    let each = |suffix: Option<String>| {
+        sign_in.iter().map(move |x| Situation { suffix: suffix.clone(), sign_in: *x, nb_nets: nb_nets.clone() })
+    };
     suffixes.into_iter().flat_map(each).collect()
 }
 
@@ -210,6 +214,7 @@ struct Lists {
     apps: IndexMap<Vec<String>, Names>,
     exact: IndexMap<Vec<String>, Names>,
     under: IndexMap<Vec<String>, Names>,
+    below: IndexMap<Vec<String>, Names>,
     types: IndexMap<Vec<String>, Names>,
     ranges: IndexMap<Vec<String>, Rc<Ranges>>,
 }
@@ -221,10 +226,11 @@ fn once(all: &mut IndexMap<Vec<String>, Names>, list: Vec<String>) -> Names {
 /// One condition of a rule.
 #[derive(Debug)]
 enum Test {
-    /// A name, or one under it.
+    /// A name, one that is it or under it, or one only under it.
     Name {
         exact: Names,
         under: Names,
+        below: Names,
     },
     /// An app, by its key.
     App(Names),
@@ -271,7 +277,7 @@ struct Rule {
 }
 
 /// A DNS server, as what a question to it gets.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Resolves {
     tag: String,
     kind: Resolver,
@@ -341,8 +347,8 @@ fn way(tag: &str) -> Rc<str> {
     if tag == HOME_SWITCH { HOME_WG } else { tag }.into()
 }
 
-/// The DNS servers of a config, by tag.
-fn resolvers(list: &[Value], s: &Setup) -> Option<HashMap<String, Rc<Resolves>>> {
+/// The DNS servers of a config, by tag. `nb`: an address NetBird carries.
+fn resolvers(list: &[Value], s: &Setup, nb: Option<u64>) -> Option<HashMap<String, Rc<Resolves>>> {
     let by_tag: HashMap<&str, &Value> = list.iter().filter_map(|d| Some((d["tag"].as_str()?, d))).collect();
     let via = |d: &Value| way(d["detour"].as_str().or(d["endpoint"].as_str()).unwrap_or(DIRECT));
     let filter = s.prefs.filter.servers().first().map(|d| Rc::new(blocks(&d.blocks))).unwrap_or_default();
@@ -364,7 +370,7 @@ fn resolvers(list: &[Value], s: &Setup) -> Option<HashMap<String, Rc<Resolves>>>
         let kind = match *tag {
             "dns-filter" => Resolver::Filter,
             "local" => Resolver::Local,
-            "dns-tailnet" => Resolver::Home,
+            "dns-tailnet" | "dns-netbird" => Resolver::Home,
             t if t.starts_with(RULE_TAG) => Resolver::Rule,
             // The filter is written with its own port, or as several servers; a route's resolver as neither.
             _ if members.is_some() || d.get("server_port").is_some() => Resolver::Filter,
@@ -386,13 +392,14 @@ fn resolvers(list: &[Value], s: &Setup) -> Option<HashMap<String, Rc<Resolves>>>
             _ => Blocks::default(),
         };
         let at = match kind {
-            Resolver::Home => ipv4(TAILNET_DNS),
-            Resolver::Rule => ipv4(d["server"].as_str()?),
+            Resolver::Home if *tag == "dns-netbird" && nb.is_some() => nb,
+            Resolver::Home => ipv4(TAILNET_DNS).map(|(ip, _)| ip),
+            Resolver::Rule => ipv4(d["server"].as_str()?).map(|(ip, _)| ip),
             _ => None,
         };
         let provider = provider.filter(|_| kind == Resolver::Provider).map(|(id, _)| id.clone());
         let tag = tag.to_string();
-        Some((tag.clone(), Rc::new(Resolves { tag, kind, via, blocks, provider, at: at.map(|(ip, _)| ip) })))
+        Some((tag.clone(), Rc::new(Resolves { tag, kind, via, blocks, provider, at })))
     };
     by_tag.iter().map(read).collect()
 }
@@ -448,6 +455,10 @@ impl Reader<'_> {
             (Some("predefined"), true) => Then::Empty,
             (Some("evaluate"), true) => Then::Evaluate(server()?),
             (Some("respond"), true) => Then::Respond,
+            // A stand-in of the tailnet's own, for a device whose address NetBird's network holds too: that is asked again.
+            (Some("resolve"), false) if keys(r).contains("inbound") => {
+                Then::Resolve(Rc::new(Resolves { at: None, ..(*server()?).clone() }))
+            }
             (Some("resolve"), false) => Then::Resolve(server()?),
             (Some("hijack-dns"), false) => Then::Pass,
             _ => return None,
@@ -461,13 +472,16 @@ impl Reader<'_> {
         // A rule's name conditions are one: any of them matching is enough, as in the engine.
         if r.contains_key("domain") || r.contains_key("domain_suffix") {
             let list = |k: &str| r.get(k).map(strings).unwrap_or_default();
-            let (exact, below) = (list("domain"), list("domain_suffix"));
+            let exact = list("domain");
+            let (below, under): (Vec<_>, Vec<_>) = list("domain_suffix").into_iter().partition(|n| n.starts_with('.'));
+            let below: Vec<String> = below.iter().map(|n| n[1..].into()).collect();
             if exact.iter().chain(&below).any(|n| n.starts_with('.')) {
                 return None;
             }
             tests.push(Test::Name {
                 exact: once(&mut self.lists.exact, exact),
-                under: once(&mut self.lists.under, below),
+                under: once(&mut self.lists.under, under),
+                below: once(&mut self.lists.below, below),
             });
         }
         for (k, v) in r {
@@ -509,7 +523,8 @@ impl Reader<'_> {
                     }
                     Test::Net(nets)
                 }
-                "ip_cidr" if !self.dns => {
+                // Of a lookup's answer: the real address, as no stand-in is given yet.
+                "ip_cidr" => {
                     let list = strings(v);
                     let ranges = self.lists.ranges.entry(list).or_insert_with_key(|l| Rc::new(Ranges::new(l)));
                     Test::Range(ranges.clone())
@@ -545,14 +560,15 @@ impl Config {
         let c: Value = serde_json::from_str(text).ok()?;
         let (dns, route) = (&c["dns"], &c["route"]);
         let list = dns["servers"].as_array()?;
-        let servers = resolvers(list, setup)?;
-        let server = |tag: &Value| servers.get(tag.as_str()?).cloned();
         let pool = list.iter().find(|d| d["tag"] == "fake")?["inet4_range"].as_str()?;
         let ranges = |to: &[&str]| -> Vec<String> {
             let rules = route["rules"].as_array().into_iter().flatten();
             let sent = rules.filter(|r| r["outbound"].as_str().is_some_and(|o| to.contains(&o)));
             sent.flat_map(|r| strings(&r["ip_cidr"])).collect::<IndexSet<_>>().into_iter().collect()
         };
+        let nb = ranges(&[NB_TAG]).first().and_then(|c| ipv4(c)).map(|c| bounds(c).0);
+        let servers = resolvers(list, setup, nb)?;
+        let server = |tag: &Value| servers.get(tag.as_str()?).cloned();
         Some(Config {
             dns: Reader { lists, servers: &servers, dns: true }.rules(&dns["rules"])?,
             route: Reader { lists, servers: &servers, dns: false }.rules(&route["rules"])?,
@@ -561,7 +577,7 @@ impl Config {
             resolver: server(&route["default_domain_resolver"])?,
             fake: ipv4(pool)?.0 + 5,
             tcp_only: compiler::tcp_only(text),
-            home: ranges(&[HOME_WG, HOME_SWITCH, TS_TAG]),
+            home: ranges(&[HOME_WG, HOME_SWITCH, TS_TAG, NB_TAG]),
             local: ranges(&[DIRECT]),
         })
     }
@@ -640,6 +656,16 @@ fn linux(text: &str, s: &Setup, kin: &Kin) -> String {
 /// `s` compiled with stand-in tunnels for its provider routes (and, `given`, for routes waiting for their config, as once
 /// it is added), in situation `at`; none when the compiler refuses it or the walk can't read it.
 fn compile(s: &Setup, kin: &Kin, given: bool, at: &Situation, lists: &mut Lists) -> Option<Config> {
+    let mut s = s.clone();
+    // A sign-in page open now is over in minutes. An exit through NetBird is a VPN route before the sign-in too, as one
+    // through Tailscale is.
+    (s.home.nb_sign_in_host, s.home.nb_sign_in_app) = (None, None);
+    if !s.home.netbird_ready() && s.active_routes().iter().any(|r| r.nb_exit.is_some()) {
+        s.home.netbird = false;
+        s.home.nb_management_url.get_or_insert_with(|| "https://api.netbird.io".into());
+        s.home.nb_private_key.get_or_insert_with(|| BASE64_STANDARD.encode([1; 32]));
+    }
+    let s = &s;
     let none = IndexMap::new();
     let p = link_picker::pick(
         s,
@@ -678,6 +704,7 @@ fn compile(s: &Setup, kin: &Kin, given: bool, at: &Situation, lists: &mut Lists)
         blocked,
         ts_suffix: at.suffix.clone(),
         ts_login_pending: at.sign_in,
+        nb_nets: at.nb_nets.clone(),
         ..Input::new(s.clone(), links, "app.unbraid", true, "", "")
     };
     Config::read(&linux(&compiler::compile(&i).ok()?, s, kin), s, lists)
@@ -703,18 +730,18 @@ fn stand_in(r: &Route, n: usize) -> Link {
 }
 
 /// About how many entries `s`'s config holds, known before it is built: the address rules come again after every app
-/// group and every run of websites.
-fn size(s: &Setup) -> u64 {
+/// group and every run of websites. `nb_nets`: the networks NetBird reported.
+fn size(s: &Setup, nb_nets: &NbNets) -> u64 {
     let carrying = s.with_destinations();
     let destinations: usize = carrying.iter().map(|r| r.destinations.len()).sum();
     let home = s.home.wg.as_ref().map_or(0, |w| compiler::home_cidrs(w).len());
-    let ranges = home + s.home.subnets.len() + destinations + 4 * carrying.len() + 12;
+    let ranges = home + nb_nets.routed.len() + s.home.subnets.len() + destinations + 4 * carrying.len() + 12;
     let sites = sites::applied(s, None);
     let runs: HashSet<(usize, &str)> = sites.iter().map(|(n, id)| (n.matches('.').count(), *id)).collect();
     let groups = s.apps.values().collect::<HashSet<_>>().len() + runs.len() + 3;
-    let tailnet = s.home.ts_dns.as_ref().map_or(0, |t| t.routes.len());
+    let networks = s.home.ts_dns.as_ref().map_or(0, |t| t.routes.len()) + s.home.nb_dns.len();
     // A rule of the user's is a dozen in the config, each with the names it leaves alone.
-    let rules = (s.prefs.dns_rules.len() + tailnet) * (80 + 12 * (destinations + s.home.domains.len()));
+    let rules = (s.prefs.dns_rules.len() + networks) * (80 + 12 * (destinations + s.home.domains.len()));
     let rest =
         s.apps.len() * 4 + sites.len() * 8 + (runs.len() + destinations) * 24 + s.routes.len() * 24 + rules + 200;
     (groups * (ranges + 8) + rest) as u64
@@ -779,9 +806,11 @@ fn endings(name: &str) -> impl Iterator<Item = &str> {
 impl View<'_> {
     fn matches(&self, r: &Rule, a: &Asked) -> bool {
         let hit = r.tests.iter().all(|t| match t {
-            Test::Name { exact, under } => {
-                a.host.is_some_and(|h| exact.contains(h) || endings(h).any(|e| under.contains(e)))
-            }
+            Test::Name { exact, under, below } => a.host.is_some_and(|h| {
+                exact.contains(h)
+                    || endings(h).any(|e| under.contains(e))
+                    || endings(h).skip(1).any(|e| below.contains(e))
+            }),
             Test::App(list) => self.program.is_one(list),
             Test::Known => !self.program.keys.is_empty(),
             Test::Mine => !self.program.ping,
@@ -808,21 +837,29 @@ impl View<'_> {
         let mut rby = By::None;
         if to.name.is_some() {
             // The app's lookup: refused, a stand-in address (the name goes on with the connection), or the real one.
-            let r = self.dns.iter().find(|r| self.matches(r, &a));
-            let by = r.map_or(By::None, |r| r.by);
-            match r.map_or(&Then::Ask(self.c.dns_final.clone()), |r| &r.then) {
-                Then::Refuse(how) => return Step::exit(how, by),
-                Then::Empty => return Step::exit(EMPTY, by),
-                Then::Ask(server) if server.tag != "fake" => {
-                    asked = Some(r.map_or(&self.c.dns_final, |r| match &r.then {
-                        Then::Ask(server) => server,
-                        _ => unreachable!("it asks a server"),
-                    }));
-                    (a.host, rby) = (None, by);
-                }
-                // A rule's own server answered: the connection carries the name on as a stand-in does, and the route
-                // rules look it up again there and send it only into that rule's tunnel.
-                _ => (a.ip, a.real) = (self.c.fake, false),
+            // A server asked for its answer first (`evaluate`) is taken to have answered with the real address.
+            let mut evaluated = None;
+            let mut real = Some((&self.c.dns_final, By::None));
+            for r in self.dns.iter().filter(|r| self.matches(r, &a)) {
+                real = match &r.then {
+                    Then::Refuse(how) => return Step::exit(how, r.by),
+                    Then::Empty => return Step::exit(EMPTY, r.by),
+                    Then::Evaluate(server) => {
+                        evaluated = Some(server);
+                        continue;
+                    }
+                    Then::Respond => Some((evaluated.unwrap_or(&self.c.dns_final), r.by)),
+                    // The connection carries the name on: the route rules look it up again, a rule's own at its server,
+                    // and send it only into that rule's tunnel.
+                    Then::Ask(server) if server.tag == "fake" => None,
+                    Then::Ask(server) => Some((server, r.by)),
+                    _ => continue,
+                };
+                break;
+            }
+            match real {
+                Some((server, by)) => (asked, a.host, rby) = (Some(server), None, by),
+                None => (a.ip, a.real) = (self.c.fake, false),
             }
         }
         a.kind = to.net;
@@ -992,6 +1029,8 @@ struct Found {
     given: Lost,
     cut: bool,
     answered: BTreeMap<String, BTreeSet<&'static str>>,
+    /// Part of the home network leaves its tunnel for Direct, whatever else of it was refused: both are said.
+    left_home: bool,
 }
 
 /// Two steps and what the second loses.
@@ -1116,9 +1155,11 @@ struct Owners<'a> {
     domains: HashSet<&'a String>,
     networks: Vec<(&'a String, Ranges)>,
     home: HashSet<&'a String>,
-    /// The user's DNS rules and the tailnet's.
+    /// The user's DNS rules, the tailnet's and NetBird's.
     rules: HashSet<String>,
-    /// The tailnet's own names: while it is reached, in this situation, and in any.
+    /// NetBird's own records: each for its name alone, or ("*.dev.lan") for every name under one.
+    records: HashSet<String>,
+    /// The tailnet's own names and NetBird's: while they are reached, in this situation, and in any.
     now: Vec<String>,
     ever: Vec<String>,
 }
@@ -1135,11 +1176,17 @@ impl<'a> Owners<'a> {
         let sent = |s: &'a Setup| s.with_destinations().into_iter().flat_map(|r| &r.destinations);
         // Only what the setup here sends can lose its route.
         let networks = sent(current).filter(|d| ipv4(d).is_some()).map(|d| (d, Ranges::new([d])));
+        let netbirds = |s: &'a Setup| {
+            let on = s.prefs.netbird_dns && s.home.netbird && s.home.netbird_ready();
+            s.home.nb_dns.iter().filter(move |_| on)
+        };
         let rules = both.into_iter().flat_map(|s| {
             let own = s.prefs.dns_rules.iter().map(|r| r.names.clone());
             let tailnets = s.home.ts_dns.iter().flat_map(|t| t.routes.iter().map(|r| r.names.clone()));
-            own.chain(tailnets)
+            own.chain(tailnets).chain(netbirds(s).filter(|r| !r.servers.is_empty()).map(|r| r.names.clone()))
         });
+        let records = both.into_iter().flat_map(netbirds).filter(|r| r.servers.is_empty()).map(|r| r.names.clone());
+        let nb_names = || both.into_iter().flat_map(|s| NbNames::new(s).domains);
         let reached = both.into_iter().filter(|s| s.home.tailscale);
         let allowed = |s: &Setup| compiler::ts_domains(&s.home, s.home.ts_suffix_allowed.as_deref());
         Owners {
@@ -1148,8 +1195,9 @@ impl<'a> Owners<'a> {
             networks: networks.collect(),
             home: reached.clone().flat_map(|s| &s.home.domains).collect(),
             rules: rules.collect(),
-            now: reached.flat_map(|s| compiler::ts_domains(&s.home, at.suffix.as_deref())).collect(),
-            ever: both.into_iter().flat_map(allowed).collect(),
+            records: records.collect(),
+            now: reached.flat_map(|s| compiler::ts_domains(&s.home, at.suffix.as_deref())).chain(nb_names()).collect(),
+            ever: both.into_iter().flat_map(allowed).chain(nb_names()).collect(),
         }
     }
 
@@ -1165,9 +1213,12 @@ impl<'a> Owners<'a> {
             if self.home.contains(&own()) {
                 return Who::Home;
             }
-            if self.rules.contains(e) {
-                // The tailnet's own names stay its own, ahead of any rule.
-                return if below(&self.now) { Who::Home } else { Who::Rule(own()) };
+            let record = if e == m { own() } else { format!("*.{e}") };
+            for rule in [record, own()] {
+                if self.records.contains(&rule) && (e == m || rule.starts_with('*')) || self.rules.contains(&rule) {
+                    // The tailnet's own names, and NetBird's, stay theirs, ahead of any rule.
+                    return if below(&self.now) { Who::Home } else { Who::Rule(rule) };
+                }
             }
             if self.sites.contains(e) {
                 return Who::Site(own());
@@ -1239,15 +1290,19 @@ impl Classes {
         let mut programs: Vec<_> = classes(groups, sig).into_iter().map(program).collect();
         programs.push((Program::ping(), vec![]));
 
-        let (exact, below) = (index(&lists.exact), index(&lists.under));
-        let roots: BTreeSet<&str> = exact.keys().chain(below.keys()).copied().collect();
+        let (exact, under, below) = (index(&lists.exact), index(&lists.under), index(&lists.below));
+        // A name under a rule's name meets the same rules as that name, but where a rule is for the name alone or only for
+        // those under it: there one is walked too.
+        let inner = exact.keys().filter(|n| endings(n).any(|e| under.contains_key(e))).chain(below.keys());
+        let inner: Vec<String> = inner.map(|n| format!("unbraid-check.{n}")).collect();
+        let named = exact.keys().chain(under.keys()).chain(below.keys()).copied();
+        let roots: BTreeSet<&str> = named.chain(inner.iter().map(String::as_str)).collect();
         let example = |n| if n == 0 { "unbraid-check.example".into() } else { format!("unbraid-check-{n}.t{n}") };
         let top = fresh(example, |n| endings(n).any(|e| roots.contains(e)));
-        // A name under a rule's name meets the same rules as that name: every list the compiler writes takes a name with
-        // the names under it, but the sign-in host while Tailscale waits, whose names are walked without that rule too.
         let sig = |n: &&str| {
-            let suffixes: BTreeSet<usize> = endings(n).filter_map(|e| below.get(e)).flatten().copied().collect();
-            (exact.get(n).cloned().unwrap_or_default(), suffixes)
+            let suffixes: BTreeSet<usize> = endings(n).filter_map(|e| under.get(e)).flatten().copied().collect();
+            let inside: BTreeSet<usize> = endings(n).skip(1).filter_map(|e| below.get(e)).flatten().copied().collect();
+            (exact.get(n).cloned().unwrap_or_default(), suffixes, inside)
         };
         let of_names = classes([&*top].into_iter().chain(roots), sig)
             .into_iter()
@@ -1306,21 +1361,21 @@ fn say(found: &mut Found, phase: usize, who: BTreeSet<Who>, l: Loss) {
 
 /// What restoring `next` over `current` makes weaker, class by class, in every situation; none when a config can't be built
 /// or walked. Paid from `budget`: what it can't pay for is left out and [`Found::cut`] set.
-fn found(current: &Setup, next: &Setup, kin: &Kin, budget: &mut Budget) -> Option<Found> {
+fn found(current: &Setup, next: &Setup, kin: &Kin, budget: &mut Budget, nb_nets: &NbNets) -> Option<Found> {
     let both = [current, next];
     let cut = |f: Found| Some(Found { cut: true, ..f });
     // Too large to hold and walk, or more app choices than are checked: said so before anything is built.
-    let many = |s: &&Setup| s.apps.len().max(s.prefs.filter.apps.len()) > MAX_APPS || size(s) > MAX_ENTRIES;
+    let many = |s: &&Setup| s.apps.len().max(s.prefs.filter.apps.len()) > MAX_APPS || size(s, nb_nets) > MAX_ENTRIES;
     let mut found = Found::default();
     if both.iter().any(many) {
         return cut(found);
     }
     let waits = |s: &&Setup| s.routes.iter().any(|r| s.needs_config(r).is_some());
     let phases: &[bool] = if both.iter().any(waits) { &[false, true] } else { &[false] };
-    let sits = situations(current, next);
+    let sits = situations(current, next, nb_nets);
     // One situation at a time, so only its configs are held.
     for at in &sits {
-        if !budget.take(phases.len() * (size(current) + size(next)) as usize) {
+        if !budget.take(phases.len() * (size(current, nb_nets) + size(next, nb_nets)) as usize) {
             return cut(found);
         }
         let mut lists = Lists::default();
@@ -1446,7 +1501,10 @@ fn found(current: &Setup, next: &Setup, kin: &Kin, budget: &mut Budget) -> Optio
                 let (own, pe) = own_asks.get(ask).zip(pe_asks.get(ask)).unwrap_or((&own, &pe));
                 for (i, d) in d.iter().enumerate() {
                     for l in &d.losses {
-                        say(&mut found, i, who(n, p, d, &own[i], &pe[i], &place, *l), *l);
+                        let who = who(n, p, d, &own[i], &pe[i], &place, *l);
+                        let left = *l == Loss::ToDirect && !d.losses.contains(&Loss::Unblocked);
+                        found.left_home |= i == 0 && left && who.contains(&Who::Home);
+                        say(&mut found, i, who, *l);
                     }
                 }
             }
@@ -1479,9 +1537,10 @@ fn note(text: impl Into<String>) -> Note {
 }
 
 /// What restoring `next` over `current` makes weaker, in a few sentences. `one`: the keys of the apps that run as one
-/// program with an app, the one that leads first ([`crate::apps::sharing`]). Slow for a large setup.
-pub fn notes(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
-    check(current, next, one, &mut Budget::default()).into_iter().map(|n| n.text).collect()
+/// program with an app, the one that leads first ([`crate::apps::sharing`]). `nb_nets`: the networks NetBird reported.
+/// Slow for a large setup.
+pub fn notes(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, nb_nets: &NbNets) -> Vec<String> {
+    check(current, next, one, &mut Budget::default(), nb_nets).into_iter().map(|n| n.text).collect()
 }
 
 /// What the computer runs on a network of `kind` after `s`: the setup the switch by network makes of it there. A
@@ -1551,7 +1610,13 @@ fn pairs(current: &Setup, next: &Setup) -> Vec<(String, Setup, Setup)> {
 
 /// [`notes`], paid from one `budget`: settings that are not per connection compared directly, then what each connection
 /// gets, then the same for every other pair of setups the computer can run, under the sentence that says when.
-fn check(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, budget: &mut Budget) -> Vec<Note> {
+fn check(
+    current: &Setup,
+    next: &Setup,
+    one: &dyn Fn(&str) -> Vec<String>,
+    budget: &mut Budget,
+    nb_nets: &NbNets,
+) -> Vec<Note> {
     let mut out = vec![];
     let (was, now) = (current.prefs.filter.servers(), next.prefs.filter.servers());
     let off = !was.is_empty() && now.is_empty();
@@ -1560,7 +1625,12 @@ fn check(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, budge
         let what = if was.is_empty() { "is added:" } else { "changes to" };
         out.push(note(format!("The DNS filter {what} {names}.")));
     }
-    out.extend(exit_changes(current, next).into_iter().chain(rule_changes(current, next)).map(note));
+    // More app choices than are checked: said below.
+    let kin = if current.untouched() { None } else { Kin::of([current, next], one) };
+    let moved = |a: &Setup, b: &Setup| kin.as_ref().map(|k| moved_exits(a, b, k)).unwrap_or_default();
+    let changes =
+        exit_changes(current, next).into_iter().chain(moved(current, next)).chain(rule_changes(current, next));
+    out.extend(changes.map(note));
     let wifi = wifi_note(current, next).map(note);
     let mut first = vec![];
     // A new install's placeholder isn't the user's: there is no traffic to compare.
@@ -1568,9 +1638,8 @@ fn check(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, budge
         first.extend(off.then(|| note(FILTER_OFF)));
         return first.into_iter().chain(out).chain(wifi).collect();
     }
-    let kin = Kin::of([current, next], one);
     let mut found = |a: &Setup, b: &Setup| match &kin {
-        Some(kin) => found(a, b, kin, budget),
+        Some(kin) => found(a, b, kin, budget, nb_nets),
         None => Some(Found { cut: true, ..Found::default() }),
     };
     let own = found(current, next);
@@ -1592,7 +1661,7 @@ fn check(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, budge
     out.extend(said.into_iter().chain(way_changes(current, next)));
     for (when, f, a, b) in &others {
         let said = traffic(f, a).into_iter().filter(|n| n.text != FILTER_OFF);
-        let said: Vec<Note> = said.chain(way_changes(a, b)).collect();
+        let said: Vec<Note> = moved(a, b).into_iter().map(note).chain(said).chain(way_changes(a, b)).collect();
         if !said.is_empty() {
             out.push(note(when));
             out.extend(said);
@@ -1604,7 +1673,7 @@ fn check(current: &Setup, next: &Setup, one: &dyn Fn(&str) -> Vec<String>, budge
 }
 
 /// What stays a VPN route by the exits, but hides less: a default that a proxy on this computer carries now, and routes in
-/// use that no longer go through another one first.
+/// use that no longer go through another one first, or would go through a proxy there.
 fn way_changes(current: &Setup, next: &Setup) -> Vec<Note> {
     let proxy = |s: &Setup| s.route(Some(&s.default_route)).map(|r| r.socks5.is_some());
     let to_proxy = proxy(current) == Some(false) && proxy(next) == Some(true);
@@ -1623,6 +1692,28 @@ fn way_changes(current: &Setup, next: &Setup) -> Vec<Note> {
         let (go, its) = if straight.len() == 1 { ("goes", "its server sees") } else { ("go", "their servers see") };
         let names = list(&straight);
         out.push(note(format!("{names} no longer {go} through another route first (Via), so {its} your own address.")));
+    }
+    // The first hop was a VPN: a route whose Via worked, through anything but a proxy.
+    let first =
+        |s: &Setup, id: &str| s.route(Some(id)).and_then(|r| s.route(r.via.as_deref())).map(|e| e.socks5.is_some());
+    let by_vpn = |r: &&Route| {
+        let was = current.route(Some(&r.id));
+        first(current, &r.id) == Some(false) && was.is_some_and(|r| current.via_problem(r).is_none())
+    };
+    let to_proxy: Vec<String> = next
+        .active_routes()
+        .into_iter()
+        .filter(|r| first(next, &r.id) == Some(true))
+        .filter(by_vpn)
+        .map(|r| label(&r.name(), "a route with no visible name"))
+        .collect();
+    if !to_proxy.is_empty() {
+        let them = if to_proxy.len() == 1 { "it" } else { "them" };
+        out.push(note(format!(
+            "{} would go through a proxy on this computer first (Via) instead of a VPN. unbraid can't do that, so what \
+             uses {them} stays blocked.",
+            list(&to_proxy)
+        )));
     }
     out
 }
@@ -1824,7 +1915,7 @@ fn exit(key: String, v: &OwnServer) -> Exit {
 /// Every own server, every route through one (it runs its own copy) and the home tunnel; none waiting for its config.
 fn exits(s: &Setup) -> Vec<Exit> {
     let servers = s.servers.iter().filter(|v| !v.keyless).map(|v| exit(format!("s:{}", v.id), v));
-    let own = s.routes.iter().filter(|r| r.imported() && r.ts_exit.is_none() && s.needs_config(r).is_none());
+    let own = s.routes.iter().filter(|r| r.own_server() && s.needs_config(r).is_none());
     let own = own.map(|r| exit(format!("r:{}", r.id), &r.server()));
     let home = s.home.wg.iter().map(|w| {
         let v = OwnServer {
@@ -1895,8 +1986,114 @@ fn exit_changes(current: &Setup, next: &Setup) -> IndexSet<String> {
     out
 }
 
-/// Your own DNS rules added, removed, or answered by another server or sent through another tunnel: a rule takes a name off
-/// every website and app rule, so a change of one moves traffic as a change of a route does.
+/// Whether two Tailscale exit nodes, as addresses or names, can't be one device. An address and a name may be.
+fn other_device(a: &str, b: &str) -> bool {
+    match (ipv4(a), ipv4(b)) {
+        (Some(a), Some(b)) => a != b,
+        (None, None) => !a.contains(':') && !b.contains(':') && !same_name(a, b),
+        _ => false,
+    }
+}
+
+/// Whether two device names are one, whole or without their tailnet's.
+fn same_name(a: &str, b: &str) -> bool {
+    let first = |n: &str| n.split('.').next().unwrap_or(n).to_lowercase();
+    first(a) == first(b)
+}
+
+/// The Tailscale or NetBird device route `r` exits through: its address or network ID, and the name it was picked by.
+fn device(r: &Route) -> (&str, Option<&str>) {
+    match &r.ts_exit {
+        Some(ip) => (ip, r.ts_name.as_deref()),
+        None => (r.nb_exit.as_deref().unwrap_or(""), r.nb_name.as_deref()),
+    }
+}
+
+/// "box instead of nas": each device by its name, or by its address or ID when the names look the same.
+fn devices(was: &Route, now: &Route) -> String {
+    let id = |r: &Route| label(&shown(device(r).0), "one with no visible name");
+    let named = |r: &Route| label(&shown(device(r).1.unwrap_or("")), &id(r));
+    let (from, to) = (named(was), named(now));
+    let (from, to) = if from == to { (id(was), id(now)) } else { (from, to) };
+    format!("{to} instead of {from}")
+}
+
+/// What goes out through one Tailscale or NetBird device and after the restore through another: the same tunnel either
+/// way, so the walk sees no change. First each route that keeps its id; then the default, apps and websites that end up on
+/// a route with another id, as two computers' routes have, in one sentence for each network.
+fn moved_exits(current: &Setup, next: &Setup, kin: &Kin) -> Vec<String> {
+    let mut out = vec![];
+    for n in next.routes.iter().filter(|r| r.mesh_exit()) {
+        let Some(c) = current.route(Some(&n.id)).filter(|c| c.mesh_exit() && c.source() == n.source()) else {
+            continue;
+        };
+        let ((was, was_name), (now, now_name)) = (device(c), device(n));
+        // Saved by its address on one side and typed by its name on the other.
+        let one = |ip: &str, name: Option<&str>, typed: &str| {
+            ipv4(ip).is_some() && ipv4(typed).is_none() && name.is_some_and(|n| same_name(n, typed))
+        };
+        let same = if n.nb_exit.is_some() {
+            was == now
+        } else {
+            was.eq_ignore_ascii_case(now) || one(was, was_name, now) || one(now, now_name, was)
+        };
+        if !same {
+            let name = shown(&label(&n.name(), &n.source()));
+            out.push(format!("\"{name}\" exits through another {} device: {}.", n.source(), devices(c, n)));
+        }
+    }
+
+    // Each network has one device in use: a route on another is blocked, as is one with a Via.
+    let exits = |s: &Setup| -> HashMap<String, Route> {
+        let others = s.other_nodes();
+        let used = s.active_routes().into_iter().filter(|r| r.mesh_exit() && r.via.is_none());
+        used.filter(|r| !others.contains_key(&r.id)).map(|r| (r.id.clone(), r.clone())).collect()
+    };
+    let (before, after) = (exits(current), exits(next));
+    let moved = |a: &str, b: &str| -> Option<(&Route, &Route)> {
+        let (was, now) = (before.get(a)?, after.get(b)?);
+        let other = match (&was.ts_exit, &now.ts_exit) {
+            (Some(x), Some(y)) => other_device(x, y),
+            (None, None) => was.nb_exit != now.nb_exit,
+            _ => false,
+        };
+        (a != b && other).then_some((was, now))
+    };
+    let default = moved(&current.default_route, &next.default_route);
+    // Apps of one program go by the route of the one that leads.
+    let groups: IndexSet<Vec<String>> = current.apps.keys().chain(next.apps.keys()).map(|k| kin.group(k)).collect();
+    let route = |s: &Setup, g: &[String]| kin.lead(g, s).map_or(s.default_route.clone(), |k| s.route_of(k));
+    let apps: Vec<_> = groups.iter().filter_map(|g| moved(&route(current, g), &route(next, g))).collect();
+    // A name under a domain of the tailnet's you allowed is the tailnet's to answer. Each other one goes by the closest rule.
+    let was = sites::applied(current, current.home.ts_suffix_allowed.as_deref());
+    let now = sites::applied(next, next.home.ts_suffix_allowed.as_deref());
+    let names: IndexSet<&str> = was.keys().chain(now.keys()).copied().collect();
+    let site = |name: &&str| {
+        let closest = |rules: &IndexMap<&str, &str>| endings(name).find_map(|e| rules.get(e).map(|id| id.to_string()));
+        moved(&closest(&was)?, &closest(&now)?)
+    };
+    let sites: Vec<_> = names.iter().filter_map(site).collect();
+    let mut said = IndexSet::new();
+    for (from, to) in default.iter().chain(&apps).chain(&sites) {
+        let network = from.source();
+        if !said.insert(network.clone()) {
+            continue;
+        }
+        let of = |all: &[(&Route, &Route)]| all.iter().filter(|(r, _)| r.source() == network).count();
+        let (main, n, m) = (of(default.as_slice()), of(&apps), of(&sites));
+        let mut what: Vec<String> = vec![];
+        what.extend((main > 0).then(|| "The default route".into()));
+        what.extend((n > 0).then(|| count(n, "app")));
+        what.extend((m > 0).then(|| count(m, "website")));
+        let exit = if main + n + m == 1 { "exits" } else { "exit" };
+        out.push(format!("{} {exit} through another {network} device: {}.", list(&what), devices(from, to)));
+    }
+    out
+}
+
+/// The switches for the networks' own DNS rules, and your own rules added, removed, or answered by another server or sent
+/// through another tunnel: a rule takes a name off every website and app rule, so a change of one moves traffic as a change
+/// of a route does.
 fn rule_changes(current: &Setup, next: &Setup) -> Vec<String> {
     let (was, now) = (&current.prefs.dns_rules, &next.prefs.dns_rules);
     let same = |rules: &[DnsRule], r: &DnsRule| rules.iter().find(|x| x.names == r.names).cloned();
@@ -1908,7 +2105,13 @@ fn rule_changes(current: &Setup, next: &Setup) -> Vec<String> {
     let removed = names(was, &|r| same(now, r).is_none()).map(|(n, l)| format!("{n} removed: {l}."));
     let changed = names(now, &|r| same(was, r).is_some_and(|x| x != *r))
         .map(|(n, l)| format!("{n} answered by another server or through another tunnel now: {l}."));
-    [added, removed, changed].into_iter().flatten().collect()
+    let switch = |is: fn(&Setup) -> bool, whose: &str| {
+        let on = if is(next) { "on" } else { "off" };
+        (is(current) != is(next)).then(|| format!("In Local names, \"Use your {whose} rules\" is turned {on}."))
+    };
+    let tailnet = switch(|s| s.prefs.tailnet_dns, "tailnet's");
+    let netbird = switch(|s| s.prefs.netbird_dns, "NetBird network's");
+    [tailnet, netbird, added, removed, changed].into_iter().flatten().collect()
 }
 
 /// Provider settings that block more, or choose more carefully, turned off for a provider `next` has routes on. A blocking
@@ -2026,7 +2229,8 @@ fn traffic_notes(found: &Found, current: &Setup, filter_off: bool) -> Vec<Note> 
         sentence(who, before, |several| if several { many } else { single }.to_string())
     };
 
-    let direct = with(Loss::ToDirect);
+    let mut direct = with(Loss::ToDirect);
+    direct.extend(found.left_home.then_some(Who::Home));
     if direct.contains(&Who::Default) {
         let name = current.route(Some(&current.default_route)).map(|r| label(&r.name(), "a VPN"));
         let name = name.unwrap_or_else(|| "a VPN".into());

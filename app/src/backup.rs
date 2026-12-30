@@ -13,6 +13,7 @@
 //! What is sealed is JSON with the setup under `linux` ([`Contents`]). The other apps keep theirs under `setup` (Android)
 //! and `mac`: they name apps in ways that mean nothing here, so those files are refused by name.
 
+use crate::compiler::NbNets;
 use crate::model::{
     BLOCK, CABLE, DIRECT, Home, Location, MAX_PROFILES, MAX_WIFI_RULES, OwnServer, Route, Server, Setup, Socks5Profile,
     SsProfile, VERSION, WIFI, WITH_NETBIRD, WgPeer, is_ipv4, take_graphemes, wifi_name,
@@ -890,13 +891,14 @@ pub struct Review {
     pub notes: Vec<String>,
 }
 
-/// Slow for a large setup: never on the window's thread.
-pub fn review(here: &Setup, c: &Contents, keep: bool, now: i64) -> Review {
+/// `nb_nets`: the networks NetBird reported here ([`crate::store::Store::nb_nets`]). Slow for a large setup: never on the
+/// window's thread.
+pub fn review(here: &Setup, c: &Contents, keep: bool, now: i64, nb_nets: &NbNets) -> Review {
     let plain = restored(here, c, false, now).expect("only keeping can lack room");
     let kept = restored(here, c, true, now).filter(|_| !here.untouched());
     let target = kept.as_ref().filter(|_| keep).unwrap_or(&plain);
     Review {
-        notes: restore_traffic::notes(here, target, &apps::sharing),
+        notes: restore_traffic::notes(here, target, &apps::sharing, nb_nets),
         here: here.clone(),
         weak: weak(&plain, here),
         keep_as: kept.as_ref().and_then(|s| Some(s.profiles.last()?.name.clone())),

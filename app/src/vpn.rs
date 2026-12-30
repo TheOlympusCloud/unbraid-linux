@@ -1206,7 +1206,7 @@ impl Session {
         let Some(account) = setup.home.nb_account() else { return NbNets::default() };
         match &self.nb_nets {
             Some((of, nets)) if *of == account => nets.clone(),
-            _ => self.store.nb_map(&account).map(|t| NbStatus::parse(&t).networks()).unwrap_or_default(),
+            _ => self.store.nb_nets(setup),
         }
     }
 

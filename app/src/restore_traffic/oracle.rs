@@ -762,7 +762,8 @@ fn agree(a: &Setup, b: &Setup, at: &str) -> bool {
         )
     };
     let at = format!("{at}: {}\n -> {}", shown(a), shown(b));
-    let found = found(a, b, &Kin::of([a, b], &kin).unwrap(), &mut Budget::new(u64::MAX)).expect(&at);
+    let found =
+        found(a, b, &Kin::of([a, b], &kin).unwrap(), &mut Budget::new(u64::MAX), &NbNets::default()).expect(&at);
     let [now, later, given] = expected(a, b);
     assert_eq!(now, found.losses, "now, {at}");
     assert_eq!(later, found.later, "later, {at}");
@@ -848,7 +849,7 @@ fn the_known_cases_agree() {
     ];
     for (n, (a, b, loss)) in cases.iter().enumerate() {
         assert!(agree(a, b, &format!("case {n}")), "case {n}");
-        let found = found(a, b, &Kin::default(), &mut Budget::default()).unwrap();
+        let found = found(a, b, &Kin::default(), &mut Budget::default(), &NbNets::default()).unwrap();
         assert!(found.losses.values().any(|l| l.contains(loss)), "case {n}: {found:?}");
     }
     // An app set to Direct that runs as the program of one that leads: it changes nothing.
@@ -890,15 +891,22 @@ fn names_and_ranges_match_as_the_engine_matches_them() {
     };
     for (list, names) in lists.under.iter().filter(|(l, _)| !l.is_empty()) {
         for probe in list.iter().flat_map(around) {
-            let walk = named(vec![Test::Name { exact: none(), under: names.clone() }], &probe);
+            let walk = named(vec![Test::Name { exact: none(), under: names.clone(), below: none() }], &probe);
             asked.insert((rule("domain_suffix", list), probe, walk));
         }
     }
     for (list, names) in lists.exact.iter().filter(|(l, _)| !l.is_empty()) {
         for probe in list.iter().flat_map(around) {
-            let walk = named(vec![Test::Name { exact: names.clone(), under: none() }], &probe);
+            let walk = named(vec![Test::Name { exact: names.clone(), under: none(), below: none() }], &probe);
             asked.insert((rule("domain", list), probe, walk));
         }
+    }
+    // Only the names under one, as NetBird's "*.dev.lan" is written.
+    let dotted = vec![".dev.lan".to_string()];
+    for probe in around(&"dev.lan".into()) {
+        let names: Names = Rc::new(["dev.lan".to_string()].into());
+        let walk = named(vec![Test::Name { exact: none(), under: none(), below: names }], &probe);
+        asked.insert((rule("domain_suffix", &dotted), probe, walk));
     }
     for (list, ranges) in &lists.ranges {
         for ip in list.iter().flat_map(edges) {

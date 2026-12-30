@@ -626,7 +626,8 @@ impl Ui {
         let Some(a) = ask else { return };
         let ui = self.clone();
         self.rt().spawn_blocking(move || {
-            let r = backup::review(&a.here, &a.backup, a.keep, chrono::Utc::now().timestamp_millis());
+            let nets = ui.store().nb_nets(&a.here);
+            let r = backup::review(&a.here, &a.backup, a.keep, chrono::Utc::now().timestamp_millis(), &nets);
             ui.backup.send_modify(|f| f.gate.answer(&a, r));
         });
     }
@@ -652,11 +653,12 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::backup::tests::{full, through_file};
+    use crate::compiler::NbNets;
     use crate::model::{BLOCK, DIRECT, Location, OwnServer, Profile};
     use crate::ui::tests::{World, base, until, world};
 
     fn check(a: &Ask) -> Review {
-        backup::review(&a.here, &a.backup, a.keep, 0)
+        backup::review(&a.here, &a.backup, a.keep, 0, &NbNets::default())
     }
 
     /// A review counts for the backup, setup and choice it was asked for, and for no other.
@@ -803,7 +805,7 @@ mod tests {
     fn a_restore_never_overwrites_a_later_change() {
         let w = world(base(), &[]);
         let c = through_file(&full(), true);
-        let r = backup::review(&w.setup(), &c, false, 0);
+        let r = backup::review(&w.setup(), &c, false, 0, &NbNets::default());
         w.ui.store().update(|s| Setup { default_route: "us".into(), ..s.clone() });
         assert_eq!(Err(BUSY.to_string()), w.ui.restore(&r));
         assert_eq!(Setup { default_route: "us".into(), ..base() }, w.setup());
@@ -827,7 +829,7 @@ mod tests {
             ..base()
         };
         let now = chrono::Utc::now().timestamp_millis();
-        let r = backup::review(&w.setup(), &through_file(&from, true), false, now);
+        let r = backup::review(&w.setup(), &through_file(&from, true), false, now, &NbNets::default());
         w.ui.disclosed.send_replace(true);
         w.ui.restore(&r).unwrap();
         let reads = || {
