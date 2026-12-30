@@ -191,10 +191,16 @@ component Braid inherits Rectangle {
             alignment: end;
             spacing: 8px;
             cross-axis-alignment: center;
-            Caption {
-                text: exit.label;
-                color: Ink.text;
-                overflow: elide;
+            // Over a strand that passes behind it.
+            Rectangle {
+                background: Ink.ground;
+                HorizontalLayout {
+                    Caption {
+                        text: exit.label;
+                        color: Ink.text;
+                        overflow: elide;
+                    }
+                }
             }
             RouteMark {
                 code: exit.code;
@@ -478,7 +484,14 @@ component WelcomeBody inherits Rectangle {
                 Rectangle {
                     height: 40px;
                 }
-                Braid { }
+                // At the size it is drawn for, in the middle: as wide as the card it would be cut off below.
+                Rectangle {
+                    height: 230px;
+                    Braid {
+                        x: (parent.width - self.width) / 2;
+                        width: min(342px, parent.width);
+                    }
+                }
             }
             if root.page == 1: VerticalLayout {
                 Lead {

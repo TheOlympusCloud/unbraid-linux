@@ -215,9 +215,9 @@ fn welcome_as_approved() {
     assert_eq!(GROUND, at(&px, 1280, 100, 400), "the window's ground");
     assert_eq!(SURFACE_HIGH, at(&px, 1280, 640, 24), "the card's edge");
     assert_eq!(ACCENT, at(&px, 1280, 880, 738), "Next, in the accent");
-    assert_eq!(SURFACE_TOP, at(&px, 1280, 390, 452), "the computer the strands leave");
-    assert_eq!(ACCENT, at(&px, 1280, 906, 321), "the accent strand ends at the top exit");
-    assert_eq!(BLUE, at(&px, 1280, 906, 452), "the blue one at the middle exit");
+    assert_eq!(SURFACE_TOP, at(&px, 1280, 485, 382), "the computer the strands leave");
+    assert_eq!(ACCENT, at(&px, 1280, 790, 301), "the accent strand ends at the top exit");
+    assert_eq!(BLUE, at(&px, 1280, 790, 382), "the blue one at the middle exit");
     Ink::get(&w).set_light(true);
     let px = render(&w, 1280, 800, &dir.join("welcome-light.png"));
     assert_eq!([0xf5, 0xf2, 0xee], at(&px, 1280, 100, 400), "the light ground");
@@ -307,7 +307,7 @@ fn skip_back_and_links() {
     assert_eq!(BAR, at(&px, 1280, 640, 512), "Esc steps back to the four places");
     click(w.window(), 798.0, 736.0);
     let px = render(&w, 1280, 800, &dir);
-    assert_eq!(SURFACE_TOP, at(&px, 1280, 390, 452), "Back steps back to the idea");
+    assert_eq!(SURFACE_TOP, at(&px, 1280, 485, 382), "Back steps back to the idea");
     std::fs::remove_file(dir).ok();
 }
 
