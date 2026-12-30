@@ -120,7 +120,10 @@ fn change(was: &OwnServer, new: &OwnServer) -> Option<String> {
         return Some(if key { says + &keys } else { says });
     }
     if let (Some(old), Some(new)) = (&was.ss, &new.ss) {
-        let [old, new] = [old, new].map(|s| format!("{}:{}", s.server, s.port));
+        let [old, new] = [old, new].map(|s| {
+            let host = if s.server.contains(':') { format!("[{}]", s.server) } else { s.server.clone() };
+            format!("{host}:{}", s.port)
+        });
         return (old != new).then(|| says("Shadowsocks address", &old, &new));
     }
     if let (Some(_), Some(new)) = (&was.ovpn, &new.ovpn) {
@@ -653,6 +656,9 @@ mod tests {
         assert!(d.import().is_some());
         d.edited("Office", "", "", &link("aes-256-gcm", "198.51.100.5:8388"), "", "");
         assert!(d.import().is_none() && prompt(&d).warning.contains("New: 198.51.100.5:8388"));
+        // An IPv6 address keeps its brackets, or its port would read as part of it.
+        d.edited("Office", "", "", &link("aes-256-gcm", "[2001:db8::2]:8388"), "", "");
+        assert!(d.import().is_none() && prompt(&d).warning.ends_with("New: [2001:db8::2]:8388"));
     }
 
     /// A backup keeps only an OpenVPN server's name, so where the file connects is always said.
