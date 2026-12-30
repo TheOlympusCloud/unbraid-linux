@@ -1495,7 +1495,28 @@ mod tests {
                 }
             }
         }
-        lock().ndt = None;
+        // Between two phases of a run (here as it shares what is tested with the rest): asked again, unless agreed to.
+        let run = Arc::new(Combined {
+            mine: ATTEMPT.load(Ordering::SeqCst),
+            ndt: ndt7::Run::default(),
+            id: 1,
+            epoch: 0,
+            setup: Setup::default(),
+            record_as: IndexMap::new(),
+            legs: vec![],
+        });
+        for (metered, agreed) in [(false, false), (false, true), (true, true), (true, false)] {
+            live().metered.store(metered, Ordering::SeqCst);
+            lock().armed = None;
+            TOGETHER.send_replace(Some(all_of(Preparing, agreed)));
+            let goes = run.goes_on(Download);
+            live().metered.store(false, Ordering::SeqCst);
+            let asks = metered && !agreed;
+            let after = TOGETHER.borrow().clone().unwrap();
+            assert_eq!((!asks, asks), (goes, lock().armed.is_some()), "{metered} {agreed}");
+            assert_eq!((if asks { Deciding } else { Download }, asks || agreed), (after.phase, after.metered));
+        }
+        (lock().armed, lock().ndt) = (None, None);
         TOGETHER.send_replace(None);
     }
 

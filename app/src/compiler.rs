@@ -2601,6 +2601,16 @@ PersistentKeepalive = 25
         let refused = strings(&rules(&c)[0]["inbound"]);
         assert_eq!(endpoint_tags(&c), refused);
         assert_eq!(strs(&["r-nl", "r-us", "r-it", "r-o1", "home-ts"]), refused);
+        // Each of the two routes on one endpoint has a user of its own there, so a test of both tells them apart.
+        let probe = single(c["inbounds"].as_array().unwrap(), |i| i["tag"] == PROBE);
+        let users: Vec<&str> =
+            probe["users"].as_array().unwrap().iter().map(|u| u["username"].as_str().unwrap()).collect();
+        for user in ["o1", "o2"].map(|id| crate::speed_test::route_user("r-o1", id)) {
+            assert!(users.contains(&user.as_str()), "{user}: {users:?}");
+            let way = single(rules(&c), |r| r["action"] != "resolve" && has(&r["auth_user"], &user));
+            assert_eq!("r-o1", way["outbound"]);
+        }
+        assert!(!users.contains(&crate::speed_test::route_user("r-nl", "nl").as_str()), "alone on its tunnel");
     }
 
     /// A route without a tunnel refuses its apps' connections and lookups; the other routes keep running.

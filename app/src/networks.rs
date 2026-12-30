@@ -1,6 +1,7 @@
 //! The network the computer is on, as NetworkManager knows it: its kind, and a Wi-Fi's name and security. What switches
-//! profiles by itself ([`crate::auto_switch`]) and pauses the home tunnel ([`crate::vpn::home_pause`]) goes by it. Names
-//! stay in the app and its settings: never in the engine's config, the log or a notification.
+//! profiles by itself ([`crate::auto_switch`]) and pauses the home tunnel ([`crate::vpn::home_pause`]) goes by it, and
+//! blocked routes are tried again once a network's sign-in page is done. Names stay in the app and its settings: never
+//! in the engine's config, the log or a notification.
 
 use crate::model::{CABLE, Home, Setup, WIFI, wifi_name};
 use crate::{net, speed_test, vpn};

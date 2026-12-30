@@ -5129,6 +5129,12 @@ mod tests {
 
         assert!(s.install(&setup, &good, &accounts, false).await);
         assert!(s.ts.is_some());
+        // Blocked, an exit has no tunnel to test or count; Tailscale runs on.
+        assert_eq!(Some(TS_TAG.to_string()), s.live.tag("ts"));
+        let blocked = [("ts".to_string(), Error::State("blocked".into()))].into();
+        assert!(s.install(&setup, &Picked { blocked, ..picked(None) }, &accounts, false).await);
+        assert_eq!((None, true), (s.live.tag("ts"), s.live.tag("nl").is_some() && s.ts.is_some()));
+        assert!(s.install(&setup, &good, &accounts, false).await);
         // Nothing waits for a sign-in: noted, with no rule and no new start.
         let starts = s.starts;
         s.live.let_out.send_replace(Some(LetOut::new("/x/browser".into())));
@@ -6086,5 +6092,16 @@ mod tests {
         p.store.update(|_| with_pause());
         p.joins("My house", true);
         assert_eq!((vec![false], None), p.within(10).await);
+    }
+
+    /// A home tunnel that has only addresses of Tailscale's range never leaves them to the Wi-Fi: there is nothing to
+    /// pause, nor a pause to show.
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_of_tailscales_range_never_pauses() {
+        let mut s = with_pause();
+        s.home.wg.as_mut().unwrap().allowed_ips = vec!["100.64.0.0/10".into()];
+        let p = Pausing::new(s);
+        p.joins("My house", true);
+        assert_eq!((vec![], None), p.within(10).await);
     }
 }
