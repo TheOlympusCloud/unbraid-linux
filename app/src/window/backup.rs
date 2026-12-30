@@ -39,7 +39,8 @@ pub(super) fn show(win: &Win) {
     win.ui.review_backup();
     let connected = win.ui.live().state().phase == Phase::On;
     let here = app::store().current();
-    let v = flow_view(&win.ui.backup.borrow(), &here, &win.ui.sign_ins(), connected);
+    let to = win.ui.sign_ins();
+    let v = flow_view(&win.ui.backup.borrow(), &here, &to, connected);
     let mut last = win.backup.borrow_mut();
     if last.as_ref() == Some(&v) {
         return;

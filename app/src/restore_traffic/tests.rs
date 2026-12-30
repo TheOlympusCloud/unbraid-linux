@@ -1834,7 +1834,7 @@ fn a_first_hop_that_becomes_a_proxy_is_said() {
         s
     };
     let text = "Box 1 would go through a proxy on this computer first (Via) instead of a VPN. unbraid can't do that, so what \
-                uses it stays blocked.";
+                uses it will be blocked.";
     assert_eq!(vec![text], said(&via(Some("nl")), &via(Some("p"))));
     // Kept under the entry's own id too.
     let mut swapped = via(Some("nl"));

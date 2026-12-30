@@ -1711,7 +1711,7 @@ fn way_changes(current: &Setup, next: &Setup) -> Vec<Note> {
         let them = if to_proxy.len() == 1 { "it" } else { "them" };
         out.push(note(format!(
             "{} would go through a proxy on this computer first (Via) instead of a VPN. unbraid can't do that, so what \
-             uses {them} stays blocked.",
+             uses {them} will be blocked.",
             list(&to_proxy)
         )));
     }
