@@ -24,7 +24,7 @@ use unbraid::taildrop::Sending;
 use unbraid::ts_devices::{TsDevice, TsDirectory, TsOwner};
 use unbraid::ts_login::SignIn;
 use unbraid::ts_ping::{Ping, Reply};
-use unbraid::ui::importer::{self as ilogic, Draft};
+use unbraid::ui::importer::{self as ilogic, Draft, Notice};
 use unbraid::ui::settings::{self as logic, Act, End, Glyph};
 use unbraid::ui::status::Tone;
 use unbraid::updates::UpdateState;
@@ -548,10 +548,30 @@ fn a_proxys_page() {
     let shot = World::new().shot(false, true);
     let mut d = Draft::default();
     d.socks5(Some(&own));
-    d.warning = Some("ssh runs this proxy. unbraid will keep it on Direct, in every profile.".into());
+    let runs = "ssh runs this proxy. unbraid will keep it on Direct, in every profile.";
+    d.warning = Some(Notice { changed: None, other: Some(runs.into()) });
     ImporterPage::get(&shot).set_prompt(prompt(&ilogic::prompt(&d)));
     let px = render(&shot, 1280, 800, &shots_dir().join("settings-import-proxy.png"));
     assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the proxy's prompt");
+
+    // The longest notice: a restored server's config for another address, with another key.
+    let mut d = Draft::default();
+    d.file("wg", None);
+    let conf = |key: &str, host: &str| {
+        format!(
+            "[Interface]\nPrivateKey = {KEY}\nAddress = 10.8.0.2/32\n\n[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0\nEndpoint = {host}:51820"
+        )
+    };
+    let was = unbraid::wg_conf::parse(&conf(KEY, "a-long-name-for-a-server.office.example"), "Office").unwrap();
+    let own =
+        OwnServer { id: "w".into(), wg: Some(was), ovpn: None, ss: None, forti: None, socks5: None, keyless: false };
+    let new = conf("xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=", "another-long-name-for-it.office.example");
+    assert_eq!(None, d.picked(Some(&new), "office"));
+    d.renews(&own);
+    assert!(d.import().is_none() && d.warning.is_some());
+    ImporterPage::get(&shot).set_prompt(prompt(&ilogic::prompt(&d)));
+    let px = render(&shot, 1280, 800, &shots_dir().join("settings-import-changed.png"));
+    assert_eq!(SURFACE, at(&px, 1280, 640, 400), "the changed server's prompt");
 }
 
 /// Proton's page: its own list to sign in for, and the third-party one, which is turned on only after its question.

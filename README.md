@@ -606,7 +606,9 @@ with the restored setup.
 With *Keep my current setup* on, the setup in use stays as one more profile; your other profiles are replaced. Provider
 sign-ins on this computer stay; on a new one, sign in to each provider again. A server restored without its keys keeps
 its routes' apps offline until you give it its config again, in Settings, Providers & servers, or with `--for` as above.
-Choices for apps that aren't installed yet are kept for 30 days.
+If the config leads to another address, key or gateway than the backup kept, unbraid shows both and asks before it saves
+it (`--accept-changes` in a terminal); of an OpenVPN server a backup keeps only the name, so it always asks. Choices for
+apps that aren't installed yet are kept for 30 days.
 
 Backups made by the Android and Mac apps can't be restored here, nor this version's there: each names apps in its own
 way. [SECURITY.md](SECURITY.md#backup-files) describes the file.

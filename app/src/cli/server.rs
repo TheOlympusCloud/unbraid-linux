@@ -30,6 +30,9 @@ pub enum ServerCmd {
         /// Import it although its cipher is weak
         #[arg(long)]
         accept_weak: bool,
+        /// With --for: import it although it isn't at the address, or hasn't the key, that the backup kept
+        #[arg(long)]
+        accept_changes: bool,
         /// Give this saved server, restored from a backup without its keys, its config again
         #[arg(long = "for", value_name = "SERVER")]
         server: Option<String>,
@@ -49,6 +52,9 @@ pub enum ServerCmd {
         /// Import it although its cipher is weak
         #[arg(long)]
         accept_weak: bool,
+        /// With --for: import it although it isn't at the address, or hasn't the key, that the backup kept
+        #[arg(long)]
+        accept_changes: bool,
         /// Give this saved server, restored from a backup without its keys, its config again
         #[arg(long = "for", value_name = "SERVER")]
         server: Option<String>,
@@ -74,6 +80,9 @@ pub enum ServerCmd {
         /// Give this saved server, restored from a backup without its keys, its config again
         #[arg(long = "for", value_name = "SERVER")]
         server: Option<String>,
+        /// With --for: save it although its gateway, realm or certificates aren't those that the backup kept
+        #[arg(long)]
+        accept_changes: bool,
     },
     /// Save a SOCKS5 proxy that a program of yours runs on this computer (ssh -D, a proxy client)
     ///
@@ -252,17 +261,22 @@ fn save(ui: &Arc<Ui>, server: OwnServer, target: Option<OwnServer>) -> Reply {
     }
 }
 
-/// Imports what the importer's prompt `d` holds, as its Import button does: a weak cipher stops it once, unless
-/// `accept_weak`.
-fn import(ui: &Arc<Ui>, mut d: Draft, accept_weak: bool) -> Reply {
+/// Imports what the importer's prompt `d` holds, as its Import button does: a weak cipher stops it, unless `accept_weak`,
+/// and so does a server that isn't as the backup kept it, unless `accept_changes`.
+fn import(ui: &Arc<Ui>, mut d: Draft, accept_weak: bool, accept_changes: bool) -> Reply {
     let mut made = d.import();
-    if made.is_none() && d.error.is_none() && d.warning.is_some() && accept_weak {
-        made = d.import();
+    let mut again = vec![];
+    if let Some(n) = d.warning.as_ref().filter(|_| made.is_none() && d.error.is_none()) {
+        again.extend((n.changed.is_some() && !accept_changes).then_some("--accept-changes"));
+        again.extend((n.other.is_some() && !accept_weak).then_some("--accept-weak"));
+        if again.is_empty() {
+            made = d.import();
+        }
     }
     let Some(server) = made else {
         return match (d.error, d.warning) {
             (Some(e), _) => Reply::fail(FAILED, e),
-            (None, Some(w)) => Reply::fail(ASK, format!("{w}\nImport it anyway with --accept-weak")),
+            (None, Some(w)) => Reply::fail(ASK, format!("{}\nImport it anyway with {}", w.text(), again.join(" "))),
             (None, None) => Reply::fail(FAILED, "Nothing to import"),
         };
     };
@@ -301,7 +315,7 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
             Reply::ok(table(&["ID", "NAME", "KIND", "ADDRESS"], &rows))
                 .with(json!(s.servers.iter().map(|v| server_json(&s, v)).collect::<Vec<_>>()))
         }
-        ServerCmd::Import { text, file_name, name, username, secret, accept_weak, .. } => {
+        ServerCmd::Import { text, file_name, name, username, secret, accept_weak, accept_changes, .. } => {
             let mut d = Draft::default();
             d.file("any", None);
             if let Some(e) = d.picked(Some(text), file_name) {
@@ -316,9 +330,9 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
             let name = name.clone().unwrap_or_else(|| d.name.clone());
             let link = if d.forti.is_some() { forti.gateway.clone() } else { String::new() };
             d.edited(&name, &user, &pass, &link, &forti.realm, &forti.certs);
-            import(ui, d, *accept_weak)
+            import(ui, d, *accept_weak, *accept_changes)
         }
-        ServerCmd::Shadowsocks { key, name, accept_weak, .. } => {
+        ServerCmd::Shadowsocks { key, name, accept_weak, accept_changes, .. } => {
             let mut d = Draft::default();
             d.shadowsocks();
             if let Some(was) = &was {
@@ -326,9 +340,9 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
             }
             let name = name.clone().unwrap_or_else(|| d.name.clone());
             d.edited(&name, "", "", key, "", "");
-            import(ui, d, *accept_weak)
+            import(ui, d, *accept_weak, *accept_changes)
         }
-        ServerCmd::Fortigate { gateway, username, secret, realm, trusted_certs, name, .. } => {
+        ServerCmd::Fortigate { gateway, username, secret, realm, trusted_certs, name, accept_changes, .. } => {
             let mut d = Draft::default();
             d.fortinet();
             if let Some(was) = &was {
@@ -337,7 +351,7 @@ pub(super) fn server(ui: &Arc<Ui>, c: &ServerCmd) -> Reply {
             let name = name.clone().unwrap_or_else(|| d.name.clone());
             let pass = secret.password.clone().unwrap_or_default();
             d.edited(&name, username, &pass, gateway, realm.as_deref().unwrap_or(""), &trusted_certs.join(", "));
-            import(ui, d, false)
+            import(ui, d, false, *accept_changes)
         }
         ServerCmd::AddProxy { port, name, username, secret, program: named, udp } => {
             let (program, says) = match named.as_deref().map(program) {
@@ -440,6 +454,7 @@ mod tests {
             username: None,
             secret: Secret::default(),
             accept_weak: false,
+            accept_changes: false,
             server: None,
             text: conf,
             file_name: "home".into(),
@@ -468,10 +483,20 @@ mod tests {
     fn a_servers_config_comes_back() {
         let bare = crate::backup::tests::keyless();
         let w = nord(bare);
-        let link = format!("ss://{}@198.51.100.4:8388", "Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwdw");
+        let link = format!("ss://{}@[2001:db8::1]:8388", "Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwdw");
         let give = |server: &str| {
             let (key, server) = (link.clone(), Some(server.to_string()));
-            ask(&w, Cmd::Server(ServerCmd::Shadowsocks { key_file: None, name: None, accept_weak: false, server, key }))
+            ask(
+                &w,
+                Cmd::Server(ServerCmd::Shadowsocks {
+                    key_file: None,
+                    name: None,
+                    accept_weak: false,
+                    accept_changes: false,
+                    server,
+                    key,
+                }),
+            )
         };
         assert!(ask(&w, Cmd::Server(ServerCmd::List)).text.contains("(needs its config again)"));
         let r = give("Office");
@@ -502,6 +527,33 @@ mod tests {
         assert_eq!((1081, true), (proxy().socks5.unwrap().port, proxy().keyless), "nothing changed");
         let r = set(None, Some("ana"), Some(Switch::On));
         assert_eq!((OK, false, true), (r.code, proxy().keyless, proxy().socks5.unwrap().allow_udp), "{r:?}");
+    }
+
+    /// A config that leads elsewhere than the backup says needs its own yes, beside the one for a weak cipher.
+    #[test]
+    fn a_changed_server_needs_a_yes() {
+        let w = nord(crate::backup::tests::keyless());
+        let give = |accept_weak, accept_changes| {
+            // aes-256-cfb at another address
+            let key = "ss://YWVzLTI1Ni1jZmI6cHc@198.51.100.9:8388".to_string();
+            let server = Some("Outline é".to_string());
+            let c = ServerCmd::Shadowsocks { key_file: None, name: None, accept_weak, accept_changes, server, key };
+            ask(&w, Cmd::Server(c))
+        };
+        let before = w.setup();
+        for (weak, changes, flags) in [
+            (false, false, "--accept-changes --accept-weak"),
+            (true, false, "--accept-changes"),
+            (false, true, "--accept-weak"),
+        ] {
+            let r = give(weak, changes);
+            assert_eq!(ASK, r.code, "{}", r.text);
+            assert!(r.text.contains("New: 198.51.100.9:8388") && r.text.contains("aes-256-cfb"), "{}", r.text);
+            assert!(r.text.ends_with(&format!("\nImport it anyway with {flags}")), "{}", r.text);
+        }
+        assert_eq!(before, w.setup());
+        let r = give(true, true);
+        assert_eq!(OK, r.code, "{}", r.text);
     }
 
     /// A proxy on this computer: saved with the program that listens on its port kept on Direct, or without one, when it

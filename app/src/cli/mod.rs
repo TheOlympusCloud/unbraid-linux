@@ -75,8 +75,8 @@ Exit codes:
   2  the command line is wrong
   3  unbraid isn't running and wasn't started (--no-start), or couldn't start
   4  it needs your answer first: a provider's connection limit (--over-limit), a sign-in question, a weak cipher
-     or server (--accept-weak), a consent (unbraid consent), a confirmation (--yes) or settings it can't open
-     (unbraid recovery)
+     or server (--accept-weak), a server that isn't as the backup kept it (--accept-changes), a consent (unbraid
+     consent), a confirmation (--yes) or settings it can't open (unbraid recovery)
   5  no such route, app, website, profile, provider, server, place or device";
 
 #[derive(Parser, Debug)]
@@ -634,6 +634,7 @@ mod tests {
                 realm: None,
                 trusted_certs: vec![],
                 name: None,
+                accept_changes: false,
                 server: None,
             }),
             profile: Some("Work".into()),

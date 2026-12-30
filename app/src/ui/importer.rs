@@ -2,12 +2,15 @@
 //! a file, a pasted link or typed in: what's checked before a prompt asks for a name or a login, what each prompt says,
 //! and the server it saves.
 
+use crate::backup::{label, list, safe};
 use crate::error::Error;
 use crate::fortinet;
-use crate::manual::{clean_name, ovpn_weakness, parse_ovpn, parse_ss, ss_weakness};
+use crate::manual::{clean_name, ovpn_hosts, ovpn_weakness, parse_ovpn, parse_ss, ss_weakness};
 use crate::model::{OwnServer, Socks5Profile};
 use crate::socks5::{self, Ports};
 use crate::{redact, wg_conf};
+use indexmap::IndexSet;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
@@ -70,15 +73,81 @@ pub struct Draft {
     pub name: String,
     /// Why the open prompt's last import failed.
     pub error: Option<String>,
-    /// The weak encryption the user was warned about, or what they have to know about a proxy's program; Import again
-    /// with the same warning imports anyway.
-    pub warning: Option<String>,
+    /// What the user was told before the import; Import again with the same notice imports anyway.
+    pub warning: Option<Notice>,
     /// What the file chooser was opened for ("wg", "ovpn" or "any"), and the name's prefix, so a file picked later is
     /// read the same way.
     pub kind: String,
     pub prefix: Option<String>,
     /// The saved server this gives its config again ([`Draft::refill`]); none for a new one.
     pub target: Option<OwnServer>,
+}
+
+/// What a prompt says before it imports: that the config leads elsewhere than what a backup kept of its server, and its
+/// weak encryption, or what to know about a proxy's program.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Notice {
+    pub changed: Option<String>,
+    pub other: Option<String>,
+}
+
+impl Notice {
+    pub fn text(&self) -> String {
+        self.changed.iter().chain(&self.other).cloned().collect::<Vec<_>>().join("\n\n")
+    }
+}
+
+/// How `new` differs from what a backup kept of `was`, the saved server it gives its config back to; none when it doesn't.
+/// Never a key or password but a public key.
+fn change(was: &OwnServer, new: &OwnServer) -> Option<String> {
+    let name = label(&was.name(), "this server");
+    // Whole: two long addresses may differ anywhere.
+    let whole = |s: &str| safe(s, 300);
+    let says = |what: &str, old: &str, new: &str| {
+        format!("The {what} changed for \"{name}\".\nSaved: {}\nNew: {}", whole(old), whole(new))
+    };
+    if let (Some(old), Some(new)) = (&was.wg, &new.wg) {
+        let (moved, key) = (old.endpoint != new.endpoint, old.public_key != new.public_key);
+        let what = match (moved, key) {
+            (false, false) => return None,
+            (true, false) => "address",
+            (false, true) => "public key",
+            (true, true) => "address and public key",
+        };
+        let keys =
+            format!("\nSaved public key: {}\nNew public key: {}", whole(&old.public_key), whole(&new.public_key));
+        let says = says(&format!("WireGuard {what}"), &old.endpoint, &new.endpoint);
+        return Some(if key { says + &keys } else { says });
+    }
+    if let (Some(old), Some(new)) = (&was.ss, &new.ss) {
+        let [old, new] = [old, new].map(|s| format!("{}:{}", s.server, s.port));
+        return (old != new).then(|| says("Shadowsocks address", &old, &new));
+    }
+    if let (Some(_), Some(new)) = (&was.ovpn, &new.ovpn) {
+        let hosts: IndexSet<String> = ovpn_hosts(new).iter().map(|h| whole(h)).collect();
+        return Some(format!(
+            "The backup kept only the OpenVPN name \"{name}\". Check the address before importing.\nNew: {}",
+            hosts.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let (old, new) = (was.forti.as_ref()?, new.forti.as_ref()?);
+    let at = |g: &str| fortinet::gateway(g).map_or_else(|| g.to_string(), |(host, port)| format!("{host}:{port}"));
+    let certs = |c: &[String]| c.iter().cloned().collect::<BTreeSet<_>>();
+    let (from, to) = (at(&old.gateway), at(&new.gateway));
+    let what: Vec<&str> = [
+        ("gateway", from != to),
+        ("realm", old.realm != new.realm),
+        ("trusted certificates", certs(&old.trusted_cert) != certs(&new.trusted_cert)),
+    ]
+    .into_iter()
+    .filter_map(|(what, changed)| changed.then_some(what))
+    .collect();
+    let named = format!("FortiGate {}", list(&what));
+    match what.first() {
+        None => None,
+        Some(&"gateway") => Some(says(&named, &from, &to)),
+        _ => Some(format!("The {named} changed for \"{name}\".")),
+    }
 }
 
 /// The FortiGate prompt's own fields, as typed.
@@ -179,36 +248,42 @@ impl Draft {
         if n.is_empty() { fallback.into() } else { n }
     }
 
-    /// False the first time `weakness` is seen: the prompt shows it and the next click goes ahead.
-    fn accepted(&mut self, weakness: Option<String>) -> bool {
-        if weakness.is_none() || weakness == self.warning {
-            return true;
+    /// `server`, unless there is something to say of it first, `other` or that it isn't the one it gives its config back
+    /// to: then none, the first time. The prompt shows it and the next click goes ahead.
+    fn accepted(&mut self, server: OwnServer, other: Option<String>) -> Option<OwnServer> {
+        let changed = self.target.as_ref().and_then(|was| change(was, &server));
+        let notice = Some(Notice { changed, other }).filter(|n| *n != Notice::default());
+        if notice.is_none() || notice == self.warning {
+            return Some(server);
         }
-        self.warning = weakness;
-        false
+        self.warning = notice;
+        None
     }
 
-    /// Import, in the prompt open: the server to save, none while a weakness is shown first, or why it can't (kept in
+    /// Import, in the prompt open: the server to save, none while a notice is shown first, or why it can't (kept in
     /// `error`, the prompt staying open with what was typed). The window saves the server, also on the route the
     /// import is for, then clears the clipboard of [`Draft::secrets`] once it's written, and closes the prompt.
     pub fn import(&mut self) -> Option<OwnServer> {
         let server =
             |wg, ovpn, ss| OwnServer { id: String::new(), wg, ovpn, ss, forti: None, socks5: None, keyless: false };
+        let weak = |w: Option<String>| w.map(|w| format!("Weak security: {w}"));
         let made = if let Some(text) = self.wg.clone() {
-            wg_conf::parse(&text, &self.named("WireGuard")).map(|p| Some(server(Some(p), None, None)))
+            wg_conf::parse(&text, &self.named("WireGuard")).map(|p| self.accepted(server(Some(p), None, None), None))
         } else if let Some((text, name)) = self.ovpn.clone() {
             parse_ovpn(&text, &self.named(&name), self.user.trim(), &self.pass)
-                .and_then(|p| Ok(self.accepted(ovpn_weakness(&p)?).then(|| server(None, Some(p), None))))
+                .and_then(|p| Ok((weak(ovpn_weakness(&p)?), p)))
+                .map(|(w, p)| self.accepted(server(None, Some(p), None), w))
         } else if let Some(link) = self.link.clone() {
             // Read under the link's own name, which is shortened to fit; the one typed replaces it.
             parse_ss(link.trim(), "").map(|mut p| {
                 p.name = self.named(&p.name);
-                self.accepted(ss_weakness(&p)).then(|| server(None, None, Some(p)))
+                let w = weak(ss_weakness(&p));
+                self.accepted(server(None, None, Some(p)), w)
             })
         } else if let Some(f) = self.forti.clone() {
             let host = fortinet::gateway(&f.gateway).map(|(h, _)| h).unwrap_or_default();
             fortinet::typed(&self.named(&host), &f.gateway, &self.user, &self.pass, &f.realm, &f.certs)
-                .map(|p| Some(OwnServer { forti: Some(p), ..server(None, None, None) }))
+                .map(|p| self.accepted(OwnServer { forti: Some(p), ..server(None, None, None) }, None))
         } else if let Some(Proxy { port, was }) = self.proxy.clone() {
             let old = was.as_ref().and_then(|v| v.socks5.clone()).unwrap_or_default();
             let typed = Socks5Profile {
@@ -226,7 +301,7 @@ impl Draft {
                 let says = missing.into_iter().chain(says).reduce(|a: String, b| format!("{a} {b}"));
                 let id = was.map(|v| v.id).unwrap_or_default();
                 let p = Socks5Profile { program, ..p };
-                self.accepted(says).then(|| OwnServer { id, socks5: Some(p), ..server(None, None, None) })
+                self.accepted(OwnServer { id, socks5: Some(p), ..server(None, None, None) }, says)
             })
         } else {
             Ok(None)
@@ -253,7 +328,10 @@ impl Draft {
     /// prompt's gateway and the proxy prompt's port come in `link`.
     pub fn edited(&mut self, name: &str, user: &str, pass: &str, link: &str, realm: &str, certs: &str) {
         if let Some(f) = &mut self.forti {
-            *f = Forti { gateway: link.into(), realm: realm.into(), certs: certs.into() };
+            let typed = Forti { gateway: link.into(), realm: realm.into(), certs: certs.into() };
+            if *f != typed {
+                (*f, self.warning) = (typed, None);
+            }
         } else if let Some(p) = &mut self.proxy {
             p.port = link.into();
             self.warning = None;
@@ -286,7 +364,7 @@ pub struct PromptView {
     pub link: String,
     pub realm: String,
     pub certs: String,
-    /// "Weak security: …" or what to know about a proxy's program, and why the last import failed; "" none.
+    /// What to know before importing ([`Notice`]), and why the last import failed; "" none.
     pub warning: String,
     pub error: String,
 }
@@ -310,7 +388,7 @@ pub fn prompt(d: &Draft) -> PromptView {
     };
     let forti = d.forti.clone().unwrap_or_default();
     let proxy = d.proxy.as_ref();
-    let warned = kind != "wg" && d.warning.is_some();
+    let warned = d.warning.is_some();
     let filled = |s: &String| if ["forti", "socks5"].contains(&kind) { s.clone() } else { String::new() };
     PromptView {
         kind: kind.into(),
@@ -334,10 +412,7 @@ pub fn prompt(d: &Draft) -> PromptView {
         link: proxy.map_or(forti.gateway, |p| p.port.clone()),
         realm: forti.realm,
         certs: forti.certs,
-        warning: match d.warning.clone() {
-            Some(w) if warned && proxy.is_none() => format!("Weak security: {w}"),
-            w => w.filter(|_| warned).unwrap_or_default(),
-        },
+        warning: d.warning.as_ref().map(Notice::text).unwrap_or_default(),
         error: d.error.clone().unwrap_or_default(),
     }
 }
@@ -503,6 +578,130 @@ mod tests {
             "a split tunnel is no route"
         );
         assert_eq!(Some(UNREADABLE.to_string()), d.picked(None, "x"));
+    }
+
+    fn own() -> OwnServer {
+        OwnServer { id: "s".into(), wg: None, ovpn: None, ss: None, forti: None, socks5: None, keyless: false }
+    }
+
+    /// What a restored server is given again is compared with what the backup kept of it: another address or key is said,
+    /// with both, and the next Import goes ahead.
+    #[test]
+    fn a_changed_wireguard_server_asks_first() {
+        let conf = |key: &str, at: &str| {
+            wg("0.0.0.0/0")
+                .replace(&format!("PublicKey = {KEY}"), &format!("PublicKey = {key}"))
+                .replace("203.0.113.7:51820", at)
+        };
+        let other = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=";
+        let peer = wg_conf::parse(&wg("0.0.0.0/0"), "Office").unwrap();
+        let was = OwnServer { wg: Some(peer), ..own() }.without_secrets();
+        let give = |text: &str| {
+            let mut d = Draft::default();
+            d.file("wg", None);
+            assert_eq!(None, d.picked(Some(text), "new"));
+            d.renews(&was);
+            d
+        };
+        assert!(give(&wg("0.0.0.0/0")).import().is_some(), "the same server");
+        for (key, at, what) in [
+            (KEY, "203.0.113.8:51820", "address"),
+            (other, "203.0.113.7:51820", "public key"),
+            (other, "203.0.113.8:51820", "address and public key"),
+        ] {
+            let mut d = give(&conf(key, at));
+            assert_eq!(None, d.import());
+            let p = prompt(&d);
+            assert_eq!(("Import anyway", true), (p.confirm.as_str(), p.danger));
+            let mut text = format!("The WireGuard {what} changed for \"Office\".\nSaved: 203.0.113.7:51820\nNew: {at}");
+            if key != KEY {
+                text += &format!("\nSaved public key: {KEY}\nNew public key: {key}");
+            }
+            assert_eq!(text, p.warning);
+            assert_eq!("Office", d.import().expect("the second time").name());
+        }
+        // Long addresses are shown whole: they may differ at the end alone.
+        let long = |end: &str| format!("{}.{end}.example:51820", "a".repeat(60));
+        let mut d = give(&conf(KEY, &long("two")));
+        assert!(d.import().is_none() && prompt(&d).warning.ends_with(&long("two")));
+        // A new server has nothing to compare with.
+        let mut d = Draft::default();
+        d.file("wg", None);
+        d.picked(Some(&conf(other, "203.0.113.8:51820")), "new");
+        assert!(d.import().is_some());
+    }
+
+    /// Another address and a weak cipher are said together, and said again when the link changes.
+    #[test]
+    fn a_changed_shadowsocks_server_asks_with_its_weak_cipher() {
+        use base64::Engine;
+        let link = |method: &str, at: &str| {
+            format!("ss://{}@{at}", base64::engine::general_purpose::STANDARD.encode(format!("{method}:login")))
+        };
+        let ss = parse_ss(&link("aes-256-gcm", "198.51.100.4:8388"), "Office").unwrap();
+        let ss = crate::model::SsProfile { name: "Office".into(), ..ss };
+        let was = OwnServer { ss: Some(ss), ..own() }.without_secrets();
+        let mut d = Draft::default();
+        d.refill(&was);
+        d.edited("Office", "", "", &link("aes-256-gcm", "198.51.100.4:8388"), "", "");
+        assert!(d.import().is_some(), "the same server");
+        d.edited("Office", "", "", &link("aes-256-cfb", "198.51.100.4:456"), "", "");
+        assert_eq!(None, d.import());
+        let said = prompt(&d).warning;
+        let changed = "The Shadowsocks address changed for \"Office\".\nSaved: 198.51.100.4:8388\nNew: 198.51.100.4:456\n\nWeak security: ";
+        assert!(said.starts_with(changed) && said.contains("aes-256-cfb") && !said.contains("login"), "{said}");
+        assert!(d.import().is_some());
+        d.edited("Office", "", "", &link("aes-256-gcm", "198.51.100.5:8388"), "", "");
+        assert!(d.import().is_none() && prompt(&d).warning.contains("New: 198.51.100.5:8388"));
+    }
+
+    /// A backup keeps only an OpenVPN server's name, so where the file connects is always said.
+    #[test]
+    fn a_restored_openvpn_server_says_where_it_connects() {
+        let config = "client\ndev tun\nremote one.example 443\nremote two.example 1194\nremote-cert-tls server\n\
+                      <ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n";
+        let profile = parse_ovpn(config, "Office", "user", "login").unwrap();
+        let was = OwnServer { ovpn: Some(profile), ..own() }.without_secrets();
+        let mut d = Draft::default();
+        d.file("ovpn", None);
+        assert_eq!(None, d.picked(Some(config), "new"));
+        (d.user, d.pass) = ("user".into(), "login".into());
+        assert!(d.clone().import().is_some(), "a new one isn't asked about");
+        d.renews(&was);
+        assert_eq!(None, d.import());
+        assert_eq!(
+            "The backup kept only the OpenVPN name \"Office\". Check the address before importing.\n\
+             New: one.example, two.example",
+            prompt(&d).warning
+        );
+        assert!(d.import().is_some());
+    }
+
+    /// A FortiGate's gateway, realm and trusted certificates are what the backup kept of it.
+    #[test]
+    fn a_changed_fortigate_asks_first() {
+        let cert = "ab".repeat(32);
+        let forti = fortinet::typed("Work", "vpn.example.com", "ana", "pw", "staff", &cert).unwrap();
+        let was = OwnServer { forti: Some(forti), ..own() }.without_secrets();
+        let mut d = Draft::default();
+        d.refill(&was);
+        let give = |gateway: &str, realm: &str, certs: &str| {
+            let mut d = d.clone();
+            d.edited("Work", "ana", "pw", gateway, realm, certs);
+            let first = d.import();
+            let said = prompt(&d).warning;
+            assert!(first.is_some() || d.import().is_some(), "{:?}", d.error);
+            said
+        };
+        assert_eq!("", give("vpn.example.com:443", "staff", &cert), "443 is where it went");
+        assert_eq!(
+            "The FortiGate gateway changed for \"Work\".\nSaved: vpn.example.com:443\nNew: vpn.example.net:443",
+            give("vpn.example.net", "staff", &cert)
+        );
+        assert_eq!(
+            "The FortiGate realm and trusted certificates changed for \"Work\".",
+            give("vpn.example.com", "guests", "")
+        );
     }
 
     /// Shadowsocks: a weak cipher is said once, and the next Import goes ahead; editing the link asks again.
