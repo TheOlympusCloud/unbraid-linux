@@ -4,7 +4,7 @@ use super::place::{Target, place, same};
 use super::serve::{as_shown, change, table};
 use super::*;
 use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Setup};
-use crate::ui::routes::{missing_apps_text, remove_text, unlisted_text};
+use crate::ui::routes::{UNLISTED, missing_apps_text, remove_text};
 use crate::ui::{Ui, settings as logic, straight_exit};
 use crate::vpn::MISSING_SITES;
 use indexmap::IndexMap;
@@ -416,7 +416,7 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
             Ok(r) => change(ui, req, || {
                 ui.drop_route(&r.id);
                 let gone = ui.store().current().route(Some(&r.id)).is_none();
-                Reply::ok(if gone { unlisted_text(&s, &r.id) } else { String::new() })
+                Reply::ok(if gone { UNLISTED } else { "" })
             }),
         },
     }
@@ -656,7 +656,7 @@ mod tests {
         assert_eq!((&new.id, Some(&stuck)), (&s.default_route, s.route(Some("ts"))));
     }
 
-    /// Taken out of the last profile that lists it, a route goes, and the answer says so, with what goes through it first.
+    /// Taken out of the last profile that lists it, a route goes, and the answer says so. The entry of a listed one stays.
     #[test]
     fn a_route_leaving_its_last_profile_goes() {
         let mut s = base()
@@ -664,18 +664,18 @@ mod tests {
             .add("Trip", true)
             .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["us".into()], ..p })
             .editing(None, |p| Profile { added: vec![], ..p });
-        s.routes[0].via = Some("us".into());
-        let w = nord(s);
-        let drop = Request {
-            cmd: Cmd::Route(RouteCmd::Drop { route: "us".into() }),
-            profile: Some("Trip".into()),
-            over_limit: None,
-        };
-        let r = answer(&w.ui, drop);
-        let said = "No other profile lists this route, so it is removed. Netherlands goes through it first: its apps have \
-                    no internet until you choose another way in Via.";
-        assert_eq!((OK, said), (r.code, r.text.as_str()));
-        assert_eq!(1, w.setup().routes.len());
+        for (via, said, left) in [(None, UNLISTED, 1), (Some("us"), "", 2)] {
+            s.routes[0].via = via.map(Into::into);
+            let w = nord(s.clone());
+            let drop = Request {
+                cmd: Cmd::Route(RouteCmd::Drop { route: "us".into() }),
+                profile: Some("Trip".into()),
+                over_limit: None,
+            };
+            let r = answer(&w.ui, drop);
+            assert_eq!((OK, said), (r.code, r.text.as_str()));
+            assert_eq!(left, w.setup().routes.len());
+        }
     }
 
     /// A default or an app's route that no longer exists is said, and another default can be chosen.

@@ -7,7 +7,6 @@ use crate::model::{
     take_graphemes, wifi_name,
 };
 use crate::networks::Status;
-use crate::ui::routes;
 use indexmap::IndexMap;
 
 /// Said when the setup in use couldn't be kept because every profile place is taken.
@@ -30,15 +29,14 @@ pub fn keep_name(s: &Setup, raw: &str, target: &str) -> Result<String, String> {
         .ok_or_else(|| "You already have a profile with this name, or it can't be used as one.".into())
 }
 
-/// The routes that go with profile `name` when it is deleted, as no other profile, nor the setup in use, lists them, and
-/// what that cuts off; none when they all stay. `go`: "are" before, "were" after; `s` is the setup before either way.
+/// The routes that go with profile `name` when it is deleted, as no other profile, nor the setup in use, lists them;
+/// none when they all stay. `go`: "are" before, "were" after; `s` is the setup before either way.
 pub fn goes_with(s: &Setup, name: &str, go: &str) -> Option<String> {
     let left = s.forget(name);
     let gone: Vec<&Route> = s.routes.iter().filter(|r| left.route(Some(&r.id)).is_none()).collect();
     let names: Vec<String> = gone.iter().map(|r| r.name()).collect();
-    let cut_off = routes::cut_off(s, &gone.iter().map(|r| r.id.clone()).collect());
     let names = names.join(", ");
-    (!gone.is_empty()).then(|| format!("Routes no other profile lists {go} removed with it: {names}.{cut_off}"))
+    (!gone.is_empty()).then(|| format!("Routes no other profile lists {go} removed with it: {names}."))
 }
 
 /// What a profile keeps, in words: "Netherlands · 3 apps elsewhere · 1 website" (apps on a route other than its
@@ -366,11 +364,10 @@ mod tests {
         let s = Setup { routes: s.routes.iter().cloned().chain([de]).collect(), ..s }
             .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["de".into()], ..p });
         assert_eq!("Routes no other profile lists are removed with it: Germany.", text(&s));
-        // The profile in use may go through one of them, as the Via menu offers what any profile lists.
+        // The profile in use goes through it first, as the Via menu offers what any profile lists: it stays.
         let mut through = s.clone();
         through.routes[0].via = Some("de".into());
-        let cut = "Netherlands goes through it first: its apps have no internet until you choose another way in Via.";
-        assert_eq!(format!("Routes no other profile lists are removed with it: Germany. {cut}"), text(&through));
+        assert_eq!("Your routes stay as they are now.", text(&through));
         assert_eq!("", sheet(&s, None, true, "New").delete_text);
     }
 

@@ -1432,19 +1432,28 @@ impl Setup {
     }
 
     /// Of routes `ids`, those no profile lists any more (not the setup in use, nor a saved one): with profiles, a page
-    /// shows only what a profile lists, so such a route is offered nowhere. Without profiles every route shows: none.
+    /// shows only what a profile lists, so such a route is offered nowhere. The entry of a listed route counts as listed.
+    /// Without profiles every route shows: none.
     pub fn unlisted(&self, ids: &IndexSet<String>) -> IndexSet<String> {
         if self.profiles.is_empty() {
             return IndexSet::new();
         }
         let mut listed = self.live().own();
         listed.extend(self.saved().iter().flat_map(Profile::own));
+        let listed = self.with_entries(&listed);
         ids.iter().filter(|id| !listed.contains(*id)).cloned().collect()
     }
 
-    /// Routes `ids` that no profile lists any more go with their last listing: none is a default, nor used by an app.
+    /// Routes `ids` and the routes they go through first (*Via*).
+    pub fn with_entries(&self, ids: &IndexSet<String>) -> IndexSet<String> {
+        let entries = ids.iter().filter_map(|id| self.route(Some(id))?.via.clone());
+        ids.iter().cloned().chain(entries).collect()
+    }
+
+    /// Routes `ids` that no profile lists any more go with their last listing, and so do their entries: none is a
+    /// default, nor used by an app.
     pub fn without_unlisted(&self, ids: &IndexSet<String>) -> Setup {
-        let gone = self.unlisted(ids);
+        let gone = self.unlisted(&self.with_entries(ids));
         Setup { routes: self.routes.iter().filter(|r| !gone.contains(&r.id)).cloned().collect(), ..self.clone() }
     }
 
@@ -2419,6 +2428,23 @@ mod tests {
         // Without profiles every route shows: nothing goes.
         assert_eq!(base().routes, base().save_as("Home").forget("Home").routes);
         assert_eq!(set(&[]), base().unlisted(&set(&["it"])));
+    }
+
+    /// The entry of a route that stays isn't offered by a profile's list, but it stays with that route.
+    #[test]
+    fn an_entry_goes_with_its_last_route() {
+        let ids = |s: &Setup| s.routes.iter().map(|r| r.id.clone()).collect::<IndexSet<_>>();
+        let nl = Route { via: Some("it".into()), ..nl() };
+        let s = Setup { routes: vec![nl, us(), it()], default_route: "us".into(), apps: IndexMap::new(), ..base() }
+            .save_as("Home")
+            .editing(None, |p| Profile { added: vec![], ..p })
+            .add("Trip", true)
+            .editing(Some("Trip"), |p| Profile { default_route: "it".into(), ..p })
+            .add("Work", true)
+            .editing(Some("Work"), |p| Profile { default_route: "nl".into(), ..p });
+        let work = s.forget("Trip");
+        assert_eq!(set(&["nl", "us", "it"]), ids(&work));
+        assert_eq!(set(&["us"]), ids(&work.forget("Work")));
     }
 
     /// A removed route: profiles' apps on it follow their default; a default is never moved to another route.

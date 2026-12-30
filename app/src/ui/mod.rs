@@ -150,8 +150,25 @@ fn shared(s: &Setup, d: Option<&str>, id: &str) -> bool {
     let mut used: IndexSet<String> = others.flat_map(|p| p.own()).collect();
     if d.is_some() {
         used.extend(s.live().own());
+        used.extend(s.active_routes().iter().map(|r| r.id.clone())); // a route under test too
     }
-    used.contains(id) || used.iter().any(|u| s.route(Some(u)).is_some_and(|r| r.via.as_deref() == Some(id)))
+    s.with_entries(&used).contains(id)
+}
+
+/// Of the apps `s` has a route for, in use or in a saved profile, those `missing` from a list just read and still not there
+/// when asked again: `entries` reads the desktop entries afresh, only when one is missing.
+fn gone_apps(
+    s: &Setup,
+    missing: impl Fn(&String) -> bool,
+    entries: impl FnOnce() -> HashSet<String>,
+) -> HashSet<String> {
+    let routed = s.apps.keys().chain(s.profiles.iter().flat_map(|p| p.apps.keys()));
+    let mut gone: HashSet<String> = routed.filter(|k| missing(k)).cloned().collect();
+    if !gone.is_empty() {
+        let there = entries();
+        gone.retain(|k| !there.contains(k) && !(k.starts_with('/') && Path::new(k).exists()));
+    }
+    gone
 }
 
 /// `s` with a copy of route `id` in its place in profile `d`, and the copy's id.
@@ -2361,11 +2378,7 @@ impl Ui {
     pub fn own_route(&self, id: &str) -> String {
         let Some(d) = self.draft() else { return id.into() };
         let s = self.store.current();
-        // Shared with the live setup or another profile: those keep theirs.
-        let shared = s.active_routes().iter().any(|r| r.id == id)
-            || s.added.iter().any(|a| a == id)
-            || s.saved().iter().any(|p| p.name != d && p.own().contains(id));
-        if !shared || s.route(Some(id)).is_none() {
+        if !shared(&s, Some(&d), id) || s.route(Some(id)).is_none() {
             return id.into();
         }
         let mut copy = String::new();
@@ -4041,6 +4054,24 @@ pub(crate) mod tests {
         w.ui.view(None);
         w.ui.drop_route("us");
         assert_eq!(Some(&"us".to_string()), w.setup().apps.get("firefox"), "only a profile not in use drops routes");
+    }
+
+    /// The entry of a route another profile uses is shared like the route: changed for a profile, it is copied first.
+    #[test]
+    fn a_shared_entry_is_copied_first() {
+        let mut s = base();
+        s.routes[0].via = Some("us".into());
+        s.apps = IndexMap::new();
+        let s =
+            s.save_as("Home").add("Trip", true).editing(Some("Trip"), |p| Profile { default_route: "us".into(), ..p });
+        assert!(shared(&s, Some("Trip"), "us") && !shared(&s, Some("Trip"), "nope"));
+        let w = world(s, &[("nord", "{}")]);
+        w.ui.view(Some("Trip"));
+        let own = w.ui.own_route("us");
+        assert_ne!("us", own);
+        let s = w.setup();
+        assert_eq!(Some("us"), s.route(Some("nl")).unwrap().via.as_deref());
+        assert_eq!(own, profile(&s, "Trip").default_route);
     }
 
     /// The tray's switch says when it waits on the window: an empty profile, shown to be given a default route, or a

@@ -321,7 +321,7 @@ fn site_count(s: &Setup, gone: &IndexSet<String>) -> usize {
 }
 
 /// The routes left with no way out when routes `gone`, which they go through first, are removed.
-pub(super) fn cut_off(s: &Setup, gone: &IndexSet<String>) -> String {
+fn cut_off(s: &Setup, gone: &IndexSet<String>) -> String {
     let through = |r: &&Route| !gone.contains(&r.id) && r.via.as_ref().is_some_and(|v| gone.contains(v));
     let left: Vec<String> = s.routes.iter().filter(through).map(Route::name).collect();
     let it = if gone.len() == 1 { "it" } else { "one of them" };
@@ -370,21 +370,19 @@ pub fn remove_text(s: &Setup, id: &str) -> String {
 }
 
 /// Asked before taking a route out of profile `draft`, not in use, where `chose` apps and `sites` websites are on it;
-/// `removes`: [`unlisted_text`], when no other profile and not the setup in use lists it.
-fn drop_text(draft: &str, chose: usize, sites: usize, removes: Option<String>) -> String {
+/// `removes`: no other profile and not the setup in use lists it.
+fn drop_text(draft: &str, chose: usize, sites: usize, removes: bool) -> String {
     let apps = match chose {
         0 => format!("No app in {draft} chose it."),
         1 => format!("In {draft}, 1 app that chose it follows {draft}'s default route from now on."),
         n => format!("In {draft}, {n} apps that chose it follow {draft}'s default route from now on."),
     };
-    let route = removes.unwrap_or_else(|| "The route stays for other profiles.".into());
+    let route = if removes { UNLISTED } else { "The route stays for other profiles." };
     format!("{apps}{} {route}", sites_text(sites))
 }
 
-/// Said of route `id` when it leaves the last profile that lists it, with `s` as it is before.
-pub fn unlisted_text(s: &Setup, id: &str) -> String {
-    format!("No other profile lists this route, so it is removed.{}", cut_off(s, &IndexSet::from([id.to_string()])))
-}
+/// Said of a route when it leaves the last profile that lists it.
+pub const UNLISTED: &str = "No other profile lists this route, so it is removed.";
 
 /// The action that takes a route out of profile `draft`: the route itself goes when no other profile lists it.
 pub fn drop_label(draft: &str, removes: bool) -> String {
@@ -915,9 +913,8 @@ fn route_actions(s: &Setup, shown: &Setup, draft: Option<&str>, apps: &[App], id
         if id != shown.default_route {
             let removes = drop_removes(s, d, id);
             let title = if removes { format!("Remove {name}?") } else { format!("Remove {name} from {d}?") };
-            let unlisted = removes.then(|| unlisted_text(s, id));
             let drop = RouteAction {
-                ask: Some(removal(title, drop_text(d, chose, sites, unlisted), Act::Drop)),
+                ask: Some(removal(title, drop_text(d, chose, sites, removes), Act::Drop)),
                 ..action(Act::Drop, drop_label(d, removes))
             };
             menu.extend([make_default.clone(), drop.clone()]);
@@ -1786,7 +1783,7 @@ mod tests {
         }
         assert_eq!(
             format!("No app in Trip chose it. {RULE_GONE} The route stays for other profiles."),
-            drop_text("Trip", 0, 1, None)
+            drop_text("Trip", 0, 1, false)
         );
         // A saved profile's rules go too; the one in use counts once.
         let mut both = Setup { profiles: vec![], ..s }.save_as("Home").add("Trip", false);
@@ -1801,7 +1798,6 @@ mod tests {
         s.routes.iter_mut().find(|r| r.id == "it").unwrap().via = Some("us".into());
         let cut = cut_off(&s, &IndexSet::from(["us".to_string()]));
         assert!(cut.starts_with(" Netherlands, Italy go through it first: their apps have no internet"), "{cut}");
-        assert!(drop_text("Trip", 0, 0, Some(unlisted_text(&s, "us"))).ends_with(&format!("so it is removed.{cut}")));
         let all = s.routes.iter().map(|r| r.id.clone()).collect();
         assert_eq!("", cut_off(&s, &all), "they go too");
         let new = ask(&v.exceptions[0], Act::MakeDefault).unwrap();
