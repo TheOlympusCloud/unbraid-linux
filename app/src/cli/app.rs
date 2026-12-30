@@ -1,7 +1,7 @@
 //! `unbraid app`: the installed apps and the route each takes.
 
 use super::place::{Target, place, same};
-use super::route::exit_id;
+use super::route::{exit_id, nb_exit};
 use super::serve::{as_shown, change, table, until};
 use super::*;
 use crate::model::DIRECT;
@@ -29,7 +29,7 @@ pub enum AppCmd {
         /// The app: its key (unbraid app list) or name
         app: String,
         /// The route: its id or name, "default", "direct" or "block"
-        #[arg(required_unless_present_any = ["provider", "own", "tailscale_exit"])]
+        #[arg(required_unless_present_any = ["provider", "own", "tailscale_exit", "netbird_exit"])]
         route: Option<String>,
         #[command(flatten)]
         place: Place,
@@ -156,6 +156,11 @@ pub(super) fn app(ui: &Arc<Ui>, c: &AppCmd, req: &Request) -> Reply {
                                 return Reply::fail(FAILED, why);
                             }
                             ui.add_ts_exit(&target, &ip, name.as_deref());
+                        }
+                        Target::NbNode { id, name } => {
+                            if let Err(why) = nb_exit(ui, &target, &id, &name) {
+                                return why;
+                            }
                         }
                     }
                     Reply::ok("")

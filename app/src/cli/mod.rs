@@ -11,6 +11,7 @@ mod dns;
 mod favorite;
 mod home;
 mod locations;
+mod netbird;
 mod place;
 mod profile;
 mod provider;
@@ -33,6 +34,7 @@ pub use dns::{DnsCmd, NamesCmd, Tunnel};
 pub use favorite::FavoriteCmd;
 pub use home::HomeCmd;
 pub use locations::LocationsArgs;
+pub use netbird::NetbirdCmd;
 pub use place::Place;
 pub use profile::{ProfileArgs, ProfileCmd};
 pub use provider::ProviderCmd;
@@ -221,6 +223,9 @@ pub enum Cmd {
     /// Tailscale: your tailnet, its devices and exit nodes, home subnets, and sending and receiving files
     #[command(subcommand)]
     Tailscale(TailscaleCmd),
+    /// NetBird: signing in to your NetBird network, its devices, and the names its server may answer (experimental)
+    #[command(subcommand)]
+    Netbird(NetbirdCmd),
     /// Your home network through your router's own WireGuard
     #[command(subcommand)]
     Home(HomeCmd),
@@ -240,7 +245,7 @@ pub enum Cmd {
     Consent(ConsentCmd),
     /// Print a report to paste into a bug report: no keys, accounts, addresses or app names
     Report,
-    /// Sign out of every provider and Tailscale, and forget your own servers' routes: back to the first run
+    /// Sign out of every provider, Tailscale and NetBird, and forget your own servers' routes: back to the first run
     SignOutAll {
         /// Yes, sign out of everything
         #[arg(long)]
@@ -249,7 +254,7 @@ pub enum Cmd {
     /// Save your setup to a new file locked with a passphrase, read from stdin (its first line)
     ///
     /// It holds your routes, app and website choices, favourites, profiles, own servers and settings. Provider sign-ins
-    /// and your Tailscale sign-in are never in it.
+    /// and your Tailscale and NetBird sign-ins are never in it.
     Backup(BackupArgs),
     /// Replace your setup with the one in a backup file; its passphrase is read from stdin (its first line)
     ///
@@ -522,6 +527,18 @@ fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
             }
             .filter(|k| !k.is_empty());
         }
+        Cmd::Netbird(NetbirdCmd::SignIn { setup_key_stdin, setup_key_file, setup_key, .. }) => {
+            let text = match (setup_key_file, *setup_key_stdin) {
+                (Some(f), _) => file_text(f)?,
+                (None, true) => stdin_text()?,
+                (None, false) => return Ok(cmd),
+            };
+            // Never a browser sign-in in place of a key that is missing.
+            *setup_key = Some(first_line(&text).trim().to_string()).filter(|k| !k.is_empty());
+            if setup_key.is_none() {
+                return Err("the setup key is empty".into());
+            }
+        }
         Cmd::Tailscale(TailscaleCmd::Send { files, .. }) => {
             for f in files.iter_mut() {
                 *f = absolute(f)?;
@@ -618,6 +635,26 @@ mod tests {
         assert!(read(&["--username", "ana"]).is_err_and(|e| e.contains("--password-stdin")));
         assert!(read(&[]).is_ok(), "no login");
         assert!(Cli::try_parse_from(["unbraid", "server", "add-proxy", "--port", "70000"]).is_err());
+    }
+
+    /// A NetBird setup key comes from a file or stdin only. An empty one is a mistake, never a sign-in with a browser.
+    #[test]
+    fn a_setup_key_is_read_from_a_file() {
+        let read = |args: &[&str]| read_secrets(cli(&[&["netbird", "sign-in"], args].concat()).cmd.unwrap());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        assert!(read(&["--setup-key-file", path]).is_err_and(|e| e.contains("empty")));
+        std::fs::write(&file, " KEY-1 \nmore").unwrap();
+        let key = |cmd| match cmd {
+            Ok(Cmd::Netbird(NetbirdCmd::SignIn { setup_key, .. })) => setup_key,
+            _ => panic!(),
+        };
+        assert_eq!(Some("KEY-1".into()), key(read(&["--server", "https://nb.example.org", "--setup-key-file", path])));
+        assert_eq!(None, key(read(&["--direct"])));
+        for wrong in [&["--setup-key", "KEY-1"][..], &["--cancel", "--direct"], &["--direct", "--setup-key-file", path]]
+        {
+            assert!(Cli::try_parse_from([&["unbraid", "netbird", "sign-in"], wrong].concat()).is_err(), "{wrong:?}");
+        }
     }
 
     /// The request crosses the socket as JSON and comes back the same, secrets read in included; what only this side

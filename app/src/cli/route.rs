@@ -120,6 +120,14 @@ pub(super) fn refused(s: &Setup, target: &str, t: &Target) -> Option<String> {
     }
 }
 
+/// Sends `target` ([`Ui::add_nb_exit`]) out through NetBird exit node `node`: the route's id, or why not.
+pub(super) fn nb_exit(ui: &Ui, target: &str, node: &str, name: &str) -> Result<String, Reply> {
+    if let Some(why) = ui.nb_refused(target, node) {
+        return Err(Reply::fail(FAILED, why));
+    }
+    ui.add_nb_exit(target, node, name).ok_or_else(|| Reply::fail(FAILED, "Couldn't use that exit node"))
+}
+
 /// How many of `list` (the apps or the websites) are on route `r`.
 fn on(list: &IndexMap<String, String>, r: &Route) -> usize {
     list.values().filter(|v| **v == r.id).count()
@@ -223,6 +231,10 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                             .map(|r| r.id.clone())
                             .unwrap_or_default()
                     }
+                    Target::NbNode { id, name } => match nb_exit(ui, "", &id, &name) {
+                        Ok(route) => route,
+                        Err(why) => return why,
+                    },
                 };
                 if *default {
                     ui.set_default(&id);
@@ -255,6 +267,11 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
                         }
                         ui.add_ts_exit(&own, &ip, name.as_deref());
                     }
+                    Target::NbNode { id, name } => {
+                        if let Err(why) = nb_exit(ui, &own, &id, &name) {
+                            return why;
+                        }
+                    }
                 }
                 Reply::ok(own.clone()).with(json!({ "id": own }))
             })
@@ -279,7 +296,7 @@ pub(super) fn route(ui: &Arc<Ui>, c: &RouteCmd, req: &Request) -> Reply {
         RouteCmd::Rename { route: key, name } => match find_route(&s, key) {
             Err(e) => e,
             Ok(r) if !r.imported() => {
-                Reply::fail(FAILED, "Only a route on one of your own servers or a Tailscale exit can be renamed")
+                Reply::fail(FAILED, "Only a route on one of your own servers or an exit node can be renamed")
             }
             Ok(_) if !logic::valid("server:", name) => Reply::fail(USAGE, "The name is empty"),
             Ok(r) => {
