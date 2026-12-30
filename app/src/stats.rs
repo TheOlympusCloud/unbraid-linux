@@ -378,6 +378,7 @@ impl Worker {
 
     /// `f`'s result, after writing what is pending; none when the file is there but can't be read.
     fn read_now<T>(&mut self, f: impl FnOnce(&mut Worker) -> T) -> Option<T> {
+        logged(self.save_spans(false)); // the end of a connection that couldn't be saved then
         logged(self.flush_now(false));
         logged(self.maybe_prune());
         self.unread = None;
@@ -1793,6 +1794,11 @@ mod tests {
 
         w.phase_now(Phase::Paused, false).unwrap();
         assert_eq!(None, w.sessions.open);
+
+        // The end of a connection that couldn't be saved is saved when Stats is read, also while disconnected.
+        w.sessions.closed.push_back((before - 120_000, before - 90_000, false));
+        assert!(w.read_now(|_| ()).is_some() && w.sessions.closed.is_empty());
+        assert!(saved().contains(&(before - 120_000, false)), "{:?}", saved());
 
         let mut nowhere = Worker::new(None);
         assert!(nowhere.phase_now(Phase::Paused, true).is_err());
