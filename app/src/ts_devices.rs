@@ -34,6 +34,8 @@ pub struct TsDevice {
     pub takes_files: bool,
     /// Whose it is, when it is another member's: by Tailscale's own user data, never a name the device gives itself.
     pub shared_from: Option<String>,
+    /// NetBird's word for how it stands, in place of online or offline.
+    pub status: Option<&'static str>,
 }
 
 impl TsDevice {
@@ -135,6 +137,7 @@ fn device(p: &TailscalePeer) -> TsDevice {
         last_seen: p.last_seen,
         takes_files: p.can_receive_files,
         shared_from: None,
+        status: None,
     }
 }
 

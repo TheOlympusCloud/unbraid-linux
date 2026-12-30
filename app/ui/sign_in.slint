@@ -9,7 +9,7 @@ import { Tonal } from "settings.slint";
 import { WebLink } from "welcome.slint";
 
 // A way in without a provider.
-export enum Other { file, shadowsocks, fortinet, socks5, tailscale, restore }
+export enum Other { file, shadowsocks, fortinet, socks5, tailscale, netbird, restore }
 
 // A provider not signed in yet, and what its form asks for ("Username · Password").
 export struct ProviderRow {
@@ -83,6 +83,7 @@ export global SignInPage {
     callback fortinet();
     callback socks5();
     callback tailscale-only();
+    callback netbird-only();
     callback restore();
     // Back, or Esc in the form: the provider's half-filled form is forgotten.
     callback back(id: string);
@@ -352,6 +353,8 @@ export component SignInScreen inherits Rectangle {
                                 SignInPage.socks5();
                             } else if o.other == Other.restore {
                                 SignInPage.restore();
+                            } else if o.other == Other.netbird {
+                                SignInPage.netbird-only();
                             } else {
                                 SignInPage.tailscale-only();
                             }

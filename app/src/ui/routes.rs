@@ -3,7 +3,8 @@
 use crate::APP;
 use crate::compiler::MISSING_DEFAULT;
 use crate::exit_check::ExitReport;
-use crate::model::{BLOCK, CarriesDefault, DIRECT, Route, Server, Setup};
+use crate::model::{BLOCK, CarriesDefault, DIRECT, Home, Route, Server, Setup};
+use crate::nb_status::NbStatus;
 use crate::providers;
 use crate::sites;
 use crate::stats;
@@ -215,6 +216,8 @@ pub struct ExitRow {
 /// The home network's row: what it reaches and how, and Tailscale's sign-in link while it asks for one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HomeRow {
+    /// The page of Settings a click opens; "" none.
+    pub opens: String,
     /// Its subnets and domains, else "Your tailnet" or "Home tunnel".
     pub title: String,
     pub sub: String,
@@ -280,6 +283,8 @@ pub struct RoutesView {
     pub lit: bool,
     pub exits: Vec<ExitRow>,
     pub home: Option<HomeRow>,
+    /// NetBird is a home of its own, under the other.
+    pub netbird: Option<HomeRow>,
     /// Pause or disconnect, from the power button.
     pub power: Sheet,
 }
@@ -436,6 +441,38 @@ pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNo
     vpn.ts_exit_nodes.iter().find(|n| used && n.ip == *ip && !n.online)
 }
 
+/// Whether NetBird's server takes this computer no longer. A replacement key may already be accepted while the first map
+/// (and its DNS rules) still waits.
+pub fn nb_login_refused(h: &Home, nb: Option<&NbStatus>) -> bool {
+    nb.is_some_and(|n| n.needs_login) || h.nb_refused && !nb.is_some_and(|n| n.state == "starting" && n.registered)
+}
+
+/// Why route `r`, through a NetBird exit node, is offline until this computer signs in: signed out, or its server takes it
+/// no longer. Known without connecting (`nb`: the running client).
+fn nb_sign_in_warning(h: &Home, r: &Route, nb: Option<&NbStatus>) -> Option<String> {
+    r.nb_exit.as_ref()?;
+    let why = if !h.netbird_ready() {
+        "This computer isn't signed in to NetBird: its apps have no internet. Sign in under Settings › NetBird."
+    } else if nb_login_refused(h, nb) {
+        "NetBird's server refused this computer: its apps have no internet. Sign in again under Settings › NetBird."
+    } else {
+        return None;
+    };
+    Some(why.into())
+}
+
+/// Whether route `r` is through a NetBird exit node in the engine now that NetBird, running, no longer offers: it was
+/// removed, or this computer may not use it.
+pub fn nb_exit_gone(vpn: &VpnState, r: &Route) -> bool {
+    let Some(id) = nb_used(vpn, r) else { return false };
+    vpn.nb.as_ref().is_some_and(|n| n.running() && n.exit_nodes.iter().all(|e| e.id != *id))
+}
+
+/// The NetBird exit node route `r` goes through in the engine now.
+fn nb_used<'a>(vpn: &VpnState, r: &'a Route) -> Option<&'a String> {
+    r.nb_exit.as_ref().filter(|id| vpn.servers.get(&r.id).is_some_and(|s| s.host == **id))
+}
+
 /// Why a Tailscale exit device carries nothing: Tailscale is signed out or stopped, or the device is offline or no longer
 /// offered.
 enum Down<'a> {
@@ -460,8 +497,20 @@ fn ts_exit_down<'a>(vpn: &'a VpnState, r: &Route) -> Option<Down<'a>> {
     gone.then_some(Down::Gone)
 }
 
-/// [`ts_exit_down`] in words, for the route's card.
+/// Why route `r`, through an exit device in the engine now, has no internet: Tailscale is signed out or stopped, NetBird
+/// couldn't connect, or that device is offline or no longer offered. A Tailscale device typed by its name isn't looked for
+/// in the list, nor is a NetBird one's state: a working peer may connect only on its first packet.
 fn exit_down(vpn: &VpnState, r: &Route) -> Option<String> {
+    if nb_used(vpn, r).is_some() {
+        let failed = vpn.nb.as_ref().is_some_and(|n| n.state == "failed" || n.retrying());
+        return if failed {
+            Some("NetBird couldn't connect: its apps have no internet. Check NetBird in Settings.".into())
+        } else {
+            nb_exit_gone(vpn, r).then(|| {
+                "NetBird doesn't offer this exit node: its apps have no internet. Click to choose another exit.".into()
+            })
+        };
+    }
     Some(match ts_exit_down(vpn, r)? {
         Down::Tailscale => "Tailscale isn't connected: its apps have no internet. Check Tailscale in Settings.".into(),
         Down::Offline(n) => {
@@ -473,7 +522,7 @@ fn exit_down(vpn: &VpnState, r: &Route) -> Option<String> {
     })
 }
 
-/// Whether route `r` has no exit to ask now: its tunnel is silent ([`VpnState::silent`]), or its Tailscale exit is down
+/// Whether route `r` has no exit to ask now: its tunnel is silent ([`VpnState::silent`]), or its exit device is down
 /// and may come back on another connection.
 pub fn silent(vpn: &VpnState, r: &Route) -> bool {
     vpn.silent(r) || exit_down(vpn, r).is_some()
@@ -500,8 +549,7 @@ pub fn exit_checks(
     exits: &IndexMap<String, ExitReport>,
 ) -> IndexMap<String, &'static str> {
     let label = |r: &Route| {
-        let on_nb = r.nb_exit.as_ref().filter(|id| vpn.servers.get(&r.id).is_some_and(|s| s.host == **id));
-        match on_nb.zip(vpn.nb.as_ref()) {
+        match nb_used(vpn, r).zip(vpn.nb.as_ref()) {
             Some((id, nb)) if nb.running() && nb.exit_nodes.iter().all(|n| n.id != *id) => return "withdrawn",
             Some((_, nb)) if nb.state == "failed" => return "offline",
             _ => {}
@@ -948,6 +996,29 @@ fn marks(pkgs: &[&str], labels: &IndexMap<&str, &str>) -> (Vec<AppMark>, i32) {
     (apps, pkgs.len().saturating_sub(5) as i32)
 }
 
+/// NetBird's row: what is reached through it, and the page of Settings that has the sign-in or says what failed, else its
+/// devices.
+fn nb_home_row(h: &Home, nb: Option<&NbStatus>) -> HomeRow {
+    let sign_in = !h.netbird_ready() || nb_login_refused(h, nb);
+    let sub = match nb {
+        _ if sign_in => "Sign-in needed".into(),
+        Some(n) if n.state == "failed" || n.retrying() => "Couldn't connect".into(),
+        Some(n) if n.running() && n.peers.len() == 1 => "1 device".into(),
+        Some(n) if n.running() => format!("{} devices", n.peers.len()),
+        Some(n) if n.state == "starting" => "Connecting".into(),
+        _ => String::new(),
+    };
+    let routes = nb.map(|n| n.routes.join(", ")).filter(|r| !r.is_empty());
+    let settings = sign_in || nb.is_some_and(|n| n.state == "failed");
+    HomeRow {
+        opens: if settings { "netbird" } else { "nbdevices" }.into(),
+        title: routes.unwrap_or_else(|| "Your NetBird network".into()),
+        sub: if sub.is_empty() { "NetBird".into() } else { format!("NetBird · {sub}") },
+        login_url: String::new(),
+        lit: nb.is_some_and(NbStatus::running),
+    }
+}
+
 /// Routes as `i` has it: the connection, the default route, the exceptions and the exits.
 pub fn view(i: &Inputs) -> RoutesView {
     let (s, vpn) = (i.setup, i.vpn);
@@ -1018,7 +1089,13 @@ pub fn view(i: &Inputs) -> RoutesView {
             w if w.is_empty() && changing(r) => "Changing location…".into(),
             w => w,
         };
-        let warning = route.and_then(|r| s.via_problem(r).or_else(|| lit.then(|| warned(r)))).unwrap_or_default();
+        let nb = vpn.nb.as_ref().filter(|_| lit);
+        let warning = route
+            .and_then(|r| {
+                let signed_out = || nb_sign_in_warning(&s.home, r, nb);
+                s.via_problem(r).or_else(signed_out).or_else(|| lit.then(|| warned(r)))
+            })
+            .unwrap_or_default();
         let note = route
             .filter(|r| lit && warning.is_empty() && s.active_routes().iter().any(|a| a.id == r.id))
             .map(|r| key_note(vpn, r, i.key_pending))
@@ -1120,10 +1197,12 @@ pub fn view(i: &Inputs) -> RoutesView {
                 r => r,
             },
             sub: via,
+            opens: String::new(),
             login_url: vpn.ts_login_url.clone().filter(|_| s.home.tailscale).unwrap_or_default(),
             lit: on,
         }
     });
+    let netbird = s.home.netbird.then(|| nb_home_row(&s.home, vpn.nb.as_ref().filter(|_| on)));
     // Right after a sign-in, a provider's new key may not reach all its servers for a minute: say so instead of nothing.
     let setting_up: Vec<String> = if on {
         s.active_routes()
@@ -1240,6 +1319,7 @@ pub fn view(i: &Inputs) -> RoutesView {
         lit,
         exits: exits.collect(),
         home,
+        netbird,
         power: power_sheet(vpn.lockdown),
     }
 }
@@ -1248,6 +1328,7 @@ pub fn view(i: &Inputs) -> RoutesView {
 mod tests {
     use super::*;
     use crate::model::{FortiProfile, Home, Location, Profile, Socks5Profile, SsProfile, WgPeer};
+    use crate::nb_status::{NbExitNode, NbPeer};
 
     const RULE_GONE: &str = "1 website rule is removed. A broader rule like Direct or Block takes over. \
                              Otherwise the app's route applies.";
@@ -1890,6 +1971,87 @@ mod tests {
         }
     }
 
+    /// A route through a NetBird exit node says why it is offline: signed out or refused, known without connecting, or
+    /// NetBird that couldn't connect or no longer offers that node.
+    #[test]
+    fn a_netbird_exit_says_why_it_is_offline() {
+        let signed = Home {
+            nb_management_url: Some("https://nb.example.org".into()),
+            nb_private_key: Some("k".into()),
+            ..Home::default()
+        };
+        let route = Route { nb_exit: Some("exit".into()), ..Route::new("nbx", Location::default()) };
+        let warned = |home: &Home, nb: Option<NbStatus>, host: &str, on: bool| {
+            let s = Setup {
+                routes: vec![route.clone()],
+                default_route: "nbx".into(),
+                home: home.clone(),
+                ..Setup::default()
+            };
+            let mut f = Fixture::new(s);
+            if on {
+                f.vpn.phase = Phase::On;
+                f.vpn.servers.insert("nbx".into(), Server { host: host.into(), ..Default::default() });
+            }
+            f.vpn.nb = nb;
+            f.view(None).default_route.warning
+        };
+        let nb = |state: &str, nodes: &[&str]| NbStatus {
+            state: state.into(),
+            exit_nodes: nodes.iter().map(|id| NbExitNode { id: id.to_string(), ..NbExitNode::default() }).collect(),
+            ..NbStatus::default()
+        };
+        assert_eq!("", warned(&signed, None, "", false));
+        assert!(warned(&Home::default(), None, "", false).starts_with("This computer isn't signed in to NetBird"));
+        let refused = Home { nb_refused: true, ..signed.clone() };
+        assert!(warned(&refused, None, "", false).starts_with("NetBird's server refused this computer"));
+        let asks = NbStatus { needs_login: true, ..nb("failed", &[]) };
+        assert!(warned(&signed, Some(asks), "exit", true).starts_with("NetBird's server refused this computer"));
+        // A new key the server just took, before the first map.
+        let accepted = NbStatus { registered: true, ..nb("starting", &[]) };
+        assert_eq!("", warned(&refused, Some(accepted), "exit", true));
+        assert!(warned(&signed, Some(nb("failed", &[])), "exit", true).starts_with("NetBird couldn't connect"));
+        let retries = NbStatus { error: Some("dial tcp: timeout".into()), ..nb("starting", &[]) };
+        assert!(warned(&signed, Some(retries), "exit", true).starts_with("NetBird couldn't connect"));
+        assert!(warned(&signed, Some(nb("running", &["other"])), "exit", true).starts_with("NetBird doesn't offer"));
+        // Offered, still starting, or not in the engine yet.
+        for (now, host) in
+            [(nb("running", &["exit"]), "exit"), (nb("starting", &[]), "exit"), (nb("failed", &[]), "old")]
+        {
+            assert_eq!("", warned(&signed, Some(now), host, true));
+        }
+    }
+
+    /// Home says how NetBird stands and leads to its page while something is to do there, else to its devices.
+    #[test]
+    fn home_shows_netbird() {
+        let mut f = Fixture::new(set_up());
+        assert_eq!(None, f.view(None).netbird);
+        f.setup.home.netbird = true;
+        let row = |f: &Fixture| {
+            let r = f.view(None).netbird.unwrap();
+            (r.title, r.sub, r.opens, r.lit)
+        };
+        let is =
+            |title: &str, sub: &str, opens: &str, lit| (title.to_string(), sub.to_string(), opens.to_string(), lit);
+        assert_eq!(is("Your NetBird network", "NetBird · Sign-in needed", "netbird", false), row(&f));
+        f.setup.home.nb_management_url = Some("https://nb.example.org".into());
+        f.setup.home.nb_private_key = Some("k".into());
+        assert_eq!(is("Your NetBird network", "NetBird", "nbdevices", false), row(&f));
+        f.vpn.phase = Phase::On;
+        let peer = |ip: &str| NbPeer { ip: ip.into(), ..NbPeer::default() };
+        let runs = NbStatus {
+            state: "running".into(),
+            peers: vec![peer("100.101.0.6"), peer("100.101.0.7")],
+            routes: vec!["192.168.77.0/24".into()],
+            ..NbStatus::default()
+        };
+        f.vpn.nb = Some(runs);
+        assert_eq!(is("192.168.77.0/24", "NetBird · 2 devices", "nbdevices", true), row(&f));
+        f.vpn.nb = Some(NbStatus { state: "failed".into(), ..NbStatus::default() });
+        assert_eq!(is("Your NetBird network", "NetBird · Couldn't connect", "netbird", false), row(&f));
+    }
+
     /// A card says why its route carries nothing: no server works here, or an own server's internet check fails. Only
     /// while connected, and only for the profile in use.
     #[test]
@@ -2378,7 +2540,8 @@ mod tests {
                 title: "192.168.1.0/24".into(),
                 sub: "WireGuard · home.example.net".into(),
                 login_url: String::new(),
-                lit: false
+                lit: false,
+                opens: String::new(),
             }),
             v.home
         );

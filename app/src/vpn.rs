@@ -10,7 +10,7 @@ use crate::clock::elapsed_realtime;
 use crate::compiler::{self, Input, MISSING_DEFAULT, NB_TAG, NbNames, NbNets, TS_TAG, nb_home};
 use crate::engine::{self, Engine};
 use crate::engine_api::daemon::TailscaleEndpointStatus;
-use crate::engine_api::unbraid::TailnetInbound;
+use crate::engine_api::unbraid::{NetbirdAccount, NetbirdSignInPage, NetbirdSignInRequest, TailnetInbound};
 use crate::error::{Error, Result};
 use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
@@ -344,6 +344,25 @@ pub async fn tailscale_logout() -> bool {
     // On a task of its own: the call goes on after this answer stops waiting for it.
     let call = tokio::spawn(async { engine::get().tailscale_logout(TS_TAG).await.is_ok() });
     matches!(tokio::time::timeout(Duration::from_secs(8), call).await, Ok(Ok(true)))
+}
+
+/// Signs in to a NetBird server in the browser ([`crate::nb_sign_in`]): `page` gets the page to open. Ends once the server
+/// has taken this computer, or with why it didn't, in the engine's words. Dropping it cancels the sign-in.
+pub async fn netbird_sign_in(
+    r: NetbirdSignInRequest,
+    mut page: impl FnMut(NetbirdSignInPage),
+) -> std::result::Result<(), String> {
+    let said = |e: tonic::Status| e.message().to_string();
+    let mut pages = engine::get().netbird_sign_in(r).await.map_err(said)?;
+    while let Some(p) = pages.message().await.map_err(said)? {
+        page(p);
+    }
+    Ok(())
+}
+
+/// Removes this computer from its NetBird server, which must be reached: whether it is gone there.
+pub async fn netbird_sign_out(account: NetbirdAccount) -> bool {
+    engine::get().netbird_sign_out(account).await.is_ok()
 }
 
 /// Lets browser `app` out for a Tailscale sign-in ([`crate::let_out`]), instead of any let out before, and gives the link

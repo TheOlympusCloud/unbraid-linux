@@ -1780,6 +1780,23 @@ impl NbNames {
     }
 }
 
+/// Whether NetBird answers `name` itself rather than the tailnet or a rule ([`NbNames`]).
+pub fn nb_first(s: &Setup, name: &str, reported: Option<&str>) -> bool {
+    let tailnet = if s.home.tailscale { ts_domains(&s.home, reported) } else { vec![] };
+    NbNames::new(s).first(name, &tailnet)
+}
+
+/// Whether a network's rule for `names` does nothing, as NetBird answers all of them itself. One that answers NetBird's own
+/// server or the sign-in page open now still does.
+pub fn nb_covers_group(s: &Setup, names: &str, reported: Option<&str>) -> bool {
+    let mut hosts = nb_hosts(&s.home).into_iter().filter(|h| crate::sites::under(h, names)).peekable();
+    nb_first(s, names, reported) && {
+        let rules = hosts.peek().is_some().then(|| dns_rules::Rules::new(s, reported, &IndexSet::new()));
+        let theirs = |h: &str| rules.as_ref().and_then(|r| r.answer(h)).is_some_and(|r| r.rule.names == names);
+        !hosts.any(|h| theirs(&h))
+    }
+}
+
 /// A domain NetBird may answer whole once the user says so; none for ts.net and an ending many websites share.
 fn nb_suffix(raw: Option<&str>) -> Option<String> {
     let t = raw?.trim().to_lowercase();
@@ -1795,6 +1812,12 @@ pub fn nb_suffix_ask(reported: Option<&str>, h: &Home, tailnet: Option<&str>) ->
             && ts_suffix(tailnet).as_ref() != Some(d)
             && h.ts_suffix_allowed.as_ref() != Some(d)
     })
+}
+
+/// The domains to show a switch for: the one allowed stays until taken back, even when the server reports another.
+pub fn nb_switches(reported: Option<&str>, h: &Home, tailnet: Option<&str>) -> Vec<String> {
+    let all = nb_suffix(h.nb_suffix_allowed.as_deref()).into_iter().chain(nb_suffix_ask(reported, h, tailnet));
+    all.collect::<IndexSet<_>>().into_iter().collect()
 }
 
 fn sha(s: &str) -> String {

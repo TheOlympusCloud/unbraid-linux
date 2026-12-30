@@ -1,9 +1,12 @@
-//! Tailscale › Devices: this computer and every other device by its owner, the search, and the sheet of the one opened.
+//! Tailscale › Devices and NetBird › Devices: this computer and every other device by its owner, the search, and
+//! the sheet of the one opened.
 
 use super::tailscale::sending_row;
 use super::*;
 use crate::ts_devices::{TsDevice, TsDirectory, matches, seen};
 use crate::ts_ping::{Ping, line};
+use crate::ui::routes::nb_login_refused;
+use std::borrow::Cow;
 
 /// The sheet of one device. Its buttons' titles are the text, "" for none; `sends` and `pings` say whether they can be
 /// used now.
@@ -28,9 +31,13 @@ pub struct DeviceSheet {
     pub note: String,
 }
 
-/// The tailnet's devices, while Tailscale is in use and running.
-fn directory<'a>(i: &Inputs<'a>) -> Option<&'a TsDirectory> {
-    i.vpn.ts_devices.as_deref().filter(|_| i.vpn.phase == Phase::On && i.setup.tailscale())
+/// The network's devices, while it is in use and running: NetBird's when `nb`, else the tailnet's.
+fn directory<'a>(i: &Inputs<'a>, nb: bool) -> Option<Cow<'a, TsDirectory>> {
+    if nb {
+        let n = i.vpn.nb.as_ref().filter(|_| i.vpn.phase == Phase::On && i.setup.netbird())?;
+        return n.directory().map(Cow::Owned);
+    }
+    i.vpn.ts_devices.as_deref().filter(|_| i.vpn.phase == Phase::On && i.setup.tailscale()).map(Cow::Borrowed)
 }
 
 /// Why no device is listed yet.
@@ -43,20 +50,48 @@ fn waits(v: &VpnState) -> String {
     }
 }
 
+/// [`waits`] for NetBird's.
+fn nb_waits(s: &Setup, v: &VpnState) -> String {
+    let nb = v.nb.as_ref();
+    let ready = s.home.netbird_ready() && !nb_login_refused(&s.home, nb);
+    match nb {
+        _ if !ready => "Sign in to NetBird first".into(),
+        _ if v.phase != Phase::On => format!("Turn on {APP} to see your devices"),
+        Some(n) if n.state == "failed" => "NetBird couldn't connect".into(),
+        Some(n) if n.untrusted() => nb_sign_in::UNTRUSTED.into(),
+        Some(n) if n.retrying() => "NetBird can't reach its server yet, trying again".into(),
+        _ => "Waiting for NetBird…".into(),
+    }
+}
+
+fn why(i: &Inputs, nb: bool) -> String {
+    if nb { nb_waits(i.setup, i.vpn) } else { waits(i.vpn) }
+}
+
 /// The Devices row, on Tailscale's page.
 pub(super) fn devices_row(i: &Inputs) -> Row {
-    let sub = directory(i).map_or_else(
-        || waits(i.vpn),
+    list_row(i, false).act(Act::Open, "devices")
+}
+
+/// The Devices row, on NetBird's page.
+pub(super) fn nb_devices_row(i: &Inputs) -> Row {
+    list_row(i, true).act(Act::Open, "nbdevices")
+}
+
+fn list_row(i: &Inputs, nb: bool) -> Row {
+    let on = if nb { "connected" } else { "online" };
+    let sub = directory(i, nb).map_or_else(
+        || why(i, nb),
         |d| {
             let online = d.others().filter(|d| d.online).count();
             match d.others().count() {
                 0 => "This computer only".into(),
-                1 => format!("This computer and 1 other · {online} online"),
-                n => format!("This computer and {n} others · {online} online"),
+                1 => format!("This computer and 1 other · {online} {on}"),
+                n => format!("This computer and {n} others · {online} {on}"),
             }
         },
     );
-    row("Devices", sub).act(Act::Open, "devices").icon(Glyph::Phone).end(End::Chevron)
+    row("Devices", sub).icon(Glyph::Phone).end(End::Chevron)
 }
 
 /// Whether `d` is reachable now, or since when it isn't, and whether it offers an exit.
@@ -64,14 +99,27 @@ fn state(d: &TsDevice, now: i64) -> String {
     if d.expired {
         return "Needs to sign in again".into();
     }
-    let mut said = vec![if d.online { "Online" } else { "Offline" }.to_string()];
+    // Of NetBird's, only one never used yet or asleep has an age to tell: this computer's own state has none.
+    let mut said = vec![d.status.unwrap_or(if d.online { "Online" } else { "Offline" }).to_string()];
     said.extend(seen(d.last_seen, now / 1000).filter(|_| !d.online));
     said.extend(d.exit_option.then(|| "Exit node".into()));
     said.join(" · ")
 }
 
 pub(super) fn devices_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
-    let Some(d) = directory(i) else { return (vec![caption(waits(i.vpn))], vec![]) };
+    (list(i, false), vec![])
+}
+
+pub(super) fn nb_devices_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
+    let mut groups = list(i, true);
+    if directory(i, true).is_some_and(|d| !d.owners.is_empty()) {
+        groups.push(caption("NetBird links to a device when you first use it. Until then it shows Not connected."));
+    }
+    (groups, vec![])
+}
+
+fn list(i: &Inputs, nb: bool) -> Vec<Group> {
+    let Some(d) = directory(i, nb) else { return vec![caption(why(i, nb))] };
     let one = |d: &TsDevice| {
         let sub = [state(d, i.now), d.ip().into()].join(" · ");
         let tone = if d.online { Tone::Good } else { Tone::Idle };
@@ -90,24 +138,26 @@ pub(super) fn devices_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     } else if d.owners.is_empty() {
         groups.push(caption("No other devices"));
     }
-    (groups, vec![])
+    groups
 }
 
 /// The sheet of the device opened: as the tailnet lists it now, or as it last did, with nothing to do but copy, while
 /// Tailscale starts again or once it is gone.
 pub(super) fn device_sheet(i: &Inputs) -> Option<DeviceSheet> {
     let last = i.device_open?;
-    let dir = directory(i);
-    let now = dir.and_then(|d| d.device(&last.id));
+    let nb = last.status.is_some();
+    let dir = directory(i, nb);
+    let now = dir.as_ref().and_then(|d| d.device(&last.id));
     let d = now.unwrap_or(last);
     let owner = d.shared_from.as_ref().map(|o| format!("Shared from {o}"));
     let about = match now {
         Some(_) => state(d, i.now),
+        None if dir.is_some() && nb => "No longer in your NetBird network".into(),
         None if dir.is_some() => "No longer on your tailnet".into(),
-        None => waits(i.vpn),
+        None => why(i, nb),
     };
     let about = [Some(about), Some(d.os.clone()), d.me.then(|| "This computer".into()), owner];
-    let addresses = [("IPv4", &d.ipv4), ("IPv6", &d.ipv6), ("MagicDNS name", &d.dns)];
+    let addresses = [("IPv4", &d.ipv4), ("IPv6", &d.ipv6), (if nb { "NetBird name" } else { "MagicDNS name" }, &d.dns)];
     let mut sheet = DeviceSheet {
         id: d.id.clone(),
         name: d.name.clone(),
@@ -302,6 +352,67 @@ mod tests {
         assert_eq!(("Ping", ""), (d.ping.as_str(), d.note.as_str()));
         w.ping = Some(Ping { peer: "phone".into(), done: true, timed_out: true, ..Ping::default() });
         assert!(open(&mut w, "phone").note.starts_with("No answer in 10 s"));
+    }
+
+    /// NetBird's devices by what it says of each, never as offline, with nothing to send them; its own reasons while none
+    /// are listed.
+    #[test]
+    fn netbirds_devices() {
+        use crate::nb_status::NbPeer;
+        let mut w = World::new().at(&["netbird", "nbdevices"]);
+        let said = |w: &World| w.view().groups[0].caption.clone();
+        assert_eq!("Sign in to NetBird first", said(&w));
+        w.setup.home = Home {
+            netbird: true,
+            nb_management_url: Some("https://nb.example.org".into()),
+            nb_private_key: Some("k".into()),
+            ..Home::default()
+        };
+        assert_eq!("Turn on unbraid to see your devices", said(&w));
+        w.vpn.phase = Phase::On;
+        assert_eq!("Waiting for NetBird…", said(&w));
+        let status = |state: &str| NbStatus { state: state.into(), ..NbStatus::default() };
+        w.vpn.nb = Some(status("failed"));
+        assert_eq!("NetBird couldn't connect", said(&w));
+        w.vpn.nb = Some(NbStatus { needs_login: true, ..status("failed") });
+        assert_eq!("Sign in to NetBird first", said(&w));
+        w.vpn.nb = Some(NbStatus { error: Some("dial tcp: timeout".into()), ..status("starting") });
+        assert_eq!("NetBird can't reach its server yet, trying again", said(&w));
+
+        let peer = |name: &str, ip: &str, connected| NbPeer {
+            fqdn: format!("{name}.netbird.cloud"),
+            ip: ip.into(),
+            key: name.into(),
+            connected,
+            ..NbPeer::default()
+        };
+        w.vpn.nb = Some(NbStatus {
+            ip: Some("100.92.0.1".into()),
+            fqdn: Some("laptop.netbird.cloud".into()),
+            management: true,
+            peers: vec![peer("pi", "100.92.0.2", true), peer("nas", "100.92.0.3", false)],
+            ..status("running")
+        });
+        let v = w.view();
+        assert_eq!(("NetBird", "Devices"), (v.over.as_str(), v.title.as_str()));
+        assert_eq!("Connected · 100.92.0.1", v.groups[0].rows[0].sub);
+        let subs: Vec<&str> = v.groups[1].rows.iter().map(|r| r.sub.as_str()).collect();
+        assert_eq!(vec!["Connected · direct · 100.92.0.2", "Not connected · 100.92.0.3"], subs);
+        assert!(v.groups[2].caption.contains("when you first use it"));
+        // Its age is told as the page shows, from when it last answered.
+        w.vpn.nb.as_mut().unwrap().peers[1].handshake = 1_000;
+        for (now, seen) in [(1_060, "just now"), (1_360, "6 min ago")] {
+            let d = w.vpn.nb.as_ref().unwrap().directory().unwrap();
+            assert_eq!(format!("Not connected · seen {seen}"), state(&d.owners[0].devices[1], now * 1000));
+        }
+
+        w.device_open = w.vpn.nb.as_ref().unwrap().directory().unwrap().device("pi").cloned();
+        let d = w.view().device.unwrap();
+        assert_eq!(("Connected · direct", "", "Ping", true), (&*d.about, &*d.send, &*d.ping, d.pings));
+        assert_eq!("NetBird name", d.addresses[1].0);
+        w.vpn.nb.as_mut().unwrap().peers.clear();
+        let d = w.view().device.unwrap();
+        assert_eq!(("No longer in your NetBird network", false), (&*d.about, d.pings));
     }
 
     /// Files go to one device at a time, told apart by ID, and only where the tailnet lets them.

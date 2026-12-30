@@ -15,8 +15,9 @@ use indexmap::{IndexMap, IndexSet};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, Model, ModelRc, Rgb8Pixel, SharedString, VecModel};
 use unbraid::model::{City, Country, Location, OwnServer, Route, Server, Setup, WgPeer};
+use unbraid::nb_status::{NbExitNode, NbStatus};
 use unbraid::ui::{picker as logic, sign_in as signin};
-use unbraid::vpn::TsNode;
+use unbraid::vpn::{TsNode, VpnState};
 
 slint::slint! {
     import { Sidebar } from "../ui/shell.slint";
@@ -183,7 +184,7 @@ struct Picker {
     picks: logic::Picks,
     accounts: IndexMap<String, String>,
     catalogs: IndexMap<String, Vec<Country>>,
-    nodes: Vec<TsNode>,
+    vpn: VpnState,
     servers: Option<Result<Vec<Server>, String>>,
     view: logic::PickerView,
     /// What the page asked of the rest of the app, in order.
@@ -202,7 +203,7 @@ impl Picker {
             target: target.into(),
             accounts,
             catalogs: IndexMap::from([("nord".to_string(), nord_countries())]),
-            nodes: vec![],
+            vpn: VpnState::default(),
             servers: None,
             view: logic::PickerView::default(),
             asked: vec![],
@@ -246,6 +247,7 @@ fn row(r: &logic::PickRow) -> PickRow {
         i: r.i,
         n: r.n,
         small: r.small,
+        netbird: r.netbird,
     }
 }
 
@@ -273,7 +275,9 @@ fn show(shot: &Shot, p: &mut Picker) {
         catalogs: &p.catalogs,
         catalogs_read: true,
         fetches: &IndexMap::new(),
-        nodes: &p.nodes,
+        vpn: &p.vpn,
+        nb_saved: None,
+        draft: None,
         allowed: None,
         servers: p.servers.as_ref(),
     });
@@ -587,7 +591,7 @@ fn my_servers() {
         keyless: false,
     }];
     p.setup.routes[3].own = Some("s1".into());
-    p.nodes = vec![
+    p.vpn.ts_exit_nodes = vec![
         TsNode { name: "nas".into(), ip: "100.101.1.2".into(), online: false, ..TsNode::default() },
         TsNode { name: "pi".into(), ip: "100.101.1.3".into(), online: true, ..TsNode::default() },
     ];
@@ -604,6 +608,47 @@ fn my_servers() {
         vec!["Tailscale exit node", "pi", "nas", "Saved servers", "Home lab", "Add or manage servers in Settings."],
         rows
     );
+}
+
+/// NetBird's exit nodes beside Tailscale's, in both themes; a click takes one. Refused, the row leads to its sign-in.
+#[test]
+fn netbirds_exit_nodes() {
+    headless();
+    let node =
+        |id: &str, name: &str, online| NbExitNode { id: id.into(), name: name.into(), online, ..Default::default() };
+    for (light, refused, file) in [
+        (false, false, "picker-netbird.png"),
+        (true, false, "picker-netbird-light.png"),
+        (false, true, "picker-netbird-refused.png"),
+    ] {
+        let mut p = Picker::new("nl");
+        p.setup.home.netbird = true;
+        p.setup.home.nb_management_url = Some("https://netbird.example.com".into());
+        p.setup.home.nb_private_key = Some(KEY.into());
+        p.setup.home.nb_refused = refused;
+        p.vpn.nb = (!refused).then(|| NbStatus {
+            state: "running".into(),
+            exit_nodes: vec![node("home", "nas.netbird.cloud", true), node("office", "office.netbird.cloud", false)],
+            ..Default::default()
+        });
+        p.picks.mine = true;
+        let (shot, state) = open(p, light, true);
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let (a, b) = (asked.clone(), asked.clone());
+        PickerPage::get(&shot).on_nb_exit(move |id, name| a.borrow_mut().push(format!("{id} {name}")));
+        PickerPage::get(&shot).on_netbird(move || b.borrow_mut().push("sign in".into()));
+        render(&shot, 1280, 800, &shots_dir().join(file));
+        let rows: Vec<PickRow> = state.borrow().rows.iter().collect();
+        let at = rows.iter().position(|r| r.netbird).expect("a NetBird row");
+        // Labels are 40 high here and rows 64: the row is found by pressing down the list until one answers.
+        for y in (240..760).step_by(16) {
+            if asked.borrow().is_empty() {
+                click(shot.window(), 600.0, y as f32);
+            }
+        }
+        let want = if refused { "sign in" } else { "home nas" };
+        assert_eq!(Some(want), asked.borrow().first().map(String::as_str), "{file}: {}", rows[at].title);
+    }
 }
 
 /// An account of Proton's with a config that names its country, and gluetun's list on; `signed_in` to Proton too.
@@ -698,6 +743,7 @@ fn show_sign_in(c: &Card, s: &SignIn) {
         signin::Other::Fortinet => Other::Fortinet,
         signin::Other::Socks5 => Other::Socks5,
         signin::Other::Tailscale => Other::Tailscale,
+        signin::Other::Netbird => Other::Netbird,
         signin::Other::Restore => Other::Restore,
     };
     page.set_others(ModelRc::new(VecModel::from(
@@ -782,6 +828,7 @@ fn sign_in_card(s: SignIn, light: bool) -> (Card, Rc<RefCell<SignIn>>) {
     on!(on_import_file, |s| s.asked.push("import-file".into()));
     on!(on_shadowsocks, |s| s.asked.push("shadowsocks".into()));
     on!(on_tailscale_only, |s| s.asked.push("tailscale-only".into()));
+    on!(on_netbird_only, |s| s.asked.push("netbird-only".into()));
     on!(on_scan_qr, |s, id, key| s.asked.push(format!("scan-qr {id} {key}")));
     on!(on_choose_file, |s, id, key| s.asked.push(format!("choose-file {id} {key}")));
     on!(on_open_link, |s, url| s.asked.push(format!("open-link {url}")));

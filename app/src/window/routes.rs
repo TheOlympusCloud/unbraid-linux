@@ -253,6 +253,9 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_tailscale_sign_in(|url| {
         with(|win| win.ts_login(&url));
     });
+    page.on_open_home(|page| {
+        with(|win| win.open_netbird(page == "nbdevices"));
+    });
 
     let profiles = ProfilesPage::get(w);
     // Set at once: the sheet clips the name being typed to its 12 characters.
@@ -453,12 +456,15 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         );
         page.set_exits(ModelRc::from(g.exits.clone()));
     }
-    page.set_home(
-        v.home
-            .as_ref()
-            .map(|h| HomeRow { title: text(&h.title), sub: text(&h.sub), login_url: text(&h.login_url), lit: h.lit })
-            .unwrap_or_default(),
-    );
+    let home = |h: &logic::HomeRow| HomeRow {
+        title: text(&h.title),
+        sub: text(&h.sub),
+        login_url: text(&h.login_url),
+        lit: h.lit,
+        opens: text(&h.opens),
+    };
+    page.set_home(v.home.as_ref().map(home).unwrap_or_default());
+    page.set_netbird(v.netbird.as_ref().map(home).unwrap_or_default());
     if old.is_none_or(|o| o.power != v.power) {
         page.set_power(sheet(&v.power));
     }

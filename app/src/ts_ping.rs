@@ -1,5 +1,5 @@
-//! A ping through Tailscale to one of the tailnet's devices: five replies, or ten seconds, whichever comes first, and how
-//! each reply travelled.
+//! A ping through Tailscale or NetBird to one of their devices: five replies, or ten seconds, whichever comes first, and
+//! how each reply travelled, which NetBird doesn't say.
 
 use crate::compiler::TS_TAG;
 use crate::engine::Engine;
@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_stream::{Stream, StreamExt};
-use tonic::Status;
+use tonic::{Code, Status};
 
 const REPLIES: usize = 5;
 const LIMIT: Duration = Duration::from_secs(10);
@@ -25,7 +25,7 @@ pub struct Reply {
 /// One attempt at one device.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ping {
-    /// The device's Tailscale ID.
+    /// The device's Tailscale ID, or its key in NetBird.
     pub peer: String,
     /// The replies so far, or the error that came instead of one.
     pub replies: Vec<Result<Reply, String>>,
@@ -104,6 +104,45 @@ pub async fn ping(engine: &Engine, peer: String, ip: &str, shown: impl FnMut(&Pi
     follow(peer, engine.start_tailscale_ping(TS_TAG, ip), shown).await
 }
 
+/// [`ping`] through NetBird, which answers one echo at a time.
+pub async fn ping_netbird(engine: &Engine, peer: String, ip: &str, shown: impl FnMut(&Ping)) -> Ping {
+    let path = || {
+        let nb = crate::vpn::live().state.borrow().nb.clone()?;
+        let p = nb.peers.iter().find(|p| p.ip == ip && p.connected)?;
+        Some(if p.relayed { "relay" } else { "direct" }.to_string())
+    };
+    echoes(peer, || engine.netbird_ping(ip), path, shown).await
+}
+
+async fn echoes<F: Future<Output = Result<f64, Status>>>(
+    peer: String,
+    mut echo: impl FnMut() -> F,
+    path: impl Fn() -> Option<String>,
+    mut shown: impl FnMut(&Ping),
+) -> Ping {
+    let mut ping = Ping { peer, ..Ping::default() };
+    let all = async {
+        loop {
+            match echo().await {
+                Ok(ms) => ping.replies.push(Ok(Reply { ms, path: path() })),
+                // No echo in time is no answer yet: the attempt's own end says so.
+                Err(e) if ["timeout", "timed out", "deadline"].iter().any(|t| e.message().contains(t)) => {}
+                Err(e) if matches!(e.code(), Code::DeadlineExceeded | Code::Cancelled) => {}
+                Err(e) => return ping.replies.push(Err(redact::clean(e.message()))),
+            }
+            shown(&ping);
+            if ping.replies.len() >= REPLIES {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let timed_out = tokio::time::timeout(LIMIT, all).await.is_err();
+    (ping.done, ping.timed_out) = (true, timed_out);
+    shown(&ping);
+    ping
+}
+
 /// The last ping the window asked for.
 pub fn pinging() -> &'static watch::Sender<Option<Ping>> {
     static PINGING: LazyLock<watch::Sender<Option<Ping>>> = LazyLock::new(watch::Sender::default);
@@ -113,10 +152,14 @@ pub fn pinging() -> &'static watch::Sender<Option<Ping>> {
 /// The attempt that runs, and its number: one that was replaced or stopped, but not ended yet, changes nothing.
 static ATTEMPT: Mutex<(u32, Option<JoinHandle<()>>)> = Mutex::new((0, None));
 
-/// Pings a device on the app's runtime, in place of any other; [`pinging`] follows it.
-pub fn start(engine: &'static Engine, peer: String, ip: String) {
+/// Pings a device, NetBird's or the tailnet's, on the app's runtime, in place of any other; [`pinging`] follows it.
+pub fn start(engine: &'static Engine, peer: String, ip: String, netbird: bool) {
     begin(crate::app::runtime(), peer, async move |peer, shown| {
-        ping(engine, peer, &ip, shown).await;
+        if netbird {
+            ping_netbird(engine, peer, &ip, shown).await;
+        } else {
+            ping(engine, peer, &ip, shown).await;
+        }
     });
 }
 
@@ -164,6 +207,26 @@ mod tests {
 
     fn direct(ms: f64) -> Result<Reply, String> {
         Ok(Reply { ms, path: Some("direct".into()) })
+    }
+
+    /// NetBird answers one echo at a time: five end it, one that never came is no reply, and an error of its own ends it.
+    #[tokio::test(start_paused = true)]
+    async fn netbird_echoes_are_replies() {
+        let run = async |answers: Vec<Result<f64, Status>>| {
+            let mut answers = answers.into_iter();
+            let echo = || std::future::ready(answers.next().unwrap_or_else(|| Err(Status::deadline_exceeded(""))));
+            echoes("N".into(), echo, || Some("direct".into()), |_| ()).await
+        };
+        let p =
+            run(vec![Ok(1.0), Err(Status::unknown("i/o timeout")), Ok(3.0), Ok(4.0), Ok(5.0), Ok(6.0), Ok(7.0)]).await;
+        assert_eq!(
+            (vec![direct(1.0), direct(3.0), direct(4.0), direct(5.0), direct(6.0)], false),
+            (p.replies, p.timed_out)
+        );
+        let p = run(vec![Err(Status::unknown("no such peer")), Ok(1.0)]).await;
+        assert_eq!((vec![Err("no such peer".into())], true, false), (p.replies, p.done, p.timed_out));
+        let p = run(vec![]).await;
+        assert!(p.timed_out && p.summary().is_some());
     }
 
     /// An attempt the engine gives `answers`, then ends if `ends`: its end, and how often it was shown.

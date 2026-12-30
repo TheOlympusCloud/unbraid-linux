@@ -1,16 +1,18 @@
-//! *Local names*: the user's own DNS rules, one per name ending, and the tailnet's ("From your tailnet"): what each row,
-//! the page's dialogs and its entrances say. [`crate::dns_rules`] decides what a setup may hold and what runs.
+//! *Local names*: the user's own DNS rules, one per name ending, the tailnet's ("From your tailnet") and NetBird's ("From
+//! your NetBird network"): what each row, the page's dialogs and its entrances say. [`crate::dns_rules`] decides what a
+//! setup may hold and what runs.
 
 use super::*;
-use crate::compiler::{ts_domains, ts_suffix};
+use crate::compiler::{nb_covers_group, nb_first, ts_domains, ts_suffix, within};
 use crate::dns_rules::{
-    MAX, Refused, Rules, TAILNET_DNS, VIA_NB, VIA_TAILNET, VIA_TS, VIA_WG, canonical, placeable, public_ending,
-    refusal, server, tailnet,
+    MAX, Refused, Rules, TAILNET_DNS, VIA_NB, VIA_TAILNET, VIA_TS, VIA_WG, canonical, ending, netbird, placeable,
+    public_ending, record, refusal, server, tailnet,
 };
 use crate::model::{BLOCK, DIRECT, DnsRule, TailnetDns, TsDnsRoute};
 use crate::sites::{carried, under};
 use crate::ts_dns::is_reverse;
 use crate::ts_login::same_server;
+use crate::ui::routes::{nb_exit_gone, nb_login_refused};
 use indexmap::IndexSet;
 
 /// A rule's state when nothing stands in its way.
@@ -20,11 +22,14 @@ const WAITING: &str = "Applied when unbraid is on";
 /// How a row says its names are answered; [`tailnet_summary`] counts a route as used by exactly this.
 const ANSWERED: &str = "Answered by ";
 const TS_ALREADY: &str = "Not applied: your tailnet's names are answered through Tailscale already";
+const NB_ALREADY: &str = "Not applied: NetBird answers these names itself";
+const NB_UNREACHED: &str = "NetBird can't reach its server yet";
+const LAN_ANSWERS: &str = "Not applied: your network answers these names while Local network bypasses the VPN is on";
 /// A row, and the line under them, while whose rules these are is in doubt.
 const SIGN_IN_ROW: &str = "Refused until Tailscale signs in again";
 const SIGN_IN: &str = "Waiting for Tailscale to sign in again. Until then these names are refused.";
 const REVERSE: &str = "Not supported: reverse lookups for these addresses are refused";
-const NOTE: &str = "If you and your tailnet both have a rule for the same names, yours is used. When a tunnel is off, its \
+const NOTE: &str = "Tailscale and NetBird answer their own domains first. For other names your rules come before theirs. When a tunnel is off, its \
                     names don't resolve: unbraid asks no other server. A network you are on that has these names under its \
                     own domain, such as a Wi-Fi that announces lan, can be asked before unbraid sees the lookup. These names skip \
                     unbraid's filter; blocked websites stay blocked. Apps set to Direct get these names too.";
@@ -68,10 +73,20 @@ fn starting(via: &str, s: &Setup, v: &VpnState) -> bool {
             VIA_NB => {
                 s.home.netbird
                     && !s.home.nb_refused
-                    && v.nb.as_ref().is_none_or(|n| n.state == "starting" && !n.needs_login)
+                    && v.nb.as_ref().is_none_or(|n| n.state == "starting" && !n.needs_login && !n.retrying())
             }
             _ => s.home.tailscale && matches!(v.ts_state.as_deref(), None | Some("" | "Starting" | "NoState")),
         }
+}
+
+fn nb_unreached(v: &VpnState) -> bool {
+    v.nb.as_ref().is_some_and(NbStatus::retrying)
+}
+
+/// NetBird runs, and none of its networks has `rule`'s server. Private addresses never go to an exit node.
+fn outside_netbird(rule: &DnsRule, v: &VpnState) -> bool {
+    let running = v.nb.as_ref().filter(|n| rule.via == VIA_NB && n.running());
+    running.is_some_and(|n| n.networks().all().iter().all(|net| !within(&rule.server, net)))
 }
 
 /// A rule that can run, as it stands now: waiting for unbraid, its tunnel coming up or off, or [`APPLIED`].
@@ -85,6 +100,8 @@ fn live_state(via: &str, s: &Setup, v: &VpnState) -> String {
         WAITING.into()
     } else if starting(via, s, v) {
         format!("{} is starting", via_name(via))
+    } else if via == VIA_NB && nb_unreached(v) {
+        format!("{NB_UNREACHED}, these names won't resolve")
     } else if !on {
         format!("{} is off, these names won't resolve", via_name(via))
     } else {
@@ -97,11 +114,13 @@ pub fn rule_state(rule: &DnsRule, s: &Setup, v: &VpnState) -> String {
     let via = via_name(&rule.via);
     if let Some(why) = carried(s).get(rule.names.as_str()) {
         format!("Not applied: {why}")
+    } else if nb_first(s, &rule.names, v.ts_suffix.as_deref()) {
+        NB_ALREADY.into()
     } else if s.home.tailscale && ts_domains(&s.home, v.ts_suffix.as_deref()).iter().any(|d| under(&rule.names, d)) {
         TS_ALREADY.into()
     } else if !home_tunnels(s).contains(&rule.via.as_str()) {
         format!("{via} isn't set up, these names won't resolve")
-    } else if !placeable(rule, s, &IndexSet::new()) {
+    } else if !placeable(rule, s, &IndexSet::new()) || outside_netbird(rule, v) {
         format!("Not applied: {} isn't reached through {via}", rule.server)
     } else {
         live_state(&rule.via, s, v)
@@ -121,6 +140,8 @@ fn tunnel_note(via: &str, names: &str, s: &Setup, v: &VpnState) -> Option<String
         Some(format!("{tunnel} isn't set up. Names ending in {names} won't resolve."))
     } else if v.phase != Phase::On || starting(via, s, v) || live_state(via, s, v) == APPLIED {
         None
+    } else if via == VIA_NB && nb_unreached(v) {
+        Some(format!("{NB_UNREACHED}. Names ending in {names} won't resolve until it does."))
     } else {
         Some(format!("{tunnel} is off. Names ending in {names} won't resolve until it is on again."))
     }
@@ -153,6 +174,8 @@ fn tailnet_line(r: &TsDnsRoute, s: &Setup, v: &VpnState, unusable: &IndexSet<Str
         REVERSE.into()
     } else if !r.applies {
         refusal(&r.names).map_or(TS_ALREADY.into(), |why| format!("Not applied: {}", lower_first(why)))
+    } else if nb_covers_group(s, &r.names, reported) {
+        NB_ALREADY.into()
     } else if ts_domains(&s.home, reported).iter().any(|d| under(&r.names, d)) {
         if r.servers.is_empty() {
             format!("{ANSWERED}Tailscale · {}", live_state(VIA_TS, s, v))
@@ -164,14 +187,68 @@ fn tailnet_line(r: &TsDnsRoute, s: &Setup, v: &VpnState, unusable: &IndexSet<Str
     } else if let Some((_, why)) = kept {
         format!("Not applied: {why}")
     } else if s.prefs.lan && crate::compiler::LOCAL_NAMES.iter().any(|d| under(&r.names, d)) {
-        "Not applied: your network answers these names while Local network bypasses the VPN is on".into()
+        LAN_ANSWERS.into()
     } else if under(&r.names, "ts.net") {
         TS_ALREADY.into()
     } else if let Some(magic) = ts_suffix(reported).filter(|m| under(&r.names, m)) {
         format!("Not applied: device names under {magic} are off in Tailscale › Advanced settings")
     } else {
-        running_line(r, s, v, unusable)
+        running_line(r, s, v, unusable, false)
     }
+}
+
+/// One of NetBird's rules' line, as [`tailnet_line`]. `runs`: the rules the setup runs.
+fn netbird_line(r: &TsDnsRoute, s: &Setup, v: &VpnState, unusable: &IndexSet<String>, runs: &Rules) -> String {
+    let reported = v.ts_suffix.as_deref();
+    let own = s.prefs.dns_rules.iter().filter(|o| under(&r.names, &o.names)).max_by_key(|o| o.names.len());
+    let carried = carried(s);
+    let kept = carried.iter().find(|(n, _)| under(&r.names, n));
+    // The tailnet's rule for these names, unless it leaves some of them alone.
+    let theirs = runs.list.iter().find(|t| {
+        let cut = |n: &String| under(&r.names, n) || under(n, ending(&r.names));
+        t.tailnets && !t.netbird && under(&r.names, &t.rule.names) && !t.except.iter().any(cut)
+    });
+    if !s.home.netbird {
+        "Not used while Reach your NetBird network is off".into()
+    } else if !s.prefs.netbird_dns {
+        "Not used: the switch is off".into()
+    } else if is_reverse(&r.names) {
+        REVERSE.into()
+    } else if !r.applies {
+        let shared = "many unrelated websites share this ending".to_string();
+        format!("Not applied: {}", refusal(ending(&r.names)).map_or(shared, lower_first))
+    } else if !r.servers.is_empty() && nb_covers_group(s, &r.names, reported) {
+        NB_ALREADY.into()
+    } else if s.home.tailscale && ts_domains(&s.home, reported).iter().any(|d| under(&r.names, d)) {
+        TS_ALREADY.into()
+    } else if let Some(own) = own {
+        format!("Your rule for {} is used instead", own.names)
+    } else if let Some((_, why)) = kept {
+        format!("Not applied: {why}")
+    } else if s.prefs.lan && crate::compiler::LOCAL_NAMES.iter().any(|d| under(&r.names, d)) {
+        LAN_ANSWERS.into()
+    } else if let Some(t) = theirs {
+        format!("Your tailnet's rule for {} is used instead", t.rule.names)
+    } else if let Some(magic) = ts_suffix(reported).filter(|m| under(&r.names, m)) {
+        format!("Not applied: these names are under your tailnet's own domain, {magic}")
+    } else if s.home.nb_refused && !nb_login_refused(&s.home, v.nb.as_ref()) {
+        "Refused until NetBird connects".into()
+    } else {
+        running_line(r, s, v, unusable, true)
+    }
+}
+
+/// Each of NetBird's rules, with its line.
+pub fn netbird_lines(s: &Setup, v: &VpnState) -> Vec<(String, String)> {
+    let unusable = unusable(s, v);
+    let runs = Rules::new(s, v.ts_suffix.as_deref(), &unusable);
+    s.home.nb_dns.iter().map(|r| (r.names.clone(), netbird_line(r, s, v, &unusable, &runs))).collect()
+}
+
+/// [`tailnet_summary`] for NetBird's `lines`.
+fn netbird_summary(s: &Setup, lines: &[(String, String)]) -> Option<String> {
+    let on = s.home.netbird && s.prefs.netbird_dns && !lines.is_empty();
+    on.then(|| used_of("your NetBird network", lines.iter().map(|l| l.1.as_str())))
 }
 
 /// Each of the tailnet's rules the page lists, with its line.
@@ -185,16 +262,18 @@ fn lower_first(text: &str) -> String {
     c.next().map_or_else(String::new, |first| first.to_lowercase().chain(c).collect())
 }
 
-/// A tailnet rule that runs: who answers it and how, or why its names are refused.
-fn running_line(r: &TsDnsRoute, s: &Setup, v: &VpnState, unusable: &IndexSet<String>) -> String {
+/// A tailnet rule that runs, or NetBird's (`nb`): who answers it and how, or why its names are refused.
+fn running_line(r: &TsDnsRoute, s: &Setup, v: &VpnState, unusable: &IndexSet<String>, nb: bool) -> String {
+    let network = if nb { VIA_NB } else { VIA_TS };
     let default = s.route(Some(&s.default_route));
     let confirmed = tailnet_copy(s).is_none_or(|c| c.confirmed);
-    let rule = match tailnet(r, s, unusable, confirmed) {
+    let rule = match if nb { netbird(r, s, unusable) } else { tailnet(r, s, unusable, confirmed) } {
         Ok(rule) => rule,
+        Err(Refused::SignIn) if nb => return "Refused until you sign in to NetBird again".into(),
         Err(Refused::SignIn) => return SIGN_IN_ROW.into(),
         Err(why) => {
             let why = match why {
-                Refused::Outside(ip) => format!("{ip} isn't reached through Tailscale"),
+                Refused::Outside(ip) => format!("{ip} isn't reached through {}", via_name(network)),
                 Refused::NoExit if s.default_route == DIRECT => "your default route is Direct".into(),
                 Refused::NoExit if s.default_route == BLOCK => "your default route is Block".into(),
                 Refused::NoExit => {
@@ -206,27 +285,41 @@ fn running_line(r: &TsDnsRoute, s: &Setup, v: &VpnState, unusable: &IndexSet<Str
             return format!("These names won't resolve: {why}");
         }
     };
-    let by = format!("{ANSWERED}{}", if rule.server == TAILNET_DNS { "Tailscale" } else { &rule.server });
+    let by = format!(
+        "{ANSWERED}{}",
+        match rule.server.as_str() {
+            TAILNET_DNS | "" => via_name(network),
+            server => server,
+        }
+    );
     let through = default.map(Route::name).unwrap_or_default();
-    if rule.via == VIA_TAILNET {
-        format!("{by} · {}", live_state(VIA_TS, s, v))
+    if rule.via == VIA_TAILNET || rule.via == VIA_NB {
+        format!("{by} · {}", live_state(network, s, v))
     } else if v.phase != Phase::On {
         format!("{by} · asked through {through} · {WAITING}")
     } else if applies(&rule, s, v) {
         format!("{by} · asked through {through}")
+    } else if default.is_some_and(|d| nb_exit_gone(v, d)) {
+        format!("{by} · {through}'s exit node is gone, these names won't resolve")
     } else {
-        format!("{by} · {}", live_state(VIA_TS, s, v))
+        // The default route's exit is in a network whose client is down.
+        let exit = if default.is_some_and(|d| d.nb_exit.is_some()) { VIA_NB } else { VIA_TS };
+        format!("{by} · {}", live_state(exit, s, v))
     }
 }
 
-/// Whether a tailnet rule that runs is answered right now.
+/// Whether a tailnet or NetBird rule that runs is answered right now.
 fn applies(rule: &DnsRule, s: &Setup, v: &VpnState) -> bool {
     let ts = v.ts_state.as_deref() == Some("Running");
+    let nb = v.nb.as_ref().is_some_and(NbStatus::running);
     v.phase == Phase::On
         && match rule.via.as_str() {
             VIA_TAILNET => s.home.tailscale && ts,
+            VIA_NB => s.home.netbird && !s.home.nb_refused && nb,
             "" => false,
-            _ => ts || s.route(Some(&s.default_route)).is_none_or(|r| r.ts_exit.is_none()),
+            _ => s
+                .route(Some(&s.default_route))
+                .is_none_or(|r| (ts || r.ts_exit.is_none()) && (nb || r.nb_exit.is_none()) && !nb_exit_gone(v, r)),
         }
 }
 
@@ -236,13 +329,19 @@ fn tailnet_summary(s: &Setup, v: &VpnState, unusable: &IndexSet<String>) -> Opti
     if !s.home.tailscale || !s.prefs.tailnet_dns || routes.is_empty() {
         return None;
     }
-    let idle = routes.iter().filter(|r| !tailnet_line(r, s, v, unusable).starts_with(ANSWERED)).count();
-    let count = format!("{} {}", routes.len(), if routes.len() == 1 { "rule" } else { "rules" });
-    let used = if idle == 0 { "all used".into() } else { format!("{idle} not used") };
-    Some(format!("{count} from your tailnet, {used}"))
+    let lines: Vec<String> = routes.iter().map(|r| tailnet_line(r, s, v, unusable)).collect();
+    Some(used_of("your tailnet", lines.iter().map(String::as_str)))
 }
 
-/// Whether deleting `rule` hands its names to the tailnet's rules: the sentence that says so, none when it doesn't.
+fn used_of<'a>(whose: &str, lines: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let count = format!("{} {}", lines.len(), if lines.len() == 1 { "rule" } else { "rules" });
+    let idle = lines.filter(|l| !l.starts_with(ANSWERED)).count();
+    let used = if idle == 0 { "all used".into() } else { format!("{idle} not used") };
+    format!("{count} from {whose}, {used}")
+}
+
+/// Whether deleting `rule` hands its names to the tailnet's or NetBird's rules: the sentence that says so, none when
+/// it doesn't.
 fn takeover(rule: &DnsRule, s: &Setup, reported: Option<&str>, unusable: &IndexSet<String>) -> Option<String> {
     let after = remove_names(s, &rule.names);
     if after.home.tailscale && ts_domains(&after.home, reported).iter().any(|d| under(&rule.names, d)) {
@@ -259,44 +358,51 @@ fn takeover(rule: &DnsRule, s: &Setup, reported: Option<&str>, unusable: &IndexS
         return (next.tailnets && next.placed)
             .then(|| format!("{} rule ({}) will be used instead.", whose(next), who(&next.rule)));
     }
-    let narrower: Vec<&DnsRule> = runs
-        .list
-        .iter()
-        .filter(|r| r.tailnets && !r.netbird && r.placed && under(&r.rule.names, &rule.names))
-        .map(|r| &r.rule)
-        .collect();
+    let narrower: Vec<&crate::dns_rules::Running> =
+        runs.list.iter().filter(|r| r.tailnets && r.placed && under(&r.rule.names, &rule.names)).collect();
     match narrower[..] {
         [] => None,
-        [r] => Some(format!("Your tailnet's rule for {} ({}) will be used instead.", r.names, who(r))),
-        _ => {
-            let names: Vec<&str> = narrower.iter().map(|r| r.names.as_str()).collect();
-            Some(format!("Your tailnet's rules ({}) will be used instead.", names.join(", ")))
+        [r] => Some(format!("{} rule for {} ({}) will be used instead.", whose(r), r.rule.names, who(&r.rule))),
+        [first, ..] => {
+            let one = narrower.iter().all(|r| r.netbird == first.netbird);
+            let names: Vec<&str> = narrower.iter().map(|r| r.rule.names.as_str()).collect();
+            let whose = if one { whose(first) } else { "Your networks'" };
+            Some(format!("{whose} rules ({}) will be used instead.", names.join(", ")))
         }
     }
 }
 
-/// The entrances' line: how many rules are the user's, how many of the tailnet's run, and how many don't work while
-/// unbraid is on. Rules through Tailscale aren't counted as failing while it comes up.
+/// The entrances' line: how many rules are the user's, how many of the tailnet's and NetBird's run, and how many don't work
+/// while unbraid is on. Rules through Tailscale or NetBird aren't counted as failing while it comes up.
 fn local_names_summary(s: &Setup, v: &VpnState) -> String {
     let own = &s.prefs.dns_rules;
     let runs = Rules::new(s, v.ts_suffix.as_deref(), &unusable(s, v));
-    let theirs: Vec<&DnsRule> = runs.list.iter().filter(|r| r.tailnets && !r.netbird).map(|r| &r.rule).collect();
-    let coming = starting(VIA_TS, s, v);
+    // NetBird's records are its own answers; a group of servers under a domain it answers itself is never asked.
+    let covered = |r: &DnsRule| nb_covers_group(s, &r.names, v.ts_suffix.as_deref());
+    let of = |nb: bool| -> Vec<&DnsRule> {
+        let theirs = runs.list.iter().filter(|r| r.tailnets && r.netbird == nb).map(|r| &r.rule);
+        theirs.filter(|r| nb && record(r) || !covered(r)).collect()
+    };
+    let (theirs, netbirds) = (of(false), of(true));
+    let (coming, nb_coming) = (starting(VIA_TS, s, v), starting(VIA_NB, s, v));
     let failing = if v.phase == Phase::On {
         own.iter().filter(|r| rule_state(r, s, v) != APPLIED && !starting(&r.via, s, v)).count()
             + theirs.iter().filter(|r| !coming && !applies(r, s, v)).count()
+            + netbirds.iter().filter(|r| !nb_coming && !applies(r, s, v)).count()
     } else {
         0
     };
-    let said: Vec<String> = [(own.len(), "of yours"), (theirs.len(), "from your tailnet"), (failing, "not working")]
-        .iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, what)| format!("{n} {what}"))
-        .collect();
+    let counts = [
+        (own.len(), "of yours"),
+        (netbirds.len(), "from NetBird"),
+        (theirs.len(), "from your tailnet"),
+        (failing, "not working"),
+    ];
+    let said: Vec<String> = counts.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
     if said.is_empty() { "None yet".into() } else { said.join(" · ") }
 }
 
-/// The row that opens the page, on Protection and on Tailscale.
+/// The row that opens the page, on Protection, Tailscale and NetBird.
 pub(super) fn local_names_row(i: &Inputs) -> Row {
     row("Local names", local_names_summary(i.setup, i.vpn)).act(Act::Open, "names").icon(Glyph::Lan).end(End::Chevron)
 }
@@ -337,8 +443,8 @@ fn server_error(s: &Setup, names: &str, raw: &str, via: &str, editing: &str) -> 
     let rule = DnsRule { names, server: server.clone(), via: via.into() };
     if s.prefs.dns_rules.iter().any(same) || placeable(&rule, s, &IndexSet::new()) {
         None
-    } else if via == VIA_WG {
-        Some("Can't be reached through Home WireGuard. Use a server on your home network.".into())
+    } else if via == VIA_WG || via == VIA_NB {
+        Some(format!("Can't be reached through {}. Use a server on your home network.", via_name(via)))
     } else {
         Some("Can't be reached through Tailscale. Use a server on your home network, or pick Home WireGuard.".into())
     }
@@ -398,6 +504,13 @@ pub fn set_tailnet_rules(s: &Setup, on: bool) -> Setup {
     s
 }
 
+/// NetBird's own rules answer their names (`on`), or are left alone.
+pub fn set_netbird_rules(s: &Setup, on: bool) -> Setup {
+    let mut s = s.clone();
+    s.prefs.netbird_dns = on;
+    s
+}
+
 pub(super) fn local_names_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let (s, v) = (i.setup, i.vpn);
     let own = &s.prefs.dns_rules;
@@ -410,7 +523,9 @@ pub(super) fn local_names_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let mut note = "";
     if tunnels.is_empty() {
         rows.push(
-            row("Set up Tailscale or a home WireGuard tunnel first", "").act(Act::Open, "local").end(End::Chevron),
+            row("Set up Tailscale, NetBird or a home WireGuard tunnel first", "")
+                .act(Act::Open, "local")
+                .end(End::Chevron),
         );
     } else if own.len() < MAX {
         rows.push(Row { cta: true, ..row("Add names", "").act(Act::Dialog, "names:") });
@@ -423,6 +538,24 @@ pub(super) fn local_names_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         note = &full;
     }
     let mut groups = vec![Group { caption: note.into(), ..group("Your rules", rows) }];
+    if s.home.netbird_ready() {
+        let reach = s.home.netbird;
+        let sub =
+            if reach { "Change them in the NetBird dashboard" } else { "Off while Reach your NetBird network is off" };
+        let switch = row("Use your NetBird network's rules", sub).act(Act::NetbirdRules, "");
+        let switch = switch.switch(reach && s.prefs.netbird_dns);
+        let lines = netbird_lines(s, v);
+        let caption = netbird_summary(s, &lines).unwrap_or_else(|| match () {
+            _ if !lines.is_empty() => String::new(),
+            _ if v.nb.as_ref().is_some_and(NbStatus::running) => {
+                format!("Your NetBird network hasn't set any for particular domains. {APP} doesn't override all DNS.")
+            }
+            _ => "None known. They are read while NetBird is connected.".into(),
+        });
+        let switch = if reach { switch } else { switch.fixed() };
+        let rows = std::iter::once(switch).chain(lines.into_iter().map(|(names, line)| row(names, line))).collect();
+        groups.push(Group { caption, ..group("From your NetBird network", rows) });
+    }
     if s.tailscale() || i.ts_node.is_some() || tailnet_copy(s).is_some() {
         let on = s.home.tailscale && s.prefs.tailnet_dns;
         let sub = if s.home.tailscale {
@@ -956,6 +1089,161 @@ mod tests {
         assert_eq!(None, takeover(&lan(), &doubt(&s), None, &none()));
     }
 
+    fn mesh(dns: &[TsDnsRoute]) -> Home {
+        Home {
+            netbird: true,
+            nb_management_url: Some("https://nb.example.org".into()),
+            nb_private_key: Some("k".into()),
+            nb_dns: dns.to_vec(),
+            ..Home::default()
+        }
+    }
+    /// The Netherlands by default, NetBird on with its `routes`.
+    fn netbird_setup(routes: &[TsDnsRoute]) -> Setup {
+        Setup { home: mesh(routes), ..change(&tailnet_setup(&[], &[]), |s| s.home = Home::default()) }
+    }
+    fn nb(state: &str) -> NbStatus {
+        NbStatus { state: state.into(), ..NbStatus::default() }
+    }
+    fn nb_on() -> VpnState {
+        VpnState { nb: Some(nb("running")), ..on() }
+    }
+    fn nb_line(r: &TsDnsRoute, s: &Setup, v: &VpnState) -> String {
+        let none = unusable(s, v);
+        netbird_line(r, s, v, &none, &Rules::new(s, v.ts_suffix.as_deref(), &none))
+    }
+
+    /// NetBird's rows say who answers and through what, or why the names don't resolve, as the tailnet's do.
+    #[test]
+    fn netbirds_rules_say_how_they_run() {
+        let a = route("a.example", &[inside("100.101.0.53:53")]);
+        let itself = route("b.example", &[]);
+        let lost = route("c.example", &[outside("10.0.0.53:53")]);
+        let s = netbird_setup(&[a.clone(), itself.clone(), lost.clone()]);
+        let with = |n: NbStatus| VpnState { nb: Some(n), ..on() };
+        assert_eq!("Answered by 100.101.0.53 · Applied", nb_line(&a, &s, &nb_on()));
+        assert_eq!("Answered by NetBird · Applied", nb_line(&itself, &s, &nb_on()));
+        assert_eq!("Answered by NetBird · Applied when unbraid is on", nb_line(&itself, &s, &off()));
+        assert_eq!("Answered by NetBird · NetBird is starting", nb_line(&itself, &s, &on()));
+        assert_eq!(
+            "Answered by NetBird · NetBird is off, these names won't resolve",
+            nb_line(&itself, &s, &with(nb("failed")))
+        );
+        let retrying = NbStatus { error: Some("x".into()), ..nb("starting") };
+        assert_eq!(
+            "Answered by NetBird · NetBird can't reach its server yet, these names won't resolve",
+            nb_line(&itself, &s, &with(retrying))
+        );
+        let refused = change(&s, |s| s.home.nb_refused = true);
+        assert_eq!("Refused until you sign in to NetBird again", nb_line(&itself, &refused, &nb_on()));
+        let accepted = NbStatus { registered: true, ..nb("starting") };
+        assert_eq!("Refused until NetBird connects", nb_line(&itself, &refused, &with(accepted)));
+        assert_eq!("These names won't resolve: 10.0.0.53 isn't reached through NetBird", nb_line(&lost, &s, &nb_on()));
+        let lines = netbird_lines(&s, &nb_on());
+        assert_eq!("3 rules from your NetBird network, 1 not used", netbird_summary(&s, &lines).unwrap());
+        let reverse = listed("10.in-addr.arpa", &[inside("100.101.0.53:53")]);
+        assert_eq!(REVERSE, nb_line(&reverse, &s, &nb_on()));
+        for shared in ["co.uk", "*.bank"] {
+            let said = nb_line(&listed(shared, &[]), &s, &nb_on());
+            assert!(said.starts_with("Not applied: "), "{shared}: {said}");
+        }
+        let off_rules = set_netbird_rules(&s, false);
+        assert_eq!("Not used: the switch is off", nb_line(&a, &off_rules, &nb_on()));
+        assert_eq!(None, netbird_summary(&off_rules, &netbird_lines(&off_rules, &nb_on())));
+        let no_reach = change(&s, |s| s.home.netbird = false);
+        assert_eq!("Not used while Reach your NetBird network is off", nb_line(&a, &no_reach, &nb_on()));
+
+        assert_eq!("3 from NetBird · 1 not working", local_names_summary(&s, &nb_on()));
+        assert_eq!("3 from NetBird", local_names_summary(&s, &off()));
+        let mine = rule("a.example", "192.168.1.1", VIA_NB);
+        let own = change(&s, |s| s.prefs.dns_rules = vec![mine.clone()]);
+        assert_eq!("Your rule for a.example is used instead", nb_line(&a, &own, &nb_on()));
+        assert_eq!(
+            Some("Your NetBird network's rule (100.101.0.53) will be used instead.".into()),
+            takeover(&mine, &own, None, &none())
+        );
+        // The same names from both networks: the tailnet's rule is the one used.
+        let both = change(&tailnet_setup(from_ref(&a), &[]), |s| {
+            s.home = Home { tailscale: true, ts_dns: s.home.ts_dns.clone(), ..mesh(from_ref(&a)) }
+        });
+        assert_eq!("Your tailnet's rule for a.example is used instead", nb_line(&a, &both, &nb_on()));
+        assert!(line(&a, &both, &nb_on()).starts_with(ANSWERED));
+        assert_eq!("1 from your tailnet", local_names_summary(&both, &nb_on()));
+    }
+
+    /// Under a domain NetBird answers itself no group of servers is asked, the tailnet's or its own, but for NetBird's own
+    /// server and the sign-in page.
+    #[test]
+    fn a_domain_netbird_answers_whole() {
+        let theirs = route("apps.mesh.example", &[inside("100.100.0.53")]);
+        let base = tailnet_setup(from_ref(&theirs), &[]);
+        let nb_home = |f: &dyn Fn(&mut Home)| {
+            change(&base, |s| {
+                s.home = Home { tailscale: true, ts_dns: s.home.ts_dns.clone(), ..mesh(&[]) };
+                s.home.nb_suffix_allowed = Some("mesh.example".into());
+                f(&mut s.home);
+            })
+        };
+        let whole = nb_home(&|_| {});
+        assert_eq!(NB_ALREADY, line(&theirs, &whole, &nb_on()));
+        assert_eq!("None yet", local_names_summary(&whole, &nb_on()));
+        let server = nb_home(&|h| h.nb_management_url = Some("https://nb.apps.mesh.example".into()));
+        let page = nb_home(&|h| h.nb_sign_in_host = Some("login.apps.mesh.example".into()));
+        for split in [server, page] {
+            assert_eq!("Answered by 100.100.0.53 · Applied", line(&theirs, &split, &nb_on()));
+            assert_eq!("1 from your tailnet", local_names_summary(&split, &nb_on()));
+        }
+        let taken_back = nb_home(&|h| h.nb_suffix_allowed = None);
+        assert_eq!("Answered by 100.100.0.53 · Applied", line(&theirs, &taken_back, &nb_on()));
+
+        let group = route("apps.mesh.example", &[inside("100.101.0.53")]);
+        let record = route("apps.mesh.example", &[]);
+        let mut s = netbird_setup(&[record.clone(), group.clone()]);
+        s.home.nb_suffix_allowed = Some("mesh.example".into());
+        assert_eq!("Answered by NetBird · Applied", nb_line(&record, &s, &nb_on()));
+        assert_eq!(NB_ALREADY, nb_line(&group, &s, &nb_on()));
+        assert_eq!("1 from NetBird", local_names_summary(&s, &nb_on()));
+        let mine = rule("printer.mesh.example", "192.168.1.1", VIA_NB);
+        assert_eq!(NB_ALREADY, rule_state(&mine, &s, &nb_on()));
+    }
+
+    /// The user's own rule through NetBird: starting, out of reach, off, and for a server none of its networks has.
+    #[test]
+    fn a_rule_of_yours_through_netbird() {
+        let s = netbird_setup(&[]);
+        let mine = rule("lan", "192.168.77.1", VIA_NB);
+        let with = |n: NbStatus| VpnState { nb: Some(n), ..on() };
+        let there = NbStatus { routes: strs(&["192.168.77.0/24"]), ..nb("running") };
+        assert_eq!(APPLIED, rule_state(&mine, &s, &with(there)));
+        assert_eq!("Not applied: 192.168.77.1 isn't reached through NetBird", rule_state(&mine, &s, &nb_on()));
+        assert_eq!("NetBird is starting", rule_state(&mine, &s, &on()));
+        // A route through its exit node carries the internet, not a private server outside its networks.
+        let exit = change(&s, |s| {
+            s.routes.push(Route { nb_exit: Some("exit".into()), ..Route::new("nbx", Location::default()) });
+            s.apps.insert("firefox".into(), "nbx".into());
+        });
+        assert_eq!("Not applied: 192.168.77.1 isn't reached through NetBird", rule_state(&mine, &exit, &nb_on()));
+        assert_eq!([VIA_NB], home_tunnels(&s)[..]);
+        assert!(home_tunnels(&set_netbird_reach(&exit, false)).is_empty(), "an exit node alone isn't enough");
+        let retrying = NbStatus { error: Some("x".into()), ..nb("starting") };
+        assert_eq!(
+            Some("NetBird can't reach its server yet. Names ending in lan won't resolve until it does.".into()),
+            tunnel_note(VIA_NB, "lan", &s, &with(retrying))
+        );
+        assert_eq!(
+            Some("NetBird is off. Names ending in lan won't resolve until it is on again.".into()),
+            tunnel_note(VIA_NB, "lan", &s, &with(nb("failed")))
+        );
+        assert_eq!(
+            Some("Can't be reached through NetBird. Use a server on your home network.".into()),
+            server_error(&s, "lan", "9.9.9.9", VIA_NB, "")
+        );
+        let v = world(s, nb_on(), "netbird").view();
+        assert_eq!(("NetBird", "From your NetBird network"), (v.over.as_str(), v.groups[1].label.as_str()));
+        assert_eq!((Act::NetbirdRules, true), (v.groups[1].rows[0].act, v.groups[1].rows[0].checked));
+        assert!(v.groups[1].caption.starts_with("Your NetBird network hasn't set any"));
+    }
+
     fn world(s: Setup, v: VpnState, over: &str) -> World {
         World { setup: s, vpn: v, ..World::new() }.at(&[over, "names"])
     }
@@ -1002,7 +1290,7 @@ mod tests {
         let v = world(home(false, false, &[]), on(), "dns").view();
         let first = &v.groups[0].rows[0];
         assert_eq!(
-            ("Set up Tailscale or a home WireGuard tunnel first", Act::Open, "local"),
+            ("Set up Tailscale, NetBird or a home WireGuard tunnel first", Act::Open, "local"),
             (first.title.as_str(), first.act, first.arg.as_str())
         );
         assert_eq!(2, v.groups.len(), "nothing from a tailnet");

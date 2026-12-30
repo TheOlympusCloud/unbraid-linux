@@ -60,6 +60,7 @@ pub enum Other {
     Socks5,
     /// Tailscale alone: on the first run only.
     Tailscale,
+    Netbird,
     /// The setup in a backup file.
     Restore,
 }
@@ -173,6 +174,7 @@ pub fn view(i: &Inputs) -> SignInView {
     ];
     if !i.adding {
         others.push(other(Other::Tailscale, "Tailscale only", "No VPN provider, just your tailnet"));
+        others.push(other(Other::Netbird, "NetBird only", "No VPN provider, just your NetBird network"));
         others.push(other(Other::Restore, "Restore a backup", "A file saved with Back up settings"));
     }
     let form = i.step.and_then(providers::get).map(|p| {
@@ -324,7 +326,15 @@ mod tests {
             rows
         );
         assert_eq!(
-            vec![Other::File, Other::Shadowsocks, Other::Fortinet, Other::Socks5, Other::Tailscale, Other::Restore],
+            vec![
+                Other::File,
+                Other::Shadowsocks,
+                Other::Fortinet,
+                Other::Socks5,
+                Other::Tailscale,
+                Other::Netbird,
+                Other::Restore
+            ],
             v.others.iter().map(|o| o.other).collect::<Vec<_>>()
         );
         assert_eq!("", v.form.id);

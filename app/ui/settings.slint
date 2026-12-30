@@ -14,7 +14,8 @@ export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, stats-sites, login, connect, minimised, close-to-tray, remember-window, theme, tour,
     add-provider, import-file, shadowsocks, fortinet, socks5, proxy-udp, proxy-forget, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, end-let-out, receive, incoming, copy, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
-    delete-stats, limit, port, sign-out, proton-sign-in, proton-sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report, refill, back-up, restore
+    delete-stats, limit, port, sign-out, proton-sign-in, proton-sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report, refill, back-up, restore,
+    netbird, nb-login, nb-open, nb-cancel, nb-suffix, nb-server, nb-key, nb-host, sign-out-netbird, netbird-rules
 }
 
 // What ends a row.
@@ -46,7 +47,8 @@ export struct SettingsRow {
     wordmark: bool,
 }
 
-// Rows under a section's name ("" for a gap), then the page's main action ([button]), an error and a caption.
+// Rows under a section's name ("" for a gap), then the page's main action ([button]), an error and a caption; [code] a sign-in
+// code on a card over the rows.
 // [advanced]: the collapsible Advanced settings, its first row the head, which says [open-sub] while open.
 export struct SettingsGroup {
     label: string,
@@ -56,6 +58,7 @@ export struct SettingsGroup {
     button: string,
     error: string,
     caption: string,
+    code: string,
 }
 
 // A subject on the left: its page, its name and icon, and the name of the group it starts ("" none).
@@ -249,6 +252,18 @@ export global SettingsPage {
     callback save-names(editing: string, names: string, server: string, via: string) -> string;
     callback remove-names(names: string);
     callback set-tailnet-rules(on: bool);
+    // NetBird: reaching its network, signing in with the browser, that sign-in's page again, or giving it up; whether its
+    // server may answer every lookup under [suffix]; its server, a setup key and this computer's name there, as typed.
+    callback set-netbird(on: bool);
+    callback nb-login();
+    callback nb-open();
+    callback nb-cancel();
+    callback allow-nb-suffix(suffix: string, on: bool);
+    callback set-netbird-server(url: string);
+    callback set-netbird-key(key: string);
+    callback set-nb-host(name: string);
+    callback sign-out-netbird();
+    callback set-netbird-rules(on: bool);
 
     public pure function glyph(g: SettingsGlyph) -> string {
         return g == SettingsGlyph.vpn-key ? Icons.vpn-key : g == SettingsGlyph.hub ? Icons.hub : g == SettingsGlyph.home ? Icons.home
@@ -394,6 +409,26 @@ export global SettingsPage {
             self.refill-server(r.arg);
         } else if r.act == SettingsAct.back-up {
             self.back-up();
+        } else if r.act == SettingsAct.netbird {
+            self.set-netbird(!r.checked);
+        } else if r.act == SettingsAct.nb-login {
+            self.nb-login();
+        } else if r.act == SettingsAct.nb-open {
+            self.nb-open();
+        } else if r.act == SettingsAct.nb-cancel {
+            self.nb-cancel();
+        } else if r.act == SettingsAct.nb-suffix {
+            self.allow-nb-suffix(r.arg, !r.checked);
+        } else if r.act == SettingsAct.nb-server {
+            self.set-netbird-server(a);
+        } else if r.act == SettingsAct.nb-key {
+            self.set-netbird-key(a);
+        } else if r.act == SettingsAct.nb-host {
+            self.set-nb-host(a);
+        } else if r.act == SettingsAct.sign-out-netbird {
+            self.sign-out-netbird();
+        } else if r.act == SettingsAct.netbird-rules {
+            self.set-netbird-rules(!r.checked);
         } else if r.act == SettingsAct.restore {
             self.restore();
         }
@@ -633,6 +668,28 @@ component Group inherits VerticalLayout {
     if root.group.label == "" && root.group.rows.length > 0: Rectangle {
         height: 16px;
     }
+    if root.group.code != "": HorizontalLayout {
+        padding-left: Metrics.gutter;
+        padding-right: Metrics.gutter;
+        padding-top: 16px;
+        Rectangle {
+            border-radius: 24px;
+            background: Ink.surface;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                Overline {
+                    text: "SIGN-IN CODE";
+                }
+                Code {
+                    text: root.group.code;
+                    color: Ink.text;
+                    font-size: 32px;
+                    letter-spacing: 2px;
+                }
+            }
+        }
+    }
     for r[i] in root.group.rows: VerticalLayout {
         if i == 0 || !root.shut: Item {
             item: r;
@@ -837,7 +894,7 @@ export component SettingsScreen inherits Rectangle {
                                 }
                             }
                         }
-                        if SettingsPage.page == "devices" && (SettingsPage.device-query != "" || SettingsPage.groups.length > 1
+                        if (SettingsPage.page == "devices" || SettingsPage.page == "nbdevices") && (SettingsPage.device-query != "" || SettingsPage.groups.length > 1
                             || SettingsPage.groups[0].rows.length > 0): VerticalLayout {
                             padding-top: 8px;
                             SearchField {

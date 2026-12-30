@@ -5,6 +5,7 @@ use super::{AppWindow, Blocking, Choice, Lead, PickKind, PickRow, PickerPage, SE
 use crate::app;
 use crate::model::Server;
 use crate::model::{DIRECT, Location, Setup};
+use crate::nb_status::Saved;
 use crate::providers::nord_api::GroupPlaces;
 use crate::ui::picker::{self as logic, Picks, Sheet};
 use crate::vpn::VpnState;
@@ -27,6 +28,7 @@ pub struct Glue {
     /// The servers of the place loaded, once loaded, and the one loading.
     servers: Option<(Location, Result<Vec<Server>, String>)>,
     loading: Option<Location>,
+    nb_saved: Saved,
     rows: Rc<VecModel<PickRow>>,
     panel: Rc<VecModel<PickRow>>,
 }
@@ -65,6 +67,7 @@ fn row(r: &logic::PickRow) -> PickRow {
         i: r.i,
         n: r.n,
         small: r.small,
+        netbird: r.netbird,
     }
 }
 
@@ -132,6 +135,9 @@ pub(super) fn wire(w: &AppWindow) {
             win.set_tab(SETTINGS);
             win.refresh();
         });
+    });
+    p.on_netbird(|| {
+        with(|win| win.open_netbird(false));
     });
     p.on_tab(|mine| page(|g| g.picks.tab(mine)));
     p.on_choose_provider(|id| page(|g| g.picks.provider(&id)));
@@ -242,6 +248,21 @@ pub(super) fn wire(w: &AppWindow) {
             win.close_picker();
         });
     });
+    p.on_nb_exit(|id, name| {
+        with(|win| {
+            if stays_direct(win) {
+                return;
+            }
+            let target = win.picker.borrow().target.clone();
+            if let Some(why) = win.ui.nb_refused(&target, &id) {
+                win.picker.borrow_mut().picks.ts_note = Some(why);
+                win.refresh();
+                return;
+            }
+            win.ui.add_nb_exit(&target, &id, &name);
+            win.close_picker();
+        });
+    });
     p.on_use_server(|id| {
         with(|win| {
             if stays_direct(win) {
@@ -274,6 +295,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let accounts = ui.accounts().borrow().clone();
     let catalogs = ui.countries.borrow().clone();
     let mut g = win.picker.borrow_mut();
+    g.nb_saved.read(crate::app::store(), &setup.home, vpn.nb.is_some());
     let v = {
         let allowed = g.allowed.as_ref().filter(|(of, _)| g.narrowing.as_ref() == Some(of)).map(|(_, a)| a);
         let servers = g.servers.as_ref().filter(|(l, _)| g.loading.as_ref() == Some(l)).map(|(_, s)| s);
@@ -285,7 +307,9 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
             catalogs: &catalogs,
             catalogs_read: *ui.catalogs_read.borrow(),
             fetches: &ui.fetches.borrow(),
-            nodes: &vpn.ts_exit_nodes,
+            draft: ui.draft().as_deref(),
+            vpn,
+            nb_saved: g.nb_saved.status.as_ref(),
             allowed,
             servers,
         })

@@ -9,6 +9,7 @@ mod devices;
 mod dns;
 mod local;
 mod local_names;
+mod netbird;
 mod provider;
 mod providers;
 mod stats;
@@ -23,7 +24,12 @@ pub use local::{
     trusted_wifi,
 };
 pub use local_names::{
-    Typed, check_names, home_tunnels, remove_names, rule_state, save_names, set_tailnet_rules, tailnet_lines, via_name,
+    Typed, check_names, home_tunnels, netbird_lines, remove_names, rule_state, save_names, set_netbird_rules,
+    set_tailnet_rules, tailnet_lines, via_name,
+};
+pub use netbird::{
+    allow_nb_suffix, nb_key_wait, nb_own_server, nb_server_name, nb_server_typed, nb_signed_in, netbird_state,
+    set_netbird_reach,
 };
 pub use provider::provider_opts;
 pub use tailscale::{
@@ -35,10 +41,11 @@ use about::{about_page, legal_page, notices};
 use backup::backup_page;
 use behaviour::behaviour_page;
 use desktop::desktop_page;
-use devices::{device_sheet, devices_page};
+use devices::{device_sheet, devices_page, nb_devices_page};
 use dns::dns_page;
 use local::{local_page, trusted_page};
 use local_names::local_names_page;
+use netbird::netbird_page;
 use provider::provider_page;
 use providers::{providers_page, proxy_page};
 use stats::stats_page;
@@ -47,6 +54,8 @@ use tailscale::{incoming_page, tailscale_page};
 use crate::desktop_settings::Theme;
 use crate::manual::clean_name;
 use crate::model::{CarriesDefault, Filter, Home, OWN, Route, Setup, own_dns, take_graphemes, wifi_name};
+use crate::nb_sign_in;
+use crate::nb_status::NbStatus;
 use crate::networks::Status;
 use crate::providers::{Device, Opt, Provider, takes_port};
 use crate::taildrop::Sending;
@@ -170,6 +179,21 @@ pub enum Act {
     RemoveNames,
     /// The tailnet's own DNS rules answer their names.
     TailnetRules,
+    /// Reaching the NetBird network.
+    Netbird,
+    /// Signs in to NetBird with the browser; opens the page of that sign-in again; gives it up.
+    NbLogin,
+    NbOpen,
+    NbCancel,
+    /// Lets NetBird's server answer for names under `arg`, or stops.
+    NbSuffix,
+    /// The NetBird server, the setup key and this computer's name there, as typed.
+    NbServer,
+    NbKey,
+    NbHost,
+    SignOutNetbird,
+    /// NetBird's own DNS rules answer their names.
+    NetbirdRules,
     /// Checks for a newer version, about once a day.
     Updates,
     /// Copies the report for a bug report.
@@ -318,6 +342,8 @@ pub struct Group {
     pub button: String,
     pub error: String,
     pub caption: String,
+    /// A sign-in code, on a card over the rows; "" none.
+    pub code: String,
 }
 
 fn group(label: &str, rows: Vec<Row>) -> Group {
@@ -352,9 +378,10 @@ pub struct Subject {
     pub group: String,
 }
 
-const SUBJECTS: [(&str, &str, &str, Glyph); 11] = [
+const SUBJECTS: [(&str, &str, &str, Glyph); 12] = [
     ("Connections", "providers", "Providers & servers", Glyph::VpnKey),
     ("", "tailscale", "Tailscale", Glyph::Hub),
+    ("", "netbird", "NetBird", Glyph::Hub),
     ("", "local", "Local & home access", Glyph::Home),
     ("Safety", "behaviour", "VPN behaviour", Glyph::Tunnel),
     ("", "dns", "Protection", Glyph::Shield),
@@ -460,6 +487,10 @@ pub struct Inputs<'a> {
     pub ts_let_out: bool,
     /// A key hasn't signed in after [`KEY_SLOW`] ([`ts_key_waits`]).
     pub ts_key_slow: bool,
+    /// The NetBird sign-in under way, or why the last one ended ([`crate::nb_sign_in`]).
+    pub nb_sign_in: Option<&'a nb_sign_in::State>,
+    /// What NetBird last said, for while it isn't running ([`crate::store::Store::nb_map`]).
+    pub nb_saved: Option<&'a NbStatus>,
     /// The last send of files to a tailnet device ([`crate::taildrop::sending`]).
     pub sending: Option<&'a Sending>,
     /// What's typed in the Devices page's search, the device whose sheet is open, as it was last listed, and the last ping
@@ -554,10 +585,11 @@ pub fn view(i: &Inputs) -> SettingsView {
             let v = i.setup.servers.iter().find(|v| v.id == p["proxy:".len()..]);
             ("Providers & servers".into(), v.map(|v| v.name()).unwrap_or_default())
         }
-        // Over it, the page it was opened from: Protection or Tailscale.
+        // Over it, the page it was opened from: Protection, Tailscale or NetBird.
         "names" => (named(stack.iter().rev().nth(1).map_or("dns", String::as_str)), "Local names".into()),
         "devices" => (named("tailscale"), "Devices".into()),
         "incoming" => (named("tailscale"), "Incoming connections".into()),
+        "nbdevices" => (named("netbird"), "Devices".into()),
         "trusted" => (named("local"), "Trusted Wi-Fi".into()),
         p => ("Settings".into(), named(p)),
     };
@@ -568,6 +600,8 @@ pub fn view(i: &Inputs) -> SettingsView {
         "tailscale" => tailscale_page(i),
         "devices" => devices_page(i),
         "incoming" => (incoming_page(), vec![]),
+        "netbird" => netbird_page(i),
+        "nbdevices" => nb_devices_page(i),
         "local" => local_page(i),
         "trusted" => trusted_page(i),
         "behaviour" => behaviour_page(i),
@@ -615,7 +649,9 @@ pub fn valid(key: &str, a: &str) -> bool {
             !Filter { id: Some("nextdns".into()), value: a.into(), ..Filter::default() }.servers().is_empty()
         }
         "tsserver" => a.trim().is_empty() || ts_login::control(a).is_some(),
-        "tskey" => !a.trim().is_empty(),
+        "tskey" | "nbkey" => !a.trim().is_empty(),
+        "nbserver" => nb_server_typed(a).is_some(),
+        "nbname" => a.trim().is_empty() || ts_login::computer_name(a).is_some(),
         "subnets" => home_subnets(a).is_some(),
         "wifi" => wifi_name(a),
         k if k.starts_with("limit:") => a.is_empty() || a.parse::<i32>().is_ok_and(|n| (1..=999).contains(&n)),
@@ -665,6 +701,8 @@ pub(super) mod tests {
         pub(super) ts_waiting: bool,
         pub(super) ts_let_out: bool,
         pub(super) ts_key_slow: bool,
+        pub(super) nb_sign_in: Option<nb_sign_in::State>,
+        pub(super) nb_saved: Option<NbStatus>,
         pub(super) network: Status,
         pub(super) paused_on: Option<String>,
         pub(super) updates: UpdateState,
@@ -726,6 +764,8 @@ pub(super) mod tests {
                 ts_waiting: false,
                 ts_let_out: false,
                 ts_key_slow: false,
+                nb_sign_in: None,
+                nb_saved: None,
                 network: Status::default(),
                 paused_on: None,
                 updates: UpdateState::default(),
@@ -761,6 +801,8 @@ pub(super) mod tests {
                 ts_waiting: self.ts_waiting,
                 ts_let_out: self.ts_let_out,
                 ts_key_slow: self.ts_key_slow,
+                nb_sign_in: self.nb_sign_in.as_ref(),
+                nb_saved: self.nb_saved.as_ref(),
                 sending: self.sending.as_ref(),
                 query: &self.query,
                 device_open: self.device_open.as_ref(),

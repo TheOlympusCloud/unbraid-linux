@@ -191,6 +191,9 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_tailscale_only(|| {
         with(|win| win.ui.use_tailscale_only());
     });
+    p.on_netbird_only(|| {
+        with(|win| win.ui.use_netbird_only());
+    });
     p.on_restore(|| {
         with(super::backup::restore);
     });
@@ -234,6 +237,7 @@ pub(super) fn show(win: &Win, adding: bool) {
         logic::Other::Fortinet => Other::Fortinet,
         logic::Other::Socks5 => Other::Socks5,
         logic::Other::Tailscale => Other::Tailscale,
+        logic::Other::Netbird => Other::Netbird,
         logic::Other::Restore => Other::Restore,
     };
     if old.is_none_or(|o| o.others != v.others) {

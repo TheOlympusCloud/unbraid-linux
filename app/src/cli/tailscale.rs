@@ -119,7 +119,7 @@ pub(super) fn find_node<'a>(nodes: &'a [TsNode], key: &str) -> Result<Option<&'a
 }
 
 /// The device `key` names, this computer too, found as [`find_node`] does.
-fn find_device<'a>(d: &'a TsDirectory, key: &str) -> Result<Option<&'a TsDevice>, Reply> {
+pub(super) fn find_device<'a>(d: &'a TsDirectory, key: &str) -> Result<Option<&'a TsDevice>, Reply> {
     let exact = |x: &TsDevice| [&x.ipv4, &x.ipv6, &x.id].contains(&&key.into()) || is_dns(&x.dns, key);
     the_one(key, d.me.iter().chain(d.others()), &[&exact, &|x| same(&x.name, key), &|x| same(&x.host, key)])
 }
@@ -128,11 +128,9 @@ fn is_dns(dns: &str, key: &str) -> bool {
     !dns.is_empty() && same(dns, key.trim_end_matches('.'))
 }
 
-/// This computer, then the others as the Devices page lists them.
-fn devices_reply(d: Option<&TsDirectory>) -> Reply {
-    let Some(d) = d else {
-        return Reply::ok("No devices: Tailscale lists them while unbraid is connected").with(json!([]));
-    };
+/// This computer, then the others as the Devices page lists them; `none` when there is no list.
+pub(super) fn devices_reply(d: Option<&TsDirectory>, none: &str) -> Reply {
+    let Some(d) = d else { return Reply::ok(none).with(json!([])) };
     let now = chrono::Utc::now().timestamp();
     let (mut rows, mut data) = (vec![], vec![]);
     let mine = d.me.iter().map(|m| (m, None));
@@ -142,7 +140,7 @@ fn devices_reply(d: Option<&TsDirectory>) -> Reply {
             _ if x.online => "online",
             _ => "offline",
         };
-        let mut said = vec![state.to_string()];
+        let mut said = vec![x.status.map_or(state.into(), str::to_lowercase)];
         said.extend(ts_devices::seen(x.last_seen, now).filter(|_| !x.online && !x.expired));
         said.extend(x.me.then(|| "this computer".into()));
         said.extend(x.exit_option.then(|| "exit node".into()));
@@ -167,7 +165,7 @@ fn ping(ui: &Ui, x: &TsDevice) -> Reply {
     ping_reply(x, &p)
 }
 
-fn ping_reply(x: &TsDevice, p: &ts_ping::Ping) -> Reply {
+pub(super) fn ping_reply(x: &TsDevice, p: &ts_ping::Ping) -> Reply {
     let lines: Vec<String> = p.replies.iter().map(ts_ping::line).chain(p.summary().map(String::from)).collect();
     let replies: Vec<Value> = p
         .replies
@@ -322,7 +320,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 let with_hint =
                     |text: String| [Some(text.as_str()), hint].into_iter().flatten().collect::<Vec<_>>().join("\n");
                 // The window's own check: a link to another host is asked about, a bad one refused.
-                let c = crate::ts_login::check(&u, s.home.ts_control_url.as_deref());
+                let c = crate::ts_login::check(&u, s.home.ts_control_url.as_deref(), crate::ts_login::tailscale_host);
                 // The browser signs in with it, unless a saved key gets there first.
                 if c.url.is_some() && s.home.ts_auth_key.is_none() {
                     ui.live().ts_try.send_replace(Some(SignIn::Browser));
@@ -403,7 +401,10 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             }
         },
         TailscaleCmd::ExitNodes => nodes_reply(&v.ts_exit_nodes, "exit nodes"),
-        TailscaleCmd::Devices => devices_reply(v.ts_devices.as_deref().filter(|_| s.tailscale())),
+        TailscaleCmd::Devices => {
+            let d = v.ts_devices.as_deref().filter(|_| s.tailscale());
+            devices_reply(d, "No devices: Tailscale lists them while unbraid is connected")
+        }
         TailscaleCmd::Ping { device } => {
             let Some(d) = v.ts_devices.as_deref().filter(|_| s.tailscale()) else {
                 return Reply::fail(FAILED, "Tailscale isn't running: connect with it on");
