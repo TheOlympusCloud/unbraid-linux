@@ -137,7 +137,7 @@ if [ "${1:-}" = test ]; then
     go test -tags "$TAGS" -ldflags "-checklinkname=0" -run "$names|STUN|Resolver|Fallback|Failover|LinuxPeer" "${packages[@]}"
   }
   tests github.com/sagernet/sing-box "$ROOT"/engine/patches/upstream/sing-box-*.patch "$ROOT"/engine/patches/sing-box-*.patch
-  tests github.com/sagernet/sing-tun "$ROOT"/engine/patches/upstream/sing-tun-*.patch
+  tests github.com/sagernet/sing-tun "$ROOT"/engine/patches/upstream/sing-tun-*.patch "$ROOT"/engine/patches/sing-tun-*.patch
   tests github.com/sagernet/gvisor "$ROOT"/engine/patches/upstream/gvisor-*.patch
   tests github.com/sagernet/wireguard-go "$ROOT"/engine/patches/upstream/wireguard-go-*.patch
   tests github.com/sagernet/tailscale "$ROOT"/engine/patches/upstream/tailscale-*.patch
