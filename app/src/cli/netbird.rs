@@ -197,12 +197,13 @@ fn with_key(ui: &Ui, key: &str) -> Reply {
 
 /// Asks for the sign-in page and gives its link, for any browser, on this computer or another.
 fn with_browser(ui: &Ui, direct: bool) -> Reply {
+    let before = ui.store().current().home.nb_browser_sign_in;
     ui.sign_in_netbird(true);
     let state = || ui.nb_sign_in.state.borrow().clone();
     until(WAIT, || state().is_none_or(|n| n.page.is_some() || n.error.is_some()));
     let (page, code) = match state() {
         // Over before its page was looked at.
-        None if ui.store().current().home.nb_browser_sign_in.is_some() => return Reply::ok("Signed in"),
+        None if ui.store().current().home.nb_browser_sign_in != before => return Reply::ok("Signed in"),
         None => return Reply::fail(FAILED, "The sign-in was cancelled"),
         Some(n) if n.error.is_some() => return Reply::fail(FAILED, n.error.unwrap_or_default()),
         Some(n) => match n.page {
@@ -411,6 +412,37 @@ mod tests {
         assert!(w.ui.nb_sign_in.state.borrow().is_none());
     }
 
+    #[test]
+    fn a_link_to_another_host_comes_with_a_warning() {
+        let w = at(Home::default());
+        let r = ask(&w, sign_in(Some("https://elsewhere.example"), None, None));
+        let warning = r.data["warning"].as_str().unwrap_or_default();
+        assert!(r.code == OK && warning.contains("goes to login.other.example") && r.text.contains(warning));
+    }
+
+    #[test]
+    fn a_link_over_plain_http_is_not_given() {
+        let w = at(Home::default());
+        let r = ask(&w, sign_in(Some("https://plain.example"), None, None));
+        assert_eq!((FAILED, false), (r.code, r.text.contains("http://")), "{}", r.text);
+        assert!(w.ui.nb_sign_in.state.borrow().is_none());
+    }
+
+    /// Cancelled while the command waits: not signed in, though this computer once was with a browser.
+    #[test]
+    fn a_cancelled_repeat_isnt_signed_in() {
+        let home = Home { nb_management_url: Some("https://silent.example".into()), nb_refused: true, ..joined() };
+        let w = at(Home { nb_browser_sign_in: Some(5), ..home });
+        std::thread::scope(|t| {
+            let said = t.spawn(|| said(&w, sign_in(None, None, None)));
+            crate::ui::tests::until("it waits", || w.ui.nb_sign_in.state.borrow().is_some());
+            w.ui.nb_sign_in.cancel();
+            assert_eq!((FAILED, "The sign-in was cancelled".to_string()), said.join().unwrap());
+        });
+        let (code, text) = said(&w, sign_in(None, None, Some("KEY-1")));
+        assert!(code == FAILED && text.contains("signed in with a browser"), "{text}");
+    }
+
     /// Nothing is sent over plain HTTP, and a bad address or name changes nothing.
     #[test]
     fn a_sign_in_is_checked_first() {
@@ -545,6 +577,24 @@ mod tests {
         w.live.state.send_modify(|v| (v.phase, v.nb) = (Phase::Off, None));
         assert_eq!(OK, add(&w, "Exit Node (pi)").code);
         assert_eq!("Exit Node (pi)", exit(&w).0);
+    }
+
+    /// Another server before the first sign-in went through: the exit routes go with the old one, only after a yes.
+    #[test]
+    fn another_server_asks_about_its_exit_routes() {
+        let mut s = Setup { home: Home { nb_new: true, ..joined() }, ..base() };
+        s.routes.push(Route { nb_exit: Some("home".into()), ..Route::new("nbx", Location::default()) });
+        let w = world(s, &[("nord", "{}")]);
+        let other = |yes: bool| {
+            let mut cmd = sign_in(Some("https://other.example"), None, Some("KEY-1"));
+            if let Cmd::Netbird(NetbirdCmd::SignIn { yes: y, .. }) = &mut cmd {
+                *y = yes;
+            }
+            let code = ask(&w, cmd).code;
+            (code, w.setup().route(Some("nbx")).is_some(), w.setup().home.nb_management_url)
+        };
+        assert_eq!((ASK, true, Some("https://nb.example.org".into())), other(false));
+        assert_eq!((OK, false, Some("https://other.example".into())), other(true));
     }
 
     #[test]
