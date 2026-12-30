@@ -25,6 +25,17 @@ static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0
 static SHARED: LazyLock<HashSet<&str>> =
     LazyLock::new(|| include_str!("../assets/shared_suffixes.txt").lines().filter(|l| !l.starts_with("//")).collect());
 
+/// The last label of every ending on that list ("com", "bank"), on one line of its own.
+static ONE_LABEL: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+    let list = include_str!("../assets/shared_suffixes.txt").lines();
+    list.filter_map(|l| l.strip_prefix("// ONE LABEL: ")).flat_map(|l| l.split(' ')).collect()
+});
+
+/// Whether `name` is an ending of the internet's own, one label or more ("com", "co.uk").
+pub(crate) fn shares(name: &str) -> bool {
+    if name.contains('.') { shared(name) } else { ONE_LABEL.contains(name) }
+}
+
 /// `name` is an ending many websites share, or holds a whole level of them ("*.kawasaki.jp" for kawasaki.jp).
 pub(crate) fn shared(name: &str) -> bool {
     let has = |rule: String| SHARED.contains(rule.as_str());

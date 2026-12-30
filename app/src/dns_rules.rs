@@ -5,7 +5,7 @@ use crate::compiler::{
     LOCAL_NAMES, TAILNET, canonical as network, home_cidrs, home_subnets, ts_domains, ts_suffix, within,
 };
 use crate::model::{BLOCK, DIRECT, DnsRule, Setup, TsDnsRoute, WgPeer, is_ipv4};
-use crate::sites::{carried, under};
+use crate::sites::{carried, shares, under};
 use crate::ts_dns::is_reverse;
 use crate::ts_login::same_server;
 use indexmap::IndexSet;
@@ -49,17 +49,10 @@ pub fn refusal(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The generic endings of names on the internet; every country's has two letters.
-const PUBLIC: [&str; 22] = [
-    "com", "net", "org", "info", "biz", "edu", "gov", "mil", "int", "app", "dev", "xyz", "online", "site", "shop",
-    "store", "cloud", "tech", "blog", "me", "io", "ai",
-];
-
 /// The warning for `name` (as [`canonical`] writes it) when it is an ending of public names, which a home network never
 /// means; none otherwise. It can be saved all the same.
 pub fn public_ending(name: &str) -> Option<String> {
-    let country = name.len() == 2 && name.bytes().all(|b| b.is_ascii_lowercase());
-    (country || PUBLIC.contains(&name)).then(|| {
+    (!name.contains('.') && shares(name)).then(|| {
         format!(
             "Every name ending in .{name} would be answered by this server. Use a longer ending, such as \
              example.{name}, unless that is what you want."

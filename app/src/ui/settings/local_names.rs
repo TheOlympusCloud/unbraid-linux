@@ -654,9 +654,10 @@ mod tests {
         );
         assert_eq!(None, tunnel_note(VIA_WG, "office", &both, &ts("Stopped")));
         assert_eq!(None, tunnel_note(VIA_TS, "office", &ts_home(), &off()));
-        let s = home(true, true, &[office()]);
-        let note = |editing, via| check_names(&s, &ts("Stopped"), editing, "office", "192.168.1.2", via).note;
-        assert_eq!((off_now, ""), (note("office", VIA_TS).as_str(), note("office", VIA_WG).as_str()));
+        let s = home(true, true, &[rule("attic", "192.168.1.2", VIA_WG)]);
+        let off_now = "Tailscale is off. Names ending in attic won't resolve until it is on again.";
+        let note = |editing, via| check_names(&s, &ts("Stopped"), editing, "attic", "192.168.1.2", via).note;
+        assert_eq!((off_now, ""), (note("attic", VIA_TS).as_str(), note("attic", VIA_WG).as_str()));
         assert_eq!("", note("", VIA_TS), "a new rule isn't warned");
     }
 
