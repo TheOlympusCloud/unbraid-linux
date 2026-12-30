@@ -3,8 +3,10 @@
 use super::local_names::local_names_row;
 use super::*;
 use crate::compiler::{NB_TAG, NbNets, TS_TAG, filter_via, nb_home, within};
-use crate::model::{DIRECT, Dns, filters};
+use crate::dns_rules::Rules;
+use crate::model::{DIRECT, Dns, by_name, filters};
 use crate::providers::PROTECT;
+use indexmap::IndexSet;
 
 pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     let s = i.setup;
@@ -113,7 +115,7 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
 }
 
 /// Each of the user's own servers with how it is asked: through the tunnel to where it lives (or what that still needs),
-/// else that it isn't encrypted; "" for one that is.
+/// that a DNS rule for its name can't run, so nothing looks it up, else that it isn't encrypted; "" for one that is.
 fn own_server_notes(s: &Setup, reported: Option<&str>, nets: &NbNets) -> Vec<(String, &'static str)> {
     let with = |on: fn(&mut Home)| {
         let mut s = s.clone();
@@ -124,6 +126,8 @@ fn own_server_notes(s: &Setup, reported: Option<&str>, nets: &NbNets) -> Vec<(St
     let home = nb_home(s, nets);
     // Kept on NetBird though it no longer reaches it: never asked in the clear instead.
     let gone = |d: &Dns| s.home.nb_filter.contains(&d.ip) && !home.all().iter().any(|n| within(&d.ip, n));
+    let rules = Rules::new(s, reported, &IndexSet::new());
+    let refused = |d: &Dns| by_name(d) && rules.answer(&d.ip).is_some_and(|r| !r.placed);
     let note = |d: &Dns| match filter_via(s, d, reported, nets) {
         Some(TS_TAG) => "through Tailscale",
         Some(NB_TAG) if gone(d) => {
@@ -135,6 +139,7 @@ fn own_server_notes(s: &Setup, reported: Option<&str>, nets: &NbNets) -> Vec<(St
             "needs Reach your NetBird network on, under NetBird"
         }
         None if filter_via(&tailnet, d, reported, nets).is_some() => "needs Reach your tailnet on, under Tailscale",
+        None if refused(d) => "never asked: the rule for its name under Local names can't run",
         None if d.tls.is_none() && d.path.is_none() => "not encrypted",
         None => "",
     };
@@ -272,6 +277,17 @@ mod tests {
             w.setup = save_filter(&w.setup, OWN, "tls://dns.corp.example");
             assert_eq!(format!("tls://dns.corp.example · {note}"), own_servers_sub(&w.setup, None, &NbNets::default()));
         }
+        // The rule for its name has no tunnel, and no switch gives it one.
+        let mut w = World::new().at(&["dns"]);
+        w.setup.home = Home { wg: None, ..both.clone() };
+        let rule = DnsRule { names: "corp.example".into(), server: "192.168.1.1".into(), via: "wg".into() };
+        w.setup.prefs.dns_rules = vec![rule];
+        w.setup = save_filter(&w.setup, OWN, "tls://dns.corp.example, tls://dns.example.com");
+        assert_eq!(
+            "tls://dns.corp.example (never asked: the rule for its name under Local names can't run), \
+             tls://dns.example.com",
+            own_servers_sub(&w.setup, None, &NbNets::default())
+        );
         // In NetBird's network: its switch is what it needs, with or without an exit route.
         let nb = |on: bool, exit: bool, value: &str, keeps: &[&str], routed: &[&str]| {
             let mut w = World::new().at(&["dns"]);
