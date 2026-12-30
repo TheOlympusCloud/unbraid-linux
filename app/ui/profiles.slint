@@ -8,6 +8,7 @@ import { Motion } from "motion.slint";
 import { Metrics, Tappable, IconTap, RouteMark, Screen, Primary, Secondary, SectionLabel, GroupRow, RowKind, RowText } from "components.slint";
 import { Prompt, CaptionRow, Chevron, DialogField } from "inputs.slint";
 import { BottomSheet, CardTap } from "limit_sheet.slint";
+import { ClickMenu, MenuItem } from "shell.slint";
 
 // A saved profile on the Profiles page.
 export struct ProfileRow {
@@ -80,7 +81,7 @@ export struct UseBarView {
 
 export global ProfilesPage {
     in property <[ProfileRow]> profiles;
-    // "2 of 20 · drag to reorder".
+    // "2 of 20 · drag or click to reorder".
     in property <string> sub;
     // As many profiles as there can be, and the note that says so.
     in property <bool> at-limit;
@@ -351,6 +352,8 @@ component ProfileItem {
     // The profile being dragged, and the rows it has moved: the row keeps the press while the list reorders under it.
     private property <string> holding;
     private property <int> moved;
+    // The press has moved it: letting go isn't a click.
+    private property <bool> was-dragged;
     min-height: max(64px + 2px, body.min-height);
     preferred-height: max(64px + 2px, body.preferred-height);
     Rectangle {
@@ -369,13 +372,19 @@ component ProfileItem {
         padding-right: Metrics.gutter + 4px;
         padding-top: 1px + 8px;
         padding-bottom: 1px + 8px;
-        // The handle: dragging past half a row moves the profile one place; arrow keys and screen readers move it too.
+        // The handle: dragging past half a row moves the profile one place; arrow keys and screen readers move it too, and
+        // a click opens a menu that does.
         handle := Rectangle {
             width: 44px;
             height: 48px;
             accessible-role: button;
             accessible-label: "Move " + root.profile.name;
-            accessible-description: "Drag, or press Up or Down";
+            accessible-description: "Drag, press Up or Down, or click for a menu";
+            accessible-action-default => {
+                if root.n > 1 {
+                    menu.show();
+                }
+            }
             accessible-action-increment => {
                 root.dragged(root.profile.name, 1);
             }
@@ -392,7 +401,13 @@ component ProfileItem {
                     if event.kind == PointerEventKind.down {
                         root.holding = root.profile.name;
                         root.moved = 0;
+                        root.was-dragged = false;
                         keys.focus();
+                    }
+                }
+                clicked => {
+                    if !root.was-dragged && root.n > 1 {
+                        menu.show();
                     }
                 }
                 moved => {
@@ -400,6 +415,7 @@ component ProfileItem {
                     if Math.round((self.mouse-y - self.pressed-y) / root.height) != root.moved {
                         root.dragged(root.holding, Math.round((self.mouse-y - self.pressed-y) / root.height) - root.moved);
                         root.moved = Math.round((self.mouse-y - self.pressed-y) / root.height);
+                        root.was-dragged = true;
                     }
                 }
             }
@@ -415,7 +431,27 @@ component ProfileItem {
                         root.dragged(root.profile.name, 1);
                         return accept;
                     }
+                    if (event.text == Key.Return || event.text == " ") && root.n > 1 {
+                        menu.show();
+                        return accept;
+                    }
                     return reject;
+                }
+            }
+            menu := ClickMenu {
+                x: 8px;
+                y: 40px;
+                if root.i > 0: MenuItem {
+                    text: "Move up";
+                    clicked => {
+                        root.dragged(root.profile.name, -1);
+                    }
+                }
+                if root.i < root.n - 1: MenuItem {
+                    text: "Move down";
+                    clicked => {
+                        root.dragged(root.profile.name, 1);
+                    }
                 }
             }
             if keys.has-focus: Rectangle {
@@ -752,7 +788,7 @@ export component NetDialogs inherits Rectangle {
     }
 }
 
-// Manage profiles: rename or delete behind the pencil, drag the handle to reorder. Esc or Back returns to Routes.
+// Manage profiles: rename or delete behind the pencil, drag or click the handle to reorder. Esc or Back returns to Routes.
 export component ProfilesScreen inherits FocusScope {
     // Held past half a second, Add profile adds an empty one.
     private property <bool> held;

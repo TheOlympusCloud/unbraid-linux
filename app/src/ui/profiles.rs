@@ -196,7 +196,7 @@ pub fn moves(s: &Setup, key: &str, to: &str) -> Option<(String, String)> {
 /// The Profiles page.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfilesView {
-    /// "2 of 20 · drag to reorder".
+    /// "2 of 20 · drag or click to reorder".
     pub sub: String,
     /// As many profiles as there can be: Add profile greys, and the reason sits beside it (`full_note`); Routes says
     /// it too when a new one is refused.
@@ -209,7 +209,7 @@ pub struct ProfilesView {
 pub fn view(s: &Setup, now: &Status) -> ProfilesView {
     let saved = s.saved();
     ProfilesView {
-        sub: format!("{} of {MAX_PROFILES} · drag to reorder", saved.len()),
+        sub: format!("{} of {MAX_PROFILES} · drag or click to reorder", saved.len()),
         at_limit: saved.len() >= MAX_PROFILES,
         full_note: format!("{MAX_PROFILES} profiles is the most. Delete one to add another."),
         nets: nets(s, now),
@@ -408,7 +408,7 @@ mod tests {
         let s = base().save_as("Home").add("Trip", true);
         let v = view(&s, &Status::default());
         assert_eq!(
-            ("2 of 20 · drag to reorder", false, "20 profiles is the most. Delete one to add another."),
+            ("2 of 20 · drag or click to reorder", false, "20 profiles is the most. Delete one to add another."),
             (v.sub.as_str(), v.at_limit, v.full_note.as_str())
         );
         assert_eq!(
