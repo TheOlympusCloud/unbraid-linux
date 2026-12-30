@@ -150,6 +150,28 @@ fn a_page_is_let_out_until_the_sign_in_ends() {
     assert_eq!(((None, None), None), (w.setup().home.nb_sign_in(), state(&w)));
 }
 
+/// The browser is let out for a while only, though the sign-in still waits; one that fails ends it too.
+#[test]
+fn the_way_out_ends_by_itself() {
+    let out = (Some("waits.limit.example"), Some("browser"));
+    let w = at(home("https://waits.limit.example", None));
+    let nb = &w.ui.nb_sign_in;
+    nb.start(false);
+    until("the page", || state(&w).is_some_and(|s| s.page.is_some()));
+    assert!(nb.opening_for("https://waits.limit.example/device", Some("browser".into()), 1));
+    assert_eq!(out, w.setup().home.nb_sign_in());
+    until("the limit", || w.setup().home.nb_sign_in() == (None, None));
+    assert!(state(&w).is_some_and(|s| s.waiting()));
+
+    let w = at(home("https://slow.refuses.example", None));
+    let nb = &w.ui.nb_sign_in;
+    nb.start(false);
+    until("the page", || state(&w).is_some_and(|s| s.page.is_some()));
+    assert!(nb.opening("https://slow.refuses.example/device", Some("browser".into())));
+    until("refused", || state(&w).is_some_and(|s| !s.waiting()));
+    until("no way out", || w.setup().home.nb_sign_in() == (None, None));
+}
+
 #[test]
 fn an_accepted_sign_in_is_saved_and_a_refused_one_says_why() {
     let w = at(Home { nb_setup_key: Some("setup".into()), ..home("https://takes.example", None) });

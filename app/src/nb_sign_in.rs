@@ -230,6 +230,10 @@ impl NbSignIn {
     /// reaches it outside that exit, and everything else too when the user agreed to that for browser `app`: the page may
     /// send it on to Google or a company's own sign-in. False when there is no sign-in to open it for any more.
     pub fn opening(self: &Arc<Self>, link: &str, app: Option<String>) -> bool {
+        self.opening_for(link, app, LIMIT)
+    }
+
+    fn opening_for(self: &Arc<Self>, link: &str, app: Option<String>, limit: i64) -> bool {
         let mut run = self.run();
         let Some(r) = run.1.as_mut() else { return false };
         if !same(&r.began, &self.store.current().home) {
@@ -238,7 +242,7 @@ impl NbSignIn {
         }
         let link = link.split(['?', '#']).next().unwrap_or_default();
         self.page(Some(&r.began), ts_login::control(link).map(|c| c.host), app);
-        let (me, number, until) = (self.clone(), r.number, elapsed_realtime() + LIMIT);
+        let (me, number, until) = (self.clone(), r.number, elapsed_realtime() + limit);
         let out = self.rt.spawn(async move {
             // In steps, as one long wait stands still while the computer sleeps.
             while elapsed_realtime() < until {
