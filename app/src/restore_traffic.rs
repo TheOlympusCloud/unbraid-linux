@@ -1628,8 +1628,8 @@ fn check(
     // More app choices than are checked: said below.
     let kin = if current.untouched() { None } else { Kin::of([current, next], one) };
     let moved = |a: &Setup, b: &Setup| kin.as_ref().map(|k| moved_exits(a, b, k)).unwrap_or_default();
-    let changes =
-        exit_changes(current, next).into_iter().chain(moved(current, next)).chain(rule_changes(current, next));
+    let changes = exit_changes(current, next).into_iter().chain(moved_routes(current, next));
+    let changes = changes.chain(moved(current, next)).chain(rule_changes(current, next));
     out.extend(changes.map(note));
     let wifi = wifi_note(current, next).map(note);
     let mut first = vec![];
@@ -2018,10 +2018,9 @@ fn devices(was: &Route, now: &Route) -> String {
     format!("{to} instead of {from}")
 }
 
-/// What goes out through one Tailscale or NetBird device and after the restore through another: the same tunnel either
-/// way, so the walk sees no change. First each route that keeps its id; then the default, apps and websites that end up on
-/// a route with another id, as two computers' routes have, in one sentence for each network.
-fn moved_exits(current: &Setup, next: &Setup, kin: &Kin) -> Vec<String> {
+/// Each route that keeps its id but goes out through another Tailscale or NetBird device: the same tunnel either way, so
+/// the walk sees no change. Said once: every profile's setup has all the routes.
+fn moved_routes(current: &Setup, next: &Setup) -> Vec<String> {
     let mut out = vec![];
     for n in next.routes.iter().filter(|r| r.mesh_exit()) {
         let Some(c) = current.route(Some(&n.id)).filter(|c| c.mesh_exit() && c.source() == n.source()) else {
@@ -2042,7 +2041,12 @@ fn moved_exits(current: &Setup, next: &Setup, kin: &Kin) -> Vec<String> {
             out.push(format!("\"{name}\" exits through another {} device: {}.", n.source(), devices(c, n)));
         }
     }
+    out
+}
 
+/// The default, apps and websites that go out through one Tailscale or NetBird device and after the restore through
+/// another, on a route with another id, as two computers' routes have: in one sentence for each network.
+fn moved_exits(current: &Setup, next: &Setup, kin: &Kin) -> Vec<String> {
     // Each network has one device in use: a route on another is blocked, as is one with a Via.
     let exits = |s: &Setup| -> HashMap<String, Route> {
         let others = s.other_nodes();
@@ -2073,7 +2077,7 @@ fn moved_exits(current: &Setup, next: &Setup, kin: &Kin) -> Vec<String> {
         moved(&closest(&was)?, &closest(&now)?)
     };
     let sites: Vec<_> = names.iter().filter_map(site).collect();
-    let mut said = IndexSet::new();
+    let (mut out, mut said) = (vec![], IndexSet::new());
     for (from, to) in default.iter().chain(&apps).chain(&sites) {
         let network = from.source();
         if !said.insert(network.clone()) {

@@ -1534,6 +1534,26 @@ fn a_mesh_exit_moved_to_another_device_is_said() {
     silent(moved(&nb("r", "exit-1", Some("office")), ts("r", "100.101.102.103", Some("home"))));
 }
 
+/// Every profile's setup holds every route: one that moves is said once, not again for each profile, used there or not.
+#[test]
+fn a_moved_exit_is_said_once_for_all_profiles() {
+    let on = |node: &str, name: &str| Setup {
+        profiles: vec![Profile::new("Desk", "nl"), Profile::new("Work", DIRECT), Profile::new("Trip", "w")],
+        profile: Some("Desk".into()),
+        ..plus(ts("t", node, Some(name)))
+    };
+    let (here, next) = (on("100.101.102.103", "nas"), on("100.101.102.104", "box"));
+    let one = "\"box\" exits through another Tailscale device: box instead of nas.";
+    assert_eq!(vec![one], said(&here, &next));
+    // Nor under a profile that uses it.
+    let used = |s: &Setup| {
+        let mut s = s.clone();
+        s.profiles[2].default_route = "t".into();
+        s
+    };
+    assert_eq!(vec![one], said(&used(&here), &used(&next)));
+}
+
 /// Two computers' own routes have their own ids: what used one device and will use another is still said, once for each
 /// network.
 #[test]
