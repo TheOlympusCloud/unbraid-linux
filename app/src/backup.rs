@@ -18,6 +18,7 @@ use crate::model::{
     BLOCK, CABLE, DIRECT, Home, Location, MAX_PROFILES, MAX_WIFI_RULES, OwnServer, Route, Server, Setup, Socks5Profile,
     SsProfile, VERSION, WIFI, WITH_NETBIRD, WgPeer, is_ipv4, take_graphemes, wifi_name,
 };
+use crate::ui::picker;
 use crate::{
     apps, compiler, dns_rules, fortinet, link_picker, manual, providers, restore_traffic, sites, socks5, wg_conf,
 };
@@ -35,6 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::Write as _;
+use std::net::Ipv6Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -291,14 +293,15 @@ fn yes() -> bool {
 
 const CONTENTS: i32 = 1;
 
-/// What a backup of `s` holds: routes, app and website choices, favourites, profiles and the networks they go with, own
-/// servers, the home WireGuard peer, the domains reached through Tailscale and the settings. Never sign-ins (they live
-/// outside [`Setup`]) nor anything of Tailscale's (its auth key, server and subnets belong to this computer's sign-in),
-/// nor the trusted Wi-Fi names, nor the statistics consent. Without `keys`, own servers and the routes through them keep
-/// only what isn't secret ([`OwnServer::without_secrets`]), and the home peer is left out.
+/// What a backup of `s` holds: routes, app and website choices, favourites, profiles (the one in use as it stands now)
+/// and the networks they go with, own servers, the home WireGuard peer, the domains reached through Tailscale and the
+/// settings. Never sign-ins (they live outside [`Setup`]) nor anything of Tailscale's (its auth key, server and subnets
+/// belong to this computer's sign-in), nor the trusted Wi-Fi names, nor the statistics consent. Without `keys`, own
+/// servers and the routes through them keep only what isn't secret ([`OwnServer::without_secrets`]), and the home peer
+/// is left out.
 fn contents(s: &Setup, keys: bool) -> Setup {
-    let mut c = s.with_saved_servers();
-    c.home = Home { wg: s.home.wg.clone().filter(|_| keys), domains: s.home.domains.clone(), ..Home::default() };
+    let mut c = trimmed_server_names(Setup { profiles: s.saved(), ..s.with_saved_servers() });
+    c.home = Home { wg: c.home.wg.filter(|_| keys), domains: c.home.domains, ..Home::default() };
     (c.prefs.stats, c.prefs.stats_sites) = (false, None);
     c.pristine = false;
     c.waiting.clear();
@@ -308,6 +311,27 @@ fn contents(s: &Setup, keys: bool) -> Setup {
         c.routes = on_their_servers(c.routes, &c.servers);
     }
     named(Setup { version: VERSION, ..c }.stamped())
+}
+
+/// Older versions could cut a server's name just after a space. It is taken off alike when saving and when matching this
+/// computer's copies.
+fn trimmed_server_names(mut s: Setup) -> Setup {
+    let trim = |n: &mut String| n.truncate(n.trim_end().len());
+    let own = |v: &mut OwnServer| {
+        v.wg.iter_mut().for_each(|x| trim(&mut x.name));
+        v.ovpn.iter_mut().for_each(|x| trim(&mut x.name));
+        v.ss.iter_mut().for_each(|x| trim(&mut x.name));
+        v.forti.iter_mut().for_each(|x| trim(&mut x.name));
+        v.socks5.iter_mut().for_each(|x| trim(&mut x.name));
+    };
+    s.servers.iter_mut().for_each(own);
+    for r in s.routes.iter_mut().filter(|r| r.own_server()) {
+        let mut v = r.server();
+        own(&mut v);
+        (r.wg, r.ovpn, r.ss, r.forti, r.socks5) = (v.wg, v.ovpn, v.ss, v.forti, v.socks5);
+    }
+    s.home.wg.iter_mut().for_each(|w| trim(&mut w.name));
+    s
 }
 
 /// `routes`, those through one of `servers` with its config.
@@ -492,8 +516,10 @@ fn app_key(k: &str) -> bool {
     !k.trim().is_empty() && k.len() <= 4096 && !k.chars().any(char::is_control)
 }
 
-/// A Tailscale exit node: its tailnet address, or its name as older versions kept it.
-static NODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9.:_-]{1,253}\z").unwrap());
+/// A Tailscale exit node as unbraid saves it: its tailnet address, or its name as typed in the picker.
+fn ts_node(a: &str) -> bool {
+    picker::valid_node(a) || is_ipv4(a) || a.parse::<Ipv6Addr>().is_ok()
+}
 
 /// `s` if every part of it is as unbraid itself would save it: own servers pass the same checks as an import, every
 /// reference names something that exists, profiles follow their rules, and the engine can build it.
@@ -516,7 +542,7 @@ fn valid(mut s: Setup) -> Result<Setup> {
         need(n <= 1, "a route has more than one exit")?;
         let known = n == 1 || providers::get(&r.loc.provider).is_some();
         need(known, "a route uses a provider this unbraid doesn't know")?;
-        need(r.ts_exit.as_ref().is_none_or(|t| NODE.is_match(t)), "a Tailscale route is damaged")?;
+        need(r.ts_exit.as_deref().is_none_or(ts_node), "a Tailscale route is damaged")?;
         let network = |n: &String| !n.trim().is_empty() && n.len() <= 253 && !n.chars().any(char::is_control);
         need(r.nb_exit.as_ref().is_none_or(network), "a NetBird route is damaged")?;
         // A route saved without keys gets them back only through its own server, saved without them too.
@@ -720,6 +746,7 @@ pub fn weak(s: &Setup, accepted: &Setup) -> Vec<String> {
 /// kept as a profile called [`BEFORE_RESTORE`] (or that and a number), with its routes and every own server: one whose
 /// name the backup uses for something else gets a new one. None when the two together are more than a setup may hold.
 pub fn restored(here: &Setup, c: &Contents, keep: bool, now: i64) -> Option<Setup> {
+    let here = &trimmed_server_names(here.clone());
     let mut b = c.setup.clone();
     // Only the very same proxy here says whose a port on this computer is: another's UDP has to be allowed again.
     let ours = |p: &Socks5Profile| here.servers.iter().any(|v| v.socks5.as_ref() == Some(p));
@@ -772,8 +799,9 @@ fn keeping(here: &Setup, mut r: Setup) -> Option<Setup> {
     let numbered = (2..=MAX_PROFILES + 1).map(|n| format!("{BEFORE_RESTORE} {n}"));
     let name = [BEFORE_RESTORE.to_string()].into_iter().chain(numbered).find_map(|n| r.profile_name(&n, None))?;
     let ok = |id: &String| id == DIRECT || id == BLOCK || here.route(Some(id)).is_some();
+    // A choice whose route is gone is blocked here: dropped, it would go to the kept default, maybe Direct.
     let kept = |m: &IndexMap<String, String>| -> IndexMap<String, String> {
-        m.iter().filter(|(_, id)| ok(id)).map(|(k, id)| (k.clone(), id.clone())).collect()
+        m.iter().map(|(k, id)| (k.clone(), if ok(id) { id.clone() } else { BLOCK.into() })).collect()
     };
     // Without profiles every route here shows, those nothing uses too: all of them are kept, as saving a first profile does.
     let mut mine = if here.profiles.is_empty() { here.save_as(&name).live() } else { here.live() };
@@ -812,6 +840,8 @@ fn keeping(here: &Setup, mut r: Setup) -> Option<Setup> {
         here.routes.iter().filter(|x| own.contains(&x.id)).filter_map(|x| x.via.as_ref()).collect();
     let mut used: Vec<&Route> = here.routes.iter().filter(|x| own.contains(&x.id) || vias.contains(&x.id)).collect();
     used.sort_by_key(|x| x.via.is_some());
+    // An entry gone from the backup keeps its id to itself: the route that names it stays blocked, as it was.
+    let named: HashSet<String> = r.routes.iter().filter_map(|x| x.via.clone()).collect();
     let mut routes: HashMap<String, String> = HashMap::new();
     for x in used {
         let mut x = x.clone();
@@ -828,11 +858,12 @@ fn keeping(here: &Setup, mut r: Setup) -> Option<Setup> {
         match r.routes.iter_mut().find(|o| o.id == x.id) {
             // The same route: it keeps the pin this computer trusts (address and key from the provider's list).
             Some(o) if as_saved(&x) == *o => o.loc = x.loc,
-            Some(_) => {
-                x.id = fresh("r");
+            there => {
+                if there.is_some() || named.contains(&x.id) {
+                    x.id = fresh("r");
+                }
                 r.routes.push(x.clone());
             }
-            None => r.routes.push(x.clone()),
         }
         routes.insert(was, x.id);
     }
@@ -895,12 +926,13 @@ pub struct Review {
 /// window's thread.
 pub fn review(here: &Setup, c: &Contents, keep: bool, now: i64, nb_nets: &NbNets) -> Review {
     let plain = restored(here, c, false, now).expect("only keeping can lack room");
+    let tidy = &trimmed_server_names(here.clone());
     let kept = restored(here, c, true, now).filter(|_| !here.untouched());
     let target = kept.as_ref().filter(|_| keep).unwrap_or(&plain);
     Review {
-        notes: restore_traffic::notes(here, target, &apps::sharing, nb_nets),
+        notes: restore_traffic::notes(tidy, target, &apps::sharing, nb_nets),
         here: here.clone(),
-        weak: weak(&plain, here),
+        weak: weak(&plain, tidy),
         keep_as: kept.as_ref().and_then(|s| Some(s.profiles.last()?.name.clone())),
         missing: plain.servers.iter().filter(|v| v.keyless).count(),
         target: kept.filter(|_| keep).unwrap_or(plain),

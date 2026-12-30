@@ -393,6 +393,7 @@ fn a_full_setup_round_trips_to_the_same_config() {
     for name in ["Work", "Home"] {
         assert_eq!(config(&s.view_as(Some(name))), config(&r.view_as(Some(name))), "{name}");
     }
+    let s = Setup { profiles: s.saved(), ..s };
     assert_eq!(Setup { waiting: r.waiting.clone(), ..s.clone() }, r);
     // On a new computer all of it but Tailscale, which has its own sign-in there, and the proxy's UDP.
     let r = restore(&Setup::fresh(), &c, false);
@@ -465,6 +466,22 @@ fn nothing_of_a_netbird_sign_in_gets_in() {
     assert!(edited(&|_| ()).is_ok());
     assert_eq!(Reason::Invalid, why(edited(&|v| v["home"]["nbPrivateKey"] = json!(key('N')))));
     assert_eq!(Reason::Invalid, why(edited(&|v| v["home"]["nbSetupKey"] = json!("k"))));
+    // Nor without keys, nor in the format of before NetBird; nor may that hold any other part of it.
+    let keyless = export(&s, "", 0, false);
+    for left in ["ecret", "SECRET", "192.168.77", &*key('N')] {
+        assert!(!String::from_utf8(keyless.clone()).unwrap().contains(left), "{left}");
+    }
+    let plain: Value = serde_json::from_slice(&export(&small(), "", 0, true)).unwrap();
+    let older = |f: &dyn Fn(&mut Value)| {
+        let mut v = plain.clone();
+        f(&mut v["linux"]);
+        read(v.to_string().as_bytes()).map(|_| ())
+    };
+    assert!(older(&|_| ()).is_ok());
+    let rule = json!([{"names": "corp.example", "server": "192.168.50.53", "via": "nb"}]);
+    assert_eq!(Reason::Invalid, why(older(&|v| v["prefs"]["dnsRules"] = rule.clone())));
+    assert_eq!(Reason::Invalid, why(older(&|v| v["home"]["netbird"] = json!(true))));
+    assert_eq!(Reason::Invalid, why(older(&|v| v["home"]["nbSetupKey"] = json!("k"))));
     assert_eq!(Reason::Invalid, why(edited(&|v| v["version"] = json!(VERSION))));
     assert_eq!(Reason::Invalid, why(edited(&|v| v["routes"][1]["nbExit"] = json!("a\u{7}b"))));
     // Without NetBird the file keeps the format earlier versions restore.
@@ -746,6 +763,7 @@ fn keeping_the_setup_in_use_renames_what_clashes() {
         ],
         default_route: "w1".into(),
         apps: pairs(&[("org.example.z", "only"), ("org.example.y", "gone")]),
+        sites: pairs(&[("lost.example", "gone")]),
         servers: vec![mine.clone(), own("spare", wg("Spare"))],
         ..small()
     };
@@ -758,8 +776,10 @@ fn keeping_the_setup_in_use_renames_what_clashes() {
     assert_eq!(("Mine", "Home box"), (&*moved.name(), &*r.route(Some("w1")).unwrap().name()));
     assert_ne!("s1", moved.own.as_deref().unwrap());
     assert_eq!(Some(&mine.wg), r.servers.iter().find(|v| Some(&v.id) == moved.own.as_ref()).map(|v| &v.wg));
-    assert_eq!(pairs(&[("org.example.z", "only")]).get("org.example.z"), kept.apps.get("org.example.z"));
-    assert!(!kept.apps.contains_key("org.example.y"));
+    // A choice whose route is gone was blocked here; it stays so, and doesn't go to the kept default.
+    let apps = [("org.example.z", "only"), ("org.example.y", BLOCK), ("/usr/bin/ssh", DIRECT)];
+    assert_eq!(pairs(&apps), kept.apps, "the program of the backup's proxy goes Direct in every profile");
+    assert_eq!(pairs(&[("lost.example", BLOCK)]), kept.sites);
     assert_eq!(c.setup.routes.len() + 2, r.routes.len());
     // A server no route uses stays too, and a route none uses is listed; without keeping, the backup's replace them.
     assert!(r.servers.iter().any(|v| v.id == "spare") && kept.added.contains(&"nl".to_string()));
@@ -813,6 +833,114 @@ fn keeping_a_setup_keeps_each_via_entry() {
     assert_eq!(None, r.via_problem(x));
     let l = of("org.example.y");
     assert!(r.route(l.via.as_deref()).is_none() && r.via_problem(l).is_some());
+    // Nor does an entry gone from the backup come back as the route kept here under its id.
+    let broken = Setup {
+        routes: vec![Route { via: Some("nl".into()), ..route("ex", &here.servers[2]) }],
+        default_route: "ex".into(),
+        servers: vec![here.servers[2].clone()],
+        ..small()
+    };
+    let r = restore(&here, &through_file(&broken, true), true);
+    assert!(r.route(Some("nl")).is_none() && r.via_problem(r.route(Some("ex")).unwrap()).is_some());
+    let kept = r.route(Some(&r.profiles.last().unwrap().default_route)).unwrap();
+    assert_eq!("nord", kept.loc.provider);
+}
+
+/// The profile in use is saved as it is now, not as it was when last switched to: its old default may be gone.
+#[test]
+fn the_profile_in_use_is_saved_with_its_latest_changes() {
+    let us = Route::new("us", Location::country("nord", 228, "US", "United States"));
+    let s = Setup {
+        routes: vec![us],
+        default_route: "us".into(),
+        apps: pairs(&[("org.a", "us")]),
+        profiles: vec![Profile::new("Work", "nl"), Profile::new("Home", "us")],
+        profile: Some("Work".into()),
+        ..small()
+    };
+    let saved = through_file(&s, true).setup.profiles;
+    assert_eq!(vec![Profile::with_apps("Work", "us", &[("org.a", "us")]), Profile::new("Home", "us")], saved);
+}
+
+/// Older versions could cut a server's name just after a space: it is saved without it, and still found here again.
+#[test]
+fn a_server_name_cut_after_a_space_still_backs_up() {
+    let mut here = full();
+    let cut = |v: &mut OwnServer| {
+        v.ovpn.iter_mut().for_each(|o| o.name = "Office ".into());
+        v.ss.iter_mut().for_each(|x| x.name = "Outline ".into());
+        v.wg.iter_mut().for_each(|w| w.name = "Home box ".into());
+        v.forti.iter_mut().for_each(|f| f.name = "Work ".into());
+        v.socks5.iter_mut().for_each(|p| p.name = "ssh -D ".into());
+    };
+    here.servers.iter_mut().for_each(cut);
+    here.routes = on_their_servers(here.routes, &here.servers);
+    here.home.wg.as_mut().unwrap().name = "LAN ".into();
+    let names = ["Home box", "Office", "Outline", "Work", "ssh -D"];
+    for keys in [true, false] {
+        let c = through_file(&here, keys);
+        assert_eq!(names.to_vec(), c.setup.servers.iter().map(OwnServer::name).collect::<Vec<_>>());
+        for keep in [true, false] {
+            let r = restore(&here, &c, keep);
+            // Without keys too, all but WireGuard have their configs back.
+            let waits: Vec<&str> = r.servers.iter().filter(|v| v.keyless).map(|v| v.id.as_str()).collect();
+            assert_eq!(if keys { vec![] } else { vec!["s1"] }, waits, "{keys} {keep}");
+            assert!(r.routes.iter().all(|x| x.name() == x.name().trim_end()));
+        }
+    }
+    let c = through_file(&here, false);
+    here.servers[2].ss.as_mut().unwrap().port = 8389;
+    assert!(restore(&here, &c, false).servers[2].keyless);
+    // A weak one accepted here isn't asked about again for its name.
+    let old = SsProfile { method: "aes-256-cfb".into(), plugin: None, plugin_opts: None, ..ss("Old box ") };
+    let here = Setup { servers: vec![OwnServer { ss: Some(old), ..none("sx") }], ..small() };
+    assert_eq!(Vec::<String>::new(), review(&here, &through_file(&here, true), false, 0, &NbNets::default()).weak);
+}
+
+/// A Tailscale exit is an address, or a device's name as the picker takes it.
+#[test]
+fn a_tailscale_exit_is_an_address_or_a_device_name() {
+    let with = |exit: &str| {
+        let mut s = small();
+        s.routes.push(Route { ts_exit: Some(exit.into()), ..Route::new("t", Location::default()) });
+        s.apps = pairs(&[("org.a", "t")]);
+        s
+    };
+    for ok in ["100.101.102.103", "fd7a:115c:a1e0::1", "nas", "node.example", "Home-Mac_2", "nas.tail1234.ts.net"] {
+        assert_eq!(Some(ok), through_file(&with(ok), true).setup.routes[1].ts_exit.as_deref());
+    }
+    for bad in [
+        "100.64.0.1\u{202E}",
+        "100.64.0.0/10",
+        "1.2.3",
+        ":::",
+        "1::2::3",
+        "12345::1",
+        " 100.64.0.1",
+        "fe80::1%wlan0",
+        "",
+        "my nas",
+        "nas\n",
+        "-nas",
+        "nás",
+        "256.1.1.1",
+        &"n".repeat(64),
+    ] {
+        assert_eq!(Reason::Invalid, why(read(&export(&with(bad), "", 0, true))), "{bad:?}");
+    }
+}
+
+/// Two NetBird exit devices are kept as saved, as two Tailscale ones are: the engine blocks the second.
+#[test]
+fn two_netbird_exit_devices_dont_stop_the_backup() {
+    let exit = |id: &str, node: &str| Route { nb_exit: Some(node.into()), ..Route::new(id, Location::default()) };
+    let mut s = small();
+    s.routes.extend([exit("a", "exit-a"), exit("b", "exit-b")]);
+    s.apps = pairs(&[("org.example.a", "a"), ("org.example.b", "b")]);
+    s.profiles = vec![Profile::with_apps("Odd", "a", &[("org.example.a", "b")])];
+    let back = through_file(&s, true).setup;
+    assert_eq!((&s.routes[1].nb_exit, &s.routes[2].nb_exit), (&back.routes[1].nb_exit, &back.routes[2].nb_exit));
+    assert_eq!(s.apps, back.apps);
 }
 
 #[test]
