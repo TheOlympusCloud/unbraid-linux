@@ -920,6 +920,15 @@ impl Session {
         if setup.tailscale() {
             self.watch_tailscale();
         }
+        let engine = self.engine;
+        let runtime = tokio::runtime::Handle::current();
+        self.net.set_on_same_interface(Some(Arc::new(move || {
+            runtime.spawn(async move {
+                if let Err(e) = engine.network_changed().await {
+                    log::w(TAG, &format!("network change: {}", redact::log(&e)));
+                }
+            });
+        })));
         // Anything edited while connecting is picked up here: only the applied setup is skipped. Setup edits and
         // sign-ins and sign-outs both change what the engine must run.
         replace(&mut self.health, watch_health(self.me.clone(), self.live, self.net.clone(), self.store.clone()));
@@ -2161,6 +2170,7 @@ impl Session {
         {
             cancel(job);
         }
+        self.net.set_on_same_interface(None);
         self.generation += 1;
         self.session += 1;
         self.hold = None;

@@ -22,6 +22,8 @@ pub struct NetMonitor {
     seen: Mutex<Seen>,
     /// Called when the computer moves to another network (not on the first one), or signs in to the one it is on.
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called when that network is behind the same interface (another Wi-Fi), which the engine doesn't notice by itself.
+    on_same_interface: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Dropping it ends the running poll at once.
     job: Mutex<Option<mpsc::Sender<()>>>,
 }
@@ -79,6 +81,7 @@ impl NetMonitor {
             network: Mutex::new(None),
             seen: Mutex::default(),
             on_change: Mutex::new(None),
+            on_same_interface: Mutex::new(None),
             job: Mutex::new(None),
         }
     }
@@ -95,6 +98,10 @@ impl NetMonitor {
 
     pub fn set_on_change(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
         *lock(&self.on_change) = f;
+    }
+
+    pub fn set_on_same_interface(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.on_same_interface) = f;
     }
 
     /// Says that what failed on the network may work now.
@@ -126,9 +133,16 @@ impl NetMonitor {
                         Some(_) => {}
                     }
                 } else {
-                    let had = std::mem::replace(&mut *network, now);
+                    let had = std::mem::replace(&mut *network, now.clone());
                     lost_at = None;
                     drop(network);
+                    let same = |a: &str, b: &str| a.split(' ').next() == b.split(' ').next();
+                    if had.as_deref().zip(now.as_deref()).is_some_and(|(a, b)| same(a, b)) {
+                        let f = lock(&me.on_same_interface).clone();
+                        if let Some(f) = f {
+                            f();
+                        }
+                    }
                     if had.is_some() {
                         me.changed();
                     }
@@ -209,6 +223,30 @@ mod tests {
             .unwrap();
         assert_eq!(None, NetMonitor::new(&f, "").read());
         assert_eq!(None, NetMonitor::new(dir.path().join("missing"), "").read());
+    }
+
+    /// Another Wi-Fi is told apart from another interface, which the engine sees by itself. The first look takes 3 s.
+    #[test]
+    fn another_network_on_the_same_interface_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let routes = dir.path().join("route");
+        let on = |interface: &str, gateway: &str| {
+            let line = format!("{interface}\t00000000\t{gateway}\t0003\t0\t0\t600\t00000000\t0\t0\t0");
+            std::fs::write(&routes, format!("{HEADER}\n{line}\n")).unwrap();
+        };
+        let (said, hears) = mpsc::channel();
+        let net = Arc::new(NetMonitor::new(&routes, ""));
+        let (same, any) = (said.clone(), said);
+        net.set_on_same_interface(Some(Arc::new(move || same.send("same").unwrap())));
+        net.set_on_change(Some(Arc::new(move || any.send("changed").unwrap())));
+        on("wlp2s0", "0101A8C0");
+        net.start();
+        let next = || hears.recv_timeout(Duration::from_secs(10)).unwrap();
+        on("wlp2s0", "0100000A");
+        assert_eq!(["same", "changed"], [next(), next()]);
+        on("enp3s0", "0100000A");
+        assert_eq!("changed", next());
+        net.stop();
     }
 
     /// Another Wi-Fi whose router has the same address is another network, and going back is one more; a router not known
