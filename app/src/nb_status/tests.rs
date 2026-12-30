@@ -555,6 +555,24 @@ fn a_device_waits_for_its_network() {
     }
 }
 
+/// A record answers its own name alone, so a website of that name keeps its route for the names under it, and says so.
+#[test]
+fn a_website_with_a_records_name_says_what_takes_its_route() {
+    let sites = |home: Home, to: &str| {
+        let sites = ["corp.example", "nas.corp.example"].map(|n| (n.to_string(), to.to_string()));
+        let home = Home { nb_dns: vec![route("nas.corp.example", &[])], ..home };
+        Setup { sites: sites.into(), ..setup(home) }
+    };
+    let off = |s: &Setup, name: &str| crate::sites::Answered::new(s, None).off(name, &s.sites[name]);
+    let s = sites(signed_in(), "nl");
+    assert!(off(&s, "nas.corp.example").unwrap().starts_with("NetBird answers this name itself while"));
+    assert_eq!(None, off(&s, "corp.example"));
+    assert_eq!(2, crate::sites::applied(&s, None).len(), "the names under it take the route");
+    let refused = sites(Home { nb_refused: true, ..signed_in() }, "nl");
+    assert!(off(&refused, "nas.corp.example").unwrap().starts_with("this name is refused until you sign in"));
+    assert_eq!(None, off(&sites(signed_in(), BLOCK), "nas.corp.example"));
+}
+
 /// What the user set up comes before what a server routes, and its own network counts first only as one NetBird gives out.
 #[test]
 fn the_users_networks_come_first() {

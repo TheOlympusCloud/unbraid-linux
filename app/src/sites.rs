@@ -174,6 +174,21 @@ impl<'a> Answered<'a> {
         (self.s.prefs.lan && LOCAL_NAMES.iter().any(|d| under(name, d)))
             .then(|| "your network answers this name while Local network bypasses the VPN is on".into())
     }
+
+    /// What a person reads of the rule of `name`, set to route `id`: why it doesn't apply ([`Answered::why`]), or that it
+    /// applies only to the names under it, as one of NetBird's records answers that very name.
+    pub fn off(&self, name: &str, id: &str) -> Option<String> {
+        self.why(name, id).or_else(|| {
+            let r = self.rules.answer(name).filter(|r| id != BLOCK && record(&r.rule))?;
+            Some(if r.placed {
+                "NetBird answers this name itself while Reach your NetBird network is on, so only the names under it \
+                 take the route"
+                    .into()
+            } else {
+                "this name is refused until you sign in to NetBird again. Only the names under it take the route".into()
+            })
+        })
+    }
 }
 
 /// The websites of `s` whose rule applies now ([`Answered`]), and their routes.

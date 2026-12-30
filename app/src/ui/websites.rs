@@ -149,7 +149,7 @@ pub fn view(setup: &Setup, viewing: Option<&str>, reported: Option<&str>, table:
     let rows: Vec<SiteRow> = found
         .into_iter()
         .map(|(_, name, id, shown)| {
-            let (route, why) = (setup.route(Some(id)), answered.why(name, id));
+            let (route, why) = (setup.route(Some(id)), answered.off(name, id));
             SiteRow {
                 name: name.into(),
                 shown,
@@ -169,7 +169,7 @@ pub fn view(setup: &Setup, viewing: Option<&str>, reported: Option<&str>, table:
             }
         })
         .collect();
-    let off = setup.sites.iter().filter(|(name, id)| answered.why(name, id).is_some()).count();
+    let off = setup.sites.iter().filter(|(name, id)| answered.off(name, id).is_some()).count();
     let empty_all = rows.is_empty() && filter.is_some();
     let typed = table.query.trim();
     let empty = match filter.map(|f| setup.route_name(f)) {
@@ -199,7 +199,7 @@ pub fn view(setup: &Setup, viewing: Option<&str>, reported: Option<&str>, table:
             name: selected.clone(),
             shown: sites::shown(&selected),
             covers: covers(&selected),
-            why: match answered.why(&selected, id) {
+            why: match answered.off(&selected, id) {
                 Some(why) => format!("Not applied now: {why}."),
                 None if setup.sites_on_missing().contains(&selected.as_str()) => {
                     "Its route no longer exists, so it's blocked. Choose another, or remove it.".into()
@@ -256,7 +256,7 @@ pub fn add_view(s: &Setup, viewing: Option<&str>, reported: Option<&str>, a: &Ad
         hint: match &name {
             _ if blank => "Type the address or paste a link".into(),
             Err(why) => why.clone(),
-            Ok(n) => match Answered::new(s, reported).why(n, &to) {
+            Ok(n) => match Answered::new(s, reported).off(n, &to) {
                 Some(why) => format!("{}. Not applied now: {why}", covers(n)),
                 None => covers(n),
             },

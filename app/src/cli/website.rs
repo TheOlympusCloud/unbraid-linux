@@ -45,7 +45,7 @@ pub(super) fn website(ui: &Arc<Ui>, c: &WebsiteCmd, req: &Request) -> Reply {
         Err(e) => return e,
     };
     let suffix = ui.store().ts_suffix();
-    let why = |s: &Setup, name: &str, id: &str| Answered::new(s, suffix.as_deref()).why(name, id);
+    let why = |s: &Setup, name: &str, id: &str| Answered::new(s, suffix.as_deref()).off(name, id);
     match c {
         WebsiteCmd::List => {
             let answered = Answered::new(&s, suffix.as_deref());
@@ -53,7 +53,7 @@ pub(super) fn website(ui: &Arc<Ui>, c: &WebsiteCmd, req: &Request) -> Reply {
                 .sites
                 .iter()
                 .map(|(name, id)| {
-                    let why = answered.why(name, id);
+                    let why = answered.off(name, id);
                     let note = why.as_ref().map(|w| format!("Not applied: {w}")).unwrap_or_default();
                     (vec![sites::shown(name), s.route_name(id), note], site_json(name, id, why.as_ref()))
                 })
