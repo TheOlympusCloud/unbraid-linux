@@ -141,6 +141,8 @@ export global RoutesPage {
     in property <string> not-switched;
     // A profile shown but not in use; an empty name shows no bar.
     in property <UseBarView> use-bar;
+    // The profile the page shows ("" for none): a question asked in another one closes.
+    in property <string> profile;
     // An empty profile's default route, not chosen yet.
     in property <bool> not-set;
     // The default names a route that no longer exists: another one to choose.
@@ -1191,6 +1193,10 @@ export component RoutesScreen inherits Rectangle {
     // A question before an action on route [asked-id] ("" title for none).
     private property <Question> question;
     private property <string> asked-id;
+    private property <string> profile: RoutesPage.profile;
+    changed profile => {
+        self.question = { title: "" };
+    }
     // Bumped to scroll the list back to its top (Routes clicked again while shown).
     private property <int> tops;
     // Where the tour's stops point: the power button and the default route's card, in the window.

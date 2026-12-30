@@ -421,6 +421,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     page.set_refused(text(&v.refused));
     page.set_retry(text(&v.retry));
     page.set_not_switched(text(&v.not_switched));
+    page.set_profile(text(viewing.as_deref().or(setup.profile.as_deref()).unwrap_or_default()));
     page.set_use_bar(v.use_bar.as_ref().map(use_bar).unwrap_or_default());
     page.set_not_set(v.not_set);
     page.set_default_missing(v.default_missing);

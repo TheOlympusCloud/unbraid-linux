@@ -1988,17 +1988,21 @@ impl Ui {
         };
         let server = anchor.as_ref().and_then(|a| self.live.state.borrow().servers.get(&a.id).cloned());
         let (f, after) = (Arc::new(f), Arc::new(after));
+        // Answered after another profile came into use, it changes nothing: it was asked about the one before.
+        let of = old.profile.clone();
         let apply = {
-            let (store, f, after) = (self.store.clone(), f.clone(), after.clone());
+            let (store, f, after, of) = (self.store.clone(), f.clone(), after.clone(), of.clone());
             move || {
-                store.edit(|s| f(s));
+                store.edit(|s| if s.profile == of { f(s) } else { s.clone() });
                 after();
             }
         };
         let share = anchor.zip(server).map(|(anchor, sv)| {
             let (store, live, provider, name) = (self.store.clone(), self.live, o.provider.clone(), sv.name.clone());
             let share = move || {
-                let same = store.current().route(Some(&anchor.id)).is_some_and(|r| r.loc == anchor.loc)
+                let now = store.current();
+                let same = now.profile == of
+                    && now.route(Some(&anchor.id)).is_some_and(|r| r.loc == anchor.loc)
                     && live.state.borrow().servers.get(&anchor.id) == Some(&sv);
                 if !same {
                     return;
@@ -2483,7 +2487,6 @@ impl Ui {
     /// route, a provider's limit to answer ([`Ui::limit_ask`], which only it shows), or no room left to save the setup
     /// ([`Ui::switch_ask`]).
     pub fn use_profile_outside(self: &Arc<Self>, name: &str) -> bool {
-        self.limit_ask.send_replace(None); // a question left from an earlier switch: this one replaces it
         self.switch_ask.send_replace(None);
         if !self.use_profile(name, Some(PREVIOUS)) {
             self.switch_ask.send_replace(Some(name.into()));
@@ -2521,6 +2524,7 @@ impl Ui {
     /// use picked again too ([`auto_switch::Auto::picked`]).
     pub fn use_profile(self: &Arc<Self>, name: &str, keep_as: Option<&str>) -> bool {
         ctl::profiles::refused().send_replace(None);
+        self.limit_ask.send_replace(None); // a question left from before: this switch replaces it
         let s = self.store.current();
         let Some(p) = s.profiles.iter().find(|p| p.name == name) else { return true };
         if s.profile.as_deref() == Some(name) {
@@ -4080,6 +4084,25 @@ pub(crate) mod tests {
         let s = w.setup();
         assert_eq!(Some("us"), s.route(Some("nl")).unwrap().via.as_deref());
         assert_eq!(own, profile(&s, "Trip").default_route);
+    }
+
+    /// The answer about a limit is for the profile it was asked in: after a switch it changes nothing, and the switch
+    /// closes the question.
+    #[test]
+    fn a_limit_answer_is_for_its_own_profile() {
+        let mut s = base();
+        s.opts.insert("nord".into(), IndexMap::from([(LIMIT_OPT.to_string(), "1".to_string())]));
+        let mut s = s.save_as("Home");
+        s.profiles.push(Profile::new("Solo", "nl"));
+        let w = world(s, &[("nord", "{}")]);
+        w.ui.assign("firefox", Some("us"));
+        let ask = w.ui.limit_ask.borrow().clone().expect("asked");
+        w.ui.use_profile("Solo", None);
+        assert!(w.ui.limit_ask.borrow().is_none());
+        (ask.apply)();
+        let s = w.setup();
+        assert_eq!(Some("Solo".into()), s.profile);
+        assert!(s.apps.is_empty() && s.profiles.iter().all(|p| p.apps.is_empty()));
     }
 
     /// Only an app missing twice is gone, and only one that had its route when the list was read.
