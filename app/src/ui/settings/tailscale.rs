@@ -3,8 +3,10 @@
 use super::devices::devices_row;
 use super::*;
 use crate::compiler::official_ts;
+use crate::inbound::Incoming;
 use crate::ts_login::{self, SignIn};
 use crate::ui::stats::bytes_text;
+use crate::vpn::setup_hash;
 use std::time::Instant;
 
 /// The Tailscale row while Tailscale is off.
@@ -82,6 +84,115 @@ impl AwaitedLink {
         let over = link.is_some() || done || now.duration_since(self.since) >= Self::LIMIT;
         (link, over)
     }
+}
+
+/// Said wherever the way in is turned on: what that opens, and what still decides.
+pub const INCOMING_ON: &str = "Almost every program here that accepts connections can be reached, system services such as \
+                               SSH too. Your tailnet's access rules decide which devices can connect: if nobody has \
+                               changed them, usually all of them. This computer's own firewall still applies.";
+
+pub const INCOMING_UNSAVED: &str = "Couldn't save this choice, so it is off for now. If it was on before, it may be on \
+                                    again after a restart.";
+
+/// The line under the switch that lets the tailnet's devices in. Only the engine's own word makes it say open.
+pub fn incoming_sub(s: &Setup, on: bool, vpn: &VpnState) -> String {
+    let refused = || vpn.refused != 0 && vpn.refused == setup_hash(s);
+    match vpn.phase {
+        _ if !s.home.tailscale && s.ts_exit().is_some() => {
+            "Turn on Reach your tailnet first. An exit node alone isn't enough."
+        }
+        _ if !s.home.tailscale => "Turn on Reach your tailnet first.",
+        _ if !on => "Off · devices in your tailnet can't connect to programs here",
+        Phase::Off => "On · closed while unbraid is off",
+        Phase::Paused => "On · closed while unbraid is paused",
+        Phase::On if matches!(vpn.incoming, Incoming::Open(_)) => "On · open to the devices your tailnet allows",
+        Phase::On if vpn.incoming == Incoming::NoIpv4 => {
+            "On · closed, this computer has no IPv4 address in your tailnet"
+        }
+        Phase::On if refused() => "On · closed, the last change couldn't be applied. See Routes.",
+        _ => "On · closed for now, waiting for the connection",
+    }
+    .into()
+}
+
+/// The way in from the tailnet: its switch, and the address while it is open.
+fn incoming_group(i: &Inputs) -> Group {
+    let on = i.incoming && i.setup.home.tailscale;
+    let switch = row("Let devices reach this computer", incoming_sub(i.setup, on, i.vpn)).icon(Glyph::Lan).switch(on);
+    // Asked each time it is turned on.
+    let switch = match (i.setup.home.tailscale, on) {
+        (false, _) => switch.fixed(),
+        (_, true) => switch.act(Act::Incoming, ""),
+        (_, false) => switch.act(Act::Dialog, "incoming"),
+    };
+    let mut rows = vec![switch];
+    let mut note = vec!["This feature is new and experimental.".to_string()];
+    if on
+        && i.vpn.phase == Phase::On
+        && let Incoming::Open(ip) = &i.vpn.incoming
+    {
+        let sub = match i.copied {
+            None => "This computer's tailnet address · click to copy",
+            Some(true) => "Copied",
+            Some(false) => "Couldn't copy it",
+        };
+        rows.push(row(ip, sub).act(Act::Copy, ip).icon(Glyph::Dns));
+        note.push(format!(
+            "On the other device, enter this address and the port the program shows, for example {ip}:8080."
+        ));
+    }
+    if on {
+        note.push("Devices connect to this computer's IPv4 address, not its IPv6 address.".into());
+    }
+    rows.push(row("Who can connect, and to what", "").act(Act::Open, "incoming").icon(Glyph::Info).end(End::Chevron));
+    Group { caption: note.join(" "), ..group("Incoming connections", rows) }
+}
+
+/// Asked before the way in is turned on.
+fn incoming_dialog() -> Dialog {
+    let ask = format!(
+        "{INCOMING_ON} You can't pick single programs.\n\nTurning it off closes every incoming connection at once."
+    );
+    prompt("incoming", "Let devices reach this computer?", ask, row("Turn on", "").act(Act::Incoming, ""))
+}
+
+/// Who can connect, and to what.
+pub(super) fn incoming_page() -> Vec<Group> {
+    [
+        (
+            "Who can connect",
+            "Devices in your tailnet that run Tailscale themselves, if its access rules allow them. People outside your \
+             tailnet stay out, even if you shared this computer with them.",
+        ),
+        (
+            "What they reach",
+            "Programs that accept connections, system services such as SSH included. Programs that only follow a Direct \
+             default route can be reached too. This computer's own firewall still applies.",
+        ),
+        (
+            "What they don't",
+            "Apps on Block, apps you set to Direct, apps kept offline because their route can't be used, the program of \
+             your SOCKS5 proxy, other people's programs on this computer, and unbraid itself. While your default route \
+             can't be used, only apps on a route that works can be reached.",
+        ),
+        (
+            "While it is on",
+            "Every program here can see this computer's tailnet address, even one on Block or Direct. It stays the same \
+             on every network, so a program could recognise this computer by it.",
+        ),
+        (
+            "What ends a connection",
+            "Any change to your setup, even a small one such as adding a favourite. A speed test can too. Devices can \
+             connect again once it has taken effect.",
+        ),
+        (
+            "Where it is saved",
+            "Only on this computer. Signing out of Tailscale or turning off Reach your tailnet turns it off. Receive \
+             files has its own switch.",
+        ),
+    ]
+    .map(|(label, text)| Group { label: label.into(), ..caption(text) })
+    .into()
 }
 
 pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
@@ -190,6 +301,9 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             "Your tailnet doesn't let devices send files. On Tailscale, turn on Send Files in the admin console.",
         ));
     }
+    if signed_in.is_some() {
+        groups.push(incoming_group(i));
+    }
     if s.tailscale() {
         groups.push(group("", vec![super::local_names::local_names_row(i)]));
         // A Headscale server can name any domain: its devices' names answer apps only once the user allows that suffix.
@@ -222,7 +336,7 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     // Signing out and moving to another server both take the routes through this tailnet's exit nodes.
     let unless_refused = |key: &str, d: Dialog| refused.as_ref().map_or(d, |r| choose_first(key, r));
     let gone = crate::ui::tailscale_text(s);
-    let dialogs = vec![
+    let mut dialogs = vec![
         unless_refused(
             "tsout",
             prompt(
@@ -274,6 +388,10 @@ pub(super) fn tailscale_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
             )
         },
     ];
+    // Gone with its row: nothing to agree to any more.
+    if signed_in.is_some() && h.tailscale {
+        dialogs.push(incoming_dialog());
+    }
     (groups, dialogs)
 }
 
@@ -337,6 +455,7 @@ pub fn allow_suffix(s: &Setup, suffix: &str, on: bool) -> Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Location;
     use crate::ui::settings::tests::{World, titles};
 
     fn vpn(phase: Phase, state: Option<&str>) -> VpnState {
@@ -385,6 +504,68 @@ mod tests {
             "Follow the steps on hs.example.org. Whoever runs it may need to finish it.",
             ts_browser_sub(hs, false, false)
         );
+    }
+
+    fn incoming(w: &World) -> Option<Group> {
+        w.view().groups.into_iter().find(|g| g.label == "Incoming connections")
+    }
+
+    /// Open is said on the engine's word alone, and a switch that is off reads off whatever the engine still says.
+    #[test]
+    fn only_the_engine_says_open() {
+        let mut w = World::new().at(&["tailscale"]);
+        w.setup.home.tailscale = true;
+        w.ts_node = Some(SignIn::Browser);
+        let open = Incoming::Open("100.64.0.12".into());
+        for phase in [Phase::Off, Phase::Connecting, Phase::On, Phase::Paused] {
+            for says in [Incoming::Shut, Incoming::NoIpv4, open.clone()] {
+                (w.incoming, w.vpn) = (true, VpnState { phase, incoming: says.clone(), ..VpnState::default() });
+                let g = incoming(&w).unwrap();
+                let opened = phase == Phase::On && says == open;
+                assert!(g.rows[0].checked && g.rows[0].act == Act::Incoming);
+                assert_eq!(
+                    (opened, !opened, opened, opened),
+                    (
+                        g.rows[0].sub.starts_with("On · open"),
+                        g.rows[0].sub.starts_with("On · closed"),
+                        g.rows.iter().any(|r| r.act == Act::Copy && r.arg == "100.64.0.12"),
+                        g.caption.contains("for example 100.64.0.12:8080"),
+                    ),
+                    "{phase:?} {says:?}"
+                );
+                assert_eq!(phase == Phase::On && says == Incoming::NoIpv4, g.rows[0].sub.contains("no IPv4"));
+                w.incoming = false;
+                let g = incoming(&w).unwrap();
+                assert!(!g.rows[0].checked && g.rows[0].sub.starts_with("Off") && g.rows.len() == 2, "{phase:?}");
+                assert_eq!((Act::Dialog, "incoming"), (g.rows[0].act, g.rows[0].arg.as_str()), "asked first");
+            }
+        }
+        // A change the engine refused is not waited for.
+        w.incoming = true;
+        w.vpn = VpnState { phase: Phase::On, refused: setup_hash(&w.setup), ..VpnState::default() };
+        assert!(incoming(&w).unwrap().rows[0].sub.contains("couldn't be applied"));
+    }
+
+    /// Signed out there is nothing to let in to; without Reach your tailnet the switch is there but can't be used.
+    #[test]
+    fn letting_devices_in_needs_reach_and_a_sign_in() {
+        let mut w = World::new().at(&["tailscale"]);
+        w.setup.home.tailscale = true;
+        for node in [None, Some(SignIn::Listed)] {
+            w.ts_node = node;
+            assert_eq!(None, incoming(&w).map(|g| g.label), "{node:?}");
+            assert!(w.view().dialogs.iter().all(|d| d.key != "incoming"));
+        }
+        (w.ts_node, w.incoming) = (Some(SignIn::Browser), true);
+        let ask = |w: &World| w.view().dialogs.into_iter().find(|d| d.key == "incoming");
+        incoming(&w).unwrap();
+        assert!(ask(&w).unwrap().text.starts_with(INCOMING_ON));
+        w.setup.home.tailscale = false;
+        w.setup.routes.push(Route { ts_exit: Some("100.64.0.9".into()), ..Route::new("ts", Location::default()) });
+        w.setup.default_route = "ts".into();
+        let switch = incoming(&w).unwrap().rows[0].clone();
+        assert_eq!((false, Act::None), (switch.checked, switch.act));
+        assert!(switch.sub.contains("An exit node alone isn't enough") && ask(&w).is_none());
     }
 
     /// The notice after a while is for a key that still asks to sign in: nothing else.

@@ -77,7 +77,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Incoming, Copy, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -204,6 +204,7 @@ struct World {
     device_open: Option<TsDevice>,
     ping: Option<Ping>,
     ts_node: Option<SignIn>,
+    incoming: bool,
     network: Status,
     paused_on: Option<String>,
     copied: Option<bool>,
@@ -262,6 +263,7 @@ impl World {
             device_open: None,
             ping: None,
             ts_node: None,
+            incoming: false,
             network: Status::default(),
             paused_on: None,
             copied: None,
@@ -295,6 +297,7 @@ impl World {
             plan: None,
             in_use: None,
             ts_node: self.ts_node,
+            incoming: self.incoming,
             ts_waiting: false,
             ts_key_slow: false,
             ts_let_out: false,
@@ -667,6 +670,45 @@ fn tailscale_sign_in() {
     drop(shot);
     world.ts_node = Some(SignIn::Key);
     render(&world.shot(true, true), 1280, 800, &shots_dir().join("settings-tailscale-signed-in.png"));
+}
+
+/// Letting devices reach this computer is asked first and turned off at once, and its address is copied on a click.
+#[test]
+fn incoming_connections() {
+    headless();
+    let mut world = World::new().at(&["tailscale"]);
+    world.setup.home.tailscale = true;
+    world.ts_node = Some(SignIn::Browser);
+    world.vpn = VpnState { phase: unbraid::vpn::Phase::On, ts_state: Some("Running".into()), ..VpnState::default() };
+    let shot = world.shot(false, true);
+    let p = SettingsPage::get(&shot);
+    let calls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let (a, b) = (calls.clone(), calls.clone());
+    p.on_set_incoming(move |on| a.borrow_mut().push(format!("{on}")));
+    p.on_copy(move |t| {
+        b.borrow_mut().push(format!("copy {t}"));
+        true
+    });
+    let rows = |w: &World| w.view().groups.into_iter().find(|g| g.label == "Incoming connections").unwrap().rows;
+    let take = |name: &str| render(&shot, 1280, 800, &shots_dir().join(name));
+    take("settings-incoming-off.png");
+    p.invoke_run(row(&rows(&world)[0]), "".into());
+    assert_eq!(("incoming", 0), (p.get_dialog().as_str(), calls.borrow().len()));
+    take("settings-incoming-ask.png");
+    let ask = world.view().dialogs.into_iter().find(|d| d.key == "incoming").unwrap();
+    p.invoke_run(row(&ask.confirm), "".into());
+    p.set_dialog("".into());
+
+    world.incoming = true;
+    world.vpn.incoming = unbraid::inbound::Incoming::Open("100.64.0.12".into());
+    show(&shot, &world.view());
+    let open = rows(&world);
+    p.invoke_run(row(&open[1]), "".into());
+    p.invoke_run(row(&open[0]), "".into());
+    assert_eq!(["true", "copy 100.64.0.12", "false"], calls.borrow()[..]);
+    take("settings-incoming-open.png");
+    show(&shot, &world.at(&["tailscale", "incoming"]).view());
+    take("settings-incoming-help.png");
 }
 
 /// Local names: the user's rules and the tailnet's, and the dialog that adds one: what's wrong shows under each field as

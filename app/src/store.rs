@@ -4,11 +4,12 @@
 
 use crate::compiler::NbNets;
 use crate::error::{Error, Result};
+use crate::inbound::Node;
 use crate::keyring::Ask;
 use crate::model::{CarriesDefault, Country, Home, Link, Setup, VERSION, WITH_NETBIRD};
 use crate::nb_status::NbStatus;
 use crate::providers::{Provider, encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, proton, windscribe};
-use crate::ts_login::SignIn;
+use crate::ts_login::{self, SignIn};
 use crate::updates::Updates;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -32,6 +33,7 @@ pub const SETUP: &str = "setup.bin";
 const ACCOUNTS: &str = "accounts.bin";
 const NB_MAP: &str = "netbird.bin";
 const TS_NODE: &str = "tailscale.used";
+const TS_INCOMING: &str = "tailscale.incoming";
 
 /// In a saved tunnel's record: the [`fingerprint`] of the account that selected it.
 const OWNER: &str = "cacheOwner";
@@ -152,6 +154,9 @@ pub struct Store {
     /// The Tailscale node kept for this user, by how it signed in; none without one. On Linux its state lives in the
     /// engine's own root-only folder, so the app only notes that it started one, until the engine forgets it.
     pub ts_node: watch::Sender<Option<SignIn>>,
+    /// The tailnet's devices may reach programs here ([`crate::inbound`]), and the node that was chosen for; none while they
+    /// may not. For this computer only, so it isn't in the setup, which a backup holds.
+    pub incoming: watch::Sender<Option<Node>>,
     /// What the Kotlin store's @Synchronized methods held: one writer of files at a time.
     sync: Mutex<()>,
     // Its own lock, not the one saves hold: a tap's edit never waits for a write under way. Changes still apply one at a time.
@@ -204,6 +209,7 @@ impl Store {
                 accounts: watch::Sender::new(IndexMap::new()),
                 catalog_dates: watch::Sender::new(IndexMap::new()),
                 ts_node: watch::Sender::new(None),
+                incoming: watch::Sender::new(None),
                 sync: Mutex::new(()),
                 changing: Mutex::new(()),
                 reserved: Mutex::default(),
@@ -220,6 +226,7 @@ impl Store {
             .unwrap_or_default();
         store.catalog_dates.send_replace(dates);
         store.ts_node.send_replace(store.read(TS_NODE).map(|t| SignIn::of(&t)));
+        store.incoming.send_replace(store.read(TS_INCOMING).and_then(|t| serde_json::from_str(&t).ok()));
         store
     }
 
@@ -315,6 +322,7 @@ impl Store {
         if !self.locked() {
             return true; // they opened meanwhile: nothing to reset
         }
+        self.set_incoming(false);
         self.remove(&[
             SETUP,
             ACCOUNTS,
@@ -467,7 +475,7 @@ impl Store {
     // route a default is dropped: false.
     fn change(&self, f: impl FnOnce(&Setup) -> Setup) -> bool {
         let _c = self.changing.lock().unwrap();
-        self.setup.send_if_modified(|s| {
+        let applied = self.setup.send_if_modified(|s| {
             let new = f(s);
             let gone = s.routes.iter().map(|r| r.id.clone()).filter(|id| new.route(Some(id)).is_none()).collect();
             let mut new = new.tidy(&gone).proxies_direct().after(s);
@@ -483,7 +491,11 @@ impl Store {
                 self.held_back.store(true, Ordering::SeqCst);
             }
             applies
-        })
+        });
+        if self.incoming.borrow().is_some() && !self.setup.borrow().home.tailscale {
+            self.set_incoming(false);
+        }
+        applied
     }
 
     /// Holds the routes `going` names, which are about to be removed (as `name`): why they can't go
@@ -731,11 +743,56 @@ impl Store {
     pub fn set_ts_node(&self, node: Option<SignIn>) {
         match node {
             None => self.remove(&[TS_NODE]),
-            Some(n) => {
-                self.write(TS_NODE, n.id());
-            }
+            Some(n) => _ = self.write(TS_NODE, n.id()),
         }
         self.ts_node.send_replace(node);
+        // Only now: until then the choice could be made again, and would stay for whoever signs in next.
+        if node.is_none() {
+            self.set_incoming(false);
+        }
+    }
+
+    /// Lets the tailnet's devices reach programs here, or no longer ([`Store::incoming`]). False when that couldn't be saved,
+    /// which leaves it off for now, or when it can't be on: that takes a signed-in Tailscale with Reach your tailnet on.
+    pub fn set_incoming(&self, on: bool) -> bool {
+        let mut saved = true;
+        self.incoming.send_if_modified(|v| {
+            if on && v.is_none() {
+                let can = self.setup.borrow().home.tailscale && ts_login::signed_in(*self.ts_node.borrow()).is_some();
+                saved = can && !self.locked() && self.save_incoming(&Node::default());
+                *v = saved.then(Node::default);
+                return saved;
+            }
+            if !on {
+                self.remove(&[TS_INCOMING]);
+                saved = !self.dir.join(TS_INCOMING).exists();
+                return v.take().is_some();
+            }
+            false
+        });
+        saved
+    }
+
+    /// The tailnet says this computer is `node`: noted with the choice, so that the next start has its address. Another one
+    /// than the choice was made for turns it off.
+    pub fn incoming_node(&self, node: &Node) {
+        let Some(was) = self.incoming.borrow().clone().filter(|was| was != node) else { return };
+        if !was.id.is_empty() && (&was.id, was.user) != (&node.id, node.user) {
+            self.set_incoming(false);
+            return;
+        }
+        self.incoming.send_if_modified(|v| {
+            let still = *v == Some(was);
+            if still {
+                self.save_incoming(node); // unsaved, the next start learns it again
+                *v = Some(node.clone());
+            }
+            still
+        });
+    }
+
+    fn save_incoming(&self, node: &Node) -> bool {
+        serde_json::to_string(node).is_ok_and(|t| self.write(TS_INCOMING, &t))
     }
 
     /// Which block of the fake-IP pool the engine's last domain table used ([`crate::compiler::fake_ranges`]).
@@ -805,6 +862,7 @@ impl Store {
             return;
         }
         *self.older.lock().unwrap() = None; // goes too, so it is no longer made
+        self.set_incoming(false);
         {
             let _g = self.sync.lock().unwrap();
             let providers: Vec<String> = self.accounts.borrow().keys().cloned().collect();
@@ -940,6 +998,103 @@ mod tests {
 
     fn one(k: &str, v: &str) -> IndexMap<String, String> {
         IndexMap::from([(k.to_string(), v.to_string())])
+    }
+
+    /// Lets devices in, as signed in with Reach your tailnet on.
+    fn letting_in(s: &Store) {
+        s.update(|v| Setup { home: Home { tailscale: true, ..v.home.clone() }, ..v.clone() });
+        s.set_ts_node(Some(SignIn::Browser));
+        assert!(s.set_incoming(true));
+    }
+
+    /// The choice goes only after the sign-out is published: in between it could be made again, for whoever signs in next.
+    #[test]
+    fn a_sign_out_is_published_before_the_choice_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        letting_in(&s);
+        std::thread::scope(|threads| {
+            let _unpublished = s.ts_node.borrow();
+            threads.spawn(|| s.set_ts_node(None));
+            std::thread::sleep(Duration::from_millis(200)); // it waits to publish by now
+            assert!(s.incoming.borrow().is_some());
+        });
+        assert_eq!((None, None), (*s.ts_node.borrow(), s.incoming.borrow().clone()));
+    }
+
+    /// Letting the tailnet's devices in takes a sign-in with Reach your tailnet on, is still on after a restart, and ends
+    /// with either, or when this computer is another one in its tailnet.
+    #[test]
+    fn devices_are_let_in_until_the_sign_in_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        s.set_ts_node(Some(SignIn::Browser));
+        assert!(!s.set_incoming(true), "Reach your tailnet is off");
+        s.update(|v| Setup { home: Home { tailscale: true, ..Home::default() }, ..v.clone() });
+        for node in [None, Some(SignIn::Listed)] {
+            s.set_ts_node(node);
+            assert!(!s.set_incoming(true) && s.incoming.borrow().is_none(), "{node:?}");
+        }
+        let kept = || store(dir.path()).incoming.borrow().clone();
+        assert_eq!(None, kept());
+
+        let node = Node { id: "n1".into(), user: 7, ips: vec!["100.64.0.5".into()] };
+        let moved = Node { ips: vec!["100.64.0.6".into()], ..node.clone() };
+        letting_in(&s);
+        assert_eq!(Some(Node::default()), kept());
+        for n in [&node, &moved] {
+            s.incoming_node(n);
+            assert_eq!((Some(n.clone()), Some(n.clone())), (s.incoming.borrow().clone(), kept()));
+        }
+        assert!(s.set_incoming(true) && *s.incoming.borrow() == Some(moved), "on already: as it was");
+
+        let ends: [(&str, &dyn Fn()); 7] = [
+            ("the switch", &|| assert!(s.set_incoming(false))),
+            ("Reach your tailnet off", &|| _ = s.update(|v| Setup { home: Home::default(), ..v.clone() })),
+            ("signed out", &|| s.set_ts_node(None)),
+            ("signed out of everything", &|| s.sign_out_all()),
+            ("another node", &|| s.incoming_node(&Node { id: "n2".into(), ..node.clone() })),
+            ("another user", &|| s.incoming_node(&Node { user: 8, ..node.clone() })),
+            ("the switch, again", &|| assert!(s.set_incoming(false))),
+        ];
+        for (what, end) in ends {
+            letting_in(&s);
+            s.incoming_node(&node);
+            end();
+            assert_eq!((None, None), (s.incoming.borrow().clone(), kept()), "{what}");
+            s.incoming_node(&node);
+            assert_eq!(None, *s.incoming.borrow(), "a late status turns nothing on");
+        }
+    }
+
+    /// The choice is this computer's: neither the setup nor a backup holds it.
+    #[test]
+    fn a_backup_doesnt_let_devices_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        letting_in(&s);
+        let on = s.current();
+        s.set_incoming(false);
+        assert_eq!(on, s.current());
+        let sealed = crate::backup::make(&on, true, "a long password").unwrap();
+        let there = tempfile::tempdir().unwrap();
+        let there = store(there.path());
+        letting_in(&there);
+        there.set_incoming(false);
+        let contents = crate::backup::open(&sealed, "a long password").unwrap();
+        there.update(|here| crate::backup::restored(here, &contents, true, 0).unwrap());
+        assert_eq!((true, None), (there.current().home.tailscale, there.incoming.borrow().clone()));
+    }
+
+    /// One that can't be saved is off, and the caller is told.
+    #[test]
+    fn an_unsaved_choice_lets_nobody_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        letting_in(&s);
+        s.set_incoming(false);
+        fs::create_dir(dir.path().join(TS_INCOMING)).unwrap();
+        assert!(!s.set_incoming(true) && s.incoming.borrow().is_none());
     }
 
     /// A saved tunnel is read only by the account that selected it, and a pick that ends after another account signed in

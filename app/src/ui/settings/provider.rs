@@ -571,6 +571,7 @@ mod tests {
             in_use: None,
             plan: Some("Paid until 22 Nov 2026"),
             ts_node: None,
+            incoming: false,
             ts_waiting: false,
             ts_let_out: false,
             ts_key_slow: false,

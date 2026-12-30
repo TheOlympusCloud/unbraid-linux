@@ -49,7 +49,7 @@ pub struct Glue {
     /// The Devices page: what's typed in its search, and the device whose sheet is open, as it was listed then.
     query: String,
     device_open: Option<TsDevice>,
-    /// Whether the report reached the clipboard, once Copy a report was clicked on the page shown.
+    /// Whether what was last copied on the page shown reached the clipboard: the report, or an address.
     copied: Option<bool>,
 }
 
@@ -62,7 +62,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Incoming, Copy, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -396,6 +396,12 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_cancel_send(taildrop::cancel);
     p.on_end_let_out(vpn::end_let_out);
     p.on_set_receiving(|on| edit(|s| logic::set_receiving(s, on)));
+    p.on_set_incoming(|on| {
+        if !app::store().set_incoming(on) {
+            with(|win| win.ui.notice.send_replace(Some(logic::INCOMING_UNSAVED.into())));
+        }
+        super::poke();
+    });
     p.on_search_devices(|t| page(|g| g.query = t.into()));
     p.on_open_device(|id| {
         let listed = vpn::live().state().ts_devices.and_then(|d| d.device(&id).cloned());
@@ -413,7 +419,11 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_stop_ping(ts_ping::stop);
-    p.on_copy(|t| desktop::copy(&t));
+    p.on_copy(|t| {
+        let copied = desktop::copy(&t);
+        page(|g| g.copied = Some(copied));
+        copied
+    });
     p.on_set_subnets(|t| {
         app::store().edit(|s| logic::set_subnets(s, &t).unwrap_or_else(|| s.clone()));
     });
@@ -576,6 +586,9 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         super::poke_after(logic::KEY_SLOW);
     }
     let ts_key_slow = g.key_waits.is_some_and(|since| since.elapsed() >= logic::KEY_SLOW);
+    // One lock at a time: `Store::set_incoming` reads the sign-in while it holds the choice's.
+    let ts_node = *app::store().ts_node.borrow();
+    let incoming = app::store().incoming.borrow().is_some();
     let v = logic::view(&logic::Inputs {
         setup,
         vpn,
@@ -591,7 +604,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         device: g.device.as_ref(),
         in_use: g.in_use,
         plan: g.plan.as_deref(),
-        ts_node: *app::store().ts_node.borrow(),
+        ts_node,
+        incoming,
         ts_waiting: win.s.borrow().ts_link.is_some() || win.s.borrow().ts_way == TsWay::Asked,
         ts_let_out: vpn::live().let_out.borrow().is_some(),
         ts_key_slow,
