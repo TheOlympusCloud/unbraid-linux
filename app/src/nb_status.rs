@@ -5,8 +5,9 @@ use crate::compiler::{NbNets, is_private, nb_used, within};
 use crate::dns_rules::{canonical, ending, refusal};
 use crate::model::{Home, Setup, TsDnsRoute, TsDnsServer};
 use crate::sites::shares;
+use crate::ts_devices::{TsDevice, TsDirectory, TsOwner, label};
 use crate::ts_dns::is_reverse;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -56,6 +57,8 @@ impl Reloads {
         true
     }
 }
+
+const NOT_CONNECTED: &str = "Not connected";
 
 /// What `netbirdStatus` says.
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -192,6 +195,54 @@ impl NbStatus {
     pub fn domain(&self) -> Option<&str> {
         let (_, domain) = self.fqdn.as_deref()?.trim_matches('.').split_once('.')?;
         domain.contains('.').then_some(domain)
+    }
+
+    /// The Devices page's list while NetBird runs. NetBird only says which peers this computer is connected to: one that
+    /// isn't may be asleep, off, or simply not used yet, so none is ever called offline.
+    pub fn directory(&self) -> Option<TsDirectory> {
+        if !self.running() {
+            return None;
+        }
+        let name = |fqdn: &str, ip: &str| {
+            Some(label(fqdn.split('.').next().unwrap_or_default())).filter(|n| !n.is_empty()).unwrap_or(ip.into())
+        };
+        let (fqdn, ip) = (self.fqdn.as_deref().unwrap_or_default(), self.ip.as_deref().unwrap_or_default());
+        let me = TsDevice {
+            id: "self".into(),
+            name: name(fqdn, ip),
+            me: true,
+            dns: fqdn.trim_matches('.').into(),
+            ipv4: ip.into(),
+            ipv6: self.ipv6.clone().unwrap_or_default(),
+            online: true,
+            status: Some(if self.management { "Connected" } else { "Connected · management server unreachable" }),
+            ..TsDevice::default()
+        };
+        let mut seen = IndexSet::new();
+        let mut devices: Vec<TsDevice> = self
+            .peers
+            .iter()
+            .filter(|p| !p.ip.trim().is_empty() && seen.insert(&p.ip))
+            .map(|p| TsDevice {
+                id: if p.key.is_empty() { p.ip.clone() } else { p.key.clone() },
+                name: name(&p.fqdn, &p.ip),
+                dns: p.fqdn.trim_matches('.').into(),
+                ipv4: p.ip.clone(),
+                ipv6: p.ipv6.clone(),
+                online: p.connected,
+                exit_option: p.exit,
+                last_seen: p.handshake,
+                status: Some(match (p.connected, p.relayed) {
+                    (true, true) => "Connected · relayed",
+                    (true, false) => "Connected · direct",
+                    _ => NOT_CONNECTED,
+                }),
+                ..TsDevice::default()
+            })
+            .collect();
+        devices.sort_by_cached_key(|d| (!d.online, d.name.to_lowercase()));
+        let owners = if devices.is_empty() { vec![] } else { vec![TsOwner { label: "Devices".into(), devices }] };
+        Some(TsDirectory { me: Some(me), owners })
     }
 
     /// Its DNS rules as [`Home::nb_dns`] keeps them: every name once (a record of its own beside a group's servers for that

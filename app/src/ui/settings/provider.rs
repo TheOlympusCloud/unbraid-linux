@@ -233,8 +233,10 @@ pub(super) fn provider_page(i: &Inputs, id: &str) -> (Vec<Group>, Vec<Dialog>) {
             .map(|(text, url)| row(format!("In your {name} account"), text).act(Act::Url, url).end(End::External)),
     ];
     groups.extend(advanced(summary, adv.iter().map(|o| opt_row(o)).chain(extra.into_iter().flatten()).collect()));
-    let only =
-        i.accounts.len() == 1 && s.servers.is_empty() && !s.routes.iter().any(Route::imported) && !s.home.tailscale;
+    let only = i.accounts.len() == 1
+        && s.servers.is_empty()
+        && !s.routes.iter().any(Route::imported)
+        && !(s.home.tailscale || s.home.netbird || s.home.netbird_ready());
     let out_sub = match () {
         _ if only => "It's your only connection: you'll be back at sign-in",
         _ if routes.is_empty() => "No route uses it",
@@ -589,6 +591,8 @@ mod tests {
             paused_on: None,
             updates: &UpdateState::default(),
             copied: None,
+            nb_sign_in: None,
+            nb_saved: None,
             now: 0,
         });
         let rows = &v.groups[0].rows;

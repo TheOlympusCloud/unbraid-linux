@@ -2,7 +2,7 @@
 
 use super::local_names::local_names_row;
 use super::*;
-use crate::compiler::{NB_TAG, NbNets, TS_TAG, filter_via};
+use crate::compiler::{NB_TAG, NbNets, TS_TAG, filter_via, nb_home, within};
 use crate::model::{DIRECT, Dns, filters};
 use crate::providers::PROTECT;
 
@@ -104,7 +104,7 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         filter_prompt(
             OWN,
             "Your own servers",
-            "Up to three, separated by commas and asked in that order: when one doesn't answer, the next one does. Each is a DNS over HTTPS address (https://dns.example.com/dns-query), DNS over TLS (tls://dns.example.com), or a plain IPv4 address, which isn't encrypted. A server on your tailnet or home tunnel is asked through it.",
+            "Up to three, separated by commas and asked in that order: when one doesn't answer, the next one does. Each is a DNS over HTTPS address (https://dns.example.com/dns-query), DNS over TLS (tls://dns.example.com), or a plain IPv4 address, which isn't encrypted. A server on your tailnet, NetBird network or home tunnel is asked through it.",
             "Servers",
             "https://dns.example.com/dns-query, 192.0.2.53",
         ),
@@ -115,16 +115,26 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
 /// Each of the user's own servers with how it is asked: through the tunnel to where it lives (or what that still needs),
 /// else that it isn't encrypted; "" for one that is.
 fn own_server_notes(s: &Setup, reported: Option<&str>, nets: &NbNets) -> Vec<(String, &'static str)> {
-    let reached = {
+    let with = |on: fn(&mut Home)| {
         let mut s = s.clone();
-        s.home.tailscale = true;
+        on(&mut s.home);
         s
     };
+    let (tailnet, netbird) = (with(|h| h.tailscale = true), with(|h| h.netbird = true));
+    let home = nb_home(s, nets);
+    // Kept on NetBird though it no longer reaches it: never asked in the clear instead.
+    let gone = |d: &Dns| s.home.nb_filter.contains(&d.ip) && !home.all().iter().any(|n| within(&d.ip, n));
     let note = |d: &Dns| match filter_via(s, d, reported, nets) {
         Some(TS_TAG) => "through Tailscale",
+        Some(NB_TAG) if gone(d) => {
+            "through NetBird only · the route is gone, so choose another server or turn off Reach your NetBird network"
+        }
         Some(NB_TAG) => "through NetBird",
         Some(_) => "through your home tunnel",
-        None if filter_via(&reached, d, reported, nets).is_some() => "needs Reach your tailnet on, under Tailscale",
+        None if filter_via(&netbird, d, reported, nets) == Some(NB_TAG) => {
+            "needs Reach your NetBird network on, under NetBird"
+        }
+        None if filter_via(&tailnet, d, reported, nets).is_some() => "needs Reach your tailnet on, under Tailscale",
         None if d.tls.is_none() && d.path.is_none() => "not encrypted",
         None => "",
     };
@@ -195,7 +205,7 @@ pub fn set_filter_direct_apps(s: &Setup, on: bool) -> Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DnsRule, WgPeer};
+    use crate::model::{DnsRule, Location, WgPeer};
     use crate::ui::settings::tests::World;
 
     /// unbraid's filter on VPN routes turns each provider's blocking switch off, greyed, keeping its choice.
@@ -262,6 +272,36 @@ mod tests {
             w.setup = save_filter(&w.setup, OWN, "tls://dns.corp.example");
             assert_eq!(format!("tls://dns.corp.example · {note}"), own_servers_sub(&w.setup, None, &NbNets::default()));
         }
+        // In NetBird's network: its switch is what it needs, with or without an exit route.
+        let nb = |on: bool, exit: bool, value: &str, keeps: &[&str], routed: &[&str]| {
+            let mut w = World::new().at(&["dns"]);
+            w.setup.home = Home {
+                netbird: on,
+                nb_management_url: Some("https://nb.example.org".into()),
+                nb_private_key: Some("k".into()),
+                nb_filter: keeps.iter().map(|k| k.to_string()).collect(),
+                ..Home::default()
+            };
+            if exit {
+                w.setup.routes = vec![Route { nb_exit: Some("exit".into()), ..Route::new("nbx", Location::default()) }];
+                w.setup.default_route = "nbx".into();
+            }
+            let nets =
+                NbNets { own: Some("100.101.0.0/16".into()), routed: routed.iter().map(|n| n.to_string()).collect() };
+            own_servers_sub(&save_filter(&w.setup, OWN, value), None, &nets)
+        };
+        let ip = "100.101.0.53";
+        assert_eq!(format!("{ip} · through NetBird"), nb(true, true, ip, &[], &[]));
+        for exit in [true, false] {
+            let needs = format!("{ip} · needs Reach your NetBird network on, under NetBird");
+            assert_eq!(needs, nb(false, exit, ip, &[], &[]));
+        }
+        let ip = "192.168.1.53";
+        assert_eq!(format!("{ip} · through NetBird"), nb(true, false, ip, &[ip], &["192.168.1.0/24"]));
+        let gone =
+            "through NetBird only · the route is gone, so choose another server or turn off Reach your NetBird network";
+        assert_eq!(format!("{ip} · {gone}"), nb(true, false, ip, &[ip], &[]));
+        assert_eq!(format!("{ip} · not encrypted"), nb(true, false, ip, &[], &[]));
         // Several, each on its own.
         assert_eq!(
             "192.168.1.53 (through your home tunnel), 100.101.1.2 (through Tailscale), tls://dns.example.com",

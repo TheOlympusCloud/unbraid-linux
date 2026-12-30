@@ -87,6 +87,10 @@ export component AppWindow inherits Window {
     // link that didn't come after a yes.
     in property <bool> ts-cut-off;
     in property <bool> ts-no-link;
+    // The same questions about a NetBird sign-in's page.
+    in property <string> nb-host;
+    in property <bool> nb-refused;
+    in property <bool> nb-cut-off;
     // Where the tour's stops point, as the pages shown say: Routes' power button and default route, the Apps list, the
     // Stats intro, three of Settings' subjects.
     private property <{x: length, y: length, width: length, height: length}> power-spot;
@@ -122,6 +126,9 @@ export component AppWindow inherits Window {
     callback ts-dismissed();
     callback ts-let-out();
     callback ts-way-closed();
+    callback nb-open();
+    callback nb-dismissed();
+    callback nb-let-out();
 
     // The logo, drawn at start (the window's icon in the desktop's task bar).
     in property <image> logo;
@@ -413,6 +420,21 @@ export component AppWindow inherits Window {
                 wrap: word-wrap;
             }
         }
+        if root.nb-host != "": Prompt {
+            title: "Open this sign-in link?";
+            confirm: "Open";
+            confirmed => {
+                root.nb-open();
+            }
+            dismissed => {
+                root.nb-dismissed();
+            }
+            Sub {
+                text: "Your NetBird server sent a sign-in link to \{root.nb-host}, not to its own address. Open it only if you trust that site.";
+                color: Ink.text;
+                wrap: word-wrap;
+            }
+        }
         if root.ts-cut-off: Prompt {
             title: "Let your browser connect directly?";
             confirm: "Continue";
@@ -424,6 +446,21 @@ export component AppWindow inherits Window {
             }
             Sub {
                 text: "It goes through your Tailscale exit node, which doesn't work until you sign in. Until then, for ten minutes at most, this browser uses your normal connection and your own IP address, except for websites and local names with a rule of their own. In every app, tailscale.com and tailscale.io, or your Headscale server, bypass this exit, even with a website rule. Block still applies.";
+                color: Ink.text;
+                wrap: word-wrap;
+            }
+        }
+        if root.nb-cut-off: Prompt {
+            title: "Let your browser connect directly?";
+            confirm: "Continue";
+            confirmed => {
+                root.nb-let-out();
+            }
+            dismissed => {
+                root.nb-dismissed();
+            }
+            Sub {
+                text: "It goes through your NetBird exit node, which doesn't work until you sign in. Until then, for ten minutes at most, this browser uses your normal connection and your own IP address, except for websites and local names with a rule of their own. In every app, the sign-in page's host and your NetBird server bypass this exit, even with a website rule. Block still applies.";
                 color: Ink.text;
                 wrap: word-wrap;
             }
@@ -454,6 +491,21 @@ export component AppWindow inherits Window {
             }
             Sub {
                 text: "Your control server sent a sign-in link that isn't a secure web address, so unbraid won't open it.";
+                color: Ink.text;
+                wrap: word-wrap;
+            }
+        }
+        if root.nb-refused: Prompt {
+            title: "Sign-in link not opened";
+            confirm: "OK";
+            confirmed => {
+                root.nb-dismissed();
+            }
+            dismissed => {
+                root.nb-dismissed();
+            }
+            Sub {
+                text: "Your NetBird server sent a sign-in link that isn't a secure web address, so unbraid won't open it.";
                 color: Ink.text;
                 wrap: word-wrap;
             }

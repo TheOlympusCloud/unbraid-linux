@@ -24,6 +24,7 @@ pub mod welcome;
 
 use crate::APP;
 use crate::clock::elapsed_realtime;
+use crate::engine_api::unbraid::NetbirdAccount;
 use crate::error::{Challenge, Error, SlotsFull};
 use crate::exit_check::{self, ExitReport};
 use crate::manual::clean_name;
@@ -31,7 +32,9 @@ use crate::model::{
     CarriesDefault, Country, DIRECT, FortiProfile, Home, Location, MAX_PROFILES, OvpnProfile, OwnServer, PREVIOUS,
     Prefs, Profile, Route, Setup, Socks5Profile, SsProfile, WgPeer, new_server_id,
 };
+use crate::nb_sign_in::{self, NbSignIn};
 use crate::prefs::SharedPreferences;
+use crate::providers::mullvad::wg_keys;
 use crate::providers::nord_api::GroupPlaces;
 use crate::providers::proton::{self, ProtonVpn};
 use crate::providers::{self, DISGUISE_OPT, Field, PROTECT, Provider, mullvad, nord, proton_auth, proton_directory};
@@ -62,6 +65,10 @@ use tests::ctl;
 pub(crate) const TAILSCALE_LEFT: &str =
     "Couldn't log this computer out of Tailscale. Remove it in your tailnet's admin console.";
 
+/// Said while a computer signed out of here is still listed there.
+pub(crate) const NB_LEFT: &str =
+    "Couldn't remove this computer from your NetBird network. Remove it in the NetBird dashboard.";
+
 /// The engine still had Tailscale [`LEAVES`] after a sign-out that leaves the VPN on.
 const TAILSCALE_STAYS: &str = "Signing out of Tailscale isn't finished: its sign-in is still on this computer. Sign out \
                                of Tailscale again in a minute.";
@@ -80,6 +87,163 @@ fn drop_removes(s: &Setup, d: &str, id: &str) -> bool {
 /// The routes through a Tailscale exit node: they go when Tailscale is signed out of.
 fn ts_routes(s: &Setup) -> IndexSet<String> {
     s.routes.iter().filter(|r| r.ts_exit.is_some()).map(|r| r.id.clone()).collect()
+}
+
+/// The routes through a NetBird exit node: they go when NetBird is signed out of.
+fn nb_routes(s: &Setup) -> IndexSet<String> {
+    s.routes.iter().filter(|r| r.nb_exit.is_some()).map(|r| r.id.clone()).collect()
+}
+
+/// Whether `url` is another NetBird server than `current`; none is NetBird's own, however it was saved.
+pub fn nb_server_changes(url: Option<&str>, current: Option<&str>) -> bool {
+    let at = |u: Option<&str>| u.unwrap_or(nb_sign_in::CLOUD).trim_end_matches('/').to_ascii_lowercase();
+    at(url) != at(current)
+}
+
+/// The routes that go when `s` signs in at NetBird server `url`: a real change drops the old one's exit routes. A server
+/// remembered after a sign-out doesn't own the ones a backup brought.
+fn nb_server_drops(s: &Setup, url: Option<&str>) -> IndexSet<String> {
+    let drops = s.home.netbird_ready() && nb_server_changes(url, s.home.nb_management_url.as_deref());
+    if drops { nb_routes(s) } else { IndexSet::new() }
+}
+
+/// Why signing out of NetBird, or another server of it, is refused in `s`: one of its routes is a default.
+pub fn netbird_refused(s: &Setup) -> Option<CarriesDefault> {
+    s.refuses_removing(&nb_routes(s), "NetBird")
+}
+
+/// Who signing out of NetBird affects, none when no route uses an exit node of it.
+pub fn netbird_text(s: &Setup) -> Option<String> {
+    routes::gone_text(s, &nb_routes(s))
+}
+
+/// `s` signed out of NetBird: off, without its exit routes, keys and rules. The server stays chosen, as Tailscale's does:
+/// signing in again goes to the same one.
+fn without_netbird(s: &Setup) -> Setup {
+    let gone = nb_routes(s);
+    let mut s = without(s, &gone).tidy(&gone);
+    let server = s.home.nb_management_url.clone();
+    s.home = Home { nb_management_url: server, ..s.home.without_netbird() };
+    s
+}
+
+/// The NetBird routes the picker says will change. A route only another profile lists stays there. One that kept a Via
+/// stays blocked as an exit: it is never reused, unless it is the route being changed.
+pub(crate) fn nb_replacements<'a>(s: &'a Setup, target: &str, draft: Option<&str>) -> Vec<&'a Route> {
+    let listed: Vec<&Route> =
+        s.offered(draft).into_iter().filter(|r| r.nb_exit.is_some() && (r.id == target || r.via.is_none())).collect();
+    if draft.is_some() {
+        return listed; // the profile gets its own copies of shared routes
+    }
+    let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| listed.iter().any(|l| l.id == r.id)).collect();
+    // Editing an idle route changes it alone. Adding a route reuses an idle one when none is in use.
+    if let Some(t) = listed.iter().find(|r| r.id == target && !active.iter().any(|a| a.id == r.id)) {
+        return vec![t];
+    }
+    if active.is_empty() { listed.into_iter().take(1).collect() } else { active }
+}
+
+/// Whether anything but profile `d` (none = the setup in use) uses route `id`: the setup in use or another profile, also as
+/// the entry of one of its routes.
+fn shared(s: &Setup, d: Option<&str>, id: &str) -> bool {
+    let others = s.saved().into_iter().filter(|p| Some(p.name.as_str()) != d.or(s.profile.as_deref()));
+    let mut used: IndexSet<String> = others.flat_map(|p| p.own()).collect();
+    if d.is_some() {
+        used.extend(s.live().own());
+    }
+    used.contains(id) || used.iter().any(|u| s.route(Some(u)).is_some_and(|r| r.via.as_deref() == Some(id)))
+}
+
+/// `s` with a copy of route `id` in its place in profile `d`, and the copy's id.
+fn copied(s: &Setup, d: Option<&str>, id: &str) -> (Setup, String) {
+    let copy = new_id(s);
+    let mut s = s.clone();
+    if let Some(r) = s.route(Some(id)).cloned() {
+        let hue = next_hue(&s);
+        s.routes.push(Route { id: copy.clone(), hue, ..r });
+    }
+    let s = s.editing(d, |mut p| {
+        if p.default_route == id {
+            p.default_route = copy.clone();
+        }
+        p.apps.values_mut().chain(p.sites.values_mut()).filter(|v| *v == id).for_each(|v| *v = copy.clone());
+        p.added.iter_mut().filter(|a| *a == id).for_each(|a| *a = copy.clone());
+        p
+    });
+    (s, copy)
+}
+
+/// `s` with `target` ([`Ui::add_nb_exit`]) of profile `d` out through NetBird exit node `node`, and that route's id: all of
+/// it in one change, so the engine starts once.
+fn pick_nb_exit(s: &Setup, target: &str, node: &str, name: &str, d: Option<&str>, alone: bool) -> (Setup, String) {
+    let at = |r: &Route| r.nb_exit.as_deref() == Some(node);
+    let mut next = s.clone();
+    // Copied first when another profile shares it, so nothing changes there.
+    let mut own = |id: &str| {
+        if !shared(s, d, id) {
+            return id.to_string();
+        }
+        let (with, copy) = copied(&next, d, id);
+        next = with;
+        copy
+    };
+    let moves = nb_replacements(s, target, d);
+    let moved: IndexMap<&str, String> =
+        moves.iter().map(|r| (r.id.as_str(), if at(r) { r.id.clone() } else { own(&r.id) })).collect();
+    let mesh = |r: &Route| r.nb_exit.is_some() || r.ts_exit.is_some();
+    let of_target = s.route(Some(target)).map(|r| if d.is_some() || mesh(r) { own(target) } else { target.into() });
+    let route = (moved.get(target).cloned())
+        .or(of_target)
+        .or_else(|| moves.iter().find(|r| at(r)).map(|r| r.id.clone()))
+        .or_else(|| moved.values().next().cloned())
+        .or_else(|| s.routes.iter().find(|r| d.is_some() && at(r) && r.via.is_none()).map(|r| r.id.clone()))
+        .unwrap_or_else(|| new_id(&next));
+    for r in next.routes.iter_mut().filter(|r| r.id == route || moved.values().any(|id| *id == r.id)) {
+        *r = nb_node(r, node, name);
+    }
+    if next.route(Some(&route)).is_none() {
+        let hue = next_hue(&next);
+        next = next.imported(nb_node(&Route { hue, ..Route::new(&route, Location::default()) }, node, name), alone);
+    }
+    let next = next.editing(d, |mut p| {
+        if let Some(pkg) = target.strip_prefix("app:") {
+            return p.assigned(pkg, Some(&route));
+        }
+        if target == "default" {
+            p.default_route = route.clone();
+        } else if target.is_empty() && !p.added.contains(&route) {
+            p.added.push(route.clone());
+        }
+        p
+    });
+    (next, route)
+}
+
+/// `r` through NetBird exit node `node`. Picking the same node again keeps the name the user gave this route.
+fn nb_node(r: &Route, node: &str, name: &str) -> Route {
+    if r.nb_exit.as_deref() == Some(node) {
+        return r.clone();
+    }
+    Route { nb_exit: Some(node.into()), nb_name: Some(name.into()), ..blank(r) }
+}
+
+/// `r` without its source: where it goes out and what it was called there.
+fn blank(r: &Route) -> Route {
+    Route {
+        loc: Location::default(),
+        wg: None,
+        ovpn: None,
+        ss: None,
+        forti: None,
+        socks5: None,
+        keyless: false,
+        ts_exit: None,
+        ts_name: None,
+        nb_exit: None,
+        nb_name: None,
+        own: None,
+        ..r.clone()
+    }
 }
 
 /// The routes through saved server `id`: they go with it.
@@ -355,6 +519,8 @@ pub struct Ui {
     tried: Mutex<Tried>,
     /// The device slots of the providers signed out of.
     slots: releases::Slots,
+    /// Signing in to NetBird in the browser.
+    pub nb_sign_in: Arc<NbSignIn>,
     /// Something sign-out couldn't finish and the user must do by hand; shown in Settings until it is dismissed.
     pub notice: watch::Sender<Option<String>>,
     pub forms: watch::Sender<Forms>,
@@ -537,6 +703,7 @@ impl Ui {
         let disclosed = ui_prefs.is_some_and(|p| p.get_boolean("disclosure_accepted", false));
         let ui = Arc::new(Ui {
             slots: releases::Slots::new(store.clone()),
+            nb_sign_in: Arc::new(NbSignIn::new(store.clone(), rt.clone())),
             store,
             rt,
             live,
@@ -605,6 +772,8 @@ impl Ui {
             || s.routes.iter().any(Route::imported)
             || !s.servers.is_empty()
             || s.home.tailscale
+            || s.home.netbird
+            || s.home.netbird_ready()
             || self.live.state.borrow().phase != Phase::Off;
         self.signed_in.send_replace(signed_in);
         let u = self.clone();
@@ -1074,6 +1243,8 @@ impl Ui {
             && !s.routes.iter().any(Route::imported)
             && s.servers.is_empty()
             && !s.home.tailscale
+            && !s.home.netbird
+            && !s.home.netbird_ready()
         {
             self.sign_out_all();
         }
@@ -1214,11 +1385,121 @@ impl Ui {
         Ok(self.tailscale_left(node, logged_out))
     }
 
+    /// The NetBird server to sign in at (none is NetBird's own), only before signing in. A real change of server drops the
+    /// old one's exit routes, as signing out does, and is refused while one of them is a default.
+    pub fn set_netbird_server(&self, url: Option<String>) -> Result<(), CarriesDefault> {
+        let s = self.store.current();
+        let open = |h: &Home| !h.netbird_ready() || h.nb_new;
+        if !open(&s.home) || !nb_server_changes(url.as_deref(), s.home.nb_management_url.as_deref()) {
+            return Ok(());
+        }
+        if !nb_server_drops(&s, url.as_deref()).is_empty()
+            && let Some(refused) = netbird_refused(&s)
+        {
+            return Err(refused);
+        }
+        self.nb_sign_in.cancel();
+        let mut refused = None;
+        // Looked at again: a sign-in can have finished before the cancel got through.
+        self.store.edit(|s| {
+            if !open(&s.home) {
+                return s.clone();
+            }
+            let gone = nb_server_drops(s, url.as_deref());
+            refused = s.refuses_removing(&gone, "NetBird");
+            if refused.is_some() {
+                return s.clone();
+            }
+            let mut s = without(s, &gone);
+            let url = url.or_else(|| s.home.nb_new.then(|| nb_sign_in::CLOUD.into()));
+            s.home = s.home.nb_server(url);
+            s
+        });
+        refused.map_or(Ok(()), Err)
+    }
+
+    /// The name this computer gives itself at its NetBird server, which knows it by its first one: only before signing in.
+    pub fn set_nb_host(&self, name: Option<String>) {
+        self.set_home(|h| if h.netbird_ready() && !h.nb_new { h.clone() } else { Home { nb_host: name, ..h.clone() } });
+    }
+
+    /// Signs in to NetBird with the browser, at the chosen server: for the first time, or again once the server asks. The
+    /// window opens the page unless whoever asked `shows` its link.
+    pub fn sign_in_netbird(&self, shows: bool) {
+        self.unwarn(NB_LEFT);
+        self.nb_sign_in.start(shows);
+    }
+
+    /// Signs in to NetBird with setup key `key` at the chosen server; the running engine picks it up on its own. This
+    /// computer's own key stays when it has one, so it stays the same device there. Refused, with why, for a server that
+    /// isn't on HTTPS.
+    pub fn set_netbird(&self, key: &str) -> Result<(), &'static str> {
+        let h = self.store.current().home;
+        if let Some(why) = nb_sign_in::refused(h.nb_management_url.as_deref().unwrap_or(nb_sign_in::CLOUD)) {
+            return Err(why);
+        }
+        self.nb_sign_in.cancel();
+        self.unwarn(NB_LEFT);
+        // Nothing changes in the setup, so nothing restarts by itself.
+        let failed = self.live.state.borrow().nb.as_ref().is_some_and(|nb| nb.state == "failed");
+        if h.nb_setup_key.as_deref() == Some(key) && failed {
+            let says = "This key is saved already. To try it once more, disconnect and connect again.";
+            self.notice.send_replace(Some(says.into()));
+        }
+        // A first sign-in turns NetBird on; a new key for the one set up keeps the user's choice.
+        self.set_home(|h| Home {
+            netbird: h.netbird || !h.netbird_ready(),
+            nb_management_url: Some(h.nb_management_url.clone().unwrap_or_else(|| nb_sign_in::CLOUD.into())),
+            nb_setup_key: Some(key.into()),
+            nb_new: h.nb_new || !h.netbird_ready(),
+            nb_private_key: Some(h.nb_private_key.clone().unwrap_or_else(|| wg_keys::generate().private)),
+            ..h.clone()
+        });
+        self.clear_clipboard_if(key.into());
+        Ok(())
+    }
+
+    /// Turns NetBird off, drops its exit routes (their apps follow the default), forgets this computer's NetBird key and
+    /// removes the computer from its server. Refused, changing nothing, while an exit route is a default. The work ends
+    /// with what is left to do by hand ("" nothing), which the notice says too.
+    pub fn sign_out_netbird(self: &Arc<Self>) -> Result<JoinHandle<&'static str>, CarriesDefault> {
+        let hold = self.store.reserve(nb_routes, "NetBird")?;
+        self.nb_sign_in.cancel();
+        let ui = self.clone();
+        Ok(self.rt.spawn(async move {
+            let (store, was) = (ui.store.clone(), ui.store.current().home);
+            // Signed out though the save failed (the banner retries it): the rest goes on.
+            blocking(move || {
+                store.update(without_netbird);
+                store.drop_nb_map();
+            })
+            .await;
+            drop(hold);
+            let left = ui.netbird_left(&was).await;
+            ui.reset_if_empty();
+            left
+        }))
+    }
+
+    /// Removes the computer signed out as `was` from its NetBird server; says so when it couldn't, unless no server ever
+    /// took it.
+    async fn netbird_left(&self, was: &Home) -> &'static str {
+        let (Some(url), Some(key)) = (&was.nb_management_url, &was.nb_private_key) else { return "" };
+        let account = NetbirdAccount { management_url: url.clone(), private_key: key.clone() };
+        if ctl::netbird_sign_out(account).await || was.nb_new {
+            return "";
+        }
+        self.warn(NB_LEFT);
+        NB_LEFT
+    }
+
     /// Signs out of everything: back to the first-run screen. The work's handle, for who waits for its end.
     pub fn sign_out_all(self: &Arc<Self>) -> JoinHandle<()> {
         let tailscale = self.store.current().tailscale();
         let node = *self.store.ts_node.borrow();
         self.live.ts_try.send_replace(None);
+        self.nb_sign_in.cancel();
+        let netbird = self.store.current().home;
         let ui = self.clone();
         self.rt.spawn(async move {
             let logged_out = ui.stop_vpn(tailscale).await;
@@ -1241,6 +1522,7 @@ impl Ui {
             ui.import_draft.send_modify(Draft::clear);
             ui.signed_in.send_replace(false);
             ui.tailscale_left(node, logged_out);
+            ui.netbird_left(&netbird).await;
             // Released only now: a running tunnel would lose its key while still carrying traffic.
             ui.slots.ask();
         })
@@ -1859,21 +2141,7 @@ impl Ui {
         let alone = self.alone();
         self.store.edit(|s| {
             let blank = match s.route(Some(&id)) {
-                Some(r) => Route {
-                    loc: Location::default(),
-                    wg: None,
-                    ovpn: None,
-                    ss: None,
-                    forti: None,
-                    socks5: None,
-                    keyless: false,
-                    ts_exit: None,
-                    ts_name: None,
-                    nb_exit: None,
-                    nb_name: None,
-                    own: None,
-                    ..r.clone()
-                },
+                Some(r) => blank(r),
                 None => Route { hue: next_hue(s), ..Route::new(&id, Location::default()) },
             };
             s.imported(source(blank), alone)
@@ -1933,12 +2201,54 @@ impl Ui {
         old.is_some()
     }
 
+    /// Sends `target` (as in [`Ui::add_imported`], or "default") out through NetBird exit node `node`, called `name`: one
+    /// node per profile, so the profile's other NetBird routes move to it, and other profiles keep theirs. The route's id;
+    /// none, changing nothing, while [`Ui::nb_refused`].
+    pub fn add_nb_exit(&self, target: &str, node: &str, name: &str) -> Option<String> {
+        if self.nb_refused(target, node).is_some() {
+            return None;
+        }
+        let (draft, alone) = (self.draft(), self.alone());
+        let mut route = String::new();
+        self.store.edit(|s| {
+            let (picked, id) = pick_nb_exit(s, target, node, name, draft.as_deref(), alone && draft.is_none());
+            route = id;
+            picked
+        });
+        self.signed_in.send_replace(true);
+        Some(route)
+    }
+
+    /// Why NetBird exit node `node` can't be what `target` goes out through ([`Ui::add_nb_exit`]): the route goes through
+    /// another one first, which an exit node can't, or while a profile not in use is edited, the live setup uses another
+    /// node, which must not change before Use.
+    pub fn nb_refused(&self, target: &str, node: &str) -> Option<String> {
+        let s = self.store.current();
+        if s.route(Some(target)).is_some_and(|r| r.via.is_some()) {
+            return Some(EXIT_VIA.replace("Tailscale", "NetBird"));
+        }
+        self.draft()?;
+        let live =
+            s.exit_route(|r| r.nb_exit.as_ref()).filter(|r| r.via.is_none() && r.nb_exit.as_deref() != Some(node));
+        live.map(|r| picker::nb_lock_note(&s, r))
+    }
+
+    /// [`Ui::use_tailscale_only`] for NetBird.
+    pub fn use_netbird_only(&self) {
+        self.use_only(|h| h.netbird = true);
+    }
+
     /// Skips providers: Tailscale becomes the only network feature. A new install's unusable placeholder route goes, and
     /// Direct is the default then; routes set up before stay.
     pub fn use_tailscale_only(&self) {
+        self.use_only(|h| h.tailscale = true);
+    }
+
+    fn use_only(&self, turn_on: impl Fn(&mut Home)) {
         let no_accounts = self.store.accounts().borrow().is_empty();
         self.store.edit(|s| {
-            let on = Setup { home: Home { tailscale: true, ..s.home.clone() }, ..s.clone() };
+            let mut on = s.clone();
+            turn_on(&mut on.home);
             if no_accounts && s.untouched() { Setup { routes: vec![], default_route: DIRECT.into(), ..on } } else { on }
         });
         self.signed_in.send_replace(true);
@@ -2035,7 +2345,7 @@ impl Ui {
     }
 
     /// The viewed profile, if it exists and isn't the one in use: edits go to it alone.
-    fn draft(&self) -> Option<String> {
+    pub(crate) fn draft(&self) -> Option<String> {
         draft_of(self.viewing.borrow().as_deref(), &self.store.current())
     }
 
@@ -2049,20 +2359,14 @@ impl Ui {
         let shared = s.active_routes().iter().any(|r| r.id == id)
             || s.added.iter().any(|a| a == id)
             || s.saved().iter().any(|p| p.name != d && p.own().contains(id));
-        let Some(r) = s.route(Some(id)).filter(|_| shared).cloned() else { return id.into() };
-        let copy = new_id(&s);
-        self.store.edit(|c| {
-            let mut c = c.clone();
-            let hue = next_hue(&c);
-            c.routes.push(Route { id: copy.clone(), hue, ..r });
-            c.editing(Some(&d), |mut p| {
-                if p.default_route == id {
-                    p.default_route = copy.clone();
-                }
-                p.apps.values_mut().chain(p.sites.values_mut()).filter(|v| *v == id).for_each(|v| *v = copy.clone());
-                p.added.iter_mut().filter(|a| *a == id).for_each(|a| *a = copy.clone());
-                p
-            })
+        if !shared || s.route(Some(id)).is_none() {
+            return id.into();
+        }
+        let mut copy = String::new();
+        self.store.edit(|s| {
+            let (with, id) = copied(s, Some(&d), id);
+            copy = id;
+            with
         });
         copy
     }
@@ -2399,8 +2703,9 @@ pub(crate) mod tests {
     /// [`ctl::REFUSES`], and Tailscale logs out as [`ctl::LOGS_OUT`] says and goes unless [`ctl::KEEPS_NODE`] or
     /// [`ctl::NO_ENGINE`].
     pub(crate) mod ctl {
-        use std::sync::LazyLock;
+        use crate::engine_api::unbraid::{NetbirdAccount, NetbirdSignInPage, NetbirdSignInRequest};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{LazyLock, Mutex};
         use tokio::sync::watch;
 
         pub static REFUSES: AtomicBool = AtomicBool::new(false);
@@ -2443,6 +2748,32 @@ pub(crate) mod tests {
 
         pub fn forget_lookups() -> bool {
             true
+        }
+
+        /// The NetBird servers, by their name: "waits" never hears from the user, "slow" takes a while to, "refuses" says
+        /// no, "gone" can't be reached to sign out; any other takes this computer at once. What was signed out.
+        pub static NB_LEFT: Mutex<Vec<NetbirdAccount>> = Mutex::new(vec![]);
+
+        pub async fn netbird_sign_in(
+            r: NetbirdSignInRequest,
+            mut page: impl FnMut(NetbirdSignInPage),
+        ) -> Result<(), String> {
+            let url = r.account.unwrap().management_url;
+            page(NetbirdSignInPage { url: format!("{url}/device?code=AB-CD"), code: "AB-CD".into() });
+            if url.contains("waits") {
+                std::future::pending::<()>().await;
+            } else if url.contains("slow") {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            } else if url.contains("refuses") {
+                return Err("register: rpc error: code = PermissionDenied desc = peer limit reached".into());
+            }
+            Ok(())
+        }
+
+        pub async fn netbird_sign_out(a: NetbirdAccount) -> bool {
+            let there = !a.management_url.contains("gone");
+            super::held(&NB_LEFT).push(a);
+            there
         }
 
         pub mod profiles {
@@ -3817,6 +4148,142 @@ pub(crate) mod tests {
         assert!(w.ui.add_ts_exit("app:mpv", "100.64.0.2", None));
         let s = w.setup();
         assert_eq!((Some(&"ts".to_string()), None), (profile(&s, "Travel").apps.get("mpv"), s.apps.get("mpv")));
+    }
+
+    fn on_netbird(url: &str) -> Home {
+        Home { netbird: true, nb_management_url: Some(url.into()), nb_private_key: Some("k".into()), ..Home::default() }
+    }
+
+    fn nb_route(id: &str, node: &str) -> Route {
+        Route { nb_exit: Some(node.into()), nb_name: Some(node.into()), hue: 2, ..Route::new(id, Location::default()) }
+    }
+
+    /// NetBird uses one exit node per profile: its routes move together, and another profile keeps its own.
+    #[test]
+    fn netbird_exits_one_per_profile() {
+        let mut s = base();
+        s.home = on_netbird("https://nb.example.org");
+        let w = world(s.clone(), &[("nord", "{}")]);
+        let id = w.ui.add_nb_exit("", "home", "nas").unwrap();
+        let r = w.setup().route(Some(&id)).unwrap().clone();
+        assert_eq!((Some("home"), "nas".to_string()), (r.nb_exit.as_deref(), r.name()));
+
+        s.routes.push(nb_route("nbx", "home"));
+        s.apps = apps(&[("firefox", "nbx")]);
+        let w = world(s.save_as("Home").add("Travel", false), &[("nord", "{}")]);
+        // Travel uses the route too: the setup in use gets its own.
+        let id = w.ui.add_nb_exit("app:code", "office", "office").unwrap();
+        let s = w.setup();
+        assert_ne!("nbx", id);
+        assert_eq!([Some(&id), Some(&id)], [s.apps.get("code"), s.apps.get("firefox")]);
+        assert_eq!(Some("home"), s.route(Some("nbx")).unwrap().nb_exit.as_deref());
+        assert_eq!(Some(&"nbx".to_string()), profile(&s, "Travel").apps.get("firefox"));
+
+        w.ui.view(Some("Travel"));
+        assert!(w.ui.nb_refused("", "third").unwrap().contains("one exit node at a time"));
+        let before = w.setup();
+        assert_eq!((None, before.clone()), (w.ui.add_nb_exit("", "third", "third"), w.setup()));
+        // The live node is free, and the live setup stays as it is.
+        let id = w.ui.add_nb_exit("app:mpv", "office", "office").unwrap();
+        let s = w.setup();
+        assert_eq!((Some(&id), None), (profile(&s, "Travel").apps.get("mpv"), s.apps.get("mpv")));
+        assert_eq!(before.apps, s.apps);
+    }
+
+    /// A route with a Via doesn't become a NetBird exit until that is cleared.
+    #[test]
+    fn a_route_with_a_via_is_no_netbird_exit() {
+        let mut s = base();
+        s.home = on_netbird("https://nb.example.org");
+        s.routes[1].via = Some(s.routes[0].id.clone());
+        let id = s.routes[1].id.clone();
+        let w = world(s, &[("nord", "{}")]);
+        assert!(w.ui.nb_refused(&id, "home").unwrap().contains("NetBird"));
+        assert_eq!(None, w.ui.add_nb_exit(&id, "home", "nas"));
+    }
+
+    /// Another server takes the old one's exit routes and key with it, and is refused while one of them is a default.
+    #[test]
+    fn changing_the_netbird_server_drops_its_exit_routes() {
+        let own = || Some("https://nb.example.org".to_string());
+        let mut s = base();
+        s.home = Home { nb_new: true, nb_setup_key: Some("K".into()), ..on_netbird(nb_sign_in::CLOUD) };
+        s.routes.push(nb_route("nbx", "home"));
+        s.apps = apps(&[("firefox", "nbx")]);
+        let w = world(Setup { default_route: "nbx".into(), ..s.clone() }, &[("nord", "{}")]);
+        assert!(w.ui.set_netbird_server(own()).is_err());
+        assert!(w.setup().home.nb_setup_key.is_some() && w.setup().route(Some("nbx")).is_some());
+        let w = world(s.clone(), &[("nord", "{}")]);
+        // The same server, written in full or not at all.
+        for same in [None, Some("https://api.netbird.io/".to_string())] {
+            assert!(w.ui.set_netbird_server(same).is_ok() && w.setup().route(Some("nbx")).is_some());
+        }
+        assert!(w.ui.set_netbird_server(own()).is_ok());
+        let now = w.setup();
+        let home = now.home.clone();
+        assert_eq!((own(), None, None), (home.nb_management_url, home.nb_setup_key, home.nb_private_key));
+        assert!(now.route(Some("nbx")).is_none() && now.apps.is_empty());
+        // Signed in: only signing out changes it.
+        s.home.nb_new = false;
+        let w = world(s.clone(), &[("nord", "{}")]);
+        assert!(w.ui.set_netbird_server(own()).is_ok());
+        assert_eq!(s.home, w.setup().home);
+    }
+
+    /// A setup key goes to a server on HTTPS only. The first one makes this computer's own key and turns NetBird on; the
+    /// next keeps both as they are.
+    #[test]
+    fn a_setup_key_is_saved_until_it_is_used() {
+        let w = world(
+            Setup {
+                home: Home { nb_management_url: Some("http://nb.example.org".into()), ..Home::default() },
+                ..base()
+            },
+            &[],
+        );
+        assert!(w.ui.set_netbird("K").is_err());
+        assert_eq!(None, w.setup().home.nb_setup_key);
+        let w = world(base(), &[]);
+        assert!(w.ui.set_netbird("K").is_ok());
+        let first = w.setup().home;
+        assert!(first.netbird && first.nb_new && first.nb_private_key.is_some());
+        assert_eq!(
+            (Some("K"), Some(nb_sign_in::CLOUD)),
+            (first.nb_setup_key.as_deref(), first.nb_management_url.as_deref())
+        );
+        w.ui.store().edit(|s| settings::set_netbird_reach(s, false));
+        assert!(w.ui.set_netbird("L").is_ok());
+        let next = w.setup().home;
+        assert_eq!(
+            (false, first.nb_private_key, Some("L")),
+            (next.netbird, next.nb_private_key, next.nb_setup_key.as_deref())
+        );
+    }
+
+    /// Signing out forgets this computer's key, drops the exit routes and removes the computer from its server; it says so
+    /// when the server couldn't be reached. Refused, changing nothing, while an exit route is a default.
+    #[test]
+    fn signing_out_of_netbird() {
+        let out = |url: &str, default: bool| {
+            let mut s = base();
+            s.home = on_netbird(url);
+            s.routes.push(nb_route("nbx", "home"));
+            s.apps = apps(&[("firefox", "nbx")]);
+            if default {
+                s.default_route = "nbx".into();
+            }
+            let w = world(s, &[("nord", "{}")]);
+            let left = w.ui.sign_out_netbird().map(|work| w.ui.rt().block_on(work).unwrap());
+            (left, w.setup())
+        };
+        let (left, s) = out("https://out.example", false);
+        assert!(left.is_ok_and(|l| l.is_empty()));
+        assert!(!s.home.netbird && !s.home.netbird_ready() && s.route(Some("nbx")).is_none() && s.apps.is_empty());
+        assert!(held(&ctl::NB_LEFT).iter().any(|a| a.management_url == "https://out.example" && a.private_key == "k"));
+        assert!(out("https://gone.example", false).0.is_ok_and(|l| l == NB_LEFT));
+        let (refused, s) = out("https://kept.example", true);
+        assert!(refused.is_err() && s.home.netbird_ready() && s.route(Some("nbx")).is_some());
+        assert!(!held(&ctl::NB_LEFT).iter().any(|a| a.management_url == "https://kept.example"));
     }
 
     /// An exit left with a Via, which can't run, is never the one another choice reuses or locks out; a route with a Via

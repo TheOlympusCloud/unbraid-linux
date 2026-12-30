@@ -31,6 +31,7 @@ pub mod linux_pass;
 pub mod log;
 pub mod manual;
 pub mod model;
+pub mod nb_sign_in;
 pub mod nb_status;
 pub mod ndt7;
 pub mod net;

@@ -35,9 +35,30 @@ pub fn cut_off(s: &Setup, vpn: &VpnState, out: Option<&LetOut>) -> Option<String
     if vpn.phase != Phase::On || vpn.ts_state.as_deref() == Some("Running") || s.ts_exit().is_none() {
         return None;
     }
-    let routed: Vec<&str> = s.apps.keys().map(String::as_str).collect();
-    let browser = apps::leader(&desktop::browser()?, &routed)?;
+    let browser = browser(s)?;
     (through_exit(s, vpn, &browser) && out.is_none_or(|o| o.app != browser)).then_some(browser)
+}
+
+/// [`cut_off`] for a NetBird sign-in: the browser's route goes through a NetBird exit node, and NetBird isn't running.
+pub fn nb_cut_off(s: &Setup, vpn: &VpnState) -> Option<String> {
+    if !nb_waits(s, vpn) {
+        return None;
+    }
+    browser(s).filter(|b| through_nb_exit(s, b))
+}
+
+fn nb_waits(s: &Setup, vpn: &VpnState) -> bool {
+    vpn.phase == Phase::On && !vpn.nb.as_ref().is_some_and(|n| n.running()) && s.nb_exit().is_some()
+}
+
+fn through_nb_exit(s: &Setup, app: &str) -> bool {
+    s.route(Some(&s.route_of(app))).is_some_and(|r| r.nb_exit.is_some())
+}
+
+/// The desktop's default browser, by the key it goes by in `s`.
+fn browser(s: &Setup) -> Option<String> {
+    let routed: Vec<&str> = s.apps.keys().map(String::as_str).collect();
+    apps::leader(&desktop::browser()?, &routed)
 }
 
 fn through_exit(s: &Setup, vpn: &VpnState, app: &str) -> bool {
@@ -101,7 +122,27 @@ pub(crate) async fn run(c: &impl Connection, until: i64, on_link: impl FnOnce(Li
 mod tests {
     use super::*;
     use crate::model::{Location, Route, Server};
+    use crate::nb_status::NbStatus;
     use std::cell::{Cell, RefCell};
+
+    /// Only a browser on a NetBird exit is asked about, and only while NetBird doesn't run.
+    #[test]
+    fn a_browser_on_a_netbird_exit_waits_for_the_sign_in() {
+        let exit = Route { nb_exit: Some("home".into()), ..Route::new("nb", Location::default()) };
+        let s = Setup {
+            routes: vec![exit, Route::new("nl", Location::country("nord", 153, "NL", "Netherlands"))],
+            default_route: "nl".into(),
+            apps: [("firefox".to_string(), "nb".to_string())].into_iter().collect(),
+            ..Setup::default()
+        };
+        assert!(through_nb_exit(&s, "firefox") && !through_nb_exit(&s, "chromium"));
+        let mut v = VpnState { phase: Phase::On, ..VpnState::default() };
+        assert!(nb_waits(&s, &v));
+        v.nb = Some(NbStatus { state: "running".into(), ..NbStatus::default() });
+        assert!(!nb_waits(&s, &v));
+        v = VpnState::default();
+        assert!(!nb_waits(&s, &v), "nothing goes through the exit while unbraid is off");
+    }
 
     /// An engine that takes `installs` ms to start again, and gives a link `link_after` ms after its first start.
     struct Computer {

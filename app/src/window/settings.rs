@@ -10,6 +10,7 @@ use crate::clock::elapsed_realtime;
 use crate::desktop_settings::{self as ds, Theme};
 use crate::limits::LIMIT_OPT;
 use crate::model::{OwnServer, Setup, Socks5Profile};
+use crate::nb_status::NbStatus;
 use crate::providers::{self, Device, Opt};
 use crate::ts_devices::TsDevice;
 use crate::ui::importer::{self, PromptView};
@@ -38,6 +39,8 @@ pub struct Glue {
     login_for: Option<Vec<String>>,
     /// The stats file's size, read when a page shows and again once a delete has had time to finish.
     stats_size: u64,
+    /// What NetBird last said, read when a page shows.
+    nb_saved: Option<NbStatus>,
     /// Why the home tunnel's config couldn't be imported; why the last file picked couldn't be.
     wg_error: Option<String>,
     import_error: Option<String>,
@@ -62,7 +65,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore, Netbird, NbLogin, NbOpen, NbCancel, NbSuffix, NbServer, NbKey, NbHost, SignOutNetbird, NetbirdRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -95,6 +98,7 @@ fn group(g: &logic::Group) -> SettingsGroup {
         button: text(&g.button),
         error: text(&g.error),
         caption: text(&g.caption),
+        code: text(&g.code),
     }
 }
 
@@ -398,8 +402,15 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_set_receiving(|on| edit(|s| logic::set_receiving(s, on)));
     p.on_search_devices(|t| page(|g| g.query = t.into()));
     p.on_open_device(|id| {
-        let listed = vpn::live().state().ts_devices.and_then(|d| d.device(&id).cloned());
-        page(|g| g.device_open = listed);
+        let v = vpn::live().state();
+        page(|g| {
+            let netbird = g.stack.last().is_some_and(|p| p == "nbdevices");
+            g.device_open = if netbird {
+                v.nb.and_then(|n| n.directory()).and_then(|d| d.device(&id).cloned())
+            } else {
+                v.ts_devices.and_then(|d| d.device(&id).cloned())
+            };
+        });
     });
     p.on_close_device(|| {
         ts_ping::stop();
@@ -408,7 +419,7 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_ping_device(|| {
         with(|win| {
             if let Some(d) = &win.settings.borrow().device_open {
-                ts_ping::start(crate::engine::get(), d.id.clone(), d.ip().into());
+                ts_ping::start(crate::engine::get(), d.id.clone(), d.ip().into(), d.status.is_some());
             }
         });
     });
@@ -443,6 +454,49 @@ pub(super) fn wire(w: &AppWindow) {
     });
     p.on_remove_names(|names| edit(|s| logic::remove_names(s, &names)));
     p.on_set_tailnet_rules(|on| edit(|s| logic::set_tailnet_rules(s, on)));
+    p.on_set_netbird(|on| edit(|s| logic::set_netbird_reach(s, on)));
+    p.on_nb_login(|| {
+        with(|win| win.ui.sign_in_netbird(false));
+    });
+    p.on_nb_open(|| {
+        with(|win| {
+            let url = win.ui.nb_sign_in.state.borrow().as_ref().and_then(|s| s.page.clone());
+            if let Some(url) = url {
+                win.nb_login(&url);
+            }
+        });
+    });
+    p.on_nb_cancel(|| {
+        with(|win| win.ui.nb_sign_in.cancel());
+    });
+    p.on_allow_nb_suffix(|d, on| edit(|s| logic::allow_nb_suffix(s, &d, on)));
+    p.on_set_netbird_server(|url| {
+        with(|win| {
+            let Some(url) = logic::nb_server_typed(&url) else { return };
+            if let Err(r) = win.ui.set_netbird_server(url) {
+                win.ui.notice.send_replace(Some(r.text()));
+            }
+        });
+    });
+    p.on_set_netbird_key(|key| {
+        with(|win| {
+            if let Err(why) = win.ui.set_netbird(key.trim()) {
+                win.ui.notice.send_replace(Some(why.into()));
+            }
+        });
+    });
+    p.on_set_nb_host(|name| {
+        with(|win| win.ui.set_nb_host(crate::ts_login::computer_name(&name)));
+    });
+    // Refused while it carries a default, as Tailscale's.
+    p.on_sign_out_netbird(|| {
+        with(|win| {
+            if let Err(r) = win.ui.sign_out_netbird() {
+                win.ui.notice.send_replace(Some(r.text()));
+            }
+        });
+    });
+    p.on_set_netbird_rules(|on| edit(|s| logic::set_netbird_rules(s, on)));
     p.on_rename_server(|id, name| {
         with(|win| win.ui.rename_server(&id, &name));
     });
@@ -529,6 +583,15 @@ pub(super) fn proxy(win: &Win, id: &str) {
     win.settings.borrow_mut().stack = vec!["providers".into(), format!("proxy:{id}")];
 }
 
+/// Opens Settings on NetBird's page, or on its devices.
+pub(super) fn netbird(win: &Win, devices: bool) {
+    let mut g = win.settings.borrow_mut();
+    g.query.clear();
+    g.stack = vec!["netbird".into()];
+    g.stack.extend(devices.then(|| "nbdevices".into()));
+    SettingsPage::get(&win.w).set_device_query("".into());
+}
+
 /// Opens Settings on its hub (Providers & servers), as the tour does.
 pub(super) fn hub(win: &Win) {
     win.settings.borrow_mut().stack.clear();
@@ -544,6 +607,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         let a = Autostart::user();
         g.login = Some((a.enabled(), a.connects(), a.minimised()));
         g.stats_size = stats::size();
+        g.nb_saved = super::nb_saved(setup);
         g.login_for = Some(stack.clone());
         g.copied = None;
     }
@@ -563,6 +627,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let running = crate::vpn::live().running();
     let tags = crate::vpn::live().tags();
     let notice = ui.notice.borrow().clone();
+    let nb_sign_in = ui.nb_sign_in.state.borrow().clone();
     let sending = taildrop::sending().borrow().clone();
     let ping = ts_ping::pinging().borrow().clone();
     let key_file = paths::data().ok().filter(|d| keyring::in_file(d)).map(paths::shown);
@@ -595,6 +660,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         ts_waiting: win.s.borrow().ts_link.is_some() || win.s.borrow().ts_way == TsWay::Asked,
         ts_let_out: vpn::live().let_out.borrow().is_some(),
         ts_key_slow,
+        nb_sign_in: nb_sign_in.as_ref(),
+        nb_saved: g.nb_saved.as_ref(),
         sending: sending.as_ref(),
         query: &g.query,
         device_open: g.device_open.as_ref(),

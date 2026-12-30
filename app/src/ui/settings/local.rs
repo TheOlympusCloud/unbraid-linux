@@ -1,5 +1,6 @@
 //! Local & home access: the local network, the home tunnel, and the home subnets and domains through Tailscale.
 
+use super::netbird::netbird_hub_sub;
 use super::*;
 use crate::auto_switch::{WIFI_NAME, wifi_full};
 use crate::compiler::{canonical, destinations, home_cidrs, is_private, lan_cidrs, pauses};
@@ -23,6 +24,7 @@ pub(super) fn local_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     };
     let mut home = vec![
         row("Through Tailscale", status).act(Act::Open, "tailscale").icon(Glyph::Hub).end(End::Chevron),
+        row("Through NetBird", netbird_hub_sub(s, i.vpn)).act(Act::Open, "netbird").icon(Glyph::Hub).end(End::Chevron),
         wg.act(Act::HomeConfig, "").icon(Glyph::Tunnel),
     ];
     if h.wg.is_some() {
@@ -46,7 +48,7 @@ pub(super) fn local_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
         Group {
             error: i.wg_error.unwrap_or_default().into(),
             caption:
-                "Reach home from anywhere through Tailscale, or a WireGuard tunnel to your router (e.g. a FRITZ!Box)."
+                "Reach home from anywhere through Tailscale, NetBird, or a WireGuard tunnel to your router (e.g. a FRITZ!Box)."
                     .into(),
             ..group("Home, from anywhere", home)
         },
@@ -308,7 +310,7 @@ mod tests {
         let mut w = World::new().at(&["local"]);
         w.setup.home = Home { wg: w.setup.routes[3].wg.clone(), ..Home::default() };
         let v = w.view();
-        let row = &v.groups[1].rows[1];
+        let row = &v.groups[1].rows[2];
         assert_eq!((End::Remove, Act::HomeConfig), (row.end, row.act), "a click still picks another config");
         let ask = v.dialogs.iter().find(|d| d.key == row.value).expect("its question");
         assert_eq!(

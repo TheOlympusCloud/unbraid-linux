@@ -38,6 +38,8 @@ export struct PickRow {
     i: int,
     n: int,
     small: bool,
+    // A NetBird exit node, or an ID typed for one.
+    netbird: bool,
 }
 
 // One choice of a field's menu, or a server type's chip; [key] "" is none (NordLynx, Standard).
@@ -110,8 +112,11 @@ export global PickerPage {
     callback toggle-servers();
     callback retry(provider: string);
     callback ts-exit(ip: string, name: string);
+    callback nb-exit(id: string, name: string);
     callback use-server(id: string);
     callback settings();
+    // Settings on NetBird's page, to sign in.
+    callback netbird();
     callback open-options();
     callback close-options();
     // "" is standard servers.
@@ -775,7 +780,11 @@ component PickItem inherits VerticalLayout {
         sub: root.item.sub;
         kind: RowKind.button;
         clicked => {
-            PickerPage.ts-exit(root.item.key, root.item.title);
+            if root.item.netbird {
+                PickerPage.nb-exit(root.item.key, root.item.title);
+            } else {
+                PickerPage.ts-exit(root.item.key, root.item.title);
+            }
         }
         Rectangle {
             width: 8px;
@@ -786,7 +795,7 @@ component PickItem inherits VerticalLayout {
         RowText {
             title: root.item.title;
             sub: root.item.sub;
-            title-color: root.item.online ? Ink.text : Ink.dim;
+            title-color: root.item.online || root.item.netbird ? Ink.text : Ink.dim; // an idle NetBird node connects on use
         }
         if root.item.on: Icon {
             icon: Icons.check-circle;
@@ -799,7 +808,11 @@ component PickItem inherits VerticalLayout {
         sub: root.item.sub;
         kind: RowKind.button;
         clicked => {
-            PickerPage.ts-exit(root.item.key, root.item.key);
+            if root.item.netbird {
+                PickerPage.nb-exit(root.item.key, root.item.key);
+            } else {
+                PickerPage.ts-exit(root.item.key, root.item.key);
+            }
         }
         Chevron { }
     }
@@ -850,7 +863,11 @@ component PickItem inherits VerticalLayout {
                 Secondary {
                     text: root.item.action;
                     clicked => {
-                        PickerPage.settings();
+                        if root.item.netbird {
+                            PickerPage.netbird();
+                        } else {
+                            PickerPage.settings();
+                        }
                     }
                 }
             }

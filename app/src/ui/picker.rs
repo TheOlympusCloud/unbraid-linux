@@ -1,15 +1,16 @@
 //! The location picker: providers, countries, cities and servers to route through.
 //!
-//! Two tabs: Providers (the provider and protocol fields, then their locations) and Own servers (Tailscale devices and
-//! the servers saved in Settings). The country list starts collapsed; a country's cities and servers open beside it.
+//! Two tabs: Providers (the provider and protocol fields, then their locations) and Own servers (Tailscale devices,
+//! NetBird exit nodes and the servers saved in Settings). The country list starts collapsed; a country's cities and servers open beside it.
 
-use super::{Fetch, straight_exit};
+use super::{Fetch, nb_replacements, straight_exit};
 use crate::model::{Country, Location, Route, Server, Setup, eq_ignore_case};
+use crate::nb_status::{NbExitNode, NbStatus};
 use crate::providers::nord::{DEDICATED_IP, OPEN_VPN_ONLY};
 use crate::providers::nord_api::GroupPlaces;
 use crate::providers::{self, Protocol, Provider, key_provider, proton, proton_directory};
-use crate::ui::routes::{via_entries, via_labels};
-use crate::vpn::TsNode;
+use crate::ui::routes::{nb_exit_gone, nb_login_refused, via_entries, via_labels};
+use crate::vpn::{TsNode, VpnState};
 use crate::wg_conf::valid_wg_key;
 use crate::{addr, http};
 use indexmap::IndexMap;
@@ -50,6 +51,11 @@ pub fn valid_node(s: &str) -> bool {
     }
     let o: Vec<i32> = s.split('.').filter_map(|n| n.parse().ok().filter(|n| (0..=255).contains(n))).collect();
     o.len() == 4 && s.matches('.').count() == 3 && o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+/// Whether `s` can be a NetBird exit node's network ID, which may have spaces ("Exit Node (raspberrypi)").
+pub fn valid_nb_exit(s: &str) -> bool {
+    !s.trim().is_empty() && s.len() <= 253 && !s.contains(char::is_control)
 }
 
 /// Up to [`SERVER_LIMIT`] of `loc`'s servers for a manual pick (NordVPN's best 20), least loaded first and those with a
@@ -260,6 +266,29 @@ pub fn lock_note(s: &Setup, r: &Route) -> String {
     )
 }
 
+/// [`lock_note`] for a NetBird exit.
+pub fn nb_lock_note(s: &Setup, r: &Route) -> String {
+    format!(
+        "{} uses the NetBird exit node {}. NetBird uses one exit node at a time: pick that one here, or this one once this profile is in use.",
+        s.profile.as_deref().unwrap_or("The setup in use"),
+        r.name(),
+    )
+}
+
+/// What this computer's NetBird sign-in needs before `route` can go out through a node of it: a refused one also for a new
+/// route or a node named by hand.
+fn nb_exit_sign_in(s: &Setup, nb: Option<&NbStatus>, route: Option<&Route>) -> Option<&'static str> {
+    match s.home.netbird_ready() {
+        true if nb_login_refused(&s.home, nb) => {
+            Some("NetBird's server refused this computer. Sign in again, or pick another exit for this route.")
+        }
+        false if route.is_some_and(|r| r.nb_exit.is_some()) => {
+            Some("This computer isn't signed in to NetBird. Sign in, or pick another exit for this route.")
+        }
+        _ => None,
+    }
+}
+
 /// `s` holds `q`, as Kotlin's `contains(q, ignoreCase = true)` finds it: character by character.
 fn holds(s: &str, q: &str) -> bool {
     let (s, q): (Vec<char>, Vec<char>) = (s.chars().collect(), q.chars().collect());
@@ -301,7 +330,7 @@ pub struct Picks {
     pub sheet: Sheet,
     /// The open country's servers show.
     pub servers_open: bool,
-    /// Why the Tailscale exit ([`lock_note`]) or the saved server ([`Setup::proxy_refused`]) clicked couldn't be chosen.
+    /// Why the exit node ([`lock_note`]) or the saved server ([`Setup::proxy_refused`]) clicked couldn't be chosen.
     pub ts_note: Option<String>,
 }
 
@@ -314,7 +343,8 @@ impl Picks {
         let none = shown(None, current, &signed(accounts)).is_none();
         Picks {
             group: opening(current.filter(|l| l.provider == "nord")).0,
-            mine: route.is_some_and(Route::imported) || none && (s.tailscale() || !s.servers.is_empty()),
+            mine: route.is_some_and(Route::imported)
+                || none && (s.tailscale() || s.home.netbird_ready() || !s.servers.is_empty()),
             ..Picks::default()
         }
     }
@@ -393,8 +423,12 @@ pub struct Inputs<'a> {
     pub catalogs_read: bool,
     /// Each provider's fetch under way or failed ([`crate::ui::Ui::fetches`]).
     pub fetches: &'a IndexMap<String, Fetch>,
-    /// Tailnet devices that offer an exit ([`crate::vpn::VpnState::ts_exit_nodes`]).
-    pub nodes: &'a [TsNode],
+    /// The profile edited, when it isn't the one in use ([`crate::ui::Ui::draft`]).
+    pub draft: Option<&'a str>,
+    /// The connection: the tailnet's devices that offer an exit, and NetBird's exit nodes.
+    pub vpn: &'a VpnState,
+    /// What NetBird last said, for while it isn't running ([`crate::store::Store::nb_map`]).
+    pub nb_saved: Option<&'a NbStatus>,
     /// Where [`PickerView::narrow`]'s server type has servers: none while loading, `Some(None)` when that couldn't be
     /// read.
     pub allowed: Option<&'a Option<GroupPlaces>>,
@@ -418,13 +452,13 @@ pub enum PickKind {
     Note,
     /// A quiet line, with its button (`action`): Retry, Add a provider; No matches has none.
     Message,
-    /// A Tailscale device offering an exit; `key` is its address.
+    /// A Tailscale device offering an exit; `key` is its address. A NetBird one's (`netbird`) is its network ID.
     Device,
-    /// A device typed in the search, which the tailnet hasn't listed: `key` is what was typed.
+    /// A device typed in the search, which its network hasn't listed: `key` is what was typed.
     Typed,
     /// A server saved in Settings; `key` is its id.
     Server,
-    /// Where servers are set up, with Open Settings.
+    /// Where servers are set up, with Open Settings; for signing in to NetBird, `netbird`.
     Settings,
     /// The list shown, of the two a Proton account can use: a click shows the other one, `key`.
     Source,
@@ -469,6 +503,8 @@ pub struct PickRow {
     pub n: i32,
     /// A server: a smaller row.
     pub small: bool,
+    /// Of NetBird, not Tailscale or Settings' own page.
+    pub netbird: bool,
 }
 
 /// One choice of a field's menu, or a server type's chip. `key` "" is none (NordLynx, Standard).
@@ -622,7 +658,8 @@ pub fn view(i: &Inputs) -> PickerView {
         .filter(|f| proton.as_ref().is_none_or(|(x, a)| x.favourite_available(f, a, list)))
         .filter(|f| seen.insert(f.fav_key()))
         .collect();
-    let mut nodes: Vec<&TsNode> = i.nodes.iter().collect();
+    let ts_nodes = &i.vpn.ts_exit_nodes;
+    let mut nodes: Vec<&TsNode> = ts_nodes.iter().collect();
     nodes.sort_by_key(|n| !n.online);
     let exit_node =
         s.routes.iter().find(|r| straight_exit(r)).and_then(|r| r.ts_name.clone().or_else(|| r.ts_exit.clone()));
@@ -693,7 +730,7 @@ pub fn view(i: &Inputs) -> PickerView {
         }
         rows.push(label("Tailscale exit node"));
         let said = [
-            i.nodes.is_empty().then(|| "Connect and sign in to Tailscale to see your devices.".to_string()),
+            ts_nodes.is_empty().then(|| "Connect and sign in to Tailscale to see your devices.".to_string()),
             exit_node.as_ref().map(|e| format!("One exit node at a time. Choosing another replaces {e}.")),
         ];
         let said = said.into_iter().flatten().collect::<Vec<_>>().join(" ");
@@ -721,6 +758,78 @@ pub fn view(i: &Inputs) -> PickerView {
                 title: format!("Use {t}"),
                 sub: "As this route's Tailscale exit node".into(),
                 n: 1,
+                ..PickRow::default()
+            });
+        }
+    };
+    // The live list while NetBird runs (none there means none); what it last offered while it doesn't.
+    let nb = i.vpn.nb.as_ref();
+    let nb_runs = nb.is_some_and(NbStatus::running);
+    let nb_nodes = nb.filter(|_| nb_runs).or(i.nb_saved).map_or(&[][..], |n| n.exit_nodes.as_slice());
+    let netbird = |rows: &mut Vec<PickRow>, list: &[&NbExitNode], typed: Option<&str>| {
+        if let Some(why) = nb_exit_sign_in(s, nb, route) {
+            rows.push(label("NetBird exit node"));
+            rows.push(PickRow {
+                kind: PickKind::Settings,
+                title: why.into(),
+                action: "Sign in to NetBird".into(),
+                netbird: true,
+                ..PickRow::default()
+            });
+            return;
+        }
+        if !s.home.netbird_ready() {
+            return;
+        }
+        rows.push(label("NetBird exit node"));
+        let hint = match () {
+            _ if !nb_nodes.is_empty() || !query.is_empty() => None,
+            _ if !s.netbird() => Some(
+                "In Settings › NetBird, turn on “Reach your NetBird network” and connect. Or type the exit node's network \
+                 ID above.",
+            ),
+            _ if nb_runs => Some("Your NetBird network offers this computer no exit nodes."),
+            _ => Some("Connect to see your NetBird exit nodes, or type a network ID above."),
+        };
+        let used: Vec<String> = nb_replacements(s, target, i.draft).into_iter().map(Route::name).collect();
+        let moves = (!used.is_empty())
+            .then(|| format!("One exit node at a time. Picking another moves {} to it.", used.join(", ")));
+        let said = hint.map(str::to_string).into_iter().chain(moves).collect::<Vec<_>>().join(" ");
+        if !said.is_empty() {
+            rows.push(note(said, false));
+        }
+        if let Some(r) = route.filter(|r| query.is_empty() && nb_exit_gone(i.vpn, r)) {
+            let node = r.nb_name.as_ref().or(r.nb_exit.as_ref()).map_or("", String::as_str);
+            let gone = format!(
+                "NetBird no longer offers this route's exit node, {node}. This route is offline until you pick another."
+            );
+            rows.push(note(gone, true));
+        }
+        for (k, n) in list.iter().enumerate() {
+            let state = if n.online { "connected" } else { "not connected" };
+            let state = if nb_runs { state } else { "" };
+            let sub = [if n.id == n.label() { "" } else { &n.id }, state];
+            rows.push(PickRow {
+                kind: PickKind::Device,
+                key: n.id.clone(),
+                title: n.label().into(),
+                sub: sub.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · "),
+                online: nb_runs && n.online,
+                on: route.is_some_and(|r| r.nb_exit.as_ref() == Some(&n.id)),
+                i: k as i32,
+                n: list.len() as i32,
+                netbird: true,
+                ..PickRow::default()
+            });
+        }
+        if let Some(t) = typed {
+            rows.push(PickRow {
+                kind: PickKind::Typed,
+                key: t.into(),
+                title: format!("Use {t}"),
+                sub: "As this route's NetBird exit node".into(),
+                n: 1,
+                netbird: true,
                 ..PickRow::default()
             });
         }
@@ -788,13 +897,22 @@ pub fn view(i: &Inputs) -> PickerView {
         let devices: Vec<&TsNode> = nodes.iter().copied().filter(|d| hit(&d.name) || hit(&d.ip)).collect();
         let own: Vec<_> = s.servers.iter().filter(|v| hit(&v.name()) || hit(v.kind())).collect();
         let typed = Some(query).filter(|q| {
-            s.tailscale() && valid_node(q) && i.nodes.iter().all(|d| d.ip != *q && !eq_ignore_case(&d.name, q))
+            s.tailscale() && valid_node(q) && ts_nodes.iter().all(|d| d.ip != *q && !eq_ignore_case(&d.name, q))
         });
-        if devices.is_empty() && own.is_empty() && typed.is_none() {
+        let nb_hits: Vec<&NbExitNode> = nb_nodes.iter().filter(|n| hit(n.label()) || hit(&n.id)).collect();
+        // Only while NetBird doesn't run, as its list may be
+        // old: a running one lists every exit node there is.
+        let nb_typed = Some(query)
+            .filter(|q| s.home.netbird_ready() && !nb_runs && valid_nb_exit(q) && nb_nodes.iter().all(|n| n.id != *q));
+        let nb_found = !nb_hits.is_empty() || nb_typed.is_some();
+        if devices.is_empty() && own.is_empty() && typed.is_none() && !nb_found {
             rows.push(message("No matches", ""));
         }
         if !devices.is_empty() || typed.is_some() {
             tailscale(&mut rows, &devices, true, typed);
+        }
+        if nb_found {
+            netbird(&mut rows, &nb_hits, nb_typed);
         }
         saved(&mut rows, &own);
     } else if !query.is_empty() {
@@ -838,13 +956,14 @@ pub fn view(i: &Inputs) -> PickerView {
         }
     } else if p.mine {
         tailscale(&mut rows, &nodes, false, None);
+        netbird(&mut rows, &nb_nodes.iter().collect::<Vec<_>>(), None);
         saved(&mut rows, &s.servers.iter().collect::<Vec<_>>());
         // Setting servers up happens in Settings; this tab only picks among them.
-        let empty = !s.tailscale() && s.servers.is_empty();
+        let empty = !s.tailscale() && !s.home.netbird_ready() && s.servers.is_empty();
         rows.push(PickRow {
             kind: PickKind::Settings,
             title: if empty {
-                "No servers yet. Add a WireGuard, OpenVPN or Shadowsocks server, or turn on Tailscale, in Settings."
+                "No servers yet. Add a WireGuard, OpenVPN or Shadowsocks server, or turn on Tailscale or NetBird, in Settings."
             } else {
                 "Add or manage servers in Settings."
             }
@@ -1162,7 +1281,9 @@ mod tests {
         setup: Setup,
         accounts: IndexMap<String, String>,
         catalogs: IndexMap<String, Vec<Country>>,
-        nodes: Vec<TsNode>,
+        vpn: VpnState,
+        nb_saved: Option<NbStatus>,
+        draft: Option<&'static str>,
         fetches: IndexMap<String, Fetch>,
         allowed: Option<Option<GroupPlaces>>,
         servers: Option<Result<Vec<Server>, String>>,
@@ -1174,7 +1295,9 @@ mod tests {
                 setup: set_up(),
                 accounts: IndexMap::from([("nord".to_string(), "test".to_string())]),
                 catalogs: IndexMap::from([("nord".to_string(), nord_countries())]),
-                nodes: vec![],
+                vpn: VpnState::default(),
+                nb_saved: None,
+                draft: None,
                 fetches: IndexMap::new(),
                 allowed: None,
                 servers: None,
@@ -1190,7 +1313,9 @@ mod tests {
                 catalogs: &self.catalogs,
                 catalogs_read: true,
                 fetches: &self.fetches,
-                nodes: &self.nodes,
+                vpn: &self.vpn,
+                nb_saved: self.nb_saved.as_ref(),
+                draft: self.draft,
                 allowed: self.allowed.as_ref(),
                 servers: self.servers.as_ref(),
             })
@@ -1215,6 +1340,65 @@ mod tests {
 
     fn node(name: &str, ip: &str, online: bool) -> TsNode {
         TsNode { name: name.into(), ip: ip.into(), online, ..TsNode::default() }
+    }
+
+    /// NetBird's exit nodes: what it last offered while it doesn't run, the live list while it does, and an ID typed only
+    /// before that. Which routes move with the choice is said first.
+    #[test]
+    fn netbirds_exit_nodes() {
+        let p = Picks { mine: true, ..Picks::default() };
+        let after = |w: &World, target: &str, p: &Picks| -> Vec<String> {
+            let rows = w.view(target, p).rows;
+            let at = rows.iter().position(|r| r.title == "NetBird exit node");
+            let rest = rows.iter().skip(at.map_or(rows.len(), |at| at + 1)).map(|r| r.title.clone());
+            rest.take_while(|t| t != "Saved servers" && t != "Add or manage servers in Settings.").collect()
+        };
+        let mut w = World::new();
+        assert!(after(&w, "nl", &p).is_empty(), "not signed in, and nothing uses it");
+        let node = |id: &str, name: &str| NbExitNode { id: id.into(), name: name.into(), ..NbExitNode::default() };
+        w.setup.home.nb_management_url = Some("https://nb.example.org".into());
+        w.setup.home.nb_private_key = Some("k".into());
+        w.setup.home.netbird = true;
+        assert_eq!(vec!["Connect to see your NetBird exit nodes, or type a network ID above."], after(&w, "nl", &p));
+        w.nb_saved = Some(NbStatus { exit_nodes: vec![node("home", "nas.netbird.cloud")], ..NbStatus::default() });
+        assert_eq!(vec!["nas"], after(&w, "nl", &p));
+        let typed = Picks { query: "Exit Node (pi)".into(), ..p.clone() };
+        assert_eq!(vec!["Use Exit Node (pi)"], after(&w, "nl", &typed));
+
+        w.vpn.nb = Some(NbStatus {
+            state: "running".into(),
+            exit_nodes: vec![node("home", "nas.netbird.cloud"), node("office", "")],
+            ..NbStatus::default()
+        });
+        assert_eq!(vec!["nas", "office"], after(&w, "nl", &p));
+        assert!(after(&w, "nl", &typed).is_empty(), "a running NetBird lists every one");
+        let exit = |id: &str, node: &str| Route {
+            nb_exit: Some(node.into()),
+            nb_name: Some(node.into()),
+            ..Route::new(id, Location::default())
+        };
+        w.setup.routes.push(exit("nbx", "home"));
+        w.setup.apps.insert("firefox".into(), "nbx".into());
+        let moves = "One exit node at a time. Picking another moves home to it.";
+        assert_eq!(vec![moves, "nas", "office"], after(&w, "nl", &p));
+        w.setup.routes.last_mut().unwrap().nb_exit = Some("old".into());
+        w.vpn.servers.insert("nbx".into(), crate::model::Server { host: "old".into(), ..Default::default() });
+        let rows = after(&w, "nbx", &p);
+        assert!(rows[1].starts_with("NetBird no longer offers this route's exit node"), "{rows:?}");
+        // The server refused this computer: signing in again is all there is to do, whatever the route.
+        w.setup.home.nb_refused = true;
+        w.vpn.nb = None;
+        for target in ["nl", "nbx", ""] {
+            assert!(after(&w, target, &p)[0].contains("Sign in again"));
+        }
+        w.setup.home = crate::model::Home::default();
+        assert!(after(&w, "nbx", &p)[0].contains("isn't signed in to NetBird"));
+    }
+
+    #[test]
+    fn a_netbird_exits_id_may_have_spaces() {
+        assert!(valid_nb_exit("Exit Node (raspberrypi)") && valid_nb_exit(&"a".repeat(253)));
+        assert!(!valid_nb_exit(" ") && !valid_nb_exit("a\nb") && !valid_nb_exit(&"a".repeat(254)));
     }
 
     #[test]
@@ -1863,7 +2047,9 @@ mod tests {
         p.tab(true);
         let v = w.view("", &p);
         assert_eq!(
-            vec!["No servers yet. Add a WireGuard, OpenVPN or Shadowsocks server, or turn on Tailscale, in Settings."],
+            vec![
+                "No servers yet. Add a WireGuard, OpenVPN or Shadowsocks server, or turn on Tailscale or NetBird, in Settings."
+            ],
             titles(&v.rows)
         );
         assert_eq!(("Server or device", false, ""), (v.placeholder.as_str(), v.fields, v.options.as_str()));
@@ -1890,7 +2076,7 @@ mod tests {
             titles(&v.rows)
         );
         assert_eq!(("WireGuard", "WG", true), (v.rows[3].sub.as_str(), v.rows[3].code.as_str(), v.rows[3].on));
-        w.nodes = vec![node("nas", "100.101.1.2", false), node("pi", "100.101.1.3", true)];
+        w.vpn.ts_exit_nodes = vec![node("nas", "100.101.1.2", false), node("pi", "100.101.1.3", true)];
         w.setup.routes.push(Route {
             ts_exit: Some("100.101.1.3".into()),
             ts_name: Some("pi".into()),

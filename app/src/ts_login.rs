@@ -101,15 +101,16 @@ pub fn unreadable(error: &str) -> bool {
         && !error.contains("no space left")
 }
 
-pub fn check(url: &str, control_url: Option<&str>) -> Check {
+/// `official`: whose hosts open straight away when no server is set (the official service).
+pub fn check(url: &str, control_url: Option<&str>, official: fn(&str) -> bool) -> Check {
     let Some(link) = https(url, false) else {
         return Check { verdict: Verdict::Refuse, url: None, destination: None };
     };
-    // No control server set, or Tailscale's own: Tailscale's hosts are trusted. A custom server (even one that can't be
-    // read) trusts only its own address, so a typo never widens trust to Tailscale.
+    // No server set, or Tailscale's own: the official hosts are trusted. A custom server (even one that can't be read)
+    // trusts only its own address, so a typo never widens trust to them.
     let trusted = match control_url.map(control) {
-        None => tailscale_host(&link.host),
-        Some(Some(c)) if TAILSCALE_CONTROL.contains(&c.host.as_str()) => tailscale_host(&link.host),
+        None => official(&link.host),
+        Some(Some(c)) if TAILSCALE_CONTROL.contains(&c.host.as_str()) => official(&link.host),
         Some(c) => c.is_some_and(|c| (c.host, c.port) == (link.host.clone(), link.port)),
     };
     let destination = if link.port == 443 { link.host } else { format!("{}:{}", link.host, link.port) };
@@ -141,6 +142,10 @@ pub fn tailscale_host(host: &str) -> bool {
     host == "tailscale.com" || host.ends_with(".tailscale.com")
 }
 
+pub fn netbird_host(host: &str) -> bool {
+    host == "netbird.io" || host.ends_with(".netbird.io")
+}
+
 /// `url` read as Java's `java.net.URI` reads one (RFC 2396), so what fails closed in the Android app fails closed here:
 /// only ASCII characters a URI allows, and a server's name or address for a host.
 fn https(url: &str, control: bool) -> Option<HttpsEndpoint> {
@@ -168,6 +173,15 @@ fn https(url: &str, control: bool) -> Option<HttpsEndpoint> {
     }
     let host = host.to_lowercase().trim_end_matches('.').to_string();
     Some(HttpsEndpoint { url: format!("https{}", &t[scheme.len()..]), host, port })
+}
+
+/// `raw` as the name this computer asks a network to show it under: 1 to 63 letters, digits and hyphens, none of these at
+/// either end. None when the network wouldn't take it.
+pub fn computer_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    let taken =
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && !name.starts_with('-') && !name.ends_with('-');
+    (taken && (1..=63).contains(&name.len())).then(|| name.to_string())
 }
 
 /// RFC 2396's hostname: dot-separated labels of letters, digits and inner hyphens, the last of several starting with a
@@ -205,8 +219,30 @@ mod tests {
     use SignIn::*;
     use Verdict::*;
 
+    #[test]
+    fn a_name_a_network_takes() {
+        assert_eq!(Some("My-laptop2".to_string()), computer_name(" My-laptop2 "));
+        assert_eq!(Some("a".repeat(63)), computer_name(&"a".repeat(63)));
+        for bad in ["", " ", "-a", "a-", "a b", "a.b", "é", &"a".repeat(64)] {
+            assert_eq!(None, computer_name(bad), "{bad}");
+        }
+    }
+
     fn v(url: &str, control: Option<&str>) -> Verdict {
-        check(url, control).verdict
+        check(url, control, tailscale_host).verdict
+    }
+
+    /// NetBird's own pages open for its cloud; a server of yours opens its own only, as with Headscale.
+    #[test]
+    fn netbird_links_follow_the_same_rules() {
+        let nb = |url, server| check(url, server, netbird_host).verdict;
+        let own = Some("https://nb.example.org");
+        assert_eq!(Open, nb("https://login.netbird.io/activate?user_code=AB-CD", None));
+        assert_eq!(Ask, nb("https://login.tailscale.com/a/x", None));
+        assert_eq!(Ask, nb("https://evilnetbird.io/a", None));
+        assert_eq!(Open, nb("https://nb.example.org/oauth2/device", own));
+        assert_eq!(Ask, nb("https://login.netbird.io/activate", own));
+        assert_eq!(Refuse, nb("http://login.netbird.io/activate", None));
     }
 
     #[test]
@@ -227,7 +263,10 @@ mod tests {
         assert_eq!(Open, v("https://HS.example.net.:8443/login", custom));
         assert_eq!(Ask, v("https://hs.example.net:9443/login", custom));
         assert_eq!(Ask, v("https://hs.example.net/login", custom));
-        assert_eq!(Some("hs.example.net:9443".into()), check("https://hs.example.net:9443/login", custom).destination);
+        assert_eq!(
+            Some("hs.example.net:9443".into()),
+            check("https://hs.example.net:9443/login", custom, tailscale_host).destination
+        );
         assert_eq!(Open, v("https://hs.example.net/login", Some("https://hs.example.net:443")));
         assert_eq!(Ask, v("https://hs.example.net/login", Some("https://hs.example.net:/Team")));
     }
@@ -381,12 +420,12 @@ mod tests {
     fn lookalike_hosts_ask() {
         assert_eq!(Ask, v("https://login.tailscale.com.evil.example/a/x", None));
         assert_eq!(Ask, v("https://eviltailscale.com/a/x", None));
-        assert_eq!(Some("evil.example".to_string()), check("https://evil.example/a", None).destination);
+        assert_eq!(Some("evil.example".to_string()), check("https://evil.example/a", None, tailscale_host).destination);
     }
 
     #[test]
     fn the_launched_link_is_the_cleaned_one() {
-        let r = check("  HTTPS://login.tailscale.com/a/x?y=1  ", None);
+        let r = check("  HTTPS://login.tailscale.com/a/x?y=1  ", None, tailscale_host);
         assert_eq!(Open, r.verdict);
         assert_eq!(Some("https://login.tailscale.com/a/x?y=1".to_string()), r.url);
     }
@@ -404,7 +443,7 @@ mod tests {
             "https://login.tailscale.com:65536/a",
             "https://login.tailscale.com:0/a",
         ] {
-            let r = check(u, None);
+            let r = check(u, None, tailscale_host);
             assert_eq!(Refuse, r.verdict, "{u}");
             assert_eq!(None, r.url, "{u}");
         }

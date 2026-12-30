@@ -781,3 +781,28 @@ fn a_bad_server_or_key_is_refused_here() {
     let key = refused(Home { nb_private_key: Some("not-a-key".into()), ..signed_in() });
     assert!(key.contains("Invalid NetBird key") && !key.contains("not-a-key"), "{key}");
 }
+
+/// Every peer once with an address, the connected ones first; never called offline.
+#[test]
+fn its_peers_are_listed_as_devices() {
+    let s = NbStatus::parse(
+        r#"{"state":"running","ip":"100.101.0.9","ipv6":"fd00::9","fqdn":"laptop.netbird.cloud","management":true,"peers":[
+        {"fqdn":"zed.netbird.cloud","ip":"100.101.0.6","key":"Z","handshake":0},
+        {"fqdn":"nas.netbird.cloud","ip":"100.101.0.7","key":"N","connected":true,"exit":true},
+        {"fqdn":"","ip":"100.101.0.8","key":"X","connected":true,"relayed":true},{"fqdn":"gone.netbird.cloud","ip":""}]}"#,
+    );
+    let d = s.directory().unwrap();
+    let me = d.me.as_ref().unwrap();
+    assert_eq!(("laptop", "fd00::9", Some("Connected")), (me.name.as_str(), me.ipv6.as_str(), me.status));
+    let listed: Vec<_> =
+        d.owners[0].devices.iter().map(|d| (d.name.as_str(), d.status.unwrap(), d.exit_option)).collect();
+    let want = [
+        ("100.101.0.8", "Connected · relayed", false),
+        ("nas", "Connected · direct", true),
+        ("zed", "Not connected", false),
+    ];
+    assert_eq!((want.to_vec(), "nas.netbird.cloud"), (listed, d.owners[0].devices[1].dns.as_str()));
+    let alone = NbStatus { management: false, ..s.clone() }.directory().unwrap().me.unwrap();
+    assert_eq!(Some("Connected · management server unreachable"), alone.status);
+    assert_eq!(None, NbStatus { state: "starting".into(), ..s }.directory());
+}

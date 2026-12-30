@@ -18,6 +18,8 @@ use unbraid::desktop_settings::Theme;
 use unbraid::model::{
     DnsRule, Location, OwnServer, Route, Setup, Socks5Profile, TailnetDns, TsDnsRoute, TsDnsServer, WIFI, WgPeer,
 };
+use unbraid::nb_sign_in::State as NbState;
+use unbraid::nb_status::{NbExitNode, NbStatus};
 use unbraid::networks::{Net, Status};
 use unbraid::providers::{self, Opt};
 use unbraid::taildrop::Sending;
@@ -77,7 +79,7 @@ macro_rules! same {
         }
     };
 }
-same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore]);
+same!(act: Act => SettingsAct [None, Open, Pick, Url, Dialog, Advanced, Tailscale, TsLogin, Suffix, Lan, DirectPing, HomeConfig, RemoveHome, ChooseDefault, Opt, Filter, FilterRoutes, FilterDirect, Outside, Through, Stats, StatsSites, Login, Connect, Minimised, CloseToTray, RememberWindow, Theme, Tour, AddProvider, ImportFile, Shadowsocks, Fortinet, Socks5, ProxyUdp, ProxyForget, SaveFilter, SignOutTailscale, TsServer, TsKey, SendFiles, CancelSend, EndLetOut, Receive, Device, Subnets, PauseWifi, TrustWifi, DistrustWifi, DeleteStats, Limit, Port, SignOut, ProtonSignIn, ProtonSignOut, RenameServer, RemoveServer, SaveNames, RemoveNames, TailnetRules, Updates, Report, Refill, BackUp, Restore, Netbird, NbLogin, NbOpen, NbCancel, NbSuffix, NbServer, NbKey, NbHost, SignOutNetbird, NetbirdRules]);
 same!(end: End => SettingsEnd [None, Chevron, Dot, Toggle, Radio, External, Delete, Mark, Keys, Remove, Expand]);
 same!(glyph: Glyph => SettingsGlyph [None, VpnKey, Hub, Home, Tunnel, Shield, Layers, Stats, Bolt, Info, File, Phone, Dns, Lan, Router, Power, Routes, Sliders, Wifi, Lock]);
 same!(tone: Tone => SettingsTone [Good, Warn, Bad, Idle]);
@@ -110,6 +112,7 @@ fn group(g: &logic::Group) -> SettingsGroup {
         button: text(&g.button),
         error: text(&g.error),
         caption: text(&g.caption),
+        code: text(&g.code),
     }
 }
 
@@ -207,6 +210,7 @@ struct World {
     network: Status,
     paused_on: Option<String>,
     copied: Option<bool>,
+    nb_sign_in: Option<NbState>,
 }
 
 impl World {
@@ -265,6 +269,7 @@ impl World {
             network: Status::default(),
             paused_on: None,
             copied: None,
+            nb_sign_in: None,
         }
     }
 
@@ -308,6 +313,8 @@ impl World {
             remember_window: true,
             updates: &UpdateState::default(),
             copied: self.copied,
+            nb_sign_in: self.nb_sign_in.as_ref(),
+            nb_saved: None,
             stats_size: 0,
             key_file: None,
             wg_error: None,
@@ -392,10 +399,10 @@ fn desktop_as_approved() {
     SettingsPage::get(&shot).on_pick(move |s| p.borrow_mut().push(format!("pick {s}")));
     SettingsPage::get(&shot).on_set_theme(move |s| t.borrow_mut().push(format!("theme {s}")));
     let px = render(&shot, 1280, 800, &dir.join("settings-desktop-dark.png"));
-    assert_eq!(ACCENT_CONTAINER, at(&px, 1280, 500, 440), "Desktop, picked");
+    assert_eq!(ACCENT_CONTAINER, at(&px, 1280, 500, 482), "Desktop, picked");
     assert_eq!(ACCENT, at(&px, 1280, 1206, 414), "close to tray: on, in the accent");
     assert_eq!(ACCENT, at(&px, 1280, 1228, 597), "System: picked");
-    click(&shot, 400.0, 482.0);
+    click(&shot, 400.0, 524.0);
     click(&shot, 900.0, 729.0);
     assert_eq!(vec!["pick stats".to_string(), "theme Light".to_string()], *picked.borrow());
     drop(shot);
@@ -598,7 +605,7 @@ fn advanced_settings_open() {
     let shot = world.shot(false, true);
     let closed = shoot(&shot, 1280, 800, Duration::from_secs(20));
     let v = world.view();
-    let y = 458;
+    let y = 524;
     click(&shot, 900.0, y as f32);
     let px = render(&shot, 1280, 800, &shots_dir().join("settings-advanced.png"));
     assert!(v.groups.last().unwrap().advanced);
@@ -884,6 +891,59 @@ fn devices_and_their_sheet() {
     assert_eq!(vec!["ping"], said());
     key(&shot, slint::platform::Key::Escape);
     assert_eq!((vec!["close".to_string()], ""), (said(), p.get_dialog().as_str()));
+}
+
+/// Settings > NetBird in both themes: signed out, waiting with a code, and connected with the server's domain and an exit
+/// node; then its server's prompt, which takes no plain HTTP.
+#[test]
+fn netbird_page() {
+    headless();
+    let dir = shots_dir();
+    let signed_out = || World::new().at(&["netbird"]);
+    let waiting = || {
+        let mut w = signed_out();
+        w.nb_sign_in = Some(NbState {
+            page: Some("https://login.netbird.io/device".into()),
+            code: "WDJB-MJHT".into(),
+            opened: true,
+            error: None,
+        });
+        w
+    };
+    let connected = || {
+        let mut w = signed_out();
+        w.setup.home.netbird = true;
+        w.setup.home.nb_management_url = Some("https://netbird.example.com".into());
+        w.setup.home.nb_private_key = Some("k".into());
+        w.vpn.phase = unbraid::vpn::Phase::On;
+        w.vpn.nb = Some(NbStatus {
+            state: "running".into(),
+            management: true,
+            fqdn: Some("laptop.corp.example.com".into()),
+            exit_nodes: vec![NbExitNode { id: "home".into(), name: "nas".into(), online: true, ..Default::default() }],
+            ..Default::default()
+        });
+        w
+    };
+    for (light, theme) in [(false, "dark"), (true, "light")] {
+        for (name, w) in [("out", signed_out()), ("code", waiting()), ("on", connected())] {
+            let shot = w.shot(light, true);
+            let file = format!("settings-netbird-{name}-{theme}.png");
+            let px = render(&shot, 1280, 800, &dir.join(&file));
+            let surface = if light { [0xff; 3] } else { SURFACE };
+            assert_eq!(surface, at(&px, 1280, 1000, 120), "{file}: the first row");
+        }
+    }
+    let shot = signed_out().shot(false, true);
+    let p = SettingsPage::get(&shot);
+    p.set_dialog("nbserver".into());
+    render(&shot, 1280, 800, &dir.join("settings-netbird-server.png"));
+    for (typed, ok) in [("http://nb.example.org", false), ("https://nb.example.org/x", false), ("", true)] {
+        assert_eq!(ok, p.invoke_valid("nbserver".into(), typed.into()), "{typed}");
+    }
+    p.set_dialog("nbkey".into());
+    render(&shot, 1280, 800, &dir.join("settings-netbird-key.png"));
+    assert!(!p.invoke_valid("nbkey".into(), " ".into()));
 }
 
 /// About, Legal and Licences.

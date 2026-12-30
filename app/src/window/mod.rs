@@ -22,7 +22,9 @@ pub use keys::{Ask, keys};
 use crate::desktop_settings as ds;
 use crate::instance::{self, Args};
 use crate::model::Setup;
-use crate::ts_login::SignIn;
+use crate::nb_sign_in::State as NbState;
+use crate::nb_status::NbStatus;
+use crate::ts_login::{Check, SignIn, Verdict};
 use crate::ui::settings::AwaitedLink;
 use crate::ui::settings::backup::Step;
 use crate::ui::{Ui, tour};
@@ -67,11 +69,15 @@ pub struct State {
     /// It was on at a redraw, and no redraw has seen it off since ([`ds::quits_when_hidden`]).
     pub was_on: bool,
     /// A Tailscale sign-in link to ask about (a host other than the control server's), or one refused.
-    pub ts: Option<crate::ts_login::Check>,
+    pub ts: Option<Check>,
     /// A Tailscale sign-in in the browser that waits for its link.
     pub ts_link: Option<AwaitedLink>,
     /// Where a browser's way out for that sign-in stands.
     pub ts_way: TsWay,
+    /// A NetBird sign-in link to ask about, or one refused.
+    pub nb: Option<Check>,
+    /// Asks to let this browser connect directly, to open this NetBird link.
+    pub nb_way: Option<(Check, String)>,
     /// The page last shown, to let it go when another shows.
     pub shown: Option<usize>,
     /// What showed at the last redraw, pages and dialogs: when it changes, the window's keys get the focus back.
@@ -84,7 +90,7 @@ pub enum TsWay {
     #[default]
     None,
     /// Asks to let this browser connect directly, to open this link.
-    Ask(crate::ts_login::Check, String),
+    Ask(Check, String),
     /// The user said yes: the engine starts again, and Tailscale then gives a new link.
     Asked,
     /// It gave none in time.
@@ -548,6 +554,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(app::store().ts_node.subscribe());
     follow(live.ts_try.subscribe());
     follow(live.let_out.subscribe());
+    follow(ui.nb_sign_in.state.subscribe());
     follow(ds::theme().subscribe());
     follow(ds::close_to_tray().subscribe());
     follow(ds::remember_window().subscribe());
@@ -571,6 +578,11 @@ fn follow_theme() {
             }
         }
     });
+}
+
+/// What NetBird last said for the account of `s`, for while it isn't running.
+fn nb_saved(s: &Setup) -> Option<NbStatus> {
+    Some(NbStatus::parse(&app::store().nb_map(&s.home.nb_account()?)?))
 }
 
 impl Win {
@@ -889,6 +901,35 @@ impl Win {
                 win.refresh();
             });
         });
+        w.on_nb_open(|| {
+            with(|win| {
+                let link = win.s.borrow_mut().nb.take();
+                if let Some(c) = link {
+                    win.nb_open(c);
+                }
+                win.refresh();
+            });
+        });
+        w.on_nb_let_out(|| {
+            with(|win| {
+                let asked = win.s.borrow_mut().nb_way.take();
+                if let Some((c, browser)) = asked {
+                    win.nb_let_out(c, browser);
+                }
+                win.refresh();
+            });
+        });
+        // No to its page is no to the sign-in: the server would wait for it.
+        w.on_nb_dismissed(|| {
+            with(|win| {
+                {
+                    let mut s = win.s.borrow_mut();
+                    (s.nb, s.nb_way) = (None, None);
+                }
+                win.ui.nb_sign_in.cancel();
+                win.refresh();
+            });
+        });
         w.window().on_close_requested(|| {
             with(Win::close);
             CloseRequestResponse::KeepWindowShown
@@ -966,8 +1007,8 @@ impl Win {
     pub(crate) fn ts_login(&self, url: &str) {
         self.ui.live().ts_try.send_replace(Some(SignIn::Browser));
         let control = self.ui.setup().borrow().home.ts_control_url.clone();
-        let c = crate::ts_login::check(url, control.as_deref());
-        if c.verdict == crate::ts_login::Verdict::Open {
+        let c = crate::ts_login::check(url, control.as_deref(), crate::ts_login::tailscale_host);
+        if c.verdict == Verdict::Open {
             return self.ts_open(c);
         }
         self.s.borrow_mut().ts = Some(c);
@@ -976,7 +1017,7 @@ impl Win {
 
     /// Opens a sign-in link, unless the browser goes through the exit node that waits for this very sign-in: then the user
     /// is asked to let it connect directly.
-    fn ts_open(&self, c: crate::ts_login::Check) {
+    fn ts_open(&self, c: Check) {
         let (live, setup, vpn) = (self.ui.live(), self.ui.setup().borrow().clone(), self.ui.vpn().borrow().clone());
         let out = live.let_out.borrow().clone();
         app::runtime().spawn_blocking(move || match let_out::cut_off(&setup, &vpn, out.as_ref()) {
@@ -998,15 +1039,89 @@ impl Win {
                 win.s.borrow_mut().ts_way = if link == let_out::Link::Late { TsWay::Failed } else { TsWay::None };
                 let let_out::Link::Came(url) = link else { return };
                 let control = win.ui.setup().borrow().home.ts_control_url.clone();
-                let c = crate::ts_login::check(&url, control.as_deref());
+                let c = crate::ts_login::check(&url, control.as_deref(), crate::ts_login::tailscale_host);
                 match &c.url {
-                    Some(u) if c.verdict == crate::ts_login::Verdict::Open || c.destination == seen.destination => {
+                    Some(u) if c.verdict == Verdict::Open || c.destination == seen.destination => {
                         desktop::open(u);
                     }
                     _ => win.s.borrow_mut().ts = Some(c),
                 }
             });
         });
+    }
+
+    /// The page of a NetBird sign-in, opened by itself once the server gave it; a question about one goes with its sign-in.
+    fn nb_page(&self) {
+        let state = self.ui.nb_sign_in.state.borrow().clone();
+        match state {
+            Some(NbState { page: Some(url), opened: false, .. }) => {
+                self.ui.nb_sign_in.opened();
+                self.nb_login(&url);
+            }
+            Some(s) if s.waiting() => {}
+            _ => {
+                let mut s = self.s.borrow_mut();
+                s.nb_way = None;
+                s.nb.take_if(|c| c.verdict == Verdict::Ask);
+            }
+        }
+    }
+
+    /// A NetBird sign-in link: opened when it goes to NetBird's own hosts or to the user's server, asked about when it goes
+    /// elsewhere. One that isn't a secure web address ends the sign-in.
+    pub(crate) fn nb_login(&self, url: &str) {
+        let server = self.ui.setup().borrow().home.nb_management_url.clone();
+        let own = crate::ui::settings::nb_own_server(server.as_deref());
+        let c = crate::ts_login::check(url, own, crate::ts_login::netbird_host);
+        match c.verdict {
+            Verdict::Open => return self.nb_open(c),
+            Verdict::Ask => {}
+            Verdict::Refuse => self.ui.nb_sign_in.cancel(),
+        }
+        self.s.borrow_mut().nb = Some(c);
+        poke();
+    }
+
+    /// Opens a NetBird sign-in link, unless the browser goes through the exit node that waits for this very sign-in: then
+    /// the user is asked to let it connect directly.
+    fn nb_open(&self, c: Check) {
+        let (setup, vpn) = (self.ui.setup().borrow().clone(), self.ui.vpn().borrow().clone());
+        let sign_in = self.ui.nb_sign_in.clone();
+        app::runtime().spawn_blocking(move || match let_out::nb_cut_off(&setup, &vpn) {
+            Some(browser) => post(move |win| win.s.borrow_mut().nb_way = Some((c, browser))),
+            None => {
+                if let Some(u) = c.url.filter(|u| sign_in.opening(u, None)) {
+                    desktop::open(&u);
+                }
+            }
+        });
+    }
+
+    /// The user's yes: the page keeps its link, so it opens once the engine has the browser out. Before that, its first
+    /// page would be refused.
+    fn nb_let_out(&self, c: Check, browser: String) {
+        let Some(url) = c.url.filter(|u| self.ui.nb_sign_in.opening(u, Some(browser.clone()))) else { return };
+        let ui = self.ui.clone();
+        app::runtime().spawn(async move {
+            let out = |s: &Setup| s.home.nb_sign_in_app.as_ref() == Some(&browser);
+            for _ in 0..40 {
+                if ui.live().running().as_ref().is_none_or(out) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            // Not for a sign-in cancelled meanwhile.
+            if out(&ui.setup().borrow().clone()) {
+                desktop::open(&url);
+            }
+        });
+    }
+
+    /// Settings on NetBird's page, or on its devices.
+    pub(crate) fn open_netbird(&self, devices: bool) {
+        settings::netbird(self, devices);
+        self.set_tab(SETTINGS);
+        self.refresh();
     }
 
     /// The window moved or changed size: noted once it stays so for 800 ms.
@@ -1025,6 +1140,7 @@ impl Win {
         let setup = ui.setup().borrow().clone();
         let vpn = ui.vpn().borrow().clone();
         self.awaited_link(&vpn);
+        self.nb_page();
         let w = &self.w;
         Ink::get(w).set_light(!ds::dark(*ds::theme().borrow(), *locked(&SYSTEM_DARK)));
 
@@ -1080,6 +1196,7 @@ impl Win {
         w.set_unsaved(*app::store().unsaved.borrow());
         let (tab, picker_open, touring) = (s.tab, s.picker.is_some(), s.tour.is_some());
         let (ts, way) = (s.ts.clone(), s.ts_way.clone());
+        let (nb, nb_way) = (s.nb.clone(), s.nb_way.is_some());
         let backing_up = ui.backup.borrow().step != Step::Closed;
         let layer = (
             stage,
@@ -1087,7 +1204,7 @@ impl Win {
             picker_open,
             s.sheet,
             s.shortcuts || s.stats_consent || backing_up,
-            ts.is_some() || matches!(way, TsWay::Ask(..) | TsWay::Failed),
+            ts.is_some() || nb.is_some() || nb_way || matches!(way, TsWay::Ask(..) | TsWay::Failed),
             websites::layer(self),
         );
         drop(s);
@@ -1095,16 +1212,17 @@ impl Win {
         if std::mem::replace(&mut self.s.borrow_mut().layer, layer) != layer {
             w.invoke_refocus();
         }
-        w.set_ts_host(
-            ts.as_ref()
-                .filter(|c| c.verdict == crate::ts_login::Verdict::Ask)
-                .and_then(|c| c.destination.as_deref())
-                .unwrap_or("")
-                .into(),
-        );
+        let asks = |c: &Option<Check>| {
+            c.as_ref().filter(|c| c.verdict == Verdict::Ask).and_then(|c| c.destination.clone()).unwrap_or_default()
+        };
+        let refused = |c: &Option<Check>| c.as_ref().is_some_and(|c| c.verdict == Verdict::Refuse);
+        w.set_ts_host(asks(&ts).into());
+        w.set_nb_host(asks(&nb).into());
+        w.set_nb_cut_off(nb_way);
+        w.set_nb_refused(refused(&nb));
         w.set_ts_cut_off(matches!(way, TsWay::Ask(..)));
         w.set_ts_no_link(way == TsWay::Failed);
-        w.set_ts_refused(ts.as_ref().is_some_and(|c| c.verdict == crate::ts_login::Verdict::Refuse));
+        w.set_ts_refused(refused(&ts));
         self.sidebar(&setup, &vpn);
         // The page shown before lets go of what it follows (its clock, its samples, its checks), also when the window
         // hides: in the background only the connection and the tray keep running.

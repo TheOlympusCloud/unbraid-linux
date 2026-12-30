@@ -198,12 +198,15 @@ fn show_routes(shot: &Shot, v: &logic::RoutesView) {
             })
             .collect(),
     ));
-    page.set_home(
-        v.home
-            .as_ref()
-            .map(|h| HomeRow { title: text(&h.title), sub: text(&h.sub), login_url: text(&h.login_url), lit: h.lit })
-            .unwrap_or_default(),
-    );
+    let home = |h: &logic::HomeRow| HomeRow {
+        title: text(&h.title),
+        sub: text(&h.sub),
+        login_url: text(&h.login_url),
+        lit: h.lit,
+        opens: text(&h.opens),
+    };
+    page.set_home(v.home.as_ref().map(home).unwrap_or_default());
+    page.set_netbird(v.netbird.as_ref().map(home).unwrap_or_default());
     page.set_power(sheet(&v.power));
 }
 
@@ -910,6 +913,28 @@ fn routes_connected() {
     let px = render(&shot, 1280, 800, &shots_dir().join("routes-connected.png"));
     assert_eq!([0x8e, 0xe0, 0xa8], at(&px, 1280, 1178, 160), "the cookie, green while protected");
     assert_eq!("Connected · 01:02:03", v.status);
+}
+
+/// A route through a NetBird exit node on a computer signed out of NetBird, and NetBird's home card, in both themes; a
+/// click on the card leads to its page.
+#[test]
+fn netbird_signed_out() {
+    headless();
+    let mut s = set_up();
+    s.home.netbird = true;
+    s.routes[1].nb_exit = Some("home".into());
+    s.routes[1].nb_name = Some("nas".into());
+    for (light, file) in [(false, "routes-netbird-dark.png"), (true, "routes-netbird-light.png")] {
+        let shot = routes_shot(&s, None, &listed(), light, true);
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let o = opened.clone();
+        RoutesPage::get(&shot).on_open_home(move |page| *o.borrow_mut() = page.into());
+        render(&shot, 1280, 1400, &shots_dir().join(file));
+        let warned = routes_view(&s, None, &listed(), &VpnState::default());
+        assert!(warned.exceptions.iter().any(|c| c.warning.starts_with("This computer isn't signed in to NetBird")));
+        click(&shot, 700.0, 840.0, PointerEventButton::Left);
+        assert_eq!("netbird", *opened.borrow(), "{file}");
+    }
 }
 
 /// Over the limit: the question, the offer to share a server, Cancel and Change anyway.

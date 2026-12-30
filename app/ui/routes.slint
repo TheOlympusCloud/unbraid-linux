@@ -104,6 +104,8 @@ export struct HomeRow {
     sub: string,
     login-url: string,
     lit: bool,
+    // The page of Settings a click opens; "" none.
+    opens: string,
 }
 
 export global RoutesPage {
@@ -162,6 +164,7 @@ export global RoutesPage {
     in property <bool> lit;
     in property <[ExitRow]> exits;
     in property <HomeRow> home;
+    in property <HomeRow> netbird;
     in property <Sheet> power;
     // The first rows rise in: true the first time this process shows Routes.
     in property <bool> reveal;
@@ -213,6 +216,8 @@ export global RoutesPage {
     // The use bar's Back or Close: Routes shows the profile in use again.
     callback stop-viewing();
     callback tailscale-sign-in(url: string);
+    // A home network's page of Settings.
+    callback open-home(page: string);
 
     // Green protected, orange paused, red unprotected: the button and the status line say the same thing.
     public pure function state-color(phase: Phase) -> color {
@@ -778,6 +783,18 @@ component HomeCard inherits HorizontalLayout {
         background: Ink.home-surface;
         border-width: 1.5px;
         border-color: root.home.lit ? Ink.route(3) : Ink.line;
+        if root.home.opens != "": Tappable {
+            border-radius: parent.border-radius;
+            accessible-role: button;
+            accessible-label: root.home.title;
+            accessible-description: root.home.sub;
+            accessible-action-default => {
+                self.clicked();
+            }
+            clicked => {
+                RoutesPage.open-home(root.home.opens);
+            }
+        }
         VerticalLayout {
             padding-left: 16px;
             padding-right: 16px;
@@ -1454,12 +1471,18 @@ export component RoutesScreen inherits Rectangle {
                             wrap: word-wrap;
                         }
                     }
-                    if RoutesPage.home.sub != "": SectionLabel {
+                    if RoutesPage.home.sub != "" || RoutesPage.netbird.sub != "": SectionLabel {
                         text: "Home network";
                         tall: true;
                     }
                     if RoutesPage.home.sub != "": HomeCard {
                         home: RoutesPage.home;
+                    }
+                    if RoutesPage.home.sub != "" && RoutesPage.netbird.sub != "": Rectangle {
+                        height: 8px;
+                    }
+                    if RoutesPage.netbird.sub != "": HomeCard {
+                        home: RoutesPage.netbird;
                     }
                     if RoutesPage.nord-note: HorizontalLayout {
                         padding-left: 24px;
