@@ -5,11 +5,31 @@ use crate::compiler::{NbNets, is_private, nb_used, within};
 use crate::dns_rules::{canonical, ending, refusal};
 use crate::model::{Home, Setup, TsDnsRoute, TsDnsServer};
 use crate::sites::shares;
+use crate::store::Store;
 use crate::ts_devices::{TsDevice, TsDirectory, TsOwner, label};
 use crate::ts_dns::is_reverse;
 use indexmap::{IndexMap, IndexSet};
 use serde::Deserialize;
 use serde_json::Value;
+
+/// What NetBird last said to the account signed in, for while it doesn't run.
+#[derive(Default)]
+pub struct Saved {
+    /// The account it was read for, and whether NetBird ran then.
+    of: Option<(Option<String>, bool)>,
+    pub status: Option<NbStatus>,
+}
+
+impl Saved {
+    /// Reads it again once the sign-in changed, or NetBird stopped or started: another server's domain is never offered.
+    pub fn read(&mut self, store: &Store, h: &Home, runs: bool) {
+        let of = (h.nb_account(), runs);
+        if self.of.as_ref() != Some(&of) {
+            self.status = of.0.as_ref().and_then(|a| store.nb_map(a)).map(|text| NbStatus::parse(&text));
+            self.of = Some(of);
+        }
+    }
+}
 
 /// `s` once the server has taken `account` by the setup key `key`: the key goes. An edit made meanwhile may already name
 /// another one, which stays.

@@ -1475,6 +1475,8 @@ impl Ui {
             })
             .await;
             drop(hold);
+            // The next poll would clear it: until then the old server's domain would be offered for a new sign-in.
+            ui.live.state.send_if_modified(|v| v.nb.take().is_some());
             let left = ui.netbird_left(&was).await;
             ui.reset_if_empty();
             left
@@ -2751,7 +2753,8 @@ pub(crate) mod tests {
         }
 
         /// The NetBird servers, by their name: "waits" never hears from the user, "slow" takes a while to, "refuses" says
-        /// no, "gone" can't be reached to sign out; any other takes this computer at once. What was signed out.
+        /// no, "silent" gives no page, "elsewhere" and "plain" give one on another host and over HTTP, "gone" can't be
+        /// reached to sign out; any other takes this computer at once. What was signed out.
         pub static NB_LEFT: Mutex<Vec<NetbirdAccount>> = Mutex::new(vec![]);
 
         pub async fn netbird_sign_in(
@@ -2759,12 +2762,20 @@ pub(crate) mod tests {
             mut page: impl FnMut(NetbirdSignInPage),
         ) -> Result<(), String> {
             let url = r.account.unwrap().management_url;
-            page(NetbirdSignInPage { url: format!("{url}/device?code=AB-CD"), code: "AB-CD".into() });
-            if url.contains("waits") {
+            let at = match () {
+                _ if url.contains("elsewhere") => "https://login.other.example",
+                _ if url.contains("plain") => "http://login.other.example",
+                _ => &url,
+            };
+            if !url.contains("silent") {
+                page(NetbirdSignInPage { url: format!("{at}/device?code=AB-CD"), code: "AB-CD".into() });
+            }
+            if ["waits", "silent", "elsewhere", "plain"].iter().any(|w| url.contains(w)) {
                 std::future::pending::<()>().await;
             } else if url.contains("slow") {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            } else if url.contains("refuses") {
+            }
+            if url.contains("refuses") {
                 return Err("register: rpc error: code = PermissionDenied desc = peer limit reached".into());
             }
             Ok(())
@@ -2794,6 +2805,7 @@ pub(crate) mod tests {
 
     use crate::limits::LIMIT_OPT;
     use crate::model::{Server, TailnetDns};
+    use crate::nb_status::{NbStatus, Saved};
     use crate::providers::{airvpn, tests::offline};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
@@ -4258,6 +4270,54 @@ pub(crate) mod tests {
             (false, first.nb_private_key, Some("L")),
             (next.netbird, next.nb_private_key, next.nb_setup_key.as_deref())
         );
+    }
+
+    /// Out of one server and in to another with the page left open: the old one's domain is no longer offered.
+    #[test]
+    fn another_netbird_server_brings_no_domain_of_the_old_one() {
+        let w = world(Setup { home: on_netbird("https://a.example"), ..base() }, &[("nord", "{}")]);
+        let said = r#"{"state":"running","fqdn":"laptop.corp.example.com"}"#;
+        let mut saved = Saved::default();
+        let mut offered = || {
+            let (h, v) = (w.setup().home, w.ui.vpn().borrow().clone());
+            saved.read(w.ui.store(), &h, v.nb.is_some());
+            v.nb.as_ref().or(saved.status.as_ref()).and_then(NbStatus::domain).map(String::from)
+        };
+        // Running, its map is saved a moment later; disconnected, it is read.
+        w.live.state.send_modify(|v| v.nb = Some(NbStatus::parse(said)));
+        assert_eq!(Some("corp.example.com"), offered().as_deref());
+        assert!(w.ui.store().save_nb_map(&w.setup().home.nb_account().unwrap(), said));
+        w.live.state.send_modify(|v| v.nb = None);
+        assert_eq!(Some("corp.example.com"), offered().as_deref());
+        w.live.state.send_modify(|v| v.nb = Some(NbStatus::parse(said)));
+        w.rt.block_on(w.ui.sign_out_netbird().unwrap()).unwrap();
+        assert!(w.ui.set_netbird_server(Some("https://b.example".into())).is_ok());
+        assert!(w.ui.set_netbird("K").is_ok());
+        assert!(w.setup().home.netbird_ready());
+        assert_eq!(None, offered());
+        // With the page kept from before, and the old map still there.
+        let other = on_netbird("https://a.example");
+        assert!(w.ui.store().save_nb_map(&other.nb_account().unwrap(), said));
+        saved = Saved::default();
+        saved.read(w.ui.store(), &other, false);
+        assert!(saved.status.is_some());
+        saved.read(w.ui.store(), &w.setup().home, false);
+        assert_eq!(None, saved.status);
+    }
+
+    /// Signing out of everything gives up a browser sign-in that waits, or its server's yes would sign this computer in
+    /// again, and removes this computer from NetBird.
+    #[test]
+    fn signing_out_of_everything_leaves_netbird() {
+        let _turn = signing_out();
+        let url = "https://waits.everything.example";
+        let w = world(Setup { home: on_netbird(url), ..base() }, &[("nord", "{}")]);
+        w.ui.sign_in_netbird(true);
+        assert!(w.ui.nb_sign_in.state.borrow().is_some());
+        w.rt.block_on(w.ui.sign_out_all()).unwrap();
+        let waits = w.ui.nb_sign_in.state.borrow().is_some();
+        let left = held(&ctl::NB_LEFT).iter().any(|a| a.management_url == url);
+        assert_eq!((false, true, false), (waits, left, w.setup().home.netbird_ready()));
     }
 
     /// Signing out forgets this computer's key, drops the exit routes and removes the computer from its server; it says so

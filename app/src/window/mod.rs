@@ -23,7 +23,6 @@ use crate::desktop_settings as ds;
 use crate::instance::{self, Args};
 use crate::model::Setup;
 use crate::nb_sign_in::State as NbState;
-use crate::nb_status::NbStatus;
 use crate::ts_login::{Check, SignIn, Verdict};
 use crate::ui::settings::AwaitedLink;
 use crate::ui::settings::backup::Step;
@@ -578,11 +577,6 @@ fn follow_theme() {
             }
         }
     });
-}
-
-/// What NetBird last said for the account of `s`, for while it isn't running.
-fn nb_saved(s: &Setup) -> Option<NbStatus> {
-    Some(NbStatus::parse(&app::store().nb_map(&s.home.nb_account()?)?))
 }
 
 impl Win {

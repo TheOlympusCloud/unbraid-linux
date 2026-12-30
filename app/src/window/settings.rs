@@ -10,7 +10,7 @@ use crate::clock::elapsed_realtime;
 use crate::desktop_settings::{self as ds, Theme};
 use crate::limits::LIMIT_OPT;
 use crate::model::{OwnServer, Setup, Socks5Profile};
-use crate::nb_status::NbStatus;
+use crate::nb_status::Saved;
 use crate::providers::{self, Device, Opt};
 use crate::ts_devices::TsDevice;
 use crate::ui::importer::{self, PromptView};
@@ -39,8 +39,7 @@ pub struct Glue {
     login_for: Option<Vec<String>>,
     /// The stats file's size, read when a page shows and again once a delete has had time to finish.
     stats_size: u64,
-    /// What NetBird last said, read when a page shows.
-    nb_saved: Option<NbStatus>,
+    nb_saved: Saved,
     /// Why the home tunnel's config couldn't be imported; why the last file picked couldn't be.
     wg_error: Option<String>,
     import_error: Option<String>,
@@ -607,10 +606,10 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         let a = Autostart::user();
         g.login = Some((a.enabled(), a.connects(), a.minimised()));
         g.stats_size = stats::size();
-        g.nb_saved = super::nb_saved(setup);
         g.login_for = Some(stack.clone());
         g.copied = None;
     }
+    g.nb_saved.read(app::store(), &setup.home, vpn.nb.is_some());
     read_provider(&mut g, stack.last().map(String::as_str), &accounts);
     let setting_up = providers::setting_up(elapsed_realtime());
     // A key's setup minute ends while Providers & servers may stay open.
@@ -661,7 +660,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         ts_let_out: vpn::live().let_out.borrow().is_some(),
         ts_key_slow,
         nb_sign_in: nb_sign_in.as_ref(),
-        nb_saved: g.nb_saved.as_ref(),
+        nb_saved: g.nb_saved.status.as_ref(),
         sending: sending.as_ref(),
         query: &g.query,
         device_open: g.device_open.as_ref(),

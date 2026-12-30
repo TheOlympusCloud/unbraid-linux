@@ -5,7 +5,7 @@ use super::{AppWindow, Blocking, Choice, Lead, PickKind, PickRow, PickerPage, SE
 use crate::app;
 use crate::model::Server;
 use crate::model::{DIRECT, Location, Setup};
-use crate::nb_status::NbStatus;
+use crate::nb_status::Saved;
 use crate::providers::nord_api::GroupPlaces;
 use crate::ui::picker::{self as logic, Picks, Sheet};
 use crate::vpn::VpnState;
@@ -28,8 +28,7 @@ pub struct Glue {
     /// The servers of the place loaded, once loaded, and the one loading.
     servers: Option<(Location, Result<Vec<Server>, String>)>,
     loading: Option<Location>,
-    /// What NetBird last said, read as the picker opens.
-    nb_saved: Option<NbStatus>,
+    nb_saved: Saved,
     rows: Rc<VecModel<PickRow>>,
     panel: Rc<VecModel<PickRow>>,
 }
@@ -94,7 +93,6 @@ pub(super) fn opened(win: &Win, target: &str) {
     g.target = target.into();
     g.picks = Picks::open(&s, target, &accounts);
     g.last = None;
-    g.nb_saved = super::nb_saved(&s);
     // A list that failed is asked for again.
     g.refreshed = None;
     (g.narrowing, g.allowed) = (None, None);
@@ -297,6 +295,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
     let accounts = ui.accounts().borrow().clone();
     let catalogs = ui.countries.borrow().clone();
     let mut g = win.picker.borrow_mut();
+    g.nb_saved.read(crate::app::store(), &setup.home, vpn.nb.is_some());
     let v = {
         let allowed = g.allowed.as_ref().filter(|(of, _)| g.narrowing.as_ref() == Some(of)).map(|(_, a)| a);
         let servers = g.servers.as_ref().filter(|(l, _)| g.loading.as_ref() == Some(l)).map(|(_, s)| s);
@@ -310,7 +309,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
             fetches: &ui.fetches.borrow(),
             draft: ui.draft().as_deref(),
             vpn,
-            nb_saved: g.nb_saved.as_ref(),
+            nb_saved: g.nb_saved.status.as_ref(),
             allowed,
             servers,
         })
