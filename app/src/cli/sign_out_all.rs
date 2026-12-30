@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 pub(super) fn sign_out_all(ui: &Arc<Ui>, yes: bool) -> Reply {
     if !yes {
-        return Reply::fail(ASK, "This signs out of every provider and Tailscale: again with --yes");
+        return Reply::fail(ASK, "This signs out of every provider, Tailscale and NetBird: again with --yes");
     }
     let store = ui.store().clone();
     let providers: Vec<String> = store.current_accounts().into_keys().collect();

@@ -141,6 +141,7 @@ fn run(ui: &Arc<Ui>, req: &Request) -> Reply {
         Cmd::Provider(c) => provider::provider(ui, c),
         Cmd::Server(c) => server::server(ui, c),
         Cmd::Tailscale(c) => tailscale::tailscale(ui, c),
+        Cmd::Netbird(c) => netbird::netbird(ui, c),
         Cmd::Home(c) => home::home(ui, c),
         Cmd::Dns(c) => dns::dns(ui, c),
         Cmd::Settings(c) => settings::settings(ui, c),

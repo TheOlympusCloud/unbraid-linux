@@ -1,5 +1,5 @@
-//! Where a route can exit, as the commands name it: a provider's place, one of the user's own servers or a Tailscale
-//! exit node.
+//! Where a route can exit, as the commands name it: a provider's place, one of the user's own servers, or a Tailscale
+//! or NetBird exit node.
 
 use super::provider::{find_provider, no_provider};
 use super::serve::{WAIT, until};
@@ -12,14 +12,15 @@ use crate::providers::nord;
 use crate::providers::proton::{self, ProtonVpn};
 use crate::providers::{Protocol, Provider, proton_directory};
 use crate::ui::picker::{self, NORD_GROUPS};
+use crate::ui::routes::nb_login_refused;
 use crate::ui::{Fetch, Ui};
 use std::sync::Arc;
 
-/// Where a route exits: a provider's place, one of your own servers, or a Tailscale exit node.
+/// Where a route exits: a provider's place, one of your own servers, or a Tailscale or NetBird exit node.
 #[derive(Args, Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Place {
     /// A provider (unbraid provider list): its fastest server, or the place the options below name
-    #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["own", "tailscale_exit"])]
+    #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["own", "tailscale_exit", "netbird_exit"])]
     pub provider: Option<String>,
     /// The provider's country, by code or name (unbraid locations PROVIDER)
     #[arg(long, requires = "provider")]
@@ -44,16 +45,21 @@ pub struct Place {
     #[serde(default)]
     pub list: Option<String>,
     /// One of your own servers, by id or name (unbraid server list)
-    #[arg(long, value_name = "SERVER", conflicts_with = "tailscale_exit")]
+    #[arg(long, value_name = "SERVER", conflicts_with_all = ["tailscale_exit", "netbird_exit"])]
     pub own: Option<String>,
     /// A Tailscale exit node, by name or tailnet address (unbraid tailscale exit-nodes)
-    #[arg(long, value_name = "NODE")]
+    #[arg(long, value_name = "NODE", conflicts_with = "netbird_exit")]
     pub tailscale_exit: Option<String>,
+    /// A NetBird exit node, by name or network ID (unbraid netbird status). NetBird uses one at a time: the profile's
+    /// other NetBird routes move to it
+    #[arg(long, value_name = "NODE")]
+    #[serde(default)]
+    pub netbird_exit: Option<String>,
 }
 
 impl Place {
     pub fn given(&self) -> bool {
-        self.provider.is_some() || self.own.is_some() || self.tailscale_exit.is_some()
+        self.provider.is_some() || self.own.is_some() || self.tailscale_exit.is_some() || self.netbird_exit.is_some()
     }
 }
 
@@ -63,6 +69,7 @@ pub(super) enum Target {
     Loc(Location),
     Own(OwnServer),
     Node { ip: String, name: Option<String> },
+    NbNode { id: String, name: String },
 }
 
 /// A provider signed in, with its account.
@@ -201,6 +208,27 @@ fn protocol(p: &dyn Provider, word: &str) -> Result<Option<String>, Reply> {
     })
 }
 
+/// The NetBird exit node `key` names. A running NetBird lists every one there is; before that, a network ID is taken as
+/// typed.
+fn nb_node(ui: &Arc<Ui>, key: &str) -> Result<Target, Reply> {
+    let (s, v) = (ui.store().current(), ui.vpn().borrow().clone());
+    if !s.home.netbird_ready() {
+        return Err(Reply::fail(FAILED, "Sign in to NetBird first: unbraid netbird sign-in"));
+    }
+    if nb_login_refused(&s.home, v.nb.as_ref()) {
+        let text = "NetBird's server refused this computer. Sign in again: unbraid netbird sign-in";
+        return Err(Reply::fail(FAILED, text));
+    }
+    let nodes = netbird::known(ui).map(|n| n.exit_nodes).unwrap_or_default();
+    match netbird::find_exit(&nodes, key)? {
+        Some(n) => Ok(Target::NbNode { id: n.id.clone(), name: n.label().into() }),
+        None if !v.nb.as_ref().is_some_and(|n| n.running()) && picker::valid_nb_exit(key) => {
+            Ok(Target::NbNode { id: key.into(), name: key.into() })
+        }
+        None => Err(Reply::fail(NOT_FOUND, format!("No exit node {key} (unbraid netbird status)"))),
+    }
+}
+
 /// The place `p` names, read as the picker shows it: the provider's catalogue, a server it lists, a saved server or a
 /// tailnet node.
 pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
@@ -220,8 +248,11 @@ pub(super) fn place(ui: &Arc<Ui>, p: &Place) -> Result<Target, Reply> {
             )),
         };
     }
+    if let Some(key) = &p.netbird_exit {
+        return nb_node(ui, key);
+    }
     let Some(id) = &p.provider else {
-        return Err(Reply::fail(USAGE, "Name a place: --provider, --own or --tailscale-exit"));
+        return Err(Reply::fail(USAGE, "Name a place: --provider, --own, --tailscale-exit or --netbird-exit"));
     };
     let (pr, account) = signed_in(ui, id)?;
     let nord = pr.id() == "nord";

@@ -31,6 +31,8 @@ pub enum DnsCmd {
     Names(NamesCmd),
     /// Your tailnet's own DNS rules, set by its admin, answer their names (on), or are left alone (off)
     TailnetRules { switch: Switch },
+    /// Your NetBird network's own DNS rules answer their names (on), or are left alone (off)
+    NetbirdRules { switch: Switch },
 }
 
 #[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -42,7 +44,7 @@ pub enum NamesCmd {
     Set {
         /// The ending: lan covers printer.lan, nas.lan and every other name under it
         names: String,
-        /// The IPv4 address of a DNS server at home, or on your tailnet
+        /// The IPv4 address of a DNS server at home, or on your tailnet or NetBird network
         server: String,
         /// The tunnel it is asked through; without it, the one the rule has, or the first that reaches the server
         #[arg(long)]
@@ -133,6 +135,7 @@ pub(super) fn dns(ui: &Arc<Ui>, c: &DnsCmd) -> Reply {
         DnsCmd::DirectApps { switch } => edit(logic::set_filter_direct_apps, switch.on()),
         DnsCmd::Names(c) => names(ui, c),
         DnsCmd::TailnetRules { switch } => edit(logic::set_tailnet_rules, switch.on()),
+        DnsCmd::NetbirdRules { switch } => edit(logic::set_netbird_rules, switch.on()),
     }
 }
 
@@ -157,18 +160,25 @@ fn names(ui: &Arc<Ui>, c: &NamesCmd) -> Reply {
                     )
                 })
                 .unzip();
-            let theirs = logic::tailnet_lines(&s, &v);
+            let (theirs, netbird) = (logic::tailnet_lines(&s, &v), logic::netbird_lines(&s, &v));
             let mut text = if rows.is_empty() {
                 "No local names yet".into()
             } else {
                 table(&["NAMES", "ANSWERED BY", "THROUGH", ""], &rows)
             };
-            if !theirs.is_empty() {
-                let rows: Vec<Vec<String>> = theirs.iter().map(|(n, line)| vec![n.clone(), line.clone()]).collect();
-                text = format!("{text}\n\n{}", table(&["FROM YOUR TAILNET", ""], &rows));
+            for (from, lines) in [("FROM YOUR TAILNET", &theirs), ("FROM YOUR NETBIRD NETWORK", &netbird)] {
+                if !lines.is_empty() {
+                    let rows: Vec<Vec<String>> = lines.iter().map(|(n, line)| vec![n.clone(), line.clone()]).collect();
+                    text = format!("{text}\n\n{}", table(&[from, ""], &rows));
+                }
             }
-            let theirs: Vec<Value> = theirs.iter().map(|(n, line)| json!({ "names": n, "state": line })).collect();
-            Reply::ok(text).with(json!({ "names": data, "tailnet_rules": s.prefs.tailnet_dns, "tailnet": theirs }))
+            let rules = |lines: &[(String, String)]| -> Vec<Value> {
+                lines.iter().map(|(n, line)| json!({ "names": n, "state": line })).collect()
+            };
+            Reply::ok(text).with(json!({
+                "names": data, "tailnet_rules": s.prefs.tailnet_dns, "tailnet": rules(&theirs),
+                "netbird_rules": s.prefs.netbird_dns, "netbird": rules(&netbird),
+            }))
         }
         NamesCmd::Set { names, server, through } => {
             // The names as a rule keeps them find the one to change, however they were typed.
@@ -182,7 +192,7 @@ fn names(ui: &Arc<Ui>, c: &NamesCmd) -> Reply {
                 None => old.map(|r| r.via.as_str()).into_iter().chain(logic::home_tunnels(&s)).collect(),
             };
             let Some(first) = vias.first() else {
-                return Reply::fail(FAILED, "Set up Tailscale or a home WireGuard tunnel first");
+                return Reply::fail(FAILED, "Set up Tailscale, NetBird or a home WireGuard tunnel first");
             };
             let saves = |via: &&&str| logic::save_names(&s, editing, names, server, via).is_ok();
             let via = vias.iter().find(saves).unwrap_or(first);
@@ -263,7 +273,7 @@ mod tests {
             names(w, NamesCmd::Set { names: n.into(), server: server.into(), through })
         };
         let r = set(&w, "lan", "192.168.1.1", None);
-        assert_eq!((FAILED, "Set up Tailscale or a home WireGuard tunnel first"), (r.code, r.text.as_str()));
+        assert_eq!((FAILED, "Set up Tailscale, NetBird or a home WireGuard tunnel first"), (r.code, r.text.as_str()));
 
         s.home.tailscale = true;
         let home = || vec!["192.168.1.0/24".to_string()];
