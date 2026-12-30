@@ -995,6 +995,7 @@ pub fn view(i: &Inputs) -> PickerView {
         title: route.map_or_else(|| "Choose a location".into(), Route::name),
         sub: match current {
             _ if route.is_some_and(|r| r.ts_exit.is_some()) => "Tailscale exit node".into(),
+            _ if route.is_some_and(|r| r.nb_exit.is_some()) => "NetBird exit node".into(),
             _ if route.is_some_and(Route::imported) => "Your own server".into(),
             None if target == "default" => "Apps that follow the default go where you pick".into(),
             None => "Pick where this route exits".into(),

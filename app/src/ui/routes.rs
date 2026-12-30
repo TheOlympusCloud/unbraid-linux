@@ -554,6 +554,9 @@ pub fn place(r: &Route, live: Option<&VpnState>) -> String {
     if r.ts_exit.is_some() {
         return "Tailscale exit".into();
     }
+    if r.nb_exit.is_some() {
+        return "NetBird exit".into();
+    }
     let nord = r.loc.provider == "nord";
     // Standard servers say nothing.
     let group = NORD_GROUPS
@@ -604,7 +607,7 @@ pub fn via_entries<'a>(s: &'a Setup, r: &Route) -> Vec<&'a Route> {
     let unlisted = s.unlisted(&s.routes.iter().map(|e| e.id.clone()).collect());
     s.routes
         .iter()
-        .filter(|e| e.id != r.id && e.via.is_none() && e.ts_exit.is_none())
+        .filter(|e| e.id != r.id && e.via.is_none() && !e.mesh_exit())
         .filter(|e| !unlisted.contains(&e.id) || r.via.as_ref() == Some(&e.id))
         .collect()
 }
@@ -943,7 +946,7 @@ pub fn view(i: &Inputs) -> RoutesView {
         }
         let report =
             i.exits.get(id).filter(|r| r.engine == vpn.engine && same_exit(r.server.as_ref(), vpn.servers.get(id)));
-        let tunnel = vpn.servers.contains_key(id) || s.route(Some(id)).is_some_and(|r| r.ts_exit.is_some());
+        let tunnel = vpn.servers.contains_key(id) || s.route(Some(id)).is_some_and(Route::mesh_exit);
         match report.and_then(|r| r.ip.clone()) {
             Some(ip) => ExitLine { text: ip, ip: true, failed: false },
             None if report.is_none() && !tunnel => ExitLine::default(),

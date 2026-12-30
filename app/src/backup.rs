@@ -15,7 +15,7 @@
 
 use crate::model::{
     BLOCK, CABLE, DIRECT, Home, Location, MAX_PROFILES, MAX_WIFI_RULES, OwnServer, Route, Server, Setup, Socks5Profile,
-    SsProfile, VERSION, WIFI, WgPeer, is_ipv4, take_graphemes, wifi_name,
+    SsProfile, VERSION, WIFI, WITH_NETBIRD, WgPeer, is_ipv4, take_graphemes, wifi_name,
 };
 use crate::{
     apps, compiler, dns_rules, fortinet, link_picker, manual, providers, restore_traffic, sites, socks5, wg_conf,
@@ -302,12 +302,11 @@ fn contents(s: &Setup, keys: bool) -> Setup {
     c.pristine = false;
     c.waiting.clear();
     c.testing.clear();
-    c.version = VERSION;
     if !keys {
         c.servers = c.servers.iter().map(OwnServer::without_secrets).collect();
         c.routes = on_their_servers(c.routes, &c.servers);
     }
-    named(c)
+    named(Setup { version: VERSION, ..c }.stamped())
 }
 
 /// `routes`, those through one of `servers` with its config.
@@ -344,11 +343,15 @@ static APP_VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[0-9][0-9A-
 /// `plain` read and checked whole; changes nothing.
 fn read(plain: &[u8]) -> Result<Contents> {
     let mut c: Contents = serde_json::from_slice(plain).map_err(|_| foreign(plain))?;
-    if c.format > CONTENTS || c.setup.version > VERSION {
+    if c.format > CONTENTS || c.setup.version > WITH_NETBIRD {
         return Err(Reason::Newer.into());
     }
     need(c.format == CONTENTS, "its backup format is invalid")?;
     need(c.keys || c.setup.home.wg.is_none(), "a backup without keys holds a home WireGuard config")?;
+    let netbird = c.setup.clone().migrated().stamped().version == WITH_NETBIRD;
+    need(!netbird || c.setup.version == WITH_NETBIRD, "NetBird needs the newer setup format")?;
+    let h = &c.setup.home;
+    need(h.nb_setup_key.is_none() && h.nb_private_key.is_none(), "it holds a NetBird key")?;
     // An older version left a server's link in the name of one saved without keys.
     let servers = c.setup.servers.iter_mut().filter(|v| v.keyless).filter_map(|v| v.ss.as_mut());
     let routes = c.setup.routes.iter_mut().filter(|r| r.keyless).filter_map(|r| r.ss.as_mut());
@@ -424,6 +427,8 @@ fn shown(mut s: Setup) -> Setup {
     for r in &mut s.routes {
         place(&mut r.loc);
         r.ts_name = r.ts_name.take().map(|n| safe(&n, SHOWN));
+        // One without a name shows its network ID, which is refused only for control characters.
+        r.nb_name = r.nb_name.take().or_else(|| r.nb_exit.clone()).map(|n| safe(&n, SHOWN));
     }
     for f in s.servers.iter_mut().map(|v| &mut v.forti).chain(s.routes.iter_mut().map(|r| &mut r.forti)).flatten() {
         f.name = manual::clean_name(&f.name, 256);
@@ -506,11 +511,13 @@ fn valid(mut s: Setup) -> Result<Setup> {
     }
     for r in &s.routes {
         let own = r.own.as_deref().and_then(|id| servers.get(id));
-        let n = configs(&r.server()) + usize::from(r.ts_exit.is_some());
+        let n = configs(&r.server()) + usize::from(r.ts_exit.is_some()) + usize::from(r.nb_exit.is_some());
         need(n <= 1, "a route has more than one exit")?;
         let known = n == 1 || providers::get(&r.loc.provider).is_some();
         need(known, "a route uses a provider this unbraid doesn't know")?;
         need(r.ts_exit.as_ref().is_none_or(|t| NODE.is_match(t)), "a Tailscale route is damaged")?;
+        let network = |n: &String| !n.trim().is_empty() && n.len() <= 253 && !n.chars().any(char::is_control);
+        need(r.nb_exit.as_ref().is_none_or(network), "a NetBird route is damaged")?;
         // A route saved without keys gets them back only through its own server, saved without them too.
         need(r.keyless == own.is_some_and(|v| v.keyless), "a route and its own server don't match")?;
         need(!r.keyless || own.is_some_and(|v| v.on(r.clone()) == *r), "a route and its own server don't match")?;

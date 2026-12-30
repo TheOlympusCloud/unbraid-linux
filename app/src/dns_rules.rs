@@ -17,6 +17,7 @@ use url::quirks::domain_to_ascii;
 pub const MAX: usize = 32;
 /// The tunnels a rule of the user's goes through: Tailscale, or the home WireGuard tunnel.
 pub const VIA_TS: &str = "ts";
+pub const VIA_NB: &str = "nb";
 pub const VIA_WG: &str = "wg";
 /// How a tailnet rule is asked: through Tailscale (its server there, or Tailscale itself), or the default route's tunnel.
 pub const VIA_TAILNET: &str = "tailnet";
@@ -69,7 +70,7 @@ pub fn valid(rules: &[DnsRule]) -> bool {
             canonical(&r.names).as_deref() == Some(r.names.as_str())
                 && refusal(&r.names).is_none()
                 && server(&r.server).as_deref() == Some(r.server.as_str())
-                && (r.via == VIA_TS || r.via == VIA_WG)
+                && [VIA_TS, VIA_NB, VIA_WG].contains(&r.via.as_str())
         })
 }
 

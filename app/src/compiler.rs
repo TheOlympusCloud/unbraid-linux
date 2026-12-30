@@ -658,7 +658,7 @@ pub fn compile(i: &Input) -> Result<String> {
                 endpoints.push(Value::Object(if pushed { open_vpn(e) } else { e }));
             }
             Link::Forti { profile, .. } => endpoints.push(Value::Object(fortinet::endpoint(&t, profile)?)),
-            Link::Ss { .. } | Link::Socks5 { .. } | Link::Ts { .. } => {}
+            Link::Ss { .. } | Link::Socks5 { .. } | Link::Ts { .. } | Link::Nb { .. } => {}
         }
     }
     if let Some(w) = home_wg {
@@ -1518,6 +1518,7 @@ pub(crate) fn link_key(l: &Link) -> String {
         ]
         .join("|"),
         Link::Ts { .. } => "ts".into(),
+        Link::Nb { .. } => "nb".into(),
     }
 }
 
@@ -1557,7 +1558,7 @@ fn keepalive(p: &WgPeer) -> i32 {
 pub fn clashes(s: &Setup, links: &IndexMap<String, Link>) -> IndexSet<String> {
     let mut seen: IndexMap<String, String> = s.home.wg.iter().map(|w| (wg_identity(w), "home".to_string())).collect();
     let mut out = IndexSet::new();
-    let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| r.ts_exit.is_none()).collect();
+    let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| !r.mesh_exit()).collect();
     for (n, r) in active.iter().enumerate() {
         let Some(link @ Link::Wg { peer, .. }) = links.get(&r.id) else { continue };
         let key = by_path(wg_key(peer), r);
@@ -1707,6 +1708,7 @@ PersistentKeepalive = 25
                 let l = match (&r.wg, &r.ts_exit, &r.forti, &r.socks5) {
                     (Some(w), ..) => wg_link(sv(&r.id), w.clone()),
                     (_, Some(_), ..) => Link::Ts { server: sv(&r.id) },
+                    _ if r.nb_exit.is_some() => Link::Nb { server: sv(&r.id) },
                     (_, _, Some(f), _) => Link::Forti { server: sv(&r.id), profile: f.clone() },
                     (.., Some(p)) => Link::Socks5 { server: sv(&r.id), profile: p.clone() },
                     _ => wg_link(sv(&r.id), nord::peer(&sv(&r.id), KEY)),

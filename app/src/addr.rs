@@ -63,8 +63,8 @@ pub fn usable_link(l: &Link) -> bool {
                 let hosts = ovpn_hosts(profile);
                 !hosts.is_empty() && hosts.iter().all(|h| server(h))
             }
-            // The user's own servers and Tailscale exits: not a provider's tunnels, so not asked about here.
-            Link::Ss { .. } | Link::Forti { .. } | Link::Socks5 { .. } | Link::Ts { .. } => true,
+            // The user's own servers, and Tailscale and NetBird exits: not a provider's tunnels, so not asked about here.
+            Link::Ss { .. } | Link::Forti { .. } | Link::Socks5 { .. } | Link::Ts { .. } | Link::Nb { .. } => true,
         }
 }
 

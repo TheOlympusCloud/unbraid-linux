@@ -1,6 +1,6 @@
 use super::*;
 use crate::compiler::tests::{input, pairs, raw, strs};
-use crate::model::{DnsRule, Filter, FortiProfile, OvpnProfile, Prefs, Profile, TailnetDns};
+use crate::model::{DnsRule, Filter, FortiProfile, OvpnProfile, Prefs, Profile, TailnetDns, TsDnsRoute};
 use rand::prelude::*;
 use serde_json::{Value, json};
 
@@ -334,7 +334,7 @@ fn a_newer_backup_is_refused_plainly() {
         read(v.to_string().as_bytes())
     };
     assert_eq!(Reason::Newer, why(edited(&|v| v["format"] = json!(CONTENTS + 1))));
-    assert_eq!(Reason::Newer, why(edited(&|v| v["linux"]["version"] = json!(VERSION + 1))));
+    assert_eq!(Reason::Newer, why(edited(&|v| v["linux"]["version"] = json!(WITH_NETBIRD + 1))));
     assert_eq!(Reason::Invalid, why(edited(&|v| v["format"] = json!(0))));
     // An older setup is brought up to date.
     assert_eq!(VERSION, edited(&|v| v["linux"]["version"] = json!(1)).unwrap().setup.version);
@@ -424,6 +424,51 @@ fn no_sign_in_or_tailscale_secret_gets_in() {
     for own in [&*key('A'), "user-secret", "pass-secret", "forti-pass", "proxy-pass"] {
         assert!(text.contains(own), "{own}");
     }
+}
+
+/// A backup has the routes through NetBird and the rules asked through it, and nothing of this computer's sign-in: not
+/// its keys, server, allowed domain, filter or what the server sent. One made to hold a key is refused.
+#[test]
+fn nothing_of_a_netbird_sign_in_gets_in() {
+    let mut s = small();
+    s.routes.push(Route {
+        nb_exit: Some("exit-home".into()),
+        nb_name: Some("box".into()),
+        ..Route::new("nb", Location::default())
+    });
+    s.home = Home {
+        netbird: true,
+        nb_management_url: Some("https://nb.secret.example".into()),
+        nb_setup_key: Some("SETUP-SECRET".into()),
+        nb_private_key: Some(key('N')),
+        nb_host: Some("secret-host".into()),
+        nb_suffix_allowed: Some("secret.example".into()),
+        nb_filter: strs(&["192.168.77.53"]),
+        nb_dns: vec![TsDnsRoute { names: "corp.secret".into(), servers: vec![], applies: true }],
+        ..Home::default()
+    };
+    let file = export(&s, "", 0, true);
+    let text = String::from_utf8(file.clone()).unwrap();
+    for left in ["ecret", "SECRET", "192.168.77", &*key('N')] {
+        assert!(!text.contains(left), "{left}: {text}");
+    }
+    let c = read(&file).unwrap();
+    assert_eq!((WITH_NETBIRD, Some("exit-home")), (c.setup.version, c.setup.routes[1].nb_exit.as_deref()));
+    let here = Setup { home: s.home.clone(), ..small() };
+    assert_eq!(s.home, restore(&here, &c, false).home, "this computer stays signed in");
+
+    let edited = |f: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_slice(&file).unwrap();
+        f(&mut v["linux"]);
+        read(v.to_string().as_bytes()).map(|_| ())
+    };
+    assert!(edited(&|_| ()).is_ok());
+    assert_eq!(Reason::Invalid, why(edited(&|v| v["home"]["nbPrivateKey"] = json!(key('N')))));
+    assert_eq!(Reason::Invalid, why(edited(&|v| v["home"]["nbSetupKey"] = json!("k"))));
+    assert_eq!(Reason::Invalid, why(edited(&|v| v["version"] = json!(VERSION))));
+    assert_eq!(Reason::Invalid, why(edited(&|v| v["routes"][1]["nbExit"] = json!("a\u{7}b"))));
+    // Without NetBird the file keeps the format earlier versions restore.
+    assert_eq!(VERSION, through_file(&small(), true).setup.version);
 }
 
 #[test]

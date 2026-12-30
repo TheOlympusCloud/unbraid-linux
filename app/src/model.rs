@@ -8,6 +8,7 @@ use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
@@ -28,6 +29,9 @@ pub const CABLE: &str = "ethernet";
 pub const MAX_WIFI_RULES: usize = 64;
 /// The current [`Setup::version`]: 1 up to 2.8.2, 2 since the port of 3.7.4. The store keeps a copy of an older setup.
 pub const VERSION: i32 = 2;
+/// The version of a setup that uses NetBird ([`Setup::stamped`]): an earlier build would take its exit routes for a
+/// provider's.
+pub const WITH_NETBIRD: i32 = 3;
 
 fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
@@ -418,8 +422,8 @@ impl std::fmt::Debug for Socks5Profile {
     }
 }
 
-/// One exit. Exactly one source: a provider `loc`, an imported `wg`/`ovpn`/`ss`/`forti`/`socks5` server, or `ts_exit`, a
-/// Tailscale exit node (name or 100.x address) reached through the built-in Tailscale client.
+/// One exit. Exactly one source: a provider `loc`, an imported `wg`/`ovpn`/`ss`/`forti`/`socks5` server, `ts_exit`, a
+/// Tailscale exit node (name or 100.x address) reached through the built-in Tailscale client, or `nb_exit`, a NetBird one.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct Route {
@@ -441,6 +445,12 @@ pub struct Route {
     /// Display name of the `ts_exit` node; `ts_exit` itself holds its tailnet IP so similarly named nodes can't be confused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_name: Option<String>,
+    /// A NetBird exit node by its network ID, reached through the built-in NetBird client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nb_exit: Option<String>,
+    /// Display name of the `nb_exit` node (its routing peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nb_name: Option<String>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub hue: i32,
     /// The provider's own blocking for this route only: none follows the provider's page ([`Setup::protects`]).
@@ -499,6 +509,8 @@ impl Route {
             socks5: None,
             ts_exit: None,
             ts_name: None,
+            nb_exit: None,
+            nb_name: None,
             hue: 0,
             filter: None,
             own: None,
@@ -513,7 +525,12 @@ impl Route {
 
     /// Whether this route's server is one of the user's own, which may only reach a private network by design.
     pub fn own_server(&self) -> bool {
-        self.imported() && self.ts_exit.is_none()
+        self.imported() && !self.mesh_exit()
+    }
+
+    /// An exit node of the built-in Tailscale or NetBird client: no tunnel or keys of its own.
+    pub fn mesh_exit(&self) -> bool {
+        self.ts_exit.is_some() || self.nb_exit.is_some()
     }
 
     /// Whether the health checks look for the internet through this own server: as chosen, else as its config says. One
@@ -549,6 +566,8 @@ impl Route {
         self.ts_name
             .clone()
             .or_else(|| self.ts_exit.clone())
+            .or_else(|| self.nb_name.clone())
+            .or_else(|| self.nb_exit.clone())
             .or_else(|| self.loc.country.clone())
             .unwrap_or_else(|| self.loc.anywhere().into())
     }
@@ -572,6 +591,8 @@ impl Route {
             "S5".into()
         } else if self.ts_exit.is_some() {
             "TS".into()
+        } else if self.nb_exit.is_some() {
+            "NB".into()
         } else {
             self.loc.code()
         }
@@ -584,7 +605,7 @@ impl Route {
             || self.ss.is_some()
             || self.forti.is_some()
             || self.socks5.is_some()
-            || self.ts_exit.is_some()
+            || self.mesh_exit()
     }
 
     /// Who carries this route: the provider, or the kind of own server.
@@ -601,6 +622,8 @@ impl Route {
             "SOCKS5".into()
         } else if self.ts_exit.is_some() {
             "Tailscale".into()
+        } else if self.nb_exit.is_some() {
+            "NetBird".into()
         } else {
             crate::providers::short(&self.loc.provider)
         }
@@ -642,6 +665,51 @@ pub struct Home {
     /// The Wi-Fi networks where the pause applies, by name ([`wifi_name`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub trusted_wifi: Vec<String>,
+    /// NetBird's peers and routed networks for every app; its exit nodes need the sign-in only ([`Home::netbird_ready`]).
+    #[serde(skip_serializing_if = "is_default")]
+    pub netbird: bool,
+    /// NetBird's management server (https://), self-hosted or NetBird's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nb_management_url: Option<String>,
+    /// NetBird setup key: registers this computer while its server doesn't know it. Erased once the server took it: from
+    /// then on the device key alone signs in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nb_setup_key: Option<String>,
+    /// Only a setup key is saved so far: no server has taken this computer yet, so the server, key and name can change.
+    #[serde(skip_serializing_if = "is_default")]
+    pub nb_new: bool,
+    /// This computer's NetBird WireGuard key, made here. Sealed with the rest of the setup and never in a backup, so
+    /// NetBird itself keeps nothing on disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nb_private_key: Option<String>,
+    /// When this computer last signed in to NetBird with a browser (epoch seconds); none = with a setup key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nb_browser_sign_in: Option<i64>,
+    /// The host of the browser sign-in page the user has open now, which may be another than the server's own. Never
+    /// saved: a sign-in ends with the program.
+    #[serde(skip)]
+    pub nb_sign_in_host: Option<String>,
+    /// The browser that page is open in, when the user let it out directly until the sign-in ends: the page may send it on
+    /// to any host.
+    #[serde(skip)]
+    pub nb_sign_in_app: Option<String>,
+    /// The name this computer gives NetBird as it signs in; none = "unbraid". NetBird keeps the first one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nb_host: Option<String>,
+    /// The DNS domain of the user's own NetBird server that they allowed to answer every app's lookups under it. NetBird's
+    /// own servers need none. Cleared with the server it belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nb_suffix_allowed: Option<String>,
+    /// NetBird's own DNS rules as last read from a running NetBird ([`crate::nb_status::NbStatus::dns_routes`]). A route's
+    /// servers with `tailnet` are the ones NetBird reaches.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nb_dns: Vec<TsDnsRoute>,
+    /// Its server doesn't accept this computer any more: the names of `nb_dns` are refused until NetBird runs again.
+    #[serde(skip_serializing_if = "is_default")]
+    pub nb_refused: bool,
+    /// The user's DNS servers reached through NetBird, which stay there even if its routing peer withdraws the network.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nb_filter: Vec<String>,
 }
 
 impl Home {
@@ -650,6 +718,60 @@ impl Home {
     pub fn trust_following(self, old: &Home) -> Home {
         let key = |h: &Home| h.wg.as_ref().map(|w| w.public_key.clone());
         if key(&self) == key(old) { self } else { Home { pause_on_wifi: false, trusted_wifi: vec![], ..self } }
+    }
+
+    /// NetBird can start: a management server and this computer's key are set.
+    pub fn netbird_ready(&self) -> bool {
+        self.nb_management_url.is_some() && self.nb_private_key.is_some()
+    }
+
+    /// Before this computer is signed in: another management server gets neither the setup key nor the device key meant for
+    /// the last one, nor the domain the user let the last one answer under.
+    pub fn nb_server(self, url: Option<String>) -> Home {
+        if url == self.nb_management_url {
+            return self;
+        }
+        Home {
+            nb_management_url: url,
+            nb_setup_key: None,
+            nb_private_key: None,
+            nb_new: false,
+            nb_suffix_allowed: None,
+            nb_refused: false,
+            nb_filter: vec![],
+            ..self
+        }
+    }
+
+    /// What a browser sign-in under way lets out past the NetBird exit: its page's host, and its browser.
+    pub fn nb_sign_in(&self) -> (Option<&str>, Option<&str>) {
+        (self.nb_sign_in_host.as_deref(), self.nb_sign_in_app.as_deref())
+    }
+
+    /// Signed out of NetBird: its server, keys and rules go.
+    pub fn without_netbird(self) -> Home {
+        Home {
+            netbird: false,
+            nb_management_url: None,
+            nb_setup_key: None,
+            nb_new: false,
+            nb_private_key: None,
+            nb_browser_sign_in: None,
+            nb_sign_in_host: None,
+            nb_sign_in_app: None,
+            nb_host: None,
+            nb_suffix_allowed: None,
+            nb_dns: vec![],
+            nb_refused: false,
+            nb_filter: vec![],
+            ..self
+        }
+    }
+
+    /// Which NetBird account (server and device) this is, without the key itself; none when signed out.
+    pub fn nb_account(&self) -> Option<String> {
+        let (url, key) = (self.nb_management_url.as_ref()?, self.nb_private_key.as_ref()?);
+        Some(Sha256::digest(format!("{url}\n{key}")).iter().take(12).map(|b| format!("{b:02x}")).collect())
     }
 }
 
@@ -690,7 +812,7 @@ pub struct TsDnsServer {
 }
 
 /// One of the user's *Local names*: names ending in `names` are answered by `server`, through `via` ("ts" = Tailscale,
-/// "wg" = the home WireGuard tunnel). [`crate::dns_rules`] says what a rule may hold.
+/// "nb" = NetBird, "wg" = the home WireGuard tunnel). [`crate::dns_rules`] says what a rule may hold.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DnsRule {
@@ -725,6 +847,9 @@ pub struct Prefs {
     /// "Use your tailnet's rules": the tailnet's own DNS rules ([`Home::ts_dns`]) apply too, as Tailscale does by default.
     #[serde(skip_serializing_if = "is_true")]
     pub tailnet_dns: bool,
+    /// "Use your NetBird network's rules": the same for NetBird's ([`Home::nb_dns`]).
+    #[serde(skip_serializing_if = "is_true")]
+    pub netbird_dns: bool,
     /// With Direct as the default, ping goes out on the normal connection even while an app is on a VPN.
     #[serde(skip_serializing_if = "is_default")]
     pub direct_ping: bool,
@@ -749,6 +874,7 @@ impl Default for Prefs {
             filter: Filter::default(),
             dns_rules: vec![],
             tailnet_dns: true,
+            netbird_dns: true,
             direct_ping: false,
         }
     }
@@ -1076,6 +1202,9 @@ impl CarriesDefault {
         }
     }
 }
+
+/// A route's exit node of one network.
+pub type Node = fn(&Route) -> Option<&String>;
 
 impl Setup {
     /// The setup of a new install (or of a reset): the current format, and [`Setup::pristine`].
@@ -1558,6 +1687,7 @@ impl Setup {
                 Some(format!("{name} can go through a route that goes straight to its server only"))
             }
             _ if e.ts_exit.is_some() => Some(format!("{name} can't go through a Tailscale exit node")),
+            _ if e.nb_exit.is_some() => Some(format!("{name} can't go through a NetBird exit node")),
             _ if r.via_native && !(same_provider && provider.is_some_and(|p| p.native_hop())) => {
                 Some("One-tunnel multi-hop needs two routes of the same provider that offers it".into())
             }
@@ -1708,10 +1838,10 @@ impl Setup {
         }
     }
 
-    /// The active route whose Tailscale exit node is used, as Tailscale has one at a time: the default route, else the
-    /// first; one that can't run for its Via only when no other is there.
-    pub fn exit_route(&self) -> Option<&Route> {
-        let exits: Vec<&Route> = self.active_routes().into_iter().filter(|r| r.ts_exit.is_some()).collect();
+    /// The active route whose exit node of one network is used (`node` gives a route's), as Tailscale and NetBird each have
+    /// one at a time: the default route, else the first; one that can't run for its Via only when no other is there.
+    pub fn exit_route(&self, node: Node) -> Option<&Route> {
+        let exits: Vec<&Route> = self.active_routes().into_iter().filter(|r| node(r).is_some()).collect();
         let able: Vec<&Route> = exits.iter().copied().filter(|r| self.via_problem(r).is_none()).collect();
         let of = if able.is_empty() { exits } else { able };
         of.iter().find(|r| r.id == self.default_route).or(of.first()).copied()
@@ -1720,18 +1850,31 @@ impl Setup {
     /// The active routes on another exit node than the one used, with why each is blocked: never sent out through that one.
     /// From the setup alone, so the link picker and the compiler always agree.
     pub fn other_nodes(&self) -> IndexMap<String, String> {
-        let Some(used) = self.exit_route() else { return IndexMap::new() };
-        let why = |r: &Route| {
-            let (used, name) = (used.name(), r.name());
-            format!("Tailscale uses one exit node at a time, now the one of {used}. Choose the same node for {name}")
-        };
-        let other = |r: &&Route| r.ts_exit.is_some() && r.ts_exit != used.ts_exit;
-        self.active_routes().into_iter().filter(other).map(|r| (r.id.clone(), why(r))).collect()
+        let networks: [(&str, Node); 2] = [("Tailscale", |r| r.ts_exit.as_ref()), ("NetBird", |r| r.nb_exit.as_ref())];
+        let mut others = IndexMap::new();
+        for (network, node) in networks {
+            let Some(used) = self.exit_route(node) else { continue };
+            for r in self.active_routes().into_iter().filter(|r| node(r).is_some() && node(r) != node(used)) {
+                let (used, name) = (used.name(), r.name());
+                others.insert(
+                    r.id.clone(),
+                    format!(
+                        "{network} uses one exit node at a time, now the one of {used}. Choose the same node for {name}"
+                    ),
+                );
+            }
+        }
+        others
     }
 
     /// The Tailscale exit node in use, if any active route goes out through one.
     pub fn ts_exit(&self) -> Option<String> {
-        self.exit_route()?.ts_exit.clone()
+        self.exit_route(|r| r.ts_exit.as_ref())?.ts_exit.clone()
+    }
+
+    /// The NetBird exit node in use, if any active route goes out through one.
+    pub fn nb_exit(&self) -> Option<String> {
+        self.exit_route(|r| r.nb_exit.as_ref())?.nb_exit.clone()
     }
 
     /// Tailscale runs for home access or for an exit-node route.
@@ -1739,15 +1882,22 @@ impl Setup {
         self.home.tailscale || self.ts_exit().is_some()
     }
 
+    /// NetBird runs for its peers and networks or for an exit-node route, once it can sign in.
+    pub fn netbird(&self) -> bool {
+        self.home.netbird_ready() && (self.home.netbird || self.nb_exit().is_some())
+    }
+
     /// Nothing goes through a VPN or is blocked (Direct default, no app or website on anything else, no home tunnel):
     /// running protects nothing. Tailscale counts for nothing while it is signed out or stopped (`ts_down`), and the home
-    /// tunnel while a trusted Wi-Fi takes all of it (`home_paused`: it pauses now).
+    /// tunnel while a trusted Wi-Fi takes all of it (`home_paused`: it pauses now). NetBird counts once its server took
+    /// this computer.
     pub fn direct_only(&self, ts_down: bool, home_paused: bool) -> bool {
         self.default_route == DIRECT
             && self.apps.values().all(|v| v == DIRECT)
             && crate::sites::applied(self, None).values().all(|v| *v == DIRECT)
             && self.home.wg.as_ref().is_none_or(|w| home_paused && crate::compiler::pauses_in_full(w))
             && (!self.home.tailscale || ts_down)
+            && !(self.home.netbird && self.home.netbird_ready() && !self.home.nb_new && !self.home.nb_refused)
     }
 
     /// `provider`'s page setting `key`, or its default.
@@ -1777,12 +1927,34 @@ impl Setup {
             && r.filter.unwrap_or_else(|| self.opt(&r.loc.provider, crate::providers::PROTECT).as_deref() == Some("on"))
     }
 
+    /// This setup in the format it is saved in: [`WITH_NETBIRD`] while it holds something of NetBird an earlier build would
+    /// misread or drop. A server address left after signing out isn't: that build reads it as nothing.
+    pub fn stamped(self) -> Setup {
+        let h = &self.home;
+        let netbird = h.netbird
+            || h.nb_setup_key.is_some()
+            || h.nb_private_key.is_some()
+            || self.routes.iter().any(|r| r.nb_exit.is_some())
+            || self.prefs.dns_rules.iter().any(|r| r.via == crate::dns_rules::VIA_NB);
+        let version = match self.version {
+            VERSION | WITH_NETBIRD => {
+                if netbird {
+                    WITH_NETBIRD
+                } else {
+                    VERSION
+                }
+            }
+            older => older,
+        };
+        Setup { version, ..self }
+    }
+
     /// Brings an older save to [`VERSION`].
     pub fn migrated(&self) -> Setup {
         let mut s = if self.version < 1 { self.carry_previews() } else { self.clone() };
         // The tailnet's rules would change where some names of a setup from before them go: off until the user says so.
         s.prefs.tailnet_dns &= self.version >= 2;
-        Setup { version: VERSION, ..s }
+        Setup { version: self.version.max(VERSION), ..s }
     }
 
     /// The previews kept Threat Protection Lite in [`Prefs`] (it now lives on NordVPN's page) and a custom DNS server for
@@ -1878,6 +2050,9 @@ pub enum Link {
     /// Goes out through the built-in Tailscale client's exit node.
     #[serde(rename = "app.unbraid.data.TsLink")]
     Ts { server: Server },
+    /// Goes out through the built-in NetBird client's exit node: `server.host` is its network ID.
+    #[serde(rename = "app.unbraid.data.NbLink")]
+    Nb { server: Server },
 }
 
 /// The other ways to a WireGuard server that its provider gives: its disguises, and its own multi-hop.
@@ -1917,7 +2092,8 @@ impl Link {
             | Link::Ss { server, .. }
             | Link::Forti { server, .. }
             | Link::Socks5 { server, .. }
-            | Link::Ts { server } => server,
+            | Link::Ts { server }
+            | Link::Nb { server } => server,
         }
     }
 

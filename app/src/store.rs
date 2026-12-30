@@ -4,7 +4,7 @@
 
 use crate::error::{Error, Result};
 use crate::keyring::Ask;
-use crate::model::{CarriesDefault, Country, Link, Setup, VERSION};
+use crate::model::{CarriesDefault, Country, Home, Link, Setup, VERSION, WITH_NETBIRD};
 use crate::providers::{Provider, encode, expressvpn, ivpn, key_provider, mullvad, nord, pia, proton, windscribe};
 use crate::ts_login::SignIn;
 use crate::updates::Updates;
@@ -28,6 +28,7 @@ pub type KeySource = Box<dyn Fn(Ask) -> Result<[u8; 32]> + Send + Sync>;
 
 pub const SETUP: &str = "setup.bin";
 const ACCOUNTS: &str = "accounts.bin";
+const NB_MAP: &str = "netbird.bin";
 const TS_NODE: &str = "tailscale.used";
 
 /// In a saved tunnel's record: the [`fingerprint`] of the account that selected it.
@@ -254,7 +255,7 @@ impl Store {
         }
         let Some(text) = self.unseal(SETUP)? else { return Ok(None) };
         let format: Format = serde_json::from_str(&text).map_err(|_| Trouble::File(SETUP))?;
-        if format.version > VERSION.into() {
+        if format.version > WITH_NETBIRD.into() {
             return Err(Trouble::Newer);
         }
         let setup: Setup = serde_json::from_str(&text).map_err(|_| Trouble::File(SETUP))?;
@@ -312,7 +313,17 @@ impl Store {
         if !self.locked() {
             return true; // they opened meanwhile: nothing to reset
         }
-        self.remove(&[SETUP, ACCOUNTS, "token.bin", "nlk.bin", "servers.json", "tssuffix", "expiry", "cache.db"]);
+        self.remove(&[
+            SETUP,
+            ACCOUNTS,
+            "token.bin",
+            "nlk.bin",
+            "servers.json",
+            "tssuffix",
+            "expiry",
+            "cache.db",
+            NB_MAP,
+        ]);
         self.remove_copies();
         if self.sealed() {
             return false;
@@ -459,10 +470,13 @@ impl Store {
             let gone = s.routes.iter().map(|r| r.id.clone()).filter(|id| new.route(Some(id)).is_none()).collect();
             let mut new = new.tidy(&gone).proxies_direct().after(s);
             new.home = std::mem::take(&mut new.home).trust_following(&s.home);
+            let servers = new.prefs.filter.servers();
+            let netbird = new.home.netbird && new.home.netbird_ready();
+            new.home.nb_filter.retain(|ip| netbird && servers.iter().any(|d| d.ip == *ip));
             let applies =
                 self.reserved.lock().unwrap().values().all(|going| new.refuses_removing(&going(&new), "").is_none());
             if applies {
-                *s = new;
+                *s = new.stamped();
             } else {
                 self.held_back.store(true, Ordering::SeqCst);
             }
@@ -689,6 +703,22 @@ impl Store {
         }
     }
 
+    /// What a running NetBird last said for `account` ([`Home::nb_account`]), so the next start has its networks from the
+    /// first packet. Sealed: it lists the devices of a private network.
+    pub fn nb_map(&self, account: &str) -> Option<String> {
+        let text = self.unseal(NB_MAP).ok()??;
+        let (of, status) = text.split_once('\n')?;
+        (of == account).then(|| status.to_string())
+    }
+
+    pub fn save_nb_map(&self, account: &str, status: &str) -> bool {
+        self.seal(NB_MAP, &format!("{account}\n{status}"))
+    }
+
+    pub fn drop_nb_map(&self) {
+        self.remove(&[NB_MAP]);
+    }
+
     /// Notes `node` as [`Store::ts_node`].
     pub fn set_ts_node(&self, node: Option<SignIn>) {
         match node {
@@ -781,9 +811,13 @@ impl Store {
             let mut s = s.clone();
             s.home.ts_auth_key = None;
             s.home.ts_dns = None;
+            // NetBird's identity too: nothing signs this computer in again. The server stays chosen, as Tailscale's does.
+            let server = s.home.nb_management_url.clone();
+            s.home = Home { nb_management_url: server, ..s.home.without_netbird() };
             s
         });
         self.set_ts_suffix(None);
+        self.drop_nb_map();
         self.remove(&["expiry", "cache.db"]); // expiry: left by older versions
         self.remove_copies();
     }
@@ -1489,11 +1523,58 @@ mod tests {
         assert!(s.reopen() && s.current().routes.len() == 2);
     }
 
+    /// NetBird's settings take the newer format, and a setup without any goes back to the one earlier versions open. A
+    /// filter server reached through it is remembered until the server or NetBird's switch changes.
+    #[test]
+    fn only_netbird_is_saved_in_the_newer_format() {
+        use crate::model::{Filter, OWN};
+        let dir = tempfile::tempdir().unwrap();
+        let ip = "192.168.77.53";
+        let filter = |ip: &str| Filter { id: Some(OWN.into()), value: ip.into(), routes: true, ..Filter::default() };
+        let home = Home {
+            netbird: true,
+            nb_management_url: Some("https://nb.example.org".into()),
+            nb_private_key: Some("key".into()),
+            nb_filter: vec![ip.into()],
+            ..Home::default()
+        };
+        let mut with = Setup { version: VERSION, home: home.clone(), ..Setup::default() };
+        with.prefs.filter = filter(ip);
+        let s = store(dir.path());
+        assert!(s.update(|_| with.clone()));
+        let s = store(dir.path());
+        assert_eq!(None, *s.unreadable.borrow());
+        assert_eq!((WITH_NETBIRD, vec![ip.to_string()]), (s.current().version, s.current().home.nb_filter));
+        let mut other = with.clone();
+        other.prefs.filter = filter("192.168.77.1");
+        let off = Setup { home: Home { netbird: false, ..home }, ..with.clone() };
+        for changed in [other, off] {
+            assert!(s.update(|_| with.clone()) && s.update(|_| changed));
+            assert!(s.current().home.nb_filter.is_empty());
+        }
+        assert!(s.update(|_| Setup { version: VERSION, ..Setup::default() }));
+        assert_eq!(VERSION, store(dir.path()).current().version);
+    }
+
+    /// The networks NetBird reported open for the account they are of alone, and go with a sign-out.
+    #[test]
+    fn netbirds_networks_belong_to_an_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        assert!(s.save_nb_map("one", "{\n\"routes\":[\"192.168.77.0/24\"]}"));
+        assert!(!String::from_utf8_lossy(&fs::read(dir.path().join(NB_MAP)).unwrap()).contains("192.168"));
+        let s = store(dir.path());
+        assert_eq!(Some("{\n\"routes\":[\"192.168.77.0/24\"]}"), s.nb_map("one").as_deref());
+        assert_eq!(None, s.nb_map("two"));
+        s.drop_nb_map();
+        assert_eq!(None, s.nb_map("one"));
+    }
+
     /// Settings saved by a newer version, even in a shape this one can't read, are not opened: kept as they are.
     #[test]
     fn newer_format_is_refused_and_kept() {
         for next in [
-            format!(r#"{{"routes":[],"defaultRoute":"nl","version":{},"futureField":true}}"#, VERSION + 1),
+            format!(r#"{{"routes":[],"defaultRoute":"nl","version":{},"futureField":true}}"#, WITH_NETBIRD + 1),
             format!(r#"{{"routes":{{"nl":1}},"version":{}}}"#, i64::from(i32::MAX) + 1),
         ] {
             let dir = tempfile::tempdir().unwrap();

@@ -1596,6 +1596,8 @@ impl Ui {
                             keyless: false,
                             ts_exit: None,
                             ts_name: None,
+                            nb_exit: None,
+                            nb_name: None,
                             own: None,
                             filter,
                             ..r.clone()
@@ -1867,6 +1869,8 @@ impl Ui {
                     keyless: false,
                     ts_exit: None,
                     ts_name: None,
+                    nb_exit: None,
+                    nb_name: None,
                     own: None,
                     ..r.clone()
                 },
@@ -1940,7 +1944,8 @@ impl Ui {
         self.signed_in.send_replace(true);
     }
 
-    /// Renames one of the user's own servers (WireGuard, OpenVPN, Shadowsocks, Tailscale exit); a saved one everywhere.
+    /// Renames one of the user's own servers (WireGuard, OpenVPN, Shadowsocks, Tailscale or NetBird exit); a saved one
+    /// everywhere.
     pub fn rename_route(&self, id: &str, name: &str) {
         if let Some(own) = self.store.current().route(Some(id)).and_then(|r| r.own.clone()) {
             return self.rename_server(&own, name);
@@ -1954,6 +1959,7 @@ impl Ui {
             for r in s.routes.iter_mut().filter(|r| r.id == id) {
                 name_all(&n, &mut r.wg, &mut r.ovpn, &mut r.ss, &mut r.forti, &mut r.socks5);
                 r.ts_name = r.ts_exit.as_ref().map(|_| n.clone());
+                r.nb_name = r.nb_exit.as_ref().map(|_| n.clone());
             }
             s
         });
@@ -2116,7 +2122,11 @@ impl Ui {
     /// being chosen (Tailscale uses one exit node at a time, and the live one must not change before Use).
     pub fn ts_lock(&self, ip: &str) -> Option<Route> {
         self.draft()?;
-        self.store.current().exit_route().filter(|r| straight_exit(r) && r.ts_exit.as_deref() != Some(ip)).cloned()
+        self.store
+            .current()
+            .exit_route(|r| r.ts_exit.as_ref())
+            .filter(|r| straight_exit(r) && r.ts_exit.as_deref() != Some(ip))
+            .cloned()
     }
 
     /// Why exit node `ip` can't be what `target` goes out through ([`Ui::add_ts_exit`]): the route goes through another
