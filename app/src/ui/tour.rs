@@ -212,6 +212,9 @@ pub enum TourStop {
     About,
 }
 
+/// The Apps stop's words, whether or not the apps are listed yet.
+const PICK_ROUTE: &str = "Click an app. Direct skips the VPN. Block stops internet access while connected.";
+
 impl TourStop {
     pub const ALL: [TourStop; 9] = [
         TourStop::Power,
@@ -251,14 +254,14 @@ impl TourStop {
 
     pub fn body(self) -> String {
         match self {
-            TourStop::Power => "Click to connect. Click again to pause or disconnect. Green is protected, orange paused, red off.".into(),
+            TourStop::Power => "Click to connect. Click again to pause or disconnect. The title says Protected, Paused or Unprotected. Block counts as protection too. With everything on Direct and no home tunnel it says Connected.".into(),
             TourStop::DefaultRoute => "Every app goes here unless you give it its own route. Click it to change the location.".into(),
-            TourStop::AddRoute => "The + button adds a route: your provider's countries, or your own servers and Tailscale. It saves profiles too, and a profile can switch by itself on Wi-Fi or cable.".into(),
-            TourStop::AppsList => "Click any app to pick its route. Direct skips the VPN, Block gives it no connection at all. Apps you move show on Routes.".into(),
-            TourStop::Websites => "Give a website its own route, in any browser. Its route beats the app's. Block works here too.".into(),
+            TourStop::AddRoute => "The + button adds a route: your provider's countries, or your own servers, Tailscale and NetBird. It saves profiles too, and a profile can switch by itself on Wi-Fi or cable.".into(),
+            TourStop::AppsList => format!("{PICK_ROUTE} Apps you move show on Routes."),
+            TourStop::Websites => format!("In apps that pass through {APP}, a website's own route beats the app's. Block works here too."),
             TourStop::StatsIntro => "Data per app, website and route, flows and speed tests. Off until you turn it on. Statistics stay on this computer; M-Lab publishes speed test results.".into(),
-            TourStop::Connections => "Sign in to more providers, or import WireGuard, OpenVPN and Shadowsocks servers.".into(),
-            TourStop::LocalHome => "Printers and casting stay reachable. Reach home through Tailscale or your router's WireGuard.".into(),
+            TourStop::Connections => "Sign in to more providers, or import servers. Tailscale and NetBird have their own pages in Settings.".into(),
+            TourStop::LocalHome => "Check access to printers and casting. Reach home through Tailscale, NetBird or your router's WireGuard.".into(),
             TourStop::About => format!("The tray icon works without opening {APP}. Replay this tour here, in About & support."),
         }
     }
@@ -292,7 +295,7 @@ pub fn view(step: usize, apps_shown: bool) -> TourView {
         overline: format!("{} · {} / {n}", PAGES[stop.tab()].to_uppercase(), step + 1),
         title: stop.title().into(),
         body: if stop == TourStop::AppsList && !apps_shown {
-            "Show my apps lists them here. Click any app to pick its route. Direct skips the VPN, Block gives it no connection at all.".into()
+            format!("Show my apps lists them here. {PICK_ROUTE}")
         } else {
             stop.body()
         },
@@ -434,7 +437,7 @@ mod tests {
         assert_eq!(last, view(99, true));
         assert_eq!("APPS · 4 / 9", view(3, true).overline);
         assert_eq!(
-            "Show my apps lists them here. Click any app to pick its route. Direct skips the VPN, Block gives it no connection at all.",
+            "Show my apps lists them here. Click an app. Direct skips the VPN. Block stops internet access while connected.",
             view(3, false).body
         );
         assert_eq!(TourStop::AppsList.body(), view(3, true).body);
