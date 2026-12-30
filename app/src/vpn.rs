@@ -10,9 +10,11 @@ use crate::clock::elapsed_realtime;
 use crate::compiler::{self, Input, MISSING_DEFAULT, NB_TAG, NbNames, NbNets, TS_TAG, nb_home};
 use crate::engine::{self, Engine};
 use crate::engine_api::daemon::TailscaleEndpointStatus;
+use crate::engine_api::unbraid::TailnetInbound;
 use crate::error::{Error, Result};
 use crate::fake_pool::{self, Step};
 use crate::health::{self, Moves, Streak};
+use crate::inbound::{self, Incoming, Node};
 use crate::let_out::{self, LetOut};
 use crate::limits::{self, Counts};
 use crate::link_picker::{self, Picked};
@@ -81,6 +83,8 @@ pub struct VpnState {
     pub ts_targets: Vec<TsNode>,
     /// The tailnet's devices, while Tailscale runs.
     pub ts_devices: Option<Arc<TsDirectory>>,
+    /// Whether the tailnet's devices reach this computer now ([`crate::inbound`]).
+    pub incoming: Incoming,
     /// The built-in NetBird client, while it runs.
     pub nb: Option<NbStatus>,
     /// While paused: when the connection comes back (epoch ms), 0 = only when resumed by hand.
@@ -123,6 +127,7 @@ impl VpnState {
     fn restarted(&mut self, engine: i32) {
         self.engine = engine;
         self.ts_login_url = None; // that of the engine before, which Tailscale has forgotten
+        self.incoming = Incoming::Shut;
         self.unchecked();
     }
 
@@ -179,6 +184,8 @@ pub struct Live {
     pub ts_try: watch::Sender<Option<SignIn>>,
     /// The browser that connects directly until Tailscale is signed in, by the user's own yes ([`let_out`]).
     pub let_out: watch::Sender<Option<LetOut>>,
+    /// The engine may have incoming connections open: set before it is asked to ([`inbound::watch`]).
+    pub let_in: AtomicBool,
     /// The network the computer is on ([`crate::networks`]).
     pub network: watch::Sender<networks::Status>,
     /// The switch of profiles by network.
@@ -474,6 +481,8 @@ enum Msg {
     Netbird(i32, NbAsk, String),
     /// A step of the connection's work done elsewhere ([`locked`]).
     Locked(Box<dyn FnOnce(&mut Session) + Send>),
+    /// Incoming connections were closed, or may be opened now ([`inbound::watch`]).
+    LetIn,
 }
 
 static INBOX: OnceLock<Inbox> = OnceLock::new();
@@ -730,6 +739,13 @@ struct Session {
     ts_login_pending: bool,
     /// Whether the running engine was last told to take files from the tailnet; none = not told, or it didn't answer.
     receiving: Option<bool>,
+    /// The node the running engine last named as its own.
+    node: Option<Node>,
+    /// The engine start and the node incoming connections were opened for, and whether the engine has said so since; none
+    /// once they were closed.
+    let_in: Option<((i32, Node), bool)>,
+    /// The node, or none, a reload was asked for so that the engine runs with it: once for each.
+    let_in_asked: Option<Option<Node>>,
     /// How many ports Automatic has moved past on this network ([`link_picker::ported`]).
     port_step: link_picker::Steps,
     /// The network `port_step` was learned on.
@@ -791,12 +807,17 @@ impl Session {
             refusals: IndexMap::new(),
             ts_login_pending: false,
             receiving: None,
+            node: None,
+            let_in: None,
+            let_in_asked: None,
             port_step: IndexMap::new(),
             port_net: None,
         }
     }
 
     async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Msg>) {
+        let me = self.me.clone();
+        tokio::spawn(inbound::watch(self.store.clone(), self.live, self.engine, move || _ = me.send(Msg::LetIn)));
         while let Some(m) = inbox.recv().await {
             let n = match &m {
                 Msg::Cmd(Cmd::Start(n) | Cmd::Stop(n) | Cmd::Pause(n, _)) => {
@@ -868,7 +889,94 @@ impl Session {
                 }
             }
             Msg::Locked(f) => f(self),
+            Msg::LetIn => self.let_in = None,
         }
+        self.let_in().await;
+    }
+
+    /// Lets the tailnet's devices in ([`crate::inbound`]) if the user wants that and the engine runs what is saved, whatever
+    /// was handled last. The only place that opens. A choice or an address the engine wasn't started with takes a reload.
+    async fn let_in(&mut self) {
+        if self.phase() != Phase::On || self.hold.is_some() {
+            return;
+        }
+        if let Some(node) = self.node.clone().filter(|_| self.store.incoming.borrow().is_some()) {
+            let store = self.store.clone();
+            blocking(move || store.incoming_node(&node)).await;
+        }
+        let wanted = self.inbound_node();
+        let Some(ran) = self.last_input.as_ref().map(|i| i.inbound.clone()) else { return };
+        if ran != wanted {
+            if self.let_in_asked.as_ref() != Some(&wanted) {
+                self.let_in_asked = Some(wanted);
+                let _ = self.me.send(Msg::Reload(Reload::default()));
+            }
+            return;
+        }
+        self.let_in_asked = None;
+        let Some(to) = wanted.map(|node| (self.starts, node)) else { return };
+        if self.let_in.as_ref().is_some_and(|(open, _)| *open == to) || !self.may_let_in() {
+            return;
+        }
+        self.live.let_in.store(true, Ordering::SeqCst);
+        let arm = match self.engine.next_tailnet_inbound_arm().await {
+            Ok(arm) if arm.instance != 0 => arm,
+            Ok(_) => return,
+            Err(e) => return log::w(TAG, &format!("incoming connections: {}", redact::log(&e))),
+        };
+        // Looked at only now: whatever changes from here on closes, and this arm with it.
+        let (true, Some(ran)) = (self.may_let_in(), self.last_input.clone()) else { return };
+        let saved = self.store.current();
+        let lists = blocking(move || {
+            let own = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned());
+            inbound::allowed(&ran, &saved, own, apps::matchers)
+        })
+        .await;
+        let node = to.1.clone();
+        let request = TailnetInbound {
+            arm: arm.arm,
+            instance: arm.instance,
+            stable_id: node.id,
+            user_id: node.user,
+            addresses: node.ips,
+            ..lists
+        };
+        match self.engine.open_tailnet_inbound(request).await {
+            Ok(true) => self.let_in = Some((to, false)),
+            Ok(false) => {}
+            Err(e) => log::w(TAG, &format!("incoming connections: {}", redact::log(&e))),
+        }
+    }
+
+    /// The engine runs exactly what is saved, for the node chosen, and nobody asked to stop it.
+    fn may_let_in(&self) -> bool {
+        self.live.asked.borrow().is_none_or(|a| a.on)
+            && self.applied.as_ref() == Some(&self.store.current())
+            && self.applied_accounts == self.store.current_accounts()
+            && self.last_input.as_ref().is_some_and(|i| i.inbound == self.inbound_node())
+            && !self.reduced()
+    }
+
+    /// The node devices are let in for, once its address is known.
+    fn inbound_node(&self) -> Option<Node> {
+        self.store.incoming.borrow().clone().filter(|n| n.ipv4().is_some())
+    }
+
+    /// What the engine says of this computer in the tailnet, and of incoming connections.
+    fn note_node(&mut self, ep: &TailscaleEndpointStatus) {
+        self.node = Node::of(ep);
+        let ip = self.node.as_ref().map(|n| n.ipv4().map(str::to_string));
+        let now = match ip {
+            Some(None) => Incoming::NoIpv4,
+            Some(Some(ip)) if ep.inbound == inbound::OPEN => Incoming::Open(ip),
+            _ => Incoming::Shut,
+        };
+        // Shut by the engine itself, not while Tailscale only pauses: opened again.
+        let open = matches!(now, Incoming::Open(_));
+        if self.node.is_some() && self.let_in.take_if(|(_, said)| *said && !open).is_none() {
+            self.let_in.iter_mut().for_each(|(_, said)| *said |= open);
+        }
+        self.live.state.send_modify(|v| v.incoming = now);
     }
 
     fn phase(&self) -> Phase {
@@ -1014,6 +1122,7 @@ impl Session {
         self.engine_up.store(true, Ordering::SeqCst);
         *live.tcp_only.write().unwrap() = tcp_only;
         self.last_good = Some(json);
+        self.node = None;
         self.receiving = None; // its service may be a new one, whose switch is on
         self.receive_files(!self.store.current().home.ts_receive_off).await;
         Ok(())
@@ -1066,6 +1175,7 @@ impl Session {
             self.last_input = Some(input);
         } else if let Some(last) = &mut self.last_input {
             last.ts_login_app = input.ts_login_app; // one that changed no rule needs no restart
+            last.inbound = input.inbound; // nor does an IPv6 address
         }
         *self.live.tunnel_dns.write().unwrap() = compiler::probe_dns(&json).unwrap_or_default();
         let mut tags = compiler::shared(setup, &link_picker::ported(setup, links, &self.port_step), &blocked)?;
@@ -1124,6 +1234,7 @@ impl Session {
             ts_login_pending: self.ts_login_pending,
             ts_login_app: self.let_out_now(),
             nb_nets: self.nb_map(setup),
+            inbound: self.inbound_node(),
             ..Input::new(
                 setup.clone(),
                 link_picker::ported(setup, links, &self.port_step),
@@ -1219,7 +1330,8 @@ impl Session {
         // What ran, but never with tailnet DNS authority, a DNS rule or a sign-in way around the exit that was taken
         // back since, nor receiving files again, nor plain or straight where a disguise or a Via is asked for since,
         // nor a server from a list turned off since: that route waits blocked for the next change. Nor as a NetBird
-        // account signed out of or replaced since, nor with a way out to a sign-in page that is closed.
+        // account signed out of or replaced since, nor with a way out to a sign-in page that is closed, nor with a way in
+        // that was closed.
         let saved = self.store.current();
         let exposed = self.taken_back(&last);
         let (stale, nb_filter) = (self.stale_nb(&last), compiler::nb_filter(&last));
@@ -1247,6 +1359,7 @@ impl Session {
             fake_block,
             ts_login_pending,
             ts_login_app,
+            inbound: last.inbound.take().filter(|_| self.store.incoming.borrow().is_some()),
             ..last
         };
         let Ok(json) = compile(&input, &self.own).await else { return failed(self) };
@@ -2073,9 +2186,11 @@ impl Session {
     fn leave_tailscale(&mut self) {
         cancel(&mut self.ts);
         self.ts_login_pending = false;
+        self.node = None;
         self.live.let_out.send_replace(None);
         self.live.state.send_modify(|v| {
             (v.ts_login_url, v.ts_state, v.ts_suffix, v.ts_devices) = (None, None, None, None);
+            v.incoming = Incoming::Shut;
             v.ts_files = false;
             v.ts_exit_nodes.clear();
             v.ts_targets.clear();
@@ -2086,6 +2201,7 @@ impl Session {
     async fn tailscale(&mut self, ep: &TailscaleEndpointStatus, rules: Option<TailnetDns>) {
         let (targets, nodes) = (ts_devices::send_targets(ep), ts_devices::exit_nodes(ep));
         let devices = ts_devices::directory(ep).map(Arc::new);
+        self.note_node(ep);
         let running = ep.backend_state == "Running";
         let suffix = compiler::ts_suffix(Some(&ep.magic_dns_suffix));
         let stored = self.store.ts_suffix();
@@ -2419,6 +2535,7 @@ impl Session {
         self.rejected = None;
         self.last_good = None;
         self.last_input = None;
+        (self.node, self.let_in, self.let_in_asked) = (None, None, None);
         self.links.clear();
         self.applied_accounts.clear();
         self.forget_running();
@@ -3087,7 +3204,9 @@ pub mod home_pause {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DIRECT, DnsRule, FortiProfile, Home, Location, Prefs, Profile, SsProfile, WgPeer};
+    use crate::engine_api::daemon::TailscalePeer;
+    use crate::engine_api::unbraid::TailnetInboundArm;
+    use crate::model::{BLOCK, DIRECT, DnsRule, FortiProfile, Home, Location, Prefs, Profile, SsProfile, WgPeer};
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -5506,6 +5625,259 @@ mod tests {
         switch(&mut s, false).await;
         assert_eq!((3, Some(true), false), now(&s));
         s.on(Msg::Quit(std::sync::mpsc::channel().0)).await;
+    }
+
+    // ---- Incoming connections ----
+
+    type Meanwhile = Box<dyn FnOnce() + Send>;
+
+    /// The engine's side of incoming connections, as [`crate::engine::Tailnet`] has it: every close makes the arms taken
+    /// before it worthless.
+    #[derive(Default)]
+    struct WayIn {
+        arm: std::sync::atomic::AtomicU64,
+        opened: Mutex<Vec<TailnetInbound>>,
+        open: AtomicBool,
+        fails: AtomicBool,
+        closed: tokio::sync::Notify,
+        /// What happens just before an arm is taken, and just after.
+        before: Mutex<Option<Meanwhile>>,
+        after: Mutex<Option<Meanwhile>>,
+    }
+
+    impl engine::Tailnet for WayIn {
+        fn next(&self) -> TailnetInboundArm {
+            let run = |job: &Mutex<Option<Meanwhile>>| {
+                if let Some(f) = job.lock().unwrap().take() {
+                    f();
+                }
+            };
+            run(&self.before);
+            let arm = self.arm.load(Ordering::SeqCst);
+            run(&self.after);
+            TailnetInboundArm { arm, instance: 1 }
+        }
+
+        fn open(&self, r: TailnetInbound) -> bool {
+            let takes = r.arm == self.arm.load(Ordering::SeqCst);
+            if takes {
+                self.open.store(true, Ordering::SeqCst);
+                self.opened.lock().unwrap().push(r);
+            }
+            takes
+        }
+
+        fn close(&self) -> std::result::Result<(), tonic::Status> {
+            if self.fails.swap(false, Ordering::SeqCst) {
+                return Err(tonic::Status::deadline_exceeded("busy"));
+            }
+            self.arm.fetch_add(1, Ordering::SeqCst);
+            self.open.store(false, Ordering::SeqCst);
+            self.closed.notify_one();
+            Ok(())
+        }
+    }
+
+    impl WayIn {
+        fn is_open(&self) -> bool {
+            self.open.load(Ordering::SeqCst)
+        }
+
+        fn times(&self) -> usize {
+            self.opened.lock().unwrap().len()
+        }
+
+        async fn shut(&self, what: &str) {
+            let end = tokio::time::timeout(Duration::from_secs(5), async {
+                while self.is_open() {
+                    self.closed.notified().await;
+                }
+            });
+            assert!(end.await.is_ok(), "{what}: still open");
+        }
+    }
+
+    fn this_computer(ip: &str) -> Node {
+        Node { id: "n1".into(), user: 7, ips: vec![ip.into(), "fd7a:115c:a1e0::5".into()] }
+    }
+
+    /// Tailscale's status, with incoming connections open or not.
+    fn says(s: &Session, state: &str, ip: &str, open: bool) -> Msg {
+        let node = this_computer(ip);
+        let me = TailscalePeer { stable_id: node.id, tailscale_i_ps: node.ips, ..Default::default() };
+        let status = TailscaleEndpointStatus {
+            backend_state: state.into(),
+            self_: Some(me),
+            self_user_id: node.user,
+            inbound: if open { inbound::OPEN } else { 0 },
+            ..Default::default()
+        };
+        Msg::Tailscale(s.session, Box::new(status), None)
+    }
+
+    /// A connection that runs what is saved, with devices let in and the engine told so.
+    async fn letting_in(dir: &Path) -> (Session, mpsc::UnboundedReceiver<Msg>, Arc<WayIn>) {
+        let way = Arc::new(WayIn::default());
+        let mut engine = Engine::new(&dir.join("engine.sock"), &dir.join("unbraid-engine"), dir);
+        engine.tailnet = Some(way.clone());
+        let (mut s, inbox) = session_on(dir, engine);
+        let mut setup = Setup {
+            routes: vec![Route::new("nl", Location::of("nord")), Route::new("us", Location::of("nord"))],
+            default_route: "nl".into(),
+            apps: [("mpv".to_string(), "us".to_string())].into(),
+            home: Home { tailscale: true, ..Home::default() },
+            ..Setup::default()
+        };
+        setup.profiles = vec![Profile {
+            name: "Work".into(),
+            default_route: "us".into(),
+            apps: IndexMap::new(),
+            sites: IndexMap::new(),
+            added: vec![],
+        }];
+        (s.starts, s.ts) = (1, Some(tokio::spawn(std::future::pending())));
+        connected(&mut s, &setup);
+        assert!(s.store.account("nord", Some("{}")));
+        s.applied_accounts = s.store.current_accounts();
+        s.store.set_ts_node(Some(SignIn::Browser));
+        assert!(s.store.set_incoming(true));
+        s.store.incoming_node(&this_computer("100.64.0.5"));
+        s.last_input = Some(Input { inbound: s.inbound_node(), ..crate::compiler::tests::input(&s.store.current()) });
+        s.applied = Some(s.store.current());
+        let me = s.me.clone();
+        tokio::spawn(inbound::watch(s.store.clone(), s.live, s.engine, move || _ = me.send(Msg::LetIn)));
+        let running = says(&s, "Running", "100.64.0.5", false);
+        s.on(running).await;
+        assert!(way.is_open() && way.times() == 1);
+        let open = says(&s, "Running", "100.64.0.5", true);
+        s.on(open).await;
+        assert_eq!(Incoming::Open("100.64.0.5".into()), s.live.state().incoming);
+        (s, inbox, way)
+    }
+
+    /// Everything that could change who may be reached closes incoming connections at once: here the connection's own task
+    /// never gets to it. They open again only once the engine runs what is saved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whatever_changes_closes_incoming_connections_at_once() {
+        type End = fn(&Session);
+        fn app(s: &Session, route: &str) {
+            s.store.update(|v| Setup { apps: [("mpv".to_string(), route.to_string())].into(), ..v.clone() });
+        }
+        let ends: [(&str, End); 9] = [
+            ("an app on Block", |s| app(s, BLOCK)),
+            ("an app on Direct", |s| app(s, DIRECT)),
+            ("the default on Block", |s| s.store.edit(|v| Setup { default_route: BLOCK.into(), ..v.clone() })),
+            ("a profile", |s| _ = s.store.update(|v| v.use_profile("Work"))),
+            ("a provider's sign-out", |s| _ = s.store.account("nord", None)),
+            ("Tailscale's sign-out", |s| s.store.set_ts_node(None)),
+            ("the switch", |s| _ = s.store.set_incoming(false)),
+            ("Reach your tailnet", |s| _ = s.store.update(|v| Setup { home: Home::default(), ..v.clone() })),
+            ("a stop or a pause", |s| _ = s.live.asked.send_replace(Some(Ask { n: 9, on: false }))),
+        ];
+        for (what, end) in ends {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, mut inbox, way) = letting_in(dir.path()).await;
+            end(&s);
+            way.shut(what).await;
+            assert!(matches!(inbox.recv().await, Some(Msg::LetIn)), "{what}");
+            assert_eq!(Incoming::Shut, s.live.state().incoming, "{what}");
+            // The engine still runs the setup before.
+            s.on(Msg::LetIn).await;
+            let shut = says(&s, "Running", "100.64.0.5", false);
+            s.on(shut).await;
+            assert_eq!((false, 1), (way.is_open(), way.times()), "{what}");
+        }
+    }
+
+    /// One opening for each start of the engine, another one when the engine ended it or something closed it, and none
+    /// while Tailscale only pauses.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn incoming_connections_open_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut inbox, way) = letting_in(dir.path()).await;
+        let r = way.opened.lock().unwrap()[0].clone();
+        let node = this_computer("100.64.0.5");
+        assert_eq!((node.id, node.user, node.ips, false), (r.stable_id, r.user_id, r.addresses, r.others_refused));
+        let tell = async |s: &mut Session, state: &str, open: bool| {
+            let m = says(s, state, "100.64.0.5", open);
+            s.on(m).await;
+            way.times()
+        };
+        assert_eq!(1, tell(&mut s, "Running", true).await);
+        assert_eq!(1, tell(&mut s, "Stopped", false).await, "a pause of Tailscale's");
+        assert_eq!(1, tell(&mut s, "Running", true).await);
+        assert_eq!(2, tell(&mut s, "Running", false).await, "ended by the engine");
+        assert_eq!(2, tell(&mut s, "Running", false).await, "a status from before it opened");
+        s.starts += 1;
+        assert_eq!(3, tell(&mut s, "Running", false).await, "another start");
+        // A favourite closes too, and what is saved then runs.
+        s.store.update(|v| Setup { favorites: vec![Location::of("nord")], ..v.clone() });
+        way.shut("an edit").await;
+        assert!(matches!(inbox.recv().await, Some(Msg::LetIn)));
+        s.applied = Some(s.store.current());
+        s.on(Msg::LetIn).await;
+        assert_eq!((true, 4), (way.is_open(), way.times()));
+    }
+
+    /// A change while an opening is under way wins, whether its close comes before the opening's arm or after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_close_during_an_opening_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _inbox, way) = letting_in(dir.path()).await;
+        let (store, engine) = (s.store.clone(), way.clone());
+        *way.before.lock().unwrap() = Some(Box::new(move || {
+            store.update(|v| v.use_profile("Work"));
+            while engine.is_open() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }));
+        s.starts += 1;
+        s.on(Msg::LetIn).await;
+        assert_eq!((false, 1), (way.is_open(), way.times()), "the engine runs the profile before");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _inbox, way) = letting_in(dir.path()).await;
+        let closes = way.clone();
+        *way.after.lock().unwrap() = Some(Box::new(move || _ = engine::Tailnet::close(&*closes)));
+        s.starts += 1;
+        s.on(Msg::LetIn).await;
+        assert_eq!((false, 1), (way.is_open(), way.times()), "its arm is worthless");
+    }
+
+    /// The engine has to be started with this computer's address: asked for once for each, and none opens until it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_address_takes_one_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut inbox, way) = letting_in(dir.path()).await;
+        for _ in 0..3 {
+            let m = says(&s, "Running", "100.64.0.6", false);
+            s.on(m).await;
+        }
+        let mut reloads = 0;
+        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(300), inbox.recv()).await {
+            reloads += i32::from(matches!(m, Msg::Reload(_)));
+        }
+        assert_eq!((1, 1), (reloads, way.times()));
+        s.last_input.as_mut().unwrap().inbound = s.inbound_node();
+        s.on(Msg::LetIn).await;
+        assert_eq!("100.64.0.6", way.opened.lock().unwrap()[1].addresses[0]);
+    }
+
+    /// A close the engine didn't take is asked again, and what an earlier run of the app left open is closed as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_close_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _inbox, way) = letting_in(dir.path()).await;
+        way.fails.store(true, Ordering::SeqCst);
+        s.store.set_incoming(false);
+        way.shut("the second try").await;
+
+        let live: &'static Live = Box::leak(Box::default());
+        assert!(s.store.set_incoming(true));
+        way.open.store(true, Ordering::SeqCst);
+        tokio::spawn(inbound::watch(s.store.clone(), live, s.engine, || {}));
+        s.store.set_incoming(false);
+        way.shut("left open").await;
     }
 
     /// [`until`], from code that isn't async.

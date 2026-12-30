@@ -27,8 +27,8 @@ pub use local_names::{
 };
 pub use provider::provider_opts;
 pub use tailscale::{
-    AwaitedLink, KEY_SLOW, allow_suffix, set_receiving, set_tailscale, tailscale_sub, ts_key_waits, ts_server_name,
-    ts_signed_in,
+    AwaitedLink, INCOMING_ON, INCOMING_UNSAVED, KEY_SLOW, allow_suffix, incoming_sub, set_receiving, set_tailscale,
+    tailscale_sub, ts_key_waits, ts_server_name, ts_signed_in,
 };
 
 use about::{about_page, legal_page, notices};
@@ -42,7 +42,7 @@ use local_names::local_names_page;
 use provider::provider_page;
 use providers::{providers_page, proxy_page};
 use stats::stats_page;
-use tailscale::tailscale_page;
+use tailscale::{incoming_page, tailscale_page};
 
 use crate::desktop_settings::Theme;
 use crate::manual::clean_name;
@@ -139,6 +139,10 @@ pub enum Act {
     EndLetOut,
     /// Files from the tailnet's devices are taken.
     Receive,
+    /// The tailnet's devices reach programs on this computer.
+    Incoming,
+    /// Copies `arg`.
+    Copy,
     /// Opens the sheet of tailnet device `arg` (its Tailscale ID).
     Device,
     Subnets,
@@ -448,6 +452,8 @@ pub struct Inputs<'a> {
     pub plan: Option<&'a str>,
     /// The Tailscale node kept on this computer, even with Tailscale off ([`crate::store::Store::ts_node`]).
     pub ts_node: Option<SignIn>,
+    /// The tailnet's devices may reach this computer ([`crate::store::Store::incoming`]).
+    pub incoming: bool,
     /// A browser sign-in waits for its page ([`AwaitedLink`]).
     pub ts_waiting: bool,
     /// A browser connects directly for that sign-in ([`crate::let_out`]).
@@ -467,7 +473,7 @@ pub struct Inputs<'a> {
     pub close_to_tray: bool,
     pub remember_window: bool,
     pub updates: &'a UpdateState,
-    /// Whether the report reached the clipboard, once Copy a report was clicked on this page.
+    /// Whether what was last copied on this page reached the clipboard: the report, or an address.
     pub copied: Option<bool>,
     /// The statistics file's size in bytes ([`crate::stats::size`]).
     pub stats_size: u64,
@@ -551,6 +557,7 @@ pub fn view(i: &Inputs) -> SettingsView {
         // Over it, the page it was opened from: Protection or Tailscale.
         "names" => (named(stack.iter().rev().nth(1).map_or("dns", String::as_str)), "Local names".into()),
         "devices" => (named("tailscale"), "Devices".into()),
+        "incoming" => (named("tailscale"), "Incoming connections".into()),
         "trusted" => (named("local"), "Trusted Wi-Fi".into()),
         p => ("Settings".into(), named(p)),
     };
@@ -560,6 +567,7 @@ pub fn view(i: &Inputs) -> SettingsView {
         p if p.starts_with("proxy:") => proxy_page(i, &p["proxy:".len()..]),
         "tailscale" => tailscale_page(i),
         "devices" => devices_page(i),
+        "incoming" => (incoming_page(), vec![]),
         "local" => local_page(i),
         "trusted" => trusted_page(i),
         "behaviour" => behaviour_page(i),
@@ -653,6 +661,7 @@ pub(super) mod tests {
         pub(super) device_open: Option<TsDevice>,
         pub(super) ping: Option<Ping>,
         pub(super) ts_node: Option<SignIn>,
+        pub(super) incoming: bool,
         pub(super) ts_waiting: bool,
         pub(super) ts_let_out: bool,
         pub(super) ts_key_slow: bool,
@@ -713,6 +722,7 @@ pub(super) mod tests {
                 device_open: None,
                 ping: None,
                 ts_node: None,
+                incoming: false,
                 ts_waiting: false,
                 ts_let_out: false,
                 ts_key_slow: false,
@@ -747,6 +757,7 @@ pub(super) mod tests {
                 in_use: None,
                 plan: None,
                 ts_node: self.ts_node,
+                incoming: self.incoming,
                 ts_waiting: self.ts_waiting,
                 ts_let_out: self.ts_let_out,
                 ts_key_slow: self.ts_key_slow,

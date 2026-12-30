@@ -10,6 +10,7 @@ use crate::addr;
 use crate::dns_rules::{self, Rules, Running};
 use crate::error::{Error, Result};
 use crate::fortinet;
+use crate::inbound::Node;
 use crate::linux_pass::ACTION;
 use crate::manual::{self, invalid, require};
 use crate::model::{
@@ -95,6 +96,8 @@ pub struct Input {
     pub ts_login_app: Option<String>,
     /// NetBird's networks as its server reports them.
     pub nb_nets: NbNets,
+    /// The node the tailnet's devices may reach, while they may ([`crate::inbound`]).
+    pub inbound: Option<Node>,
 }
 
 impl Input {
@@ -121,6 +124,7 @@ impl Input {
             ts_login_pending: false,
             ts_login_app: None,
             nb_nets: NbNets::default(),
+            inbound: None,
         }
     }
 }
@@ -696,8 +700,14 @@ pub fn compile(i: &Input) -> Result<String> {
         dns_rules.push(json!({"action": "reject"}));
     }
 
+    let inbound = i.inbound.as_ref().and_then(Node::ipv4).filter(|_| home_ts);
+    // Its own address stays first: the DNS server's follows from it. The other one is where the tailnet's devices connect
+    // to, and their packets fit the tailnet's.
+    let addresses: Vec<String> =
+        ["172.19.0.1/30".to_string()].into_iter().chain(inbound.map(|ip| format!("{ip}/32"))).collect();
+    let mtu = if inbound.is_some() { 1280 } else { 9000 };
     let mut tun = json!({
-        "type": "tun", "tag": "tun", "address": ["172.19.0.1/30"], "mtu": 9000, "auto_route": true, "strict_route": true,
+        "type": "tun", "tag": "tun", "address": addresses, "mtu": mtu, "auto_route": true, "strict_route": true,
         // gVisor: on Android 17 the kernel TCP path of "mixed" never answered (Direct and Shadowsocks timed out on the
         // emulator; cf. sing-tun#98). WireGuard, OpenVPN and Tailscale forward their flows past the stack either way, at
         // the same speed.
@@ -800,6 +810,9 @@ pub fn compile(i: &Input) -> Result<String> {
         // The engine's own switch is on again whenever its service starts, until the app sets it; this holds from the start.
         if s.home.ts_receive_off {
             e.insert("taildrop_receive".into(), json!(false));
+        }
+        if inbound.is_some() {
+            e.insert("inbound".into(), json!(true));
         }
         endpoints.push(Value::Object(e));
     }
@@ -3149,6 +3162,31 @@ PersistentKeepalive = 25
         let off = Home { ts_receive_off: true, ..home };
         assert_eq!(off, serde_json::from_value(serde_json::to_value(&off).unwrap()).unwrap());
         assert_eq!(json!(false), ts(off));
+    }
+
+    /// Letting the tailnet's devices in adds this computer's address there, packets that fit the tailnet and the endpoint's
+    /// word for it, and nothing else; without it, an IPv4 address or Reach your tailnet, the config is the same as ever.
+    #[test]
+    fn devices_let_in_change_three_things() {
+        let node = |ips: &[&str]| Some(Node { id: "n1".into(), user: 1, ips: strs(ips) });
+        let s = Setup { home: Home { tailscale: true, ..example().home }, ..example() };
+        let with = |s: &Setup, inbound: Option<Node>| raw(&Input { inbound, ..input(s) });
+        let both = ["fd7a:115c:a1e0::5", "100.64.0.5"];
+        let plain = with(&s, None);
+        assert_eq!(plain, with(&s, node(&both[..1])));
+        let exit_only = Setup { home: Home { tailscale: false, ..s.home.clone() }, ..s.clone() };
+        assert_eq!(with(&exit_only, None), with(&exit_only, node(&both)));
+
+        let mut open: Value = serde_json::from_str(&with(&s, node(&both))).unwrap();
+        let tun = open["inbounds"].as_array_mut().unwrap().iter_mut().find(|i| i["type"] == "tun").unwrap();
+        assert_eq!(
+            (json!(["172.19.0.1/30", "100.64.0.5/32"]), json!(1280)),
+            (tun["address"].take(), tun["mtu"].take())
+        );
+        (tun["address"], tun["mtu"]) = (json!(["172.19.0.1/30"]), json!(9000));
+        let ts = open["endpoints"].as_array_mut().unwrap().iter_mut().find(|e| e["type"] == "tailscale").unwrap();
+        assert_eq!(Some(json!(true)), ts.as_object_mut().unwrap().remove("inbound"));
+        assert_eq!(serde_json::from_str::<Value>(&plain).unwrap(), open);
     }
 
     /// The engine signs in with the saved key; once unbraid erases it, the next config has none.

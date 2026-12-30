@@ -92,6 +92,16 @@ pub struct Engine {
     worker: Mutex<Option<(Child, Channel)>>,
     #[cfg(test)]
     pub adapt: Option<Adapt>,
+    /// Stands in for the way in from the tailnet, which takes a TUN: see [`crate::inbound`].
+    #[cfg(test)]
+    pub tailnet: Option<std::sync::Arc<dyn Tailnet>>,
+}
+
+#[cfg(test)]
+pub trait Tailnet: Send + Sync {
+    fn next(&self) -> TailnetInboundArm;
+    fn open(&self, r: TailnetInbound) -> bool;
+    fn close(&self) -> Result<(), Status>;
 }
 
 impl Engine {
@@ -104,6 +114,8 @@ impl Engine {
             worker: Mutex::new(None),
             #[cfg(test)]
             adapt: None,
+            #[cfg(test)]
+            tailnet: None,
         }
     }
 
@@ -310,17 +322,29 @@ impl Engine {
     /// The number to open incoming connections with, taken before looking at what must allow it, and the running engine's,
     /// 0 when it can't let devices in.
     pub async fn next_tailnet_inbound_arm(&self) -> Result<TailnetInboundArm, Status> {
+        #[cfg(test)]
+        if let Some(t) = &self.tailnet {
+            return Ok(t.next());
+        }
         deadline(15, self.unbraid().next_tailnet_inbound_arm(timed((), 15))).await.map(|r| r.into_inner())
     }
 
     /// Lets the tailnet's devices reach programs here, by the lists in `r`; false when that arm was closed meanwhile, or the
     /// engine or the node is another one. The Tailscale status says whether it is open (`inbound`). It outlives this app.
     pub async fn open_tailnet_inbound(&self, r: TailnetInbound) -> Result<bool, Status> {
+        #[cfg(test)]
+        if let Some(t) = &self.tailnet {
+            return Ok(t.open(r));
+        }
         deadline(15, self.unbraid().open_tailnet_inbound(timed(r, 15))).await.map(|r| r.into_inner().open)
     }
 
     /// Ends every incoming connection, and makes every arm taken so far worthless.
     pub async fn close_tailnet_inbound(&self) -> Result<(), Status> {
+        #[cfg(test)]
+        if let Some(t) = &self.tailnet {
+            return t.close();
+        }
         deadline(15, self.unbraid().close_tailnet_inbound(timed((), 15))).await.map(|_| ())
     }
 

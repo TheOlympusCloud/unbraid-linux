@@ -13,7 +13,7 @@ import { ImporterPage } from "importer.slint";
 export enum SettingsAct {
     none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
     filter-direct, outside, through, stats, stats-sites, login, connect, minimised, close-to-tray, remember-window, theme, tour,
-    add-provider, import-file, shadowsocks, fortinet, socks5, proxy-udp, proxy-forget, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, end-let-out, receive, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
+    add-provider, import-file, shadowsocks, fortinet, socks5, proxy-udp, proxy-forget, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, end-let-out, receive, incoming, copy, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
     delete-stats, limit, port, sign-out, proton-sign-in, proton-sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report, refill, back-up, restore
 }
 
@@ -223,6 +223,7 @@ export global SettingsPage {
     callback end-let-out();
     // Files the tailnet's devices send are taken, or not.
     callback set-receiving(on: bool);
+    callback set-incoming(on: bool);
     // The Devices page: its search; a device's sheet, opened and closed; pinging the device open, and stopping that.
     callback search-devices(text: string);
     callback open-device(id: string);
@@ -350,6 +351,10 @@ export global SettingsPage {
             self.end-let-out();
         } else if r.act == SettingsAct.receive {
             self.set-receiving(!r.checked);
+        } else if r.act == SettingsAct.incoming {
+            self.set-incoming(!r.checked);
+        } else if r.act == SettingsAct.copy {
+            self.copy(r.arg);
         } else if r.act == SettingsAct.device {
             self.open-device(r.arg);
             self.dialog = "device";

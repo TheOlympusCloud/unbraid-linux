@@ -3,6 +3,7 @@
 use super::place::same;
 use super::serve::{WAIT, on_off, table, until};
 use super::*;
+use crate::inbound::Incoming;
 use crate::ts_devices::{self, TsDevice, TsDirectory};
 use crate::ts_login::{self, SignIn};
 use crate::ui::{Ui, server_change_text, settings as logic, sign_out_text, tailscale_refused, tailscale_text};
@@ -75,6 +76,9 @@ pub enum TailscaleCmd {
     },
     /// Let your tailnet's devices send files to this computer, or stop; off also ends the ones arriving
     Receive { switch: Switch },
+    /// Let your tailnet's devices reach programs on this computer, or stop; off closes their connections at once. Kept on
+    /// this computer only; signing out turns it off
+    Incoming { switch: Switch },
     /// Send files to a device on the tailnet
     Send {
         /// The device: its name, address or Tailscale ID (unbraid tailscale devices)
@@ -220,8 +224,13 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             let node = *ui.store().ts_node.borrow();
             let signed_in = ts_login::signed_in(node).filter(|_| s.tailscale());
             let direct = ui.live().let_out.borrow().is_some();
+            let incoming = ui.store().incoming.borrow().is_some();
+            let address = match &v.incoming {
+                Incoming::Open(ip) if incoming => Some(ip),
+                _ => None,
+            };
             let text = format!(
-                "{}\n{}{}{}{}{}{}",
+                "{}\n{}{}{}{}{}{}{}",
                 logic::tailscale_sub(h, &v),
                 h.ts_control_url
                     .as_deref()
@@ -242,6 +251,12 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                     format!("\nThrough Tailscale: {}", [h.subnets.clone(), h.domains.clone()].concat().join(", "))
                 },
                 if h.ts_receive_off { "\nReceiving files is off" } else { "" },
+                if incoming {
+                    let at = address.map_or(String::new(), |ip| format!(" ({ip})"));
+                    format!("\nIncoming connections: {}{at}", logic::incoming_sub(&s, true, &v))
+                } else {
+                    String::new()
+                },
             );
             Reply::ok(text).with(json!({
                 "on": h.tailscale, "state": v.ts_state, "login_url": v.ts_login_url, "control_url": h.ts_control_url,
@@ -249,6 +264,7 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
                 "browser_direct": direct,
                 "dns_suffix_allowed": h.ts_suffix_allowed, "exit_node": s.ts_exit(), "files": v.ts_files, "node_kept": node.is_some(),
                 "receive": !h.ts_receive_off,
+                "incoming": incoming, "incoming_address": address,
                 "signed_in": signed_in.map(|how| match how { SignIn::Key => "key", SignIn::Browser => "browser", _ => "unknown" }),
             }))
         }
@@ -403,6 +419,19 @@ pub(super) fn tailscale(ui: &Arc<Ui>, c: &TailscaleCmd) -> Reply {
             ui.store().edit(|x| logic::set_receiving(x, switch.on()));
             Reply::ok("")
         }
+        TailscaleCmd::Incoming { switch } => {
+            let on = switch.on();
+            if on && !s.home.tailscale {
+                return Reply::fail(FAILED, "Tailscale is off: unbraid tailscale on, then sign in");
+            }
+            if on && ts_login::signed_in(*ui.store().ts_node.borrow()).is_none() {
+                return Reply::fail(FAILED, "This computer isn't signed in to a tailnet (unbraid tailscale login)");
+            }
+            if !ui.store().set_incoming(on) {
+                return Reply::fail(FAILED, logic::INCOMING_UNSAVED);
+            }
+            Reply::ok(if on { logic::INCOMING_ON } else { "" })
+        }
         TailscaleCmd::Send { device, files, wait } => {
             // A reload starts Tailscale again, and it lists nobody until it runs.
             let starting = |v: &VpnState| {
@@ -483,6 +512,25 @@ mod tests {
         w.live.state.send_modify(|v| v.phase = Phase::On);
         let text = "Your other routes stay on; connections start again once.";
         assert_eq!((OK, text.to_string()), sign_out(false));
+    }
+
+    /// Whatever ends this computer's sign-in stops letting devices in first, even when the VPN then won't stop for it.
+    #[test]
+    fn a_sign_out_that_fails_still_lets_nobody_in() {
+        let _turn = signing_out();
+        let mut s = base();
+        s.home.tailscale = true;
+        let w = nord(s);
+        w.ui.store().set_ts_node(Some(SignIn::Browser));
+        let hs = server(Some("https://hs.example.com"), None, true);
+        for cmd in [Cmd::Tailscale(TailscaleCmd::SignOut), hs, Cmd::SignOutAll { yes: true }] {
+            assert!(w.ui.store().set_incoming(true));
+            ctl::REFUSES.store(true, Ordering::SeqCst);
+            let r = ask(&w, cmd);
+            ctl::REFUSES.store(false, Ordering::SeqCst);
+            let kept = w.ui.store().ts_node.borrow().is_some();
+            assert_eq!((FAILED, true, None), (r.code, kept, w.ui.store().incoming.borrow().clone()), "{}", r.text);
+        }
     }
 
     /// A tailnet with this computer, and a renamed device beside one that has its old name.
@@ -674,6 +722,40 @@ mod tests {
             let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Receive { switch }));
             assert_eq!((OK, json!(switch == Switch::On), json!(!w.setup().home.ts_receive_off)), (r.code, on(), on()));
         }
+    }
+
+    /// Letting devices in needs a sign-in with Reach your tailnet on, and says what it opens; the status has the address
+    /// only while the engine says it is open.
+    #[test]
+    fn incoming_connections_are_switched() {
+        let w = nord(base());
+        let turn = |switch| {
+            let r = ask(&w, Cmd::Tailscale(TailscaleCmd::Incoming { switch }));
+            (r.code, r.text)
+        };
+        let status = || ask(&w, Cmd::Tailscale(TailscaleCmd::Status));
+        let (code, text) = turn(Switch::On);
+        assert!(code == FAILED && text.starts_with("Tailscale is off"), "{text}");
+        w.ui.store().update(|s| Setup { home: Home { tailscale: true, ..s.home.clone() }, ..s.clone() });
+        let (code, text) = turn(Switch::On);
+        assert!(code == FAILED && text.contains("isn't signed in"), "{text}");
+        assert_eq!((OK, String::new()), turn(Switch::Off));
+        w.ui.store().set_ts_node(Some(SignIn::Browser));
+        assert_eq!((OK, logic::INCOMING_ON.to_string()), turn(Switch::On));
+
+        let r = status();
+        assert!(r.text.ends_with("\nIncoming connections: On · closed while unbraid is off"), "{}", r.text);
+        assert_eq!((json!(true), json!(null)), (r.data["incoming"].clone(), r.data["incoming_address"].clone()));
+        w.live.state.send_modify(|v| {
+            (v.phase, v.incoming) = (crate::vpn::Phase::On, Incoming::Open("100.64.0.5".into()));
+        });
+        let r = status();
+        assert!(r.text.ends_with("On · open to the devices your tailnet allows (100.64.0.5)"), "{}", r.text);
+        assert_eq!(json!("100.64.0.5"), r.data["incoming_address"]);
+        assert_eq!((OK, String::new()), turn(Switch::Off));
+        let r = status();
+        assert!(!r.text.contains("Incoming"), "{}", r.text);
+        assert_eq!((json!(false), json!(null)), (r.data["incoming"].clone(), r.data["incoming_address"].clone()));
     }
 
     fn server(url: Option<&str>, key: Option<&str>, yes: bool) -> Cmd {

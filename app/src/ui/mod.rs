@@ -1098,6 +1098,7 @@ impl Ui {
         let hold = moves.then(|| self.store.reserve(ts_routes, "Tailscale")).transpose()?;
         let on = vpn_on(self.live.state.borrow().phase, *self.live.asked.borrow());
         let node = *self.store.ts_node.borrow();
+        self.store.set_incoming(false); // before the old node goes, which can take a while
         let ui = self.clone();
         Ok(self.rt.spawn(async move {
             let _hold = hold;
@@ -1169,6 +1170,7 @@ impl Ui {
         let stays = sign_out_keeps_vpn(&s, &self.live.state.borrow());
         let node = *self.store.ts_node.borrow();
         self.live.ts_try.send_replace(None);
+        self.store.set_incoming(false);
         let ui = self.clone();
         Ok(self.rt.spawn(async move {
             let _hold = hold;
@@ -1219,6 +1221,7 @@ impl Ui {
         let tailscale = self.store.current().tailscale();
         let node = *self.store.ts_node.borrow();
         self.live.ts_try.send_replace(None);
+        self.store.set_incoming(false);
         let ui = self.clone();
         self.rt.spawn(async move {
             let logged_out = ui.stop_vpn(tailscale).await;

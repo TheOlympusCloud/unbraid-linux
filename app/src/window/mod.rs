@@ -546,6 +546,7 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(ui.refreshed.subscribe());
     follow(crate::providers::proton_directory::changes());
     follow(app::store().ts_node.subscribe());
+    follow(app::store().incoming.subscribe());
     follow(live.ts_try.subscribe());
     follow(live.let_out.subscribe());
     follow(ds::theme().subscribe());

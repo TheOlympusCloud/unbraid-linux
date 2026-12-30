@@ -21,6 +21,7 @@ pub mod fake_pool;
 pub mod fortinet;
 pub mod health;
 pub mod http;
+pub mod inbound;
 pub mod instance;
 pub mod intro;
 pub mod keyring;
