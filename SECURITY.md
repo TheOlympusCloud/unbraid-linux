@@ -28,8 +28,8 @@ Own servers' keys and passwords, and the home WireGuard peer, go in only with *I
 default. Without them a WireGuard server keeps its name, endpoint and public key, an OpenVPN server its name, and a
 Shadowsocks, FortiGate or SOCKS5 server everything but its login, key and plugin options. Such a server's routes stay
 blocked until it gets its config again; on the same computer, all but WireGuard take it from the identical server that is
-already there. The file never holds provider sign-ins, Tailscale's keys or server, trusted Wi-Fi names or statistics, and
-never sets the address or key of a provider's server.
+already there. The file never holds provider sign-ins, Tailscale's or NetBird's keys or server, trusted Wi-Fi names or
+statistics, and never sets the address or key of a provider's server.
 
 - **Key:** scrypt ([RFC 7914](https://www.rfc-editor.org/rfc/rfc7914)) with N = 2^16, r = 8, p = 2 (64 MiB) and a random
   16-byte salt turns the passphrase (Unicode NFC, UTF-8) into an AES key and an HMAC key.

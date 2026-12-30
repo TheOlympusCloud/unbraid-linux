@@ -605,6 +605,7 @@ impl Ui {
             || s.routes.iter().any(Route::imported)
             || !s.servers.is_empty()
             || s.home.tailscale
+            || s.home.wg.is_some()
             || self.live.state.borrow().phase != Phase::Off;
         self.signed_in.send_replace(signed_in);
         let u = self.clone();

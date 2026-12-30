@@ -594,7 +594,7 @@ Settings, Backup and restore saves your setup to a file locked with a passphrase
 computer or a new one; signing in for the first time offers *Restore a backup* too. The file holds your routes, app and
 website choices, favourites, profiles, own servers and settings. Your own servers' keys and passwords, and home
 WireGuard, go in only with *Include server keys and passwords*, which needs a strong passphrase. Provider sign-ins, your
-Tailscale sign-in, trusted Wi-Fi and statistics never do. A lost passphrase can't be recovered.
+Tailscale and NetBird sign-ins, trusted Wi-Fi and statistics never do. A lost passphrase can't be recovered.
 
 Before a restore, unbraid says what the file holds and what would be less protected with it: apps, websites, domains and
 networks that would go from a VPN to Direct, stop being blocked or lose the DNS filter, and lookups that would go out

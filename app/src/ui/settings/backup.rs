@@ -12,10 +12,10 @@ const HOLDS: &str = "Your routes, app and website choices, favourites, profiles,
      servers and home WireGuard only if you choose.";
 /// What a backup leaves out.
 pub const LEAVES: &str = "Provider sign-ins are never saved in a backup: after restoring, sign in to each provider again. Your \
-     Tailscale sign-in and trusted Wi-Fi are left out too. Statistics stay on this computer.";
+     Tailscale and NetBird sign-ins and trusted Wi-Fi are left out too. Statistics stay on this computer.";
 const KEYS_OFF: &str = "Off: own servers are saved without keys or passwords, and home WireGuard is left out. After restoring, \
      add each WireGuard server's config again, even on this computer. Other own servers need their config on a new \
-     computer. Their apps stay offline until then.";
+     computer. Until then, traffic on those routes is blocked.";
 const KEYS_ON: &str = "The file holds your own servers' keys and passwords, so it needs a strong passphrase.";
 const KEYS_NONE: &str = "You have no own servers or home WireGuard, so there are no keys or passwords to include.";
 /// Said when what is here can't be kept beside a backup.
@@ -60,14 +60,16 @@ pub(super) fn backup_page() -> Vec<Group> {
 
 // ---- what a restore says -----------------------------------------------------------------------------------------------
 
-/// What setup `s` holds, counted.
+/// What setup `s` holds, counted: the choices of every profile, and of the setup in use when no profile holds it.
 fn held(s: &Setup) -> String {
+    let apps: usize = s.saved().iter().map(|p| p.apps.len()).sum();
+    let apps = apps + if s.loose() { s.apps.len() } else { 0 };
     let sites: HashSet<&String> = s.sites.keys().chain(s.profiles.iter().flat_map(|p| p.sites.keys())).collect();
     let sites = if sites.is_empty() { String::new() } else { format!("{}, ", count(sites.len(), "website")) };
     format!(
         "{}, {}, {sites}{}, {}",
         count(s.routes.len(), "route"),
-        count(s.apps.len(), "app choice"),
+        count(apps, "app choice"),
         count(s.profiles.len(), "profile"),
         count(s.servers.len(), "own server")
     )
@@ -87,12 +89,26 @@ fn shared_sites(names: &[String]) -> Option<String> {
     }
 }
 
-/// The providers `s`'s routes use that nobody is signed in to here; none when that is all of them.
-fn sign_ins(s: &Setup, accounts: &IndexMap<String, String>) -> Option<String> {
+/// What this computer is signed in to: the providers' accounts, and Tailscale.
+#[derive(Default)]
+pub struct SignIns {
+    pub accounts: IndexMap<String, String>,
+    pub tailscale: bool,
+}
+
+/// What `s`'s routes and DNS rules go through that nobody is signed in to here, `home` being this computer's; none when
+/// that is all of them.
+fn sign_ins(s: &Setup, home: &Home, to: &SignIns) -> Option<String> {
     let used: indexmap::IndexSet<&str> =
         s.routes.iter().filter(|r| !r.imported()).map(|r| r.loc.provider.as_str()).collect();
-    let out = used.into_iter().filter(|p| !accounts.contains_key(*p));
-    let names: Vec<&str> = out.map(|p| crate::providers::get(p).map_or(p, |x| x.name())).collect();
+    let out = used.into_iter().filter(|p| !to.accounts.contains_key(*p));
+    let mut names: Vec<&str> = out.map(|p| crate::providers::get(p).map_or(p, |x| x.name())).collect();
+    let through = |exit: fn(&Route) -> bool, via: &str| {
+        s.routes.iter().any(exit) || s.prefs.dns_rules.iter().any(|r| r.via == via)
+    };
+    names.extend((!to.tailscale && through(|r| r.ts_exit.is_some(), "ts")).then_some("Tailscale"));
+    let out = !home.netbird_ready() || home.nb_refused;
+    names.extend((out && through(|r| r.nb_exit.is_some(), "nb")).then_some("NetBird"));
     (!names.is_empty()).then(|| names.join(", "))
 }
 
@@ -105,6 +121,14 @@ pub struct Line {
     pub bad: bool,
 }
 
+/// A backup saved with keys can still have servers that wait for their config from an earlier restore.
+fn missing_config_note(keys: bool, missing: usize) -> Option<String> {
+    let saved = if keys { "Keys and passwords included where available." } else { "No server keys or passwords." };
+    let add = count(missing, "server config");
+    (missing > 0)
+        .then(|| format!("{saved} Add {add}. Those routes stay blocked. Website, home and local rules still apply."))
+}
+
 fn say(text: impl Into<String>) -> Line {
     Line { text: text.into(), ..Line::default() }
 }
@@ -114,7 +138,7 @@ fn small(text: impl Into<String>, bad: bool) -> Line {
 }
 
 /// What restoring backup `c` over `here` does, `keep`ing the setup here or not, as review `r` found it.
-pub fn summary(c: &Contents, here: &Setup, r: &Review, keep: bool, accounts: &IndexMap<String, String>) -> Vec<Line> {
+pub fn summary(c: &Contents, here: &Setup, r: &Review, keep: bool, to: &SignIns) -> Vec<Line> {
     let b = &c.setup;
     let day = chrono::DateTime::from_timestamp_millis(c.created).map(|t| t.with_timezone(&chrono::Local));
     let day = day.map(|t| format!(" on {}", t.format("%-d %B %Y"))).unwrap_or_default();
@@ -127,20 +151,12 @@ pub fn summary(c: &Contents, here: &Setup, r: &Review, keep: bool, accounts: &In
             format!("It replaces what is on this computer now: {}, your favourites and settings.", held(here))
         }));
     }
-    let blocked = sign_ins(b, accounts).map(|p| format!(" Routes on {p} stay blocked until you sign in."));
-    let stay = "Your provider sign-ins and Tailscale stay as they are.";
+    let blocked =
+        sign_ins(b, &r.target.home, to).map(|p| format!(" What goes through {p} stays blocked until you sign in."));
+    let stay = "Your sign-ins to providers, Tailscale and NetBird stay as they are.";
     out.push(small(format!("{stay}{}", blocked.unwrap_or_default()), false));
     out.extend(shared_sites(&c.dropped_sites).map(|t| small(t, true)));
-    if r.missing > 0 {
-        let its = if r.missing == 1 { "its" } else { "their" };
-        let n = count(r.missing, "own server");
-        out.push(small(
-            format!(
-                "Saved without server keys: {n} will need {its} config added again. Until then, {its} apps stay offline."
-            ),
-            true,
-        ));
-    }
+    out.extend(missing_config_note(c.keys, r.missing).map(|t| small(t, true)));
     if here.home.wg.is_some() && !(c.keys && b.home.wg == here.home.wg) {
         out.push(match (c.keys, b.home.wg.is_some()) {
             (false, _) => small("Your home WireGuard stays as it is on this computer.", false),
@@ -162,7 +178,7 @@ pub fn weak_caption(weak: &[String]) -> String {
 }
 
 /// What was restored, in sentences.
-fn restored(r: &Review, saved: bool, connected: bool, accounts: &IndexMap<String, String>) -> String {
+fn restored(r: &Review, saved: bool, connected: bool, to: &SignIns) -> String {
     let s = &r.target;
     let mut out = vec![if saved {
         "Settings restored.".to_string()
@@ -174,13 +190,14 @@ fn restored(r: &Review, saved: bool, connected: bool, accounts: &IndexMap<String
     let bare: Vec<String> =
         s.servers.iter().filter(|v| v.keyless).map(|v| backup::label(&v.name(), "an own server")).collect();
     if !bare.is_empty() {
-        let its = if bare.len() == 1 { "its" } else { "their" };
         out.push(format!(
-            "Add the config again for {} in Settings, Providers & servers. Until then, {its} apps stay offline.",
+            "Add the config again for {} in Settings, Providers & servers. Until then, traffic on those routes is blocked.",
             bare.join(", ")
         ));
     }
-    out.extend(sign_ins(s, accounts).map(|p| format!("Sign in to {p} to use their routes.")));
+    out.extend(
+        sign_ins(s, &s.home, to).map(|p| format!("Sign in to {p}: what goes through there is blocked until then.")),
+    );
     if connected {
         out.push("unbraid is reconnecting with them.".into());
     }
@@ -348,7 +365,7 @@ pub struct FlowView {
     pub editable: bool,
 }
 
-pub fn flow_view(f: &Flow, here: &Setup, accounts: &IndexMap<String, String>, connected: bool) -> FlowView {
+pub fn flow_view(f: &Flow, here: &Setup, to: &SignIns, connected: bool) -> FlowView {
     let mut v = FlowView {
         open: f.step != Step::Closed,
         number: f.number as i32,
@@ -415,7 +432,7 @@ pub fn flow_view(f: &Flow, here: &Setup, accounts: &IndexMap<String, String>, co
                 v.lines.push(small("Checking what the restore changes…", false));
                 return v;
             };
-            v.lines = summary(c, here, r, f.keep, accounts);
+            v.lines = summary(c, here, r, f.keep, to);
             if connected {
                 v.lines.push(small(RECONNECTS, false));
             }
@@ -516,7 +533,7 @@ impl Ui {
     pub async fn confirm_backup(self: Arc<Self>) {
         let f = self.backup.borrow().clone();
         let here = self.store().current();
-        if !flow_view(&f, &here, &IndexMap::new(), false).ready {
+        if !flow_view(&f, &here, &SignIns::default(), false).ready {
             return;
         }
         match f.step {
@@ -639,13 +656,19 @@ impl Ui {
             self.refresh_countries("mullvad");
         }
         self.viewing.send_replace(None);
-        if r.target.routes.iter().any(Route::imported) || !r.target.servers.is_empty() {
+        let s = &r.target;
+        if s.routes.iter().any(Route::imported) || !s.servers.is_empty() || s.home.wg.is_some() {
             self.signed_in.send_replace(true);
         }
         self.live().auto.replaced();
         self.refresh_apps(); // the apps it found here wait no longer
         let connected = self.live().state().phase == Phase::On;
-        Ok(restored(r, saved, connected, &self.store().current_accounts()))
+        Ok(restored(r, saved, connected, &self.sign_ins()))
+    }
+
+    pub fn sign_ins(&self) -> SignIns {
+        let tailscale = crate::ts_login::signed_in(*self.store().ts_node.borrow()).is_some();
+        SignIns { accounts: self.store().current_accounts(), tailscale }
     }
 }
 
@@ -721,7 +744,7 @@ mod tests {
     }
 
     fn view(w: &World) -> FlowView {
-        flow_view(&w.ui.backup.borrow(), &w.setup(), &w.ui.store().current_accounts(), false)
+        flow_view(&w.ui.backup.borrow(), &w.setup(), &w.ui.sign_ins(), false)
     }
 
     fn all(v: &FlowView) -> String {
@@ -784,8 +807,8 @@ mod tests {
         w.ui.review_backup();
         until("reviewed", || view(&w).ready);
         let v = view(&w);
-        assert!(all(&v).contains("7 routes, 6 app choices, 2 websites, 2 profiles, 5 own servers"), "{}", all(&v));
-        assert!(all(&v).contains("Routes on Mullvad stay blocked until you sign in."), "{}", all(&v));
+        assert!(all(&v).contains("7 routes, 8 app choices, 2 websites, 2 profiles, 5 own servers"), "{}", all(&v));
+        assert!(all(&v).contains("What goes through Mullvad stays blocked until you sign in."), "{}", all(&v));
         let lost = "1 website that is blocked now goes Direct.";
         assert!(v.lines.iter().any(|l| l.text == lost && l.small && l.bad), "{}", all(&v));
         assert_eq!(vec!["keep"], v.choices.iter().map(|c| c.key.as_str()).collect::<Vec<_>>());
@@ -798,6 +821,80 @@ mod tests {
         assert_eq!(full().servers.len(), s.servers.len());
         assert_eq!(Some("Old setup"), s.profiles.last().map(|p| p.name.as_str()));
         assert!(!format!("{said}{:?}", view(&w)).contains(pass));
+    }
+
+    /// A home WireGuard tunnel is a setup too, with nothing else beside it: no welcome after restoring one.
+    #[test]
+    fn a_restored_home_tunnel_alone_is_a_setup() {
+        let source = Setup { routes: vec![], default_route: DIRECT.into(), home: full().home, ..Setup::default() };
+        for keys in [true, false] {
+            let w = world(Setup::default(), &[]);
+            w.ui.signed_in.send_replace(false);
+            let r = backup::review(&w.setup(), &through_file(&source, keys), false, 0, &NbNets::default());
+            w.ui.restore(&r).unwrap();
+            assert_eq!((keys, keys), (w.setup().home.wg.is_some(), *w.ui.signed_in.borrow()));
+            w.ui.signed_in.send_replace(false);
+            w.ui.opened();
+            assert_eq!(keys, *w.ui.signed_in.borrow(), "at the next start");
+        }
+    }
+
+    /// Every profile's app choices count, the one in use as it stands now, and those of a setup in no profile.
+    #[test]
+    fn app_choices_of_every_profile_count() {
+        let pick =
+            |n: usize| (0..n).map(|k| (format!("org.example.a{k}"), DIRECT.to_string())).collect::<IndexMap<_, _>>();
+        let profile = |name: &str, n| Profile { apps: pick(n), ..Profile::new(name, "nl") };
+        let s = Setup { apps: pick(5), profiles: vec![profile("A", 1), profile("B", 2)], ..base() };
+        assert!(held(&s).contains("8 app choices"), "{}", held(&s));
+        assert!(held(&Setup { profile: Some("A".into()), ..s.clone() }).contains("7 app choices"));
+        assert!(held(&Setup { profiles: vec![], ..s }).contains("5 app choices"));
+    }
+
+    /// What waits for a sign-in is named: providers, and Tailscale and NetBird when an exit or a DNS rule goes through them.
+    #[test]
+    fn the_sign_ins_a_restore_needs_are_named() {
+        let to = |tailscale| SignIns { accounts: IndexMap::from([("nord".to_string(), "{}".to_string())]), tailscale };
+        let mut s = base();
+        s.routes.retain(|r| r.loc.provider == "nord");
+        assert_eq!(None, sign_ins(&s, &s.home, &to(false)));
+        let rule =
+            |via: &str| crate::model::DnsRule { names: "lan".into(), server: "10.0.0.1".into(), via: via.into() };
+        for (via, exit) in [
+            ("ts", Route { ts_exit: Some("100.64.1.9".into()), ..Route::new("m", Location::default()) }),
+            ("nb", Route { nb_exit: Some("exit-1".into()), ..Route::new("m", Location::default()) }),
+        ] {
+            let name = if via == "ts" { "Tailscale" } else { "NetBird" };
+            let mut routed = s.clone();
+            routed.routes.push(exit);
+            let mut ruled = s.clone();
+            ruled.prefs.dns_rules.push(rule(via));
+            for x in [&routed, &ruled] {
+                assert_eq!(Some(name), sign_ins(x, &x.home, &to(false)).as_deref());
+            }
+            let ready = crate::model::Home {
+                nb_management_url: Some("https://api.netbird.io".into()),
+                nb_private_key: Some("k".into()),
+                ..s.home.clone()
+            };
+            assert_eq!(None, sign_ins(&routed, &ready, &to(true)));
+            let refused = crate::model::Home { nb_refused: true, ..ready };
+            assert_eq!((via == "nb").then_some("NetBird"), sign_ins(&routed, &refused, &to(true)).as_deref());
+        }
+    }
+
+    #[test]
+    fn missing_configs_are_counted() {
+        assert_eq!(None, missing_config_note(true, 0));
+        let rest = "Those routes stay blocked. Website, home and local rules still apply.";
+        assert_eq!(
+            Some(format!("No server keys or passwords. Add 1 server config. {rest}")),
+            missing_config_note(false, 1)
+        );
+        assert_eq!(
+            Some(format!("Keys and passwords included where available. Add 2 server configs. {rest}")),
+            missing_config_note(true, 2)
+        );
     }
 
     /// The setup changed since the review: nothing is replaced. A file that isn't a backup says so before a passphrase.

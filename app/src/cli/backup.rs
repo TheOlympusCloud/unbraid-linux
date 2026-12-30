@@ -69,7 +69,7 @@ pub(super) fn restore(ui: &Arc<Ui>, a: &RestoreArgs) -> Reply {
     if !a.no_keep && r.keep_as.is_none() && !here.untouched() {
         return Reply::fail(FAILED, format!("{}\nReplace it with --no-keep", logic::KEEP_TOO_MUCH));
     }
-    let lines = logic::summary(&c, &here, &r, !a.no_keep, &ui.store().current_accounts());
+    let lines = logic::summary(&c, &here, &r, !a.no_keep, &ui.sign_ins());
     let mut said: Vec<String> = lines.into_iter().map(|l| l.text).collect();
     said.extend(
         r.keep_as.iter().filter(|_| !a.no_keep).map(|n| format!("Your current setup is kept as the profile {n}.")),
@@ -136,7 +136,11 @@ mod tests {
         assert_eq!(base(), to.setup());
         let r = put(true, false, false, pass);
         assert_eq!(OK, r.code, "{}", r.text);
-        assert!(r.text.contains("Sign in to NordVPN, Mullvad to use their routes."), "{}", r.text);
+        assert!(
+            r.text.contains("Sign in to NordVPN, Mullvad: what goes through there is blocked until then."),
+            "{}",
+            r.text
+        );
         let s = to.setup();
         assert_eq!((full().servers.len(), Some("Old setup")), (s.servers.len(), s.profiles.last().map(|p| &*p.name)));
     }
