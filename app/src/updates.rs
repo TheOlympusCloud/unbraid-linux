@@ -199,12 +199,12 @@ impl Updates {
         });
     }
 
-    /// Asks when it is time to, and gives the newer release to notify of: each one once.
+    /// Asks when it is time to, and gives the newer release to notify of: each one once, none dismissed already.
     fn look(&self, now: i64, fetch: impl FnOnce() -> Result<String>) -> Option<Release> {
         self.check(now, fetch);
         let mut news = None;
         self.edit(|s| {
-            news = s.newer().filter(|&r| r > s.notified);
+            news = s.card().filter(|&r| r > s.notified);
             s.notified = news.unwrap_or(s.notified);
         });
         news
@@ -332,6 +332,16 @@ mod tests {
         assert_eq!((None, Some(s.latest)), (s.card(), s.newer()));
         s.latest = release("999.0.0-2");
         assert_eq!(Some(s.latest), s.card());
+    }
+
+    /// Checks turned off and on again tell nothing of a release whose card was dismissed before its notification.
+    #[test]
+    fn a_dismissed_release_is_no_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let u = on(&dir, "999.0.0-1");
+        u.edit(UpdateState::dismiss);
+        assert_eq!(None, u.look(NOW, || answer("v999.0.0-1")));
+        assert_eq!(Some(release("999.0.0-2")), u.look(NOW + DAY_MS, || answer("v999.0.0-2")));
     }
 
     #[test]

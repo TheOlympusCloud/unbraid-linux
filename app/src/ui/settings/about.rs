@@ -146,9 +146,12 @@ fn updates_group(u: &UpdateState) -> Group {
         None if u.answered() => row("Updates", "You have the latest version"),
         None => row("Updates", format!("Version {}", updates::INSTALLED)),
     };
-    let check = row("Check for updates", "About once a day, asks GitHub for the newest version number")
-        .act(Act::Updates, "")
-        .switch(u.enabled);
+    let check = row(
+        "Check for updates",
+        "About once a day, asks GitHub for the newest version number, and again an hour after a check that failed",
+    )
+    .act(Act::Updates, "")
+    .switch(u.enabled);
     Group {
         caption: format!(
             "The check sends only {APP}'s name and version. It uses your normal connection, not your VPN, so GitHub sees your own IP address."
