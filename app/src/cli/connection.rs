@@ -18,7 +18,11 @@ pub fn unready(store: &Store) -> Option<String> {
         Some("Go through the welcome first: in the window, or unbraid consent welcome".into())
     } else if !tour::vpn_ok() {
         Some("Agree to how the VPN works first: in the window, or unbraid consent vpn".into())
-    } else if accounts.is_empty() && !s.routes.iter().any(Route::imported) && s.servers.is_empty() && !s.home.tailscale
+    } else if accounts.is_empty()
+        && !s.routes.iter().any(Route::imported)
+        && s.servers.is_empty()
+        && !s.home.tailscale
+        && !s.home.netbird
     {
         Some("Sign in to a provider or add a server of your own first: unbraid provider sign-in, unbraid server".into())
     } else {
@@ -103,6 +107,7 @@ pub(super) fn status(ui: &Arc<Ui>) -> Reply {
         "on_tcp": v.on_tcp,
         "offline": v.offline,
         "tailscale": { "state": v.ts_state, "login_url": v.ts_login_url },
+        "netbird": v.nb.as_ref().map(|n| json!({ "state": n.state, "needs_login": n.needs_login })),
         "unreadable": recovery::reason(ui.store()),
         "unsaved": *ui.store().unsaved.borrow(),
     }))
