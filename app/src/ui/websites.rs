@@ -133,7 +133,7 @@ pub fn view(setup: &Setup, viewing: Option<&str>, reported: Option<&str>, table:
     let query = table.query.trim().to_lowercase();
     // Grouped as people look for them: the other routes A to Z, Direct, Block, then what is on the default.
     let mut names: Vec<&Route> = setup.routes.iter().collect();
-    names.sort_by_key(|r| r.name().to_lowercase());
+    names.sort_by_key(|r| r.choice_name().to_lowercase());
     let groups: Vec<&str> =
         names.iter().map(|r| r.id.as_str()).chain([DIRECT, BLOCK]).filter(|id| *id != setup.default_route).collect();
     let rank = |id: &str| groups.iter().position(|g| *g == id).unwrap_or(groups.len());

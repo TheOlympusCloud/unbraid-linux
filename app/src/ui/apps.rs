@@ -311,12 +311,12 @@ pub(super) fn exits(offered: &[&Route], filter: Option<&str>, unset: bool) -> Ve
     let routes = offered.iter().map(|r| {
         let code = r.code();
         // Two routes with one country code are told apart by provider (NordVPN NL, Mullvad NL), or by name when that is
-        // the same too (two servers of the user's own).
+        // the same too (two servers of the user's own, or two a provider's routes are pinned to).
         let alike: Vec<_> = offered.iter().filter(|o| o.id != r.id && o.code() == code).collect();
         let label = if alike.is_empty() {
             code
         } else if alike.iter().any(|o| o.source() == r.source()) {
-            format!("{code} · {}", r.name())
+            format!("{code} · {}", r.choice_name())
         } else {
             format!("{code} · {}", r.source())
         };
@@ -334,13 +334,13 @@ pub(super) fn choices(setup: &Setup, offered: &[&Route], on: Option<&str>) -> Ve
         let default = r.id == setup.default_route;
         RouteChoice {
             id: r.id.clone(),
-            name: r.name(),
+            name: r.choice_name(),
             sub: if default {
                 format!("Default · {}", r.source())
             } else {
                 r.loc.city.clone().unwrap_or_else(|| r.source())
             },
-            menu: if default { format!("{} (default)", r.name()) } else { r.name() },
+            menu: if default { format!("{} (default)", r.choice_name()) } else { r.choice_name() },
             code: r.code(),
             via: r.via.is_some(),
             hue: r.hue,
@@ -513,7 +513,7 @@ pub fn view(
                 Some(b) => {
                     let to = setup.route(Some(&current)).map_or_else(
                         || if current == DIRECT { "your own connection".into() } else { "the default route".into() },
-                        Route::name,
+                        Route::choice_name,
                     );
                     format!("{} through {to}", bytes_text(*b))
                 }
@@ -620,7 +620,7 @@ fn letter(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Filter, Location, OwnServer, Profile, Socks5Profile, WgPeer};
+    use crate::model::{Filter, Location, OwnServer, Profile, Server, Socks5Profile, WgPeer};
 
     const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 
@@ -1135,6 +1135,29 @@ mod tests {
         assert!(!keys(&v).contains(&"nm-applet") && keys(&v).contains(&"settings-daemon"));
         let v = view(&listed, &s, None, true, &today(), &Table { system: true, ..t }, program);
         assert!(keys(&v).contains(&"nm-applet") && v.system);
+    }
+
+    /// Two routes pinned to servers of one country show the servers' names wherever one is chosen or named.
+    #[test]
+    fn pinned_routes_read_apart() {
+        let mut s = setup();
+        for (id, server) in [("nl", "nl1"), ("us", "nl2")] {
+            let r = s.routes.iter_mut().find(|r| r.id == id).unwrap();
+            let pinned = Some(Server { name: server.into(), ..Server::default() });
+            r.loc = Location { pinned, ..Location::country("nord", 153, "NL", "Netherlands") };
+        }
+        let table = |filter: Option<&str>| Table {
+            selected: Some("firefox".into()),
+            filter: filter.map(String::from),
+            query: filter.map_or("", |_| "zzz").into(),
+            ..Table::default()
+        };
+        let v = view(&apps(), &s, None, true, &HashMap::new(), &table(None), |_| None);
+        assert_eq!(["NL · nl1", "NL · nl2"], [&v.chips[0].label, &v.chips[1].label].map(String::as_str));
+        let chosen: Vec<_> = v.detail.choices.iter().take(3).map(|c| (c.name.as_str(), c.menu.as_str())).collect();
+        assert_eq!([("Follow default", "Follow default (nl1)"), ("nl1", "nl1 (default)"), ("nl2", "nl2")], chosen[..]);
+        let v = view(&apps(), &s, None, true, &HashMap::new(), &table(Some("us")), |_| None);
+        assert_eq!("No apps on nl2 match \"zzz\".", v.empty);
     }
 
     /// Routes with one code are told apart by provider, or by name when that is one too; an empty profile's apps have no exit, and a chip finds them.

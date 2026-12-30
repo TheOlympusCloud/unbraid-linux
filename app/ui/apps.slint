@@ -219,6 +219,11 @@ component FilterChip {
                 padding-right: 12px;
                 spacing: 7px;
                 cross-axis-alignment: center;
+                if root.on: Icon {
+                    icon: Icons.check;
+                    size: 14px;
+                    tint: Ink.accent;
+                }
                 if root.direct || root.block: Icon {
                     icon: root.block ? Icons.block : Icons.direct;
                     size: 14px;

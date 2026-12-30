@@ -1526,10 +1526,10 @@ impl Setup {
         self.missing(&self.default_route)
     }
 
-    /// Route `id` in words: its name, Direct, Block, or that it no longer exists.
+    /// Route `id` in words: its name ([`Route::choice_name`]), Direct, Block, or that it no longer exists.
     pub fn route_name(&self, id: &str) -> String {
         match self.route(Some(id)) {
-            Some(r) => r.name(),
+            Some(r) => r.choice_name(),
             None if id == DIRECT => "Direct".into(),
             None if id == BLOCK => "Block".into(),
             None => "A route that no longer exists".into(),
