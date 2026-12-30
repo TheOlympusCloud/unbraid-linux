@@ -30,8 +30,8 @@ connects to, and why.
   Tailscale and NetBird sign-ins, trusted Wi-Fi names and statistics are never in it.
 - *Copy a report* (Settings, About & support) and `unbraid report` only give you a text to paste where you choose;
   unbraid sends it nowhere. It names the versions of unbraid and your system, your desktop, the providers and countries
-  of your routes, a few settings and counts. It holds no keys, accounts, addresses, app names, websites or names you
-  typed.
+  of your routes, which of them have no tunnel or failed their last exit check, a few settings and counts. It holds no
+  keys, accounts, addresses, app names, websites or names you typed.
 
 ## What it connects to
 

@@ -745,8 +745,9 @@ programs follow that user's routes, and that user's statistics list their connec
 with an administrator's password.
 
 For a bug report, *Copy a report* (Settings, About & support) or `unbraid report` gives a text with your versions, the
-providers and countries your routes use, a few settings and counts. It holds no keys, accounts, addresses, app names or
-names you typed, and unbraid sends it nowhere: paste it where you want it.
+providers and countries your routes use, which routes have no tunnel or failed their last exit check, a few settings and
+counts. It holds no keys, accounts, addresses, app names or names you typed, and unbraid sends it nowhere: paste it
+where you want it.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 

@@ -436,21 +436,40 @@ pub fn offline_exit<'a>(vpn: &'a VpnState, r: Option<&Route>) -> Option<&'a TsNo
     vpn.ts_exit_nodes.iter().find(|n| used && n.ip == *ip && !n.online)
 }
 
-/// Why route `r`, through a Tailscale exit device in the engine now, has no internet: Tailscale is signed out or stopped,
-/// or that device is offline or no longer offered. A device typed by its name isn't looked for in the list.
-fn exit_down(vpn: &VpnState, r: &Route) -> Option<String> {
+/// Why a Tailscale exit device carries nothing: Tailscale is signed out or stopped, or the device is offline or no longer
+/// offered.
+enum Down<'a> {
+    Tailscale,
+    Offline(&'a TsNode),
+    Gone,
+}
+
+/// Why route `r`, through a Tailscale exit device in the engine now, has no internet. A device typed by its name isn't
+/// looked for in the list.
+fn ts_exit_down<'a>(vpn: &'a VpnState, r: &Route) -> Option<Down<'a>> {
     let ip = r.ts_exit.as_ref().filter(|ip| vpn.servers.get(&r.id).is_some_and(|s| s.host == **ip))?;
     if vpn.ts_down() {
-        return Some("Tailscale isn't connected: its apps have no internet. Check Tailscale in Settings.".into());
+        return Some(Down::Tailscale);
     }
     if let Some(n) = offline_exit(vpn, Some(r)) {
-        return Some(format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name));
+        return Some(Down::Offline(n));
     }
     let gone = vpn.ts_state.as_deref() == Some("Running")
         && ip.parse::<std::net::Ipv4Addr>().is_ok()
         && vpn.ts_exit_nodes.iter().all(|n| n.ip != *ip);
-    gone.then(|| {
-        "Tailscale doesn't offer this exit node: its apps have no internet. Click to choose another exit.".into()
+    gone.then_some(Down::Gone)
+}
+
+/// [`ts_exit_down`] in words, for the route's card.
+fn exit_down(vpn: &VpnState, r: &Route) -> Option<String> {
+    Some(match ts_exit_down(vpn, r)? {
+        Down::Tailscale => "Tailscale isn't connected: its apps have no internet. Check Tailscale in Settings.".into(),
+        Down::Offline(n) => {
+            format!("{} is offline: its apps have no internet. Click to choose another exit.", n.name)
+        }
+        Down::Gone => {
+            "Tailscale doesn't offer this exit node: its apps have no internet. Click to choose another exit.".into()
+        }
     })
 }
 
@@ -467,6 +486,37 @@ fn same_exit(was: Option<&Server>, live: Option<&Server>) -> bool {
         live.ip.is_empty() && !live.public_key.is_empty() && Server { name: live.name.clone(), ..was.clone() } == *live
     };
     was == live || was.zip(live).is_some_and(renamed)
+}
+
+/// Route `id`'s answer in `exits`, if it was taken on the engine and server it has now.
+fn current_exit<'a>(vpn: &VpnState, exits: &'a IndexMap<String, ExitReport>, id: &str) -> Option<&'a ExitReport> {
+    exits.get(id).filter(|r| r.engine == vpn.engine && same_exit(r.server.as_ref(), vpn.servers.get(id)))
+}
+
+/// What the last look at each running route's exit found, in the report's fixed words: never an address or a name.
+pub fn exit_checks(
+    vpn: &VpnState,
+    running: Option<&Setup>,
+    exits: &IndexMap<String, ExitReport>,
+) -> IndexMap<String, &'static str> {
+    let label = |r: &Route| {
+        let on_nb = r.nb_exit.as_ref().filter(|id| vpn.servers.get(&r.id).is_some_and(|s| s.host == **id));
+        match on_nb.zip(vpn.nb.as_ref()) {
+            Some((id, nb)) if nb.running() && nb.exit_nodes.iter().all(|n| n.id != *id) => return "withdrawn",
+            Some((_, nb)) if nb.state == "failed" => return "offline",
+            _ => {}
+        }
+        match (ts_exit_down(vpn, r), current_exit(vpn, exits, &r.id)) {
+            (Some(Down::Gone), _) => "withdrawn",
+            (Some(_), _) => "offline",
+            _ if vpn.stalled.contains(&r.id) => "stalled",
+            (_, None) => "unchecked",
+            (_, Some(ExitReport { ip: None, .. })) => "last check failed",
+            _ => "address seen",
+        }
+    };
+    let running = running.filter(|_| vpn.phase == Phase::On);
+    running.iter().flat_map(|s| s.active_routes()).map(|r| (r.id.clone(), label(r))).collect()
 }
 
 /// Why route `r` carries nothing now, on its card: nothing may go to its proxy, its Tailscale exit is down, no
@@ -944,8 +994,7 @@ pub fn view(i: &Inputs) -> RoutesView {
         if !lit || shown.route(Some(id)).is_some_and(|r| silent(vpn, r) || moving(r).is_some()) {
             return ExitLine::default();
         }
-        let report =
-            i.exits.get(id).filter(|r| r.engine == vpn.engine && same_exit(r.server.as_ref(), vpn.servers.get(id)));
+        let report = current_exit(vpn, i.exits, id);
         let tunnel = vpn.servers.contains_key(id) || s.route(Some(id)).is_some_and(Route::mesh_exit);
         match report.and_then(|r| r.ip.clone()) {
             Some(ip) => ExitLine { text: ip, ip: true, failed: false },

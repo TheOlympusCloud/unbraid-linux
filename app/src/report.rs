@@ -4,10 +4,10 @@
 
 use crate::model::{BLOCK, DIRECT, OWN, Route, Setup};
 use crate::nb_status::NbStatus;
-use crate::ui::Ui;
-use crate::vpn::{self, VpnState};
+use crate::ui::{Ui, routes::exit_checks};
+use crate::vpn::{self, Phase, VpnState};
 use crate::{providers, sites, updates};
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 
 const TAILSCALE: [&str; 7] =
     ["Running", "NeedsLogin", "NeedsMachineAuth", "Stopped", "Starting", "NoState", "InUseOtherUser"];
@@ -50,7 +50,21 @@ fn on(b: bool) -> &'static str {
     if b { "on" } else { "off" }
 }
 
-fn kind(r: &Route) -> &'static str {
+/// The provider, and for NordVPN the protocol.
+fn provider(r: &Route) -> String {
+    if r.loc.provider != "nord" {
+        return providers::get(&r.loc.provider).map_or("Other provider", |p| p.name()).into();
+    }
+    let tech = match providers::nord::tech(&r.loc).as_str() {
+        "wireguard_udp" => "NordLynx",
+        "openvpn_udp" => "OpenVPN UDP",
+        "openvpn_tcp" => "OpenVPN TCP",
+        _ => "unknown protocol",
+    };
+    format!("NordVPN {tech}")
+}
+
+fn kind(r: &Route) -> String {
     match r {
         Route { wg: Some(_), .. } => "Own WireGuard",
         Route { ovpn: Some(_), .. } => "Own OpenVPN",
@@ -60,8 +74,9 @@ fn kind(r: &Route) -> &'static str {
         Route { socks5: Some(_), .. } => "Own SOCKS5 proxy",
         Route { ts_exit: Some(_), .. } => "Tailscale exit",
         Route { nb_exit: Some(_), .. } => "NetBird exit",
-        r => providers::get(&r.loc.provider).map_or("Other provider", |p| p.name()),
+        r => return provider(r),
     }
+    .into()
 }
 
 fn netbird_state(nb: &NbStatus) -> String {
@@ -75,12 +90,22 @@ pub fn text(ui: &Ui) -> String {
     let live = vpn::live();
     let running = live.running.read().unwrap().clone();
     let installed = ui.disclosed.borrow().then(|| ui.apps.borrow().len());
-    build(&Computer::this(), &ui.store().current(), &live.state(), running.as_ref(), installed)
+    let vpn = live.state();
+    let exits = exit_checks(&vpn, running.as_ref(), &ui.exits.borrow());
+    build(&Computer::this(), &ui.store().current(), &vpn, running.as_ref(), installed, &exits)
 }
 
 /// `setup` is what the user has now, `running` what the engine runs (none: not running); the report describes the running
-/// one and says when they differ. `installed` is how many apps are known, none until the user allowed reading them.
-fn build(pc: &Computer, setup: &Setup, vpn: &VpnState, running: Option<&Setup>, installed: Option<usize>) -> String {
+/// one and says when they differ. `installed` is how many apps are known, none until the user allowed reading them; `exits`
+/// what the last look at each route's exit found ([`exit_checks`]).
+fn build(
+    pc: &Computer,
+    setup: &Setup,
+    vpn: &VpnState,
+    running: Option<&Setup>,
+    installed: Option<usize>,
+    exits: &IndexMap<String, &'static str>,
+) -> String {
     let s = running.unwrap_or(setup);
     // Websites whose rule applies in what runs: a saved one a lookup rule answers first carries nothing.
     let sites = sites::applied(s, vpn.ts_suffix.as_deref());
@@ -107,7 +132,7 @@ fn build(pc: &Computer, setup: &Setup, vpn: &VpnState, running: Option<&Setup>, 
         String::new(),
         "Settings".into(),
         format!("Local network bypasses the VPN: {}", on(s.prefs.lan)),
-        format!("Protection filter: {}", filter(s)),
+        format!("Protection filter: {}", filter(s, sites.values().any(|id| *id == DIRECT))),
         format!("Own DNS servers: {}", s.prefs.custom_dns.len()),
         format!(
             "Tailscale: {}{}",
@@ -123,7 +148,7 @@ fn build(pc: &Computer, setup: &Setup, vpn: &VpnState, running: Option<&Setup>, 
         "Problems".into(),
         format!("Current error: {}", if vpn.error.is_some() { "yes" } else { "none" }),
         format!(
-            "Providers refusing sign-in: {}, without a tunnel: {}",
+            "Providers needing sign-in: {}, without a tunnel: {}",
             vpn.stuck.values().filter(|refused| **refused).count(),
             vpn.stuck.len()
         ),
@@ -140,9 +165,10 @@ fn build(pc: &Computer, setup: &Setup, vpn: &VpnState, running: Option<&Setup>, 
     for (i, r) in s.routes.iter().enumerate() {
         let status = match r.id.as_str() {
             id if vpn.proxies.contains_key(id) => "proxy not usable",
+            id if vpn.phase == Phase::On && used.contains(id) && !vpn.servers.contains_key(id) => "no tunnel",
             id if vpn.not_answering.contains(id) => "not answering",
             id if vpn.dropping.contains(id) => "dropping",
-            id if used.contains(id) => "active",
+            id if used.contains(id) => exits.get(id).copied().unwrap_or("active"),
             _ => "unused",
         };
         let code = r.loc.country_code.as_deref().filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()));
@@ -167,7 +193,8 @@ fn build(pc: &Computer, setup: &Setup, vpn: &VpnState, running: Option<&Setup>, 
     lines.join("\n")
 }
 
-fn filter(s: &Setup) -> String {
+/// `sites`: a website goes Direct.
+fn filter(s: &Setup, sites: bool) -> String {
     let f = &s.prefs.filter;
     let kind = match f.id.as_deref() {
         None => return "off".into(),
@@ -175,7 +202,11 @@ fn filter(s: &Setup) -> String {
         Some("nextdns") => "personal profile",
         Some(_) => "public resolver",
     };
-    format!("{kind} (VPN routes {}, Direct {})", on(f.routes), on(f.direct))
+    let default = s.default_route == DIRECT && f.direct && !f.servers().is_empty();
+    let apps = s.apps.iter().filter(|(k, id)| *id == DIRECT && f.through(k)).count();
+    let sites = if sites { format!(", Direct websites {}", on(default || apps > 0)) } else { String::new() };
+    let routes = on(f.routes);
+    format!("{kind} (VPN routes {routes}, Direct default {}, filtered Direct apps: {apps}{sites})", on(default))
 }
 
 /// Whether the engine runs `setup`, leaving out what it never sees: lists, names and rules for switching profiles. The
@@ -201,12 +232,13 @@ fn same(running: &Setup, setup: &Setup) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exit_check::ExitReport;
     use crate::model::{
         DnsRule, Filter, FortiProfile, Home, Location, OvpnProfile, Prefs, Profile, Server, Socks5Profile, SsProfile,
     };
-    use crate::vpn::Phase;
+    use crate::nb_status::NbExitNode;
+    use crate::vpn::TsNode;
     use crate::wg_conf;
-    use indexmap::IndexMap;
 
     /// Everything below that could identify someone, or open something.
     const SECRETS: &[&str] = &[
@@ -249,6 +281,12 @@ mod tests {
         "secretsite.example",
         "nas.secret.example",
         "192.168",
+        "exit-secret-nb",
+        "nb.secret.example",
+        "NB-SETUP-KEY",
+        "NB-DEVICE-KEY",
+        "nb-secret.example",
+        "100.101.9.9",
     ];
 
     fn strs(all: &[&str]) -> Vec<String> {
@@ -341,6 +379,7 @@ mod tests {
                     }),
                     ..own("i")
                 },
+                Route { nb_exit: Some("exit-secret-nb".into()), nb_name: Some("SECRET-NAME nb".into()), ..own("j") },
             ],
             default_route: "a".into(),
             apps: map(&[
@@ -357,6 +396,10 @@ mod tests {
                 subnets: strs(&["192.168.1.0/24"]),
                 ts_suffix_allowed: Some("tailnet-secret.ts.net".into()),
                 domains: strs(&["nas.secret.example"]),
+                netbird: true,
+                nb_management_url: Some("https://nb.secret.example".into()),
+                nb_setup_key: Some("NB-SETUP-KEY".into()),
+                nb_private_key: Some("NB-DEVICE-KEY".into()),
                 ..Home::default()
             },
             prefs: Prefs {
@@ -383,6 +426,7 @@ mod tests {
     }
 
     fn vpn() -> VpnState {
+        let nl = Server { name: "nl9999".into(), ip: "1.2.3.4".into(), ..Server::default() };
         VpnState {
             phase: Phase::On,
             error: Some("SECRET-ERROR Home-WiFi 1.2.3.4".into()),
@@ -391,8 +435,14 @@ mod tests {
             not_answering: ["c".to_string()].into(),
             dropping: ["d".to_string()].into(),
             proxies: [("i".to_string(), "secret-proxy listens on port 41080".to_string())].into(),
-            servers: [("a".to_string(), Server { name: "nl9999".into(), ip: "1.2.3.4".into(), ..Server::default() })]
-                .into(),
+            servers: ["a", "b", "d"].map(|id| (id.to_string(), nl.clone())).into(),
+            nb: Some(NbStatus {
+                state: "failed".into(),
+                error: Some("SECRET-ERROR nb".into()),
+                ip: Some("100.101.9.9".into()),
+                fqdn: Some("laptop.nb-secret.example".into()),
+                ..NbStatus::default()
+            }),
             ..VpnState::default()
         }
     }
@@ -406,7 +456,7 @@ mod tests {
     }
 
     fn report(setup: &Setup, vpn: &VpnState, running: Option<&Setup>, installed: Option<usize>) -> String {
-        build(&pc(), setup, vpn, running, installed)
+        build(&pc(), setup, vpn, running, installed, &IndexMap::new())
     }
 
     fn has(text: &str, line: &str) {
@@ -426,7 +476,7 @@ mod tests {
         // What the system says of itself is cleaned too.
         let odd =
             Computer { app: "<b>1.0</b>\nSECRET".into(), system: "Linux;rm -rf /".into(), desktop: "x".repeat(200) };
-        let text = build(&odd, &s, &vpn(), None, None);
+        let text = build(&odd, &s, &vpn(), None, None, &IndexMap::new());
         assert!(!text.contains(['<', ';']) && !text.contains("\nSECRET") && !text.contains(&"x".repeat(41)), "{text}");
     }
 
@@ -442,10 +492,10 @@ Unapplied changes: no
 
 Settings
 Local network bypasses the VPN: on
-Protection filter: own server (VPN routes on, Direct off)
+Protection filter: own server (VPN routes on, Direct default off, filtered Direct apps: 0)
 Own DNS servers: 2
 Tailscale: on
-NetBird: off
+NetBird: on (failed)
 Domains through Tailscale: 1
 Home WireGuard: off
 Profiles: 1
@@ -453,18 +503,19 @@ Local name rules: 1
 
 Problems
 Current error: yes
-Providers refusing sign-in: 1, without a tunnel: 2
+Providers needing sign-in: 1, without a tunnel: 2
 
 Routes (default: #1)
-1. NordVPN, NL, active, the rest of the apps (16)
+1. NordVPN NordLynx, NL, active, the rest of the apps (16)
 2. Own WireGuard, n/a, active, 2 apps, 1 website
 3. Own OpenVPN, n/a, not answering, 0 apps
 4. Own Shadowsocks, n/a, dropping, 1 app
 5. Tailscale exit, n/a, unused, 0 apps
 6. Other provider, unknown, unused, 0 apps
 7. Mullvad, SE, unused, 0 apps
-8. Own FortiGate, n/a, active, 0 apps, 2 destinations on its own DNS
+8. Own FortiGate, n/a, no tunnel, 0 apps, 2 destinations on its own DNS
 9. Own SOCKS5 proxy, n/a, proxy not usable, 0 apps
+10. NetBird exit, n/a, unused, 0 apps
 - Direct, active, 1 app
 - Block, active, 0 apps, 1 website";
         assert_eq!(expected, report(&s, &vpn(), Some(&s), Some(20)));
@@ -487,9 +538,9 @@ Routes (default: #1)
     fn apps_chosen_on_the_default_count() {
         let mut s = setup();
         s.apps.insert("com.secret.five".into(), "a".into());
-        has(&report(&s, &vpn(), Some(&s), Some(20)), "1. NordVPN, NL, active, the rest of the apps (16)");
+        has(&report(&s, &vpn(), Some(&s), Some(20)), "1. NordVPN NordLynx, NL, active, the rest of the apps (16)");
         // Without the app list nothing is guessed.
-        has(&report(&s, &vpn(), Some(&s), None), "1. NordVPN, NL, active, the rest of the apps");
+        has(&report(&s, &vpn(), Some(&s), None), "1. NordVPN NordLynx, NL, active, the rest of the apps");
     }
 
     #[test]
@@ -500,7 +551,7 @@ Routes (default: #1)
             "VPN: off",
             "Routes (default: Direct)",
             "- Direct, active, the rest of the apps",
-            "1. NordVPN, NL, unused, 0 apps",
+            "1. NordVPN NordLynx, NL, unused, 0 apps",
             "Current error: none",
             "Protection filter: off",
             "Own DNS servers: 0",
@@ -510,6 +561,119 @@ Routes (default: #1)
             has(&text, line);
         }
         has(&report(&Setup { default_route: "gone".into(), ..s }, &vpn(), None, None), "Routes (default: none)");
+    }
+
+    /// A route in use without a tunnel says so, whether its provider needs a sign-in or not.
+    #[test]
+    fn a_missing_tunnel_does_not_always_need_a_sign_in() {
+        let s = setup();
+        for refused in [true, false] {
+            let state = VpnState { servers: IndexMap::new(), stuck: [("nord".to_string(), refused)].into(), ..vpn() };
+            let text = report(&s, &state, Some(&s), Some(20));
+            has(&text, "1. NordVPN NordLynx, NL, no tunnel, the rest of the apps (16)");
+            has(&text, &format!("Providers needing sign-in: {}, without a tunnel: 1", refused as usize));
+            has(&text, "5. Tailscale exit, n/a, unused, 0 apps");
+        }
+        let connecting = VpnState { servers: IndexMap::new(), phase: Phase::Connecting, ..vpn() };
+        assert!(!report(&s, &connecting, Some(&s), None).contains("no tunnel"));
+        let dropping = VpnState { dropping: ["a".to_string()].into(), ..vpn() };
+        has(&report(&s, &dropping, Some(&s), Some(20)), "1. NordVPN NordLynx, NL, dropping, the rest of the apps (16)");
+    }
+
+    #[test]
+    fn nord_uses_only_known_protocol_labels() {
+        let report = |protocol: Option<&str>, group: Option<&str>| {
+            let loc =
+                Location { protocol: protocol.map(Into::into), group: group.map(Into::into), ..Location::of("nord") };
+            report(&Setup { routes: vec![Route::new("a", loc)], ..setup() }, &vpn(), None, None)
+        };
+        for (protocol, group, label) in [
+            (None, None, "NordLynx"),
+            (None, Some("legacy_double_vpn"), "OpenVPN UDP"),
+            (Some("openvpn_tcp"), None, "OpenVPN TCP"),
+            (Some("unknown_tech"), None, "unknown protocol"),
+        ] {
+            let text = report(protocol, group);
+            assert!(text.contains(&format!("1. NordVPN {label}, ")) && !text.contains("unknown_tech"), "{text}");
+        }
+    }
+
+    /// Only a check of the exit in use now counts, and only its outcome is said.
+    #[test]
+    fn only_a_current_exit_check_counts() {
+        let node = TsNode { name: "SECRET-NAME".into(), ip: "100.64.1.9".into(), online: true, ..TsNode::default() };
+        let server =
+            Server { name: node.name.clone(), host: node.ip.clone(), ip: node.ip.clone(), ..Server::default() };
+        let nb = NbStatus {
+            state: "running".into(),
+            exit_nodes: vec![NbExitNode { id: "exit-secret-nb".into(), ..NbExitNode::default() }],
+            ..NbStatus::default()
+        };
+        let on_nb = Server { host: "exit-secret-nb".into(), ..Server::default() };
+        let live = VpnState {
+            ts_state: Some("Running".into()),
+            ts_exit_nodes: vec![node.clone()],
+            nb: Some(nb),
+            servers: [("e".to_string(), server.clone()), ("j".to_string(), on_nb.clone())].into(),
+            engine: 7,
+            ..vpn()
+        };
+        let sample = |server: &Server| ExitReport {
+            ip: Some("203.0.113.77".into()),
+            at: 123,
+            engine: 7,
+            server: Some(server.clone()),
+        };
+        let seen = sample(&server);
+        let check = |route: &str, label: &str, v: &VpnState, sample: Option<ExitReport>| {
+            let s = Setup { default_route: route.into(), apps: IndexMap::new(), ..setup() };
+            let samples = sample.map(|x| (route.to_string(), x)).into_iter().collect();
+            let text = build(&pc(), &s, v, Some(&s), None, &exit_checks(v, Some(&s), &samples));
+            let kind = if route == "e" { "Tailscale" } else { "NetBird" };
+            assert!(text.contains(&format!("{kind} exit, n/a, {label},")), "{label}:\n{text}");
+            for secret in SECRETS {
+                assert!(!text.to_lowercase().contains(&secret.to_lowercase()), "leaked {secret}");
+            }
+        };
+        check("e", "address seen", &live, Some(seen.clone()));
+        check("e", "unchecked", &live, None);
+        check("e", "unchecked", &live, Some(ExitReport { engine: 8, ..seen.clone() }));
+        check("e", "unchecked", &live, Some(ExitReport { server: None, ..seen.clone() }));
+        check("e", "last check failed", &live, Some(ExitReport { ip: None, ..seen.clone() }));
+        let off = TsNode { online: false, ..node };
+        check("e", "offline", &VpnState { ts_exit_nodes: vec![off], ..live.clone() }, Some(seen.clone()));
+        let signed_out = VpnState { ts_state: Some("NeedsLogin".into()), ..live.clone() };
+        check("e", "offline", &signed_out, Some(seen.clone()));
+        check("e", "withdrawn", &VpnState { ts_exit_nodes: vec![], ..live.clone() }, Some(seen.clone()));
+        check("e", "stalled", &VpnState { stalled: ["e".to_string()].into(), ..live.clone() }, Some(seen.clone()));
+        check("e", "no tunnel", &VpnState { servers: IndexMap::new(), ..live.clone() }, Some(seen));
+        check("j", "address seen", &live, Some(sample(&on_nb)));
+        let mut gone = live;
+        gone.nb.as_mut().unwrap().exit_nodes.clear();
+        check("j", "withdrawn", &gone, Some(sample(&on_nb)));
+        gone.nb.as_mut().unwrap().state = "failed".into();
+        check("j", "offline", &gone, Some(sample(&on_nb)));
+    }
+
+    #[test]
+    fn direct_filtering_counts_only_what_uses_it() {
+        let report = |default: &str, followers: bool, app: bool| {
+            let mut s = setup();
+            s.default_route = default.into();
+            s.apps = map(&[("com.secret.app", DIRECT)]);
+            s.sites = map(&[("secretsite.example", DIRECT)]);
+            s.prefs.filter.routes = false;
+            s.prefs.filter.direct = followers;
+            s.prefs.filter.apps = [("com.secret.app".to_string(), app)].into();
+            report(&s, &vpn(), Some(&s), Some(20))
+        };
+        for (default, followers, app, line) in [
+            ("a", false, true, "Direct default off, filtered Direct apps: 1, Direct websites on)"),
+            ("a", true, false, "Direct default off, filtered Direct apps: 0, Direct websites off)"),
+            (DIRECT, true, false, "Direct default on, filtered Direct apps: 0, Direct websites on)"),
+        ] {
+            has(&report(default, followers, app), &format!("Protection filter: own server (VPN routes off, {line}"));
+        }
     }
 
     /// Two setups that differ only in what the user typed read the same.
