@@ -1621,7 +1621,8 @@ impl Ui {
 
     /// Reads the installed apps again (on every return to the window: the VPN keeps this process, and so this list,
     /// alive for days), so new apps can be routed and removed ones drop their route. Only after the installed-apps
-    /// notice.
+    /// notice. An app missing from the list is looked for once more before its route goes, and one routed since the read
+    /// began keeps it: a list read while a package is being replaced has holes.
     pub fn refresh_apps(self: &Arc<Self>) {
         if *self.disclosed.borrow() {
             self.load_apps();
@@ -1684,6 +1685,9 @@ impl Ui {
                 group: owned.iter().find(|(q, _)| q == p).map(|(_, g)| group(g)).unwrap_or_default(),
                 kind: "Program",
             }));
+            // Before the lock: reading the entries takes a while.
+            let missing = |k: &String| !listed.iter().any(|a| a.pkg == *k);
+            let gone = gone_apps(&s0, missing, || crate::apps::scan().into_iter().map(|e| e.key).collect());
             let asked = held(&ui.apps_asked);
             if *asked != n {
                 return; // a newer read is under way
@@ -1714,7 +1718,11 @@ impl Ui {
                 s.waiting
             };
             let keep = |apps: &IndexMap<String, String>, waiting: &IndexMap<String, i64>| -> IndexMap<String, String> {
-                let there = |k: &String| installed.contains(k.as_str()) || waiting.contains_key(k);
+                let there = |k: &String| {
+                    installed.contains(k.as_str())
+                        || waiting.contains_key(k)
+                        || !listed_keys.contains(k.as_str()) && !gone.contains(k)
+                };
                 apps.iter()
                     .filter(|(k, _)| there(k) && lead(k, apps).is_none_or(|l| l == **k))
                     .map(|(k, v)| (k.clone(), v.clone()))
@@ -4072,6 +4080,22 @@ pub(crate) mod tests {
         let s = w.setup();
         assert_eq!(Some("us"), s.route(Some("nl")).unwrap().via.as_deref());
         assert_eq!(own, profile(&s, "Trip").default_route);
+    }
+
+    /// Only an app missing twice is gone, and only one that had its route when the list was read.
+    #[test]
+    fn an_app_missing_from_one_read_keeps_its_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        std::fs::write(&tool, "").unwrap();
+        let tool = tool.to_string_lossy().into_owned();
+        let mut s = base();
+        s.apps = apps(&[("back", "us"), ("gone", "us"), ("here", "us"), (&tool, "us")]);
+        s.profiles = vec![Profile::with_apps("Trip", "nl", &[("gone too", "us")])];
+        let read = || HashSet::from(["back".to_string()]);
+        let gone = gone_apps(&s, |k| k != "here", read);
+        assert_eq!(HashSet::from(["gone".to_string(), "gone too".to_string()]), gone);
+        assert!(gone_apps(&s, |_| false, || panic!("nothing is missing")).is_empty());
     }
 
     /// The tray's switch says when it waits on the window: an empty profile, shown to be given a default route, or a
