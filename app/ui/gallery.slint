@@ -40,6 +40,7 @@ component Heading inherits Overline {
 }
 
 export component Gallery inherits Window {
+    in property <string> version;
     in-out property <bool> light <=> Ink.light;
     // The whole gallery's height, for a screenshot of all of it.
     out property <length> full-height: body.preferred-height;
@@ -88,7 +89,7 @@ export component Gallery inherits Window {
                         Sidebar {
                             current: 0;
                             phase: Phase.off;
-                            version: "3.7.4";
+                            version: root.version;
                             profiles: [
                                 { name: "Work", in-use: false, shown: false },
                                 { name: "Home", in-use: false, shown: false },
@@ -117,7 +118,7 @@ export component Gallery inherits Window {
                             phase: Phase.paused;
                             exit: "Netherlands";
                             summary: "Resumes at 14:30";
-                            version: "3.7.4";
+                            version: root.version;
                             profiles: [
                                 { name: "Work", in-use: true, shown: false },
                                 { name: "Home", in-use: false, shown: true },
@@ -135,7 +136,7 @@ export component Gallery inherits Window {
                             phase: Phase.connecting;
                             exit: "Netherlands";
                             summary: "Setting up your routes";
-                            version: "3.7.4";
+                            version: root.version;
                         }
                     }
                 }

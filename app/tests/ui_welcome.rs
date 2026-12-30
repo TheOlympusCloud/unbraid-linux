@@ -48,6 +48,7 @@ slint::slint! {
     // The tour over a plain page beside the sidebar: the page has a stand-in for the power button and the default
     // route's card where Routes has them, for the stops that point at them.
     export component TourWindow inherits Window {
+        in property <string> version;
         in property <bool> wide: true;
         // The element the stop is about: 0 the power button, 1 the default route, anything else none.
         in property <int> anchor;
@@ -58,7 +59,7 @@ slint::slint! {
             Sidebar {
                 wide: root.wide;
                 current: 0;
-                version: "3.7.4";
+                version: root.version;
                 profiles: [{ name: "Work" }, { name: "Home" }];
                 page-clicked(i) => {
                     root.page-clicked = i;
@@ -318,6 +319,7 @@ fn tour_stops() {
     headless();
     let dir = shots_dir();
     let w = TourWindow::new().expect("create the tour");
+    w.set_version(env!("CARGO_PKG_VERSION").into());
     show_tour(&w, &tour::view(0, true));
     let px = render(&w, 1280, 800, &dir.join("tour-dark.png"));
     assert_eq!(ACCENT, at(&px, 1280, 1178, 129), "the spot's ring, 6 px around the power button");
@@ -332,6 +334,7 @@ fn tour_stops() {
     drop(w);
 
     let w = TourWindow::new().expect("create the tour");
+    w.set_version(env!("CARGO_PKG_VERSION").into());
     w.set_wide(false);
     w.set_anchor(1);
     show_tour(&w, &tour::view(1, true));
@@ -347,6 +350,7 @@ fn tour_stops() {
 fn tour_keys_and_clicks() {
     headless();
     let w = TourWindow::new().expect("create the tour");
+    w.set_version(env!("CARGO_PKG_VERSION").into());
     show_tour(&w, &tour::view(1, true));
     let page = TourPage::get(&w);
     let (back, on_back) = counter();

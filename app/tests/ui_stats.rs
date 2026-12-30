@@ -29,6 +29,7 @@ slint::slint! {
 
     // The window as it will be: the sidebar, then the page.
     export component Shot inherits Window {
+        in property <string> version;
         in property <bool> wide: true;
         in property <[ProfileChip]> chips: [{ name: "Work" }, { name: "Home" }];
         background: Ink.ground;
@@ -36,7 +37,7 @@ slint::slint! {
             Sidebar {
                 wide: root.wide;
                 current: 2;
-                version: "3.7.4";
+                version: root.version;
                 profiles: root.chips;
             }
             StatsScreen { }
@@ -709,6 +710,7 @@ fn connected() -> World {
 
 fn shot_of(v: &logic::StatsView, light: bool, wide: bool) -> Shot {
     let shot = Shot::new().expect("create the window");
+    shot.set_version(env!("CARGO_PKG_VERSION").into());
     Ink::get(&shot).set_light(light);
     shot.set_wide(wide);
     show(&shot, v);
@@ -870,6 +872,7 @@ fn a_servers_measurements() {
 fn calendar_levels_differ() {
     headless();
     let shot = Shot::new().expect("create the window");
+    shot.set_version(env!("CARGO_PKG_VERSION").into());
     let alpha = |h: f32| Charts::get(&shot).invoke_heat_alpha(h);
     assert_eq!(0.0, alpha(0.0));
     let levels = [0.5, 2.0, 4.0, 8.0].map(alpha);

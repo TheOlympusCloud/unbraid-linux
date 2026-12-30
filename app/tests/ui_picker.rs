@@ -28,13 +28,14 @@ slint::slint! {
 
     // The window as the picker opens over a page: the sidebar, a plain page, and the dialog over both.
     export component Shot inherits Window {
+        in property <string> version;
         in property <bool> wide: true;
         background: Ink.ground;
         HorizontalLayout {
             Sidebar {
                 wide: root.wide;
                 current: 3;
-                version: "3.7.4";
+                version: root.version;
                 profiles: [{ name: "Work" }, { name: "Home" }];
             }
             Rectangle { }
@@ -371,6 +372,7 @@ fn wire(shot: &Shot, state: &Rc<RefCell<Picker>>) {
 /// A new window with the picker open on `p`, in a theme, the sidebar wide or folded.
 fn open(p: Picker, light: bool, wide: bool) -> (Shot, Rc<RefCell<Picker>>) {
     let shot = Shot::new().expect("create the window");
+    shot.set_version(env!("CARGO_PKG_VERSION").into());
     Ink::get(&shot).set_light(light);
     shot.set_wide(wide);
     let state = Rc::new(RefCell::new(p));

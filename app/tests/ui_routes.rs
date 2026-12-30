@@ -31,6 +31,7 @@ slint::slint! {
 
     // The window as it will be: the sidebar, then the page; the limit sheet over both.
     export component Shot inherits Window {
+        in property <string> version;
         in property <bool> wide: true;
         in property <[ProfileChip]> chips;
         in property <string> lost;
@@ -45,7 +46,7 @@ slint::slint! {
                 lost: root.lost;
                 exit: root.exit;
                 summary: root.summary;
-                version: "3.7.4";
+                version: root.version;
                 profiles: root.chips;
             }
             RoutesScreen { }
@@ -378,6 +379,7 @@ fn routes_told(
 /// A new shot of `s` (as `viewing` shows it), with or without its apps listed, the sidebar wide or folded.
 fn routes_shot(s: &Setup, viewing: Option<&str>, apps: &[logic::App], light: bool, wide: bool) -> Shot {
     let shot = Shot::new().expect("create the window");
+    shot.set_version(env!("CARGO_PKG_VERSION").into());
     Ink::get(&shot).set_light(light);
     shot.set_wide(wide);
     show_routes(&shot, &routes_view(s, viewing, apps, &VpnState::default()));

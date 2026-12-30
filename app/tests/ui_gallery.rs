@@ -29,6 +29,7 @@ fn gallery_renders_in_both_themes() {
         [(false, "gallery-dark.png", [0x0f, 0x12, 0x14]), (true, "gallery-light.png", [0xf5, 0xf2, 0xee])]
     {
         let gallery = Gallery::new().expect("create the gallery");
+        gallery.set_version(env!("CARGO_PKG_VERSION").into());
         gallery.set_light(light);
         let (width, height) = gallery_size(&gallery);
         assert!(height > 1000, "the gallery lays out its samples ({height} px)");
@@ -44,6 +45,7 @@ fn gallery_renders_in_both_themes() {
 fn reduced_motion_snaps_every_animation() {
     headless();
     let gallery = Gallery::new().expect("create the gallery");
+    gallery.set_version(env!("CARGO_PKG_VERSION").into());
     Motion::get(&gallery).set_reduced(true);
     let (width, height) = gallery_size(&gallery);
     // 60 ms in, the charts would still be drawing in and the rows rising; with the desktop's animations off they're done.

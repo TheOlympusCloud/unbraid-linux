@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn about_and_licences() {
         let v = World::new().at(&["about"]).view();
-        assert_eq!("Unbraid by TheOlympus 3.7.4", v.groups[0].rows[1].title);
+        assert_eq!(format!("Unbraid by TheOlympus {}", crate::VERSION_NAME), v.groups[0].rows[1].title);
         assert!(v.groups[2].rows[0].wordmark && v.groups[2].rows[0].title == " by Quiet Crafts");
         let legal = World::new().at(&["legal"]).view();
         let built = titles(&legal.groups[1]);

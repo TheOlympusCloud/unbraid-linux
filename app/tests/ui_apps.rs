@@ -25,6 +25,7 @@ slint::slint! {
 
     // The page as the window holds it: the sidebar on Apps, the page, and a disclosure over both.
     export component AppsWindow inherits Window {
+        in property <string> version;
         // 0: none, 1: the VPN disclosure, 2: the installed apps'.
         in property <int> sheet;
         // The window is at least Metrics.wide: the sidebar names its pages.
@@ -40,7 +41,7 @@ slint::slint! {
                 wide: root.wide;
                 current: 1;
                 profiles: [{ name: "Work" }, { name: "Home" }];
-                version: "3.7.4";
+                version: root.version;
             }
             screen := AppsScreen { }
         }
@@ -150,10 +151,10 @@ fn today() -> HashMap<String, i64> {
     .collect()
 }
 
-/// Each app's stand-in program, as the screenshots' test made them: Private Browsing and Browser run Firefox's, Writer
-/// LibreOffice's; Steam's launcher script and Tool's interpreter name none.
+/// Each app's program: Private Browsing and Browser run Firefox's, Writer LibreOffice's; Steam's launcher script and
+/// Tool's interpreter name none.
 fn program(key: &str) -> Option<String> {
-    let of = |p: &str| Some(format!("/tmp/unbraid-ui-test/opt/{p}/{p}"));
+    let of = |p: &str| Some(format!("/opt/{p}/{p}"));
     match key {
         "steam" | "org.example.Tool" => None,
         "firefox-private" | "alacarte-made-1" => of("firefox"),
@@ -274,6 +275,7 @@ fn refresh(w: &AppsWindow, s: &mut State) {
 /// change its table, the others are noted (and a route chosen is set, as the view model does).
 fn window(apps: Vec<AppInfo>, table: Table) -> (AppsWindow, Rc<RefCell<State>>) {
     let w = AppsWindow::new().expect("create the window");
+    w.set_version(env!("CARGO_PKG_VERSION").into());
     let state = Rc::new(RefCell::new(State {
         apps,
         setup: setup(),
@@ -454,7 +456,7 @@ fn a_right_click_offers_the_routes() {
     assert!(state.borrow().setup.follows("spotify"));
     click(&w, 598.0, 747.0, PointerEventButton::Right);
     click(&w, 700.0, 667.0, PointerEventButton::Left);
-    assert_eq!("copy /tmp/unbraid-ui-test/opt/spotify/spotify", state.borrow().asked.last().unwrap());
+    assert_eq!("copy /opt/spotify/spotify", state.borrow().asked.last().unwrap());
 }
 
 /// Block is among an app's routes, last; on it, the row and the panel say what it does and what it doesn't.

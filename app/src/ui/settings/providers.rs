@@ -275,7 +275,7 @@ mod tests {
             ("providers", "providers", "Settings", "Providers & servers", false),
             (v.page.as_str(), v.subject.as_str(), v.over.as_str(), v.title.as_str(), v.back)
         );
-        assert_eq!("Version 3.7.4", v.version);
+        assert_eq!(format!("Version {}", crate::VERSION_NAME), v.version);
         assert_eq!(["VPN providers", "Own servers"], [v.groups[0].label.as_str(), v.groups[1].label.as_str()]);
         let nord = &v.groups[0].rows[0];
         assert_eq!(

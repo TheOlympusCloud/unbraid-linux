@@ -43,13 +43,14 @@ slint::slint! {
 
     // The window as it will be: the sidebar, then Settings; its dialogs and the import prompts over both.
     export component Shot inherits Window {
+        in property <string> version;
         in property <bool> wide: true;
         background: Ink.ground;
         HorizontalLayout {
             Sidebar {
                 wide: root.wide;
                 current: 3;
-                version: "3.7.4";
+                version: root.version;
                 profiles: [{ name: "Work" }, { name: "Home" }];
             }
             SettingsScreen { }
@@ -330,6 +331,7 @@ impl World {
     /// A new window showing this, light or dark, the sidebar wide or a rail.
     fn shot(&self, light: bool, wide: bool) -> Shot {
         let shot = Shot::new().expect("create the window");
+        shot.set_version(env!("CARGO_PKG_VERSION").into());
         Ink::get(&shot).set_light(light);
         shot.set_wide(wide);
         show(&shot, &self.view());
