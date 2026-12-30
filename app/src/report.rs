@@ -3,6 +3,7 @@
 //! copied in, so there is nothing to scrub.
 
 use crate::model::{BLOCK, DIRECT, OWN, Route, Setup};
+use crate::nb_status::NbStatus;
 use crate::ui::Ui;
 use crate::vpn::{self, VpnState};
 use crate::{providers, sites, updates};
@@ -58,8 +59,15 @@ fn kind(r: &Route) -> &'static str {
         Route { socks5: Some(p), .. } if p.allow_udp => "Own SOCKS5 proxy with UDP",
         Route { socks5: Some(_), .. } => "Own SOCKS5 proxy",
         Route { ts_exit: Some(_), .. } => "Tailscale exit",
+        Route { nb_exit: Some(_), .. } => "NetBird exit",
         r => providers::get(&r.loc.provider).map_or("Other provider", |p| p.name()),
     }
+}
+
+fn netbird_state(nb: &NbStatus) -> String {
+    let state = Some(nb.state.as_str()).filter(|s| ["starting", "running", "failed"].contains(s));
+    let sign_in = if nb.needs_login { ", needs sign-in" } else { "" };
+    state.map(|s| format!(" ({s}{sign_in})")).unwrap_or_default()
 }
 
 /// The report on the setup and connection of this unbraid.
@@ -106,6 +114,7 @@ fn build(pc: &Computer, setup: &Setup, vpn: &VpnState, running: Option<&Setup>, 
             on(s.tailscale()),
             vpn.ts_state.as_deref().filter(|t| TAILSCALE.contains(t)).map(|t| format!(" ({t})")).unwrap_or_default()
         ),
+        format!("NetBird: {}{}", on(s.netbird()), vpn.nb.as_ref().map(netbird_state).unwrap_or_default()),
         format!("Domains through Tailscale: {}", s.home.domains.len()),
         format!("Home WireGuard: {}", on(s.home.wg.is_some())),
         format!("Profiles: {}", s.profiles.len()),
@@ -436,6 +445,7 @@ Local network bypasses the VPN: on
 Protection filter: own server (VPN routes on, Direct off)
 Own DNS servers: 2
 Tailscale: on
+NetBird: off
 Domains through Tailscale: 1
 Home WireGuard: off
 Profiles: 1

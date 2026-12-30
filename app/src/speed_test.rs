@@ -762,12 +762,16 @@ impl Combined {
             let more: IndexSet<String> = up.iter().chain([e]).cloned().collect();
             let others = |p: &str| live().counts.others(p, accounts.get(p));
             let over = limits::over(&testing(&up), &testing(&more), others, limit);
-            let ts = testing(&up).ts_exit();
+            let (ts, nb) = (testing(&up).ts_exit(), testing(&up).nb_exit());
             if let Some(why) = self.setup.via_problem(r) {
                 leg(mine, e, |l| l.error = Some(format!("{why}.")));
             } else if r.ts_exit.is_some() && ts.is_some() && ts != r.ts_exit {
                 leg(mine, e, |l| {
                     l.error = Some("Tailscale has one exit node at a time, and another route uses it.".into())
+                });
+            } else if r.nb_exit.is_some() && nb.is_some() && nb != r.nb_exit {
+                leg(mine, e, |l| {
+                    l.error = Some("NetBird uses one exit node at a time, and another route uses it.".into())
                 });
             } else if let Some(o) = over {
                 let name = providers::get(&o.provider).map_or_else(|| o.provider.clone(), |p| p.name().to_string());
@@ -795,10 +799,16 @@ impl Combined {
                 return;
             }
             let until = elapsed_realtime() + 30_000;
-            while !stopped(mine) && up.iter().any(|e| live().tag(e).is_none()) && elapsed_realtime() < until {
+            // NetBird's endpoint runs before NetBird is connected through it.
+            let ready = |e: &String| {
+                let node = self.setup.route(Some(e)).and_then(|r| r.nb_exit.as_ref());
+                live().tag(e).is_some()
+                    && node.is_none_or(|n| live().state.borrow().nb.as_ref().is_some_and(|nb| nb.exits(n)))
+            };
+            while !stopped(mine) && !up.iter().all(ready) && elapsed_realtime() < until {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            for e in up.iter().filter(|e| live().tag(e).is_none()) {
+            for e in up.iter().filter(|e| !ready(e)) {
                 leg(mine, e, |l| l.error = Some("It didn't connect for the test.".into()));
             }
         }

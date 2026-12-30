@@ -9,7 +9,7 @@
 
 use crate::app::store;
 use crate::clock::elapsed_realtime;
-use crate::compiler::{PROBE, TAILNET, TS_TAG};
+use crate::compiler::{NB_TAG, PROBE, TAILNET, TS_TAG, ipv4, ts_domains};
 use crate::dns_rules::{self, Rules};
 use crate::engine_api::daemon::{Connection, ConnectionEvents};
 use crate::error::{Error, Result};
@@ -503,11 +503,10 @@ pub fn note(route_id: &str, setup: &Setup) -> String {
     let label = if let Some(r) = r {
         Some(Exit { id: id.clone(), code: r.code(), name: r.choice_name(), hue: r.hue, via: via(r) })
     } else if id == HOME {
-        let via = [setup.tailscale().then_some("Tailscale"), setup.home.wg.is_some().then_some("WireGuard")]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" & ");
+        let h = &setup.home;
+        let netbird = h.netbird && h.netbird_ready();
+        let networks = [(setup.tailscale(), "Tailscale"), (netbird, "NetBird"), (h.wg.is_some(), "WireGuard")];
+        let via = networks.into_iter().filter(|n| n.0).map(|n| n.1).collect::<Vec<_>>().join(" & ");
         Some(Exit {
             id: id.clone(),
             code: "HM".into(),
@@ -567,6 +566,8 @@ fn id_of(r: &Route, setup: Option<&Setup>) -> String {
         vec!["socks5".into(), p.port.to_string()]
     } else if let Some(ts) = &r.ts_exit {
         vec!["ts".into(), ts.clone()]
+    } else if let Some(nb) = &r.nb_exit {
+        vec!["nb".into(), nb.clone()]
     } else {
         vec![
             l.provider.clone(),
@@ -1045,8 +1046,8 @@ impl Worker {
         let mut ids = HashMap::<String, String>::new(); // the recorded id of each exit, worked out once per batch (a replay lists hundreds)
         let mut open = |e: &Ev, ids: &mut HashMap<String, String>| {
             let tag = e.tag.as_deref();
-            // What went home shares its tunnel with a Tailscale exit, but belongs to no website on that exit.
-            let home = tag == Some(TS_TAG) && home_rule(&e.rule, setup);
+            // What went home shares its tunnel with a Tailscale or NetBird exit, but belongs to no website on that exit.
+            let home = tag.is_some_and(|t| home_rule(&e.rule, setup, t));
             let own_probe = e.probe.as_deref();
             let site = if own_probe.is_some() || home || !sites { None } else { site_of(&e.host, tag, setup, tags) };
             let app = match site {
@@ -1272,27 +1273,44 @@ fn site_of<'a>(
     (own.is_some() && own == tag.or(Some("direct"))).then_some((name, id))
 }
 
-/// Whether `rule` (in the engine's words) is the home network's own over Tailscale, and not the networks and domains of
-/// a route on a Tailscale exit, which share its tunnel: the tailnet's range leads the home networks' rule, and a rule
-/// for domains holds only the home's, only one route's, or one DNS rule's names ([`crate::dns_rules`]), whose addresses
-/// follow after "&&". A long list ends in "...".
-fn home_rule(rule: &str, setup: &Setup) -> bool {
+/// Whether `rule` (in the engine's words) is the home network's own over `tag`, Tailscale or NetBird, and not the networks
+/// and domains of a route on an exit there, which share its tunnel: the tailnet's range leads the home networks' rule,
+/// NetBird's are those no such route holds, and a rule for domains holds only the home's, only one route's, or one DNS
+/// rule's names ([`crate::dns_rules`]), whose addresses follow after "&&". A long list ends in "...".
+/// With both networks on, the tailnet's devices in NetBird's range have a rule for the tailnet's names and that range.
+fn home_rule(rule: &str, setup: &Setup, tag: &str) -> bool {
+    if tag != TS_TAG && tag != NB_TAG {
+        return false;
+    }
     let bare = |list: &str| list.trim_start_matches('[').trim_end_matches(']').trim_end_matches("...").to_string();
     if let Some(networks) = rule.strip_prefix("ip_cidr=") {
-        return bare(networks).split(' ').next() == Some(TAILNET);
+        let networks = bare(networks);
+        if tag == TS_TAG {
+            return networks.split(' ').next() == Some(TAILNET);
+        }
+        let routed =
+            |n: &str| setup.routes.iter().any(|r| r.nb_exit.is_some() && r.destinations.iter().any(|d| d == n));
+        return !networks.split(' ').all(routed);
     }
-    let Some(names) = rule.split(" && ").next().and_then(|r| r.strip_prefix("domain_suffix=")) else { return false };
-    let names = bare(names);
-    names.split(' ').all(|d| setup.home.domains.iter().any(|h| h == d))
+    let named = |r: &str| r.strip_prefix("domain_suffix=").or_else(|| r.strip_prefix("domain=")).map(bare);
+    let (names, rest) = rule.split_once(" && ").unwrap_or((rule, ""));
+    let Some(names) = named(names) else { return false };
+    // The names end in the tailnet's own domain, once Tailscale reported it.
+    let tailnets = || ts_domains(&setup.home, names.split(' ').next_back()).join(" ") == names;
+    let one_range = rest.strip_prefix("ip_cidr=").and_then(ipv4).is_some();
+    if tag == TS_TAG && setup.home.tailscale && setup.home.netbird && one_range && tailnets() {
+        return true;
+    }
+    tag == TS_TAG && names.split(' ').all(|d| setup.home.domains.iter().any(|h| h == d))
         || Rules::new(setup, None, &IndexSet::new())
             .list
             .iter()
-            .any(|r| r.rule.names == names && r.rule.via != dns_rules::VIA_EXIT)
+            .any(|r| r.rule.names.trim_start_matches('*') == names && r.rule.via != dns_rules::VIA_EXIT)
 }
 
 /// The tunnel tag says which tunnel; when routes share it, the app's `own` route among them says which route. The home
-/// network over Tailscale shares its tunnel with a Tailscale exit: `home` ([`home_rule`]) tells them apart. `tested`: the
-/// exit a speed test puts the tunnel on, but for the home network, which no exit node carries.
+/// network over Tailscale or NetBird shares its tunnel with an exit there: `home` ([`home_rule`]) tells them apart.
+/// `tested`: the exit a speed test puts the tunnel on, but for the home network, which no exit node carries.
 fn exit_of(
     tag: Option<&str>,
     own: &str,
@@ -1301,7 +1319,8 @@ fn exit_of(
     tested: Option<String>,
 ) -> String {
     let Some(tag) = tag.filter(|t| *t != "direct") else { return DIRECT.into() };
-    if tag == "home-wg" || home && tag == TS_TAG {
+    let mesh = tag == TS_TAG || tag == NB_TAG;
+    if tag == "home-wg" || home && mesh {
         return HOME.into();
     }
     if let Some(t) = tested {
@@ -1310,7 +1329,7 @@ fn exit_of(
     let mut candidates = tags.iter().filter(|(_, t)| *t == tag).map(|(id, _)| id.as_str());
     match candidates.clone().find(|id| *id == own).or_else(|| candidates.next()) {
         Some(id) => id.into(),
-        None if tag == TS_TAG => HOME.into(),
+        None if mesh => HOME.into(),
         None => tag.strip_prefix("r-").unwrap_or(tag).into(),
     }
 }
@@ -1813,7 +1832,7 @@ mod tests {
             "domain_suffix=lan && ip_cidr=[10.0.0.0/8 172.16.0.0/12 192.168.0.0/16...]",
             "domain_suffix=corp.test && !domain_suffix=net.corp.test",
         ] {
-            assert!(home_rule(home, &setup), "{home}");
+            assert!(home_rule(home, &setup, TS_TAG), "{home}");
         }
         for route in [
             "",
@@ -1826,7 +1845,7 @@ mod tests {
             "process_path=/usr/bin/ssh",
             "domain_suffix=",
         ] {
-            assert!(!home_rule(route, &setup), "{route}");
+            assert!(!home_rule(route, &setup, TS_TAG), "{route}");
         }
 
         let tags = [("r1".to_string(), "r-r1".to_string()), ("ts".into(), TS_TAG.into())].into_iter().collect();
@@ -1856,6 +1875,72 @@ mod tests {
         // With no route on a Tailscale exit the tunnel is the home network's alone.
         assert_eq!(HOME, exit_of(Some(TS_TAG), "r1", &IndexMap::new(), false, None));
         assert_eq!("gone", exit_of(Some("r-gone"), "r1", &tags, false, None));
+    }
+
+    /// The networks behind NetBird count as home too, and what a route on one of its exits carries under that route.
+    #[test]
+    fn home_traffic_over_netbird_counts_as_home() {
+        let exit = Route {
+            nb_exit: Some("exit-home".into()),
+            destinations: vec!["10.9.0.0/16".into(), "10.8.0.0/16".into(), "work.example".into()],
+            ..Route::new("nb", Location::default())
+        };
+        let mut setup = Setup { routes: vec![nl(), exit], default_route: "r1".into(), ..Setup::default() };
+        setup.home.netbird = true;
+        let lab = DnsRule { names: "lab".into(), server: "192.168.50.55".into(), via: dns_rules::VIA_NB.into() };
+        setup.prefs.dns_rules = vec![lab];
+        for home in [
+            "ip_cidr=100.101.0.0/16",
+            "ip_cidr=[192.168.50.0/24 10.9.0.0/16]",
+            "domain_suffix=lab && ip_cidr=10.0.0.0/8",
+        ] {
+            assert!(home_rule(home, &setup, NB_TAG), "{home}");
+        }
+        for route in
+            ["", "ip_cidr=[10.9.0.0/16 10.8.0.0/16]", "domain_suffix=work.example", "process_path=/usr/bin/ssh"]
+        {
+            assert!(!home_rule(route, &setup, NB_TAG), "{route}");
+        }
+        assert!(!home_rule("ip_cidr=100.101.0.0/16", &setup, "r-r1"));
+        let tags = [("r1".to_string(), "r-r1".to_string()), ("nb".into(), NB_TAG.into())].into_iter().collect();
+        assert_eq!(HOME, exit_of(Some(NB_TAG), "nb", &tags, true, None));
+        assert_eq!("nb", exit_of(Some(NB_TAG), "r1", &tags, false, None));
+        assert_eq!(HOME, exit_of(Some(NB_TAG), "r1", &IndexMap::new(), false, None), "no route on an exit");
+    }
+
+    /// A tailnet device whose address lies in NetBird's range is reached by the tailnet's names and that range: home too,
+    /// though a route goes out through a Tailscale exit.
+    #[test]
+    fn a_tailnet_device_in_netbirds_range_counts_as_home() {
+        let exit = Route { ts_exit: Some("100.64.0.5".into()), ..Route::new("ts", Location::default()) };
+        let mut setup = Setup { routes: vec![nl(), exit], default_route: "r1".into(), ..Setup::default() };
+        (setup.home.tailscale, setup.home.netbird) = (true, true);
+        let range = "ip_cidr=100.101.0.0/16";
+        let named = |names: &str| format!("domain_suffix={names} && {range}");
+        for names in ["ts.net", "[ts.net tail1234.ts.net]"] {
+            assert!(home_rule(&named(names), &setup, TS_TAG), "{names}");
+            assert!(!home_rule(&named(names), &setup, NB_TAG), "{names}");
+        }
+        for route in [
+            "domain_suffix=ts.net",
+            "domain_suffix=[ts.net tail1234.ts.net]",
+            "domain_suffix=ts.net && ip_cidr=[100.101.0.0/16 10.0.0.0/8]",
+            "domain_suffix=ts.net && domain=login.example.org",
+            &named("other.example"),
+            &named("[ts.net other.example]"),
+            &named("tail1234.ts.net"),
+        ] {
+            assert!(!home_rule(route, &setup, TS_TAG), "{route}");
+        }
+        // On a server of the user's own, only the domain they allowed.
+        let mut own = setup.clone();
+        own.home.ts_control_url = Some("https://hs.example.org".into());
+        own.home.ts_suffix_allowed = Some("corp.example".into());
+        assert!(home_rule(&named("corp.example"), &own, TS_TAG));
+        assert!(!home_rule(&named("ts.net"), &own, TS_TAG) && !home_rule(&named("other.example"), &own, TS_TAG));
+        // The engine has no such rule without NetBird.
+        setup.home.netbird = false;
+        assert!(!home_rule(&named("ts.net"), &setup, TS_TAG));
     }
 
     /// What goes to a website with a route of its own counts under the website, the most specific that covers the name,
