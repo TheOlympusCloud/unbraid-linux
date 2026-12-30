@@ -1,0 +1,87 @@
+On Linux the kernel picks the source of a datagram by its route: the tailnet's gets this device's address there.
+
+diff --git a/tun_linux.go b/tun_linux.go
+index 20f2d07..4a0cf3b 100644
+--- a/tun_linux.go
++++ b/tun_linux.go
+@@ -602,7 +602,7 @@ func (t *NativeTun) routes(tunLink netlink.Link) ([]netlink.Route, error) {
+ 	}
+ 	// Do not create gateway on linux by default
+ 	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
+-	return common.Map(routeRanges, func(it netip.Prefix) netlink.Route {
++	routes := common.Map(routeRanges, func(it netip.Prefix) netlink.Route {
+ 		var gateway net.IP
+ 		if it.Addr().Is4() && !gateway4.IsUnspecified() {
+ 			gateway = gateway4.AsSlice()
+@@ -615,7 +615,31 @@ func (t *NativeTun) routes(tunLink netlink.Link) ([]netlink.Route, error) {
+ 			LinkIndex: tunLink.Attrs().Index,
+ 			Table:     t.options.IPRoute2TableIndex,
+ 		}
+-	}), nil
++	})
++	return append(routes, t.tailnetRoutes(tunLink, gateway4)...), nil
++}
++
++var tailnet4 = netip.MustParsePrefix("100.64.0.0/10")
++
++// tailnetRoutes makes this device's tailnet address, when it is one of the TUN's further ones, the source of what goes
++// to the tailnet. The gateway picks the TUN's first address otherwise, also for the answers of a program that listens
++// for UDP on every address: the peer asked another one and would never get them.
++func (t *NativeTun) tailnetRoutes(tunLink netlink.Link, gateway netip.Addr) []netlink.Route {
++	if !t.options.AutoRoute || gateway.IsUnspecified() {
++		return nil
++	}
++	for _, address := range t.options.Inet4Address {
++		if address.IsSingleIP() && tailnet4.Contains(address.Addr()) {
++			return []netlink.Route{{
++				Dst:       prefixToIPNet(tailnet4),
++				Gw:        gateway.AsSlice(),
++				Src:       &net.IPNet{IP: address.Addr().AsSlice(), Mask: net.CIDRMask(0, 32)},
++				LinkIndex: tunLink.Attrs().Index,
++				Table:     t.options.IPRoute2TableIndex,
++			}}
++		}
++	}
++	return nil
+ }
+ 
+ func (t *NativeTun) nextIndex6() int {
+diff --git a/tailnet_source_linux_test.go b/tailnet_source_linux_test.go
+new file mode 100644
+index 0000000..b006b5e
+--- /dev/null
++++ b/tailnet_source_linux_test.go
+@@ -0,0 +1,33 @@
++package tun
++
++import (
++	"net/netip"
++	"testing"
++
++	"github.com/sagernet/netlink"
++	"github.com/stretchr/testify/require"
++)
++
++func TestTailnetSourceLinux(t *testing.T) {
++	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 7}}
++	routes := func(addresses ...string) []string {
++		options := Options{AutoRoute: true, IPRoute2TableIndex: 2022}
++		for _, address := range addresses {
++			options.Inet4Address = append(options.Inet4Address, netip.MustParsePrefix(address))
++		}
++		routes, err := (&NativeTun{options: options}).routes(link)
++		require.NoError(t, err)
++		var said []string
++		for _, route := range routes {
++			require.Equal(t, 7, route.LinkIndex)
++			require.Equal(t, 2022, route.Table)
++			said = append(said, route.Dst.String()+" via "+route.Gw.String()+" src "+route.Src.String())
++		}
++		return said
++	}
++	plain := "0.0.0.0/0 via 172.19.0.2 src <nil>"
++	require.Equal(t, []string{plain}, routes("172.19.0.1/30"))
++	require.Equal(t, []string{plain}, routes("172.19.0.1/30", "10.8.0.2/32"))
++	require.Equal(t, []string{plain, "100.64.0.0/10 via 172.19.0.2 src 100.101.1.2/0"}, routes("172.19.0.1/30", "100.101.1.2/32"))
++	require.Empty(t, routes())
++}
