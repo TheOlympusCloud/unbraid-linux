@@ -12,11 +12,13 @@ use crate::model::{BLOCK, DIRECT, Setup};
 use crate::store::Store;
 use crate::vpn::Live;
 use crate::{log, redact};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::watch::Receiver;
 
 /// The engine lets devices in: [`TailscaleEndpointStatus::inbound`].
 pub const OPEN: i32 = 2;
@@ -100,8 +102,7 @@ pub fn watch(
     // From the call on, not from when its task first runs: nothing changes unseen.
     let (mut setup, mut accounts) = (store.setup(), store.accounts());
     let (mut choice, mut asked) = (store.incoming.subscribe(), live.asked.subscribe());
-    let mut was =
-        (setup.borrow_and_update().clone(), accounts.borrow_and_update().clone(), choice.borrow_and_update().is_some());
+    let mut was = seen(&mut setup, &mut accounts, &mut choice);
     async move {
         loop {
             tokio::select! {
@@ -110,11 +111,7 @@ pub fn watch(
                 _ = choice.changed() => {}
                 _ = asked.changed() => {}
             }
-            let now = (
-                setup.borrow_and_update().clone(),
-                accounts.borrow_and_update().clone(),
-                choice.borrow_and_update().is_some(),
-            );
+            let now = seen(&mut setup, &mut accounts, &mut choice);
             let ends = asked.borrow_and_update().is_some_and(|a| !a.on);
             if now == was && !ends {
                 continue;
@@ -127,6 +124,17 @@ pub fn watch(
             closed();
         }
     }
+}
+
+/// What decides who is let in. One lock at a time: [`Store::set_incoming`] reads the setup while it holds the choice's.
+fn seen(
+    setup: &mut Receiver<Setup>,
+    accounts: &mut Receiver<IndexMap<String, String>>,
+    choice: &mut Receiver<Option<Node>>,
+) -> (Setup, IndexMap<String, String>, bool) {
+    let setup = setup.borrow_and_update().clone();
+    let accounts = accounts.borrow_and_update().clone();
+    (setup, accounts, choice.borrow_and_update().is_some())
 }
 
 /// Until it is done, or there is no engine of this user's to have them open.
@@ -159,6 +167,8 @@ mod tests {
     use crate::engine_api::daemon::TailscalePeer;
     use crate::model::{Home, Location, OwnServer, Route, Socks5Profile, WgPeer};
     use indexmap::IndexSet;
+    use std::sync::mpsc;
+    use tokio::sync::watch;
 
     fn setup(apps: &[(&str, &str)], default: &str) -> Setup {
         let route = |id: &str| Route::new(id, Location::country("nord", 1, "NL", id));
@@ -186,6 +196,29 @@ mod tests {
             p.names.iter().chain(&p.paths).any(|n| n == app)
         };
         !named(&l.refused) && (named(&l.allowed) || !l.others_refused)
+    }
+
+    /// [`Store::set_incoming`] reads the setup with the choice locked. If [`seen`] kept the setup locked while it waits for
+    /// the choice, an edit at that moment would leave all three waiting for ever.
+    #[test]
+    fn nothing_stays_locked_while_the_choice_is_read() {
+        let (setup, mut setup_seen) = watch::channel(Setup::default());
+        let (accounts, mut accounts_seen) = watch::channel(IndexMap::new());
+        let (choice, mut choice_seen) = watch::channel(None);
+        let (done, changed) = mpsc::channel();
+        std::thread::scope(|threads| {
+            choice.send_if_modified(|_| {
+                threads.spawn(|| seen(&mut setup_seen, &mut accounts_seen, &mut choice_seen));
+                std::thread::sleep(Duration::from_millis(200)); // it waits for the choice by now
+                threads.spawn(move || {
+                    setup.send_replace(Setup::default());
+                    accounts.send_replace(IndexMap::new());
+                    done.send(())
+                });
+                assert_eq!(Ok(()), changed.recv_timeout(Duration::from_secs(5)));
+                false
+            });
+        });
     }
 
     #[test]

@@ -734,15 +734,14 @@ impl Store {
     /// Notes `node` as [`Store::ts_node`].
     pub fn set_ts_node(&self, node: Option<SignIn>) {
         match node {
-            None => {
-                self.remove(&[TS_NODE]);
-                self.set_incoming(false);
-            }
-            Some(n) => {
-                self.write(TS_NODE, n.id());
-            }
+            None => self.remove(&[TS_NODE]),
+            Some(n) => _ = self.write(TS_NODE, n.id()),
         }
         self.ts_node.send_replace(node);
+        // Only now: until then the choice could be made again, and would stay for whoever signs in next.
+        if node.is_none() {
+            self.set_incoming(false);
+        }
     }
 
     /// Lets the tailnet's devices reach programs here, or no longer ([`Store::incoming`]). False when that couldn't be saved,
@@ -998,6 +997,21 @@ mod tests {
         s.update(|v| Setup { home: Home { tailscale: true, ..v.home.clone() }, ..v.clone() });
         s.set_ts_node(Some(SignIn::Browser));
         assert!(s.set_incoming(true));
+    }
+
+    /// The choice goes only after the sign-out is published: in between it could be made again, for whoever signs in next.
+    #[test]
+    fn a_sign_out_is_published_before_the_choice_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path());
+        letting_in(&s);
+        std::thread::scope(|threads| {
+            let _unpublished = s.ts_node.borrow();
+            threads.spawn(|| s.set_ts_node(None));
+            std::thread::sleep(Duration::from_millis(200)); // it waits to publish by now
+            assert!(s.incoming.borrow().is_some());
+        });
+        assert_eq!((None, None), (*s.ts_node.borrow(), s.incoming.borrow().clone()));
     }
 
     /// Letting the tailnet's devices in takes a sign-in with Reach your tailnet on, is still on after a restart, and ends

@@ -466,6 +466,12 @@ fn program(f: &Path) -> Matchers {
     }
 }
 
+/// The file of a running program, as the engine names it: `exe` is what Linux says, also after an update replaced it.
+pub fn running(exe: &Path) -> String {
+    let file = exe.to_string_lossy();
+    file.strip_suffix(" (deleted)").unwrap_or(&file).to_string()
+}
+
 /// Why the engine couldn't tell `f`'s traffic apart from other programs', or none for a program file it can.
 pub fn unroutable(f: &Path) -> Option<String> {
     let n = name(f);
@@ -1293,6 +1299,13 @@ mod tests {
             &Matchers { names: vec!["firefox".into()], ..Matchers::default() },
             "/app/lib/firefox/firefox"
         ));
+    }
+
+    #[test]
+    fn a_program_replaced_while_it_runs_keeps_its_name() {
+        for exe in ["/usr/bin/unbraid", "/usr/bin/unbraid (deleted)"] {
+            assert_eq!("/usr/bin/unbraid", running(Path::new(exe)));
+        }
     }
 
     #[test]

@@ -79,9 +79,7 @@ fn program(inode: u64) -> Option<String> {
         files.into_iter().any(|f| std::fs::read_link(f.path()).is_ok_and(|to| to == Path::new(&link)))
     };
     let pid = std::fs::read_dir("/proc").ok()?.flatten().map(|d| d.path()).find(has)?;
-    let file = std::fs::read_link(pid.join("exe")).ok()?.to_string_lossy().into_owned();
-    // Replaced by an update while it runs.
-    Some(file.strip_suffix(" (deleted)").map(String::from).unwrap_or(file))
+    Some(apps::running(&std::fs::read_link(pid.join("exe")).ok()?))
 }
 
 /// Looks up who holds a port. A socket's program is looked for once.

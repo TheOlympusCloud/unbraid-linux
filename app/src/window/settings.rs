@@ -586,6 +586,9 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         super::poke_after(logic::KEY_SLOW);
     }
     let ts_key_slow = g.key_waits.is_some_and(|since| since.elapsed() >= logic::KEY_SLOW);
+    // One lock at a time: `Store::set_incoming` reads the sign-in while it holds the choice's.
+    let ts_node = *app::store().ts_node.borrow();
+    let incoming = app::store().incoming.borrow().is_some();
     let v = logic::view(&logic::Inputs {
         setup,
         vpn,
@@ -601,8 +604,8 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         device: g.device.as_ref(),
         in_use: g.in_use,
         plan: g.plan.as_deref(),
-        ts_node: *app::store().ts_node.borrow(),
-        incoming: app::store().incoming.borrow().is_some(),
+        ts_node,
+        incoming,
         ts_waiting: win.s.borrow().ts_link.is_some() || win.s.borrow().ts_way == TsWay::Asked,
         ts_let_out: vpn::live().let_out.borrow().is_some(),
         ts_key_slow,

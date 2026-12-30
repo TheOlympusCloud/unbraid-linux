@@ -928,7 +928,7 @@ impl Session {
         let (true, Some(ran)) = (self.may_let_in(), self.last_input.clone()) else { return };
         let saved = self.store.current();
         let lists = blocking(move || {
-            let own = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned());
+            let own = std::env::current_exe().ok().map(|p| apps::running(&p));
             inbound::allowed(&ran, &saved, own, apps::matchers)
         })
         .await;
@@ -3778,9 +3778,10 @@ mod tests {
         assert_eq!((Some(Held::Missing), false), (s.hold.as_ref().map(|h| h.state), s.restarting));
     }
 
-    /// What ran is started again with the DNS rules as saved now: one the user removed since doesn't come back with it.
+    /// What ran is started again with the DNS rules as saved now: one the user removed since doesn't come back with it,
+    /// nor does the way in for the tailnet's devices once that is turned off.
     #[tokio::test]
-    async fn what_ran_starts_again_without_a_removed_rule() {
+    async fn what_ran_starts_again_without_what_was_removed() {
         let dir = tempfile::tempdir().unwrap();
         let started = Arc::new(Mutex::new(String::new()));
         let mut engine = Engine::new(&dir.path().join("engine.sock"), &dir.path().join("unbraid-engine"), dir.path());
@@ -3798,10 +3799,11 @@ mod tests {
         saved.prefs.dns_rules.pop();
         connected(&mut s, &saved);
         let blocked = ["nl", "us"].map(String::from).into_iter().collect();
-        s.last_input = Some(s.input(&ran, &IndexMap::new(), &blocked, None, false));
+        let inbound = Some(this_computer("100.64.0.5"));
+        s.last_input = Some(Input { inbound, ..s.input(&ran, &IndexMap::new(), &blocked, None, false) });
         s.on(Msg::Rotate(s.starts)).await;
         let config = started.lock().unwrap().clone();
-        assert_eq!([true, false], ["kept.test", "removed.test"].map(|n| config.contains(n)));
+        assert_eq!([true, false, false], ["kept.test", "removed.test", "100.64.0.5"].map(|n| config.contains(n)));
     }
 
     /// An edit that moves an app off Direct is told at once, since the app is on its real address until it is applied;
