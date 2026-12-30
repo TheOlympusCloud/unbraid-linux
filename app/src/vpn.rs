@@ -7,7 +7,7 @@
 
 use crate::auto_switch::Auto;
 use crate::clock::elapsed_realtime;
-use crate::compiler::{self, Input, MISSING_DEFAULT, TS_TAG};
+use crate::compiler::{self, Input, MISSING_DEFAULT, NB_TAG, NbNames, NbNets, TS_TAG, nb_home};
 use crate::engine::{self, Engine};
 use crate::engine_api::daemon::TailscaleEndpointStatus;
 use crate::error::{Error, Result};
@@ -16,7 +16,8 @@ use crate::health::{self, Moves, Streak};
 use crate::let_out::{self, LetOut};
 use crate::limits::{self, Counts};
 use crate::link_picker::{self, Picked};
-use crate::model::{Link, Location, Route, Server, Setup, SsHop, TailnetDns};
+use crate::model::{Home, Link, Location, Route, Server, Setup, SsHop, TailnetDns, TsDnsRoute};
+use crate::nb_status::{self, NbStatus, Reloads};
 use crate::net::{self, NetMonitor};
 use crate::networks;
 use crate::providers::{self, AUTO, PORT_OPT, mullvad, proton, proton_directory};
@@ -80,6 +81,8 @@ pub struct VpnState {
     pub ts_targets: Vec<TsNode>,
     /// The tailnet's devices, while Tailscale runs.
     pub ts_devices: Option<Arc<TsDirectory>>,
+    /// The built-in NetBird client, while it runs.
+    pub nb: Option<NbStatus>,
     /// While paused: when the connection comes back (epoch ms), 0 = only when resumed by hand.
     pub paused_until: i64,
     /// While paused: when the pause began (epoch ms), for the countdown ring.
@@ -467,6 +470,8 @@ enum Msg {
     Rotate(i32),
     /// Tailscale's status while the connection numbered here runs.
     Tailscale(i32, Box<TailscaleEndpointStatus>, Option<TailnetDns>),
+    /// What NetBird says of itself while that connection runs, and who was asked.
+    Netbird(i32, NbAsk, String),
     /// A step of the connection's work done elsewhere ([`locked`]).
     Locked(Box<dyn FnOnce(&mut Session) + Send>),
 }
@@ -521,6 +526,16 @@ struct Pending {
     refresh: IndexSet<String>,
     pins_only: bool,
 }
+
+/// The engine, by [`Session::generation`], that NetBird's status was asked of, with the account and setup key it ran.
+struct NbAsk {
+    generation: i32,
+    account: String,
+    key: Option<String>,
+}
+
+/// An account's networks and exit nodes (ID and name).
+type NbMap = (String, NbNets, Vec<(String, String)>);
 
 /// How a start of what already ran ended ([`Session::run_last`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,6 +674,13 @@ struct Session {
     watch: Option<JoinHandle<()>>,
     health: Option<JoinHandle<()>>,
     ts: Option<JoinHandle<()>>,
+    nb: Option<JoinHandle<()>>,
+    /// NetBird's networks as last reported while running, and the account ([`Home::nb_account`]) they belong to: kept
+    /// through its restart on each reload.
+    nb_nets: Option<(String, NbNets)>,
+    /// What of it was saved last ([`Store::save_nb_map`]).
+    nb_saved: Option<NbMap>,
+    nb_reloads: Reloads,
     resume: Option<JoinHandle<()>>,
     engine_watch: Option<JoinHandle<()>>,
     pool: Option<JoinHandle<()>>,
@@ -737,6 +759,10 @@ impl Session {
             watch: None,
             health: None,
             ts: None,
+            nb: None,
+            nb_nets: None,
+            nb_saved: None,
+            nb_reloads: Reloads::default(),
             resume: None,
             engine_watch: None,
             pool: None,
@@ -836,6 +862,11 @@ impl Session {
                     self.tailscale(&ep, rules).await;
                 }
             }
+            Msg::Netbird(mine, ask, status) => {
+                if mine == self.session && self.nb.is_some() {
+                    self.netbird(ask, status).await;
+                }
+            }
             Msg::Locked(f) => f(self),
         }
     }
@@ -919,6 +950,9 @@ impl Session {
         self.watch_engine();
         if setup.tailscale() {
             self.watch_tailscale();
+        }
+        if setup.netbird() {
+            self.watch_netbird();
         }
         let engine = self.engine;
         let runtime = tokio::runtime::Handle::current();
@@ -1009,7 +1043,11 @@ impl Session {
         }
         let mut json = compile(&input, &self.own).await?;
         // A favourite, a rename or a second sign-in changes the setup but not what the engine runs: keep every tunnel up.
-        let fresh = self.last_good.as_ref() != Some(&json);
+        // Not so a new sign-in to NetBird: its client gave up on the old one, and only a start tries it.
+        let signed_in = |s: &Setup| s.home.nb_browser_sign_in;
+        let again =
+            setup.netbird() && self.last_input.as_ref().is_some_and(|i| signed_in(&i.setup) != signed_in(setup));
+        let fresh = again || self.last_good.as_ref() != Some(&json);
         if fresh {
             // Every engine start gets a new loopback port and password: while an old engine lets go of its port, a local
             // app could take it over and see that engine's password, which no later engine accepts. The app's own tests
@@ -1031,13 +1069,10 @@ impl Session {
         }
         *self.live.tunnel_dns.write().unwrap() = compiler::probe_dns(&json).unwrap_or_default();
         let mut tags = compiler::shared(setup, &link_picker::ported(setup, links, &self.port_step), &blocked)?;
-        tags.extend(
-            setup
-                .active_routes()
-                .into_iter()
-                .filter(|r| r.ts_exit.is_some() && !blocked.contains(&r.id))
-                .map(|r| (r.id.clone(), TS_TAG.to_string())),
-        );
+        tags.extend(setup.active_routes().into_iter().filter(|r| r.mesh_exit() && !blocked.contains(&r.id)).map(|r| {
+            let tag = if r.ts_exit.is_some() { TS_TAG } else { NB_TAG };
+            (r.id.clone(), tag.to_string())
+        }));
         *self.live.tags.write().unwrap() = tags;
         let was = self.live.running.write().unwrap().replace(setup.clone());
         // Published after tags and running: whoever sees this engine number also sees the tunnels it runs. The new
@@ -1088,6 +1123,7 @@ impl Session {
             blocked: blocked.clone(),
             ts_login_pending: self.ts_login_pending,
             ts_login_app: self.let_out_now(),
+            nb_nets: self.nb_map(setup),
             ..Input::new(
                 setup.clone(),
                 link_picker::ported(setup, links, &self.port_step),
@@ -1146,7 +1182,32 @@ impl Session {
         let mut routes = link_picker::exposed_routes(&self.store.current(), Some(&ran.setup), &ran.links);
         let accounts = self.store.current_accounts();
         routes.extend(link_picker::withdrawn(&ran.setup, &self.links, &accounts, &providers::get));
+        if self.stale_nb(ran) {
+            routes.extend(ran.setup.routes.iter().filter(|r| r.nb_exit.is_some()).map(|r| r.id.clone()));
+        }
         routes
+    }
+
+    /// `ran` uses a NetBird account signed out of or replaced since.
+    fn stale_nb(&self, ran: &Input) -> bool {
+        ran.setup.netbird() && ran.setup.home.nb_account() != self.store.setup().borrow().home.nb_account()
+    }
+
+    /// The running rules use other NetBird networks than its account reports now.
+    fn moved_nb(&self) -> bool {
+        self.last_input
+            .as_ref()
+            .is_some_and(|i| nb_home(&i.setup, &self.nb_map(&self.store.current())) != nb_home(&i.setup, &i.nb_nets))
+    }
+
+    /// The networks the NetBird account of `setup` reported last: another account starts from what it reported itself, or
+    /// from nothing.
+    fn nb_map(&self, setup: &Setup) -> NbNets {
+        let Some(account) = setup.home.nb_account() else { return NbNets::default() };
+        match &self.nb_nets {
+            Some((of, nets)) if *of == account => nets.clone(),
+            _ => self.store.nb_map(&account).map(|t| NbStatus::parse(&t).networks()).unwrap_or_default(),
+        }
     }
 
     /// What the engine runs, or ran before a failed reload or its own end, started again exactly as it was compiled, with
@@ -1155,20 +1216,31 @@ impl Session {
     async fn run_last(&mut self) -> Outcome {
         let failed = |s: &Session| if s.restarting { Outcome::Failed } else { Outcome::Kept };
         let (Some(mut last), Ok(next)) = (self.last_input.clone(), new_probe()) else { return failed(self) };
-        // What ran, but never with tailnet DNS authority, a DNS rule or a sign-in way around the exit that was taken back
-        // since, nor receiving files again, nor plain or straight where a disguise or a Via is asked for since, nor a server
-        // from a list turned off since: that route waits blocked for the next change.
+        // What ran, but never with tailnet DNS authority, a DNS rule or a sign-in way around the exit that was taken
+        // back since, nor receiving files again, nor plain or straight where a disguise or a Via is asked for since,
+        // nor a server from a list turned off since: that route waits blocked for the next change. Nor as a NetBird
+        // account signed out of or replaced since, nor with a way out to a sign-in page that is closed.
         let saved = self.store.current();
         let exposed = self.taken_back(&last);
+        let (stale, nb_filter) = (self.stale_nb(&last), compiler::nb_filter(&last));
         last.links.retain(|id, _| !exposed.contains(id));
         last.blocked.extend(exposed.iter().cloned());
         let mut setup = dns_rules::held(last.setup.clone(), &saved);
         setup.home.ts_receive_off = saved.home.ts_receive_off;
-        setup.home.ts_suffix_allowed = saved.home.ts_suffix_allowed;
+        setup.home.ts_suffix_allowed = saved.home.ts_suffix_allowed.clone();
+        setup.home.nb_suffix_allowed = saved.home.nb_suffix_allowed.clone();
+        setup.home.nb_filter = nb_filter;
+        if setup.home.nb_sign_in() != saved.home.nb_sign_in() {
+            (setup.home.nb_sign_in_host, setup.home.nb_sign_in_app) = (None, None);
+        }
+        if stale {
+            setup.home = setup.home.without_netbird();
+        }
         let fake_block = compiler::next_block(self.last_block.unwrap_or(last.fake_block), false);
         let ts_login_pending = last.ts_login_pending && self.ts_login_pending;
         let ts_login_app = last.ts_login_app.take().filter(|b| self.let_out_now().as_ref() == Some(b));
         let input = Input {
+            nb_nets: self.nb_map(&setup),
             setup,
             ts_suffix: self.store.ts_suffix(),
             probe: Some(next.clone()),
@@ -1252,7 +1324,7 @@ impl Session {
             self.losses = 0;
         }
         self.generation += 1;
-        for job in [&mut self.health, &mut self.pool, &mut self.ts] {
+        for job in [&mut self.health, &mut self.pool, &mut self.ts, &mut self.nb] {
             cancel(job);
         }
         self.retries = 0;
@@ -1415,11 +1487,12 @@ impl Session {
         });
     }
 
-    /// While a provider is asked for a server, apps moving off Direct already leave through their new route, or wait blocked
-    /// if that is the one still waiting (`ready`): never on their real address for the time it takes. A tunnel whose account
-    /// was signed out or refused stops now too, not once the others are found. So does one whose server its provider's
-    /// settings rule out, and one that goes another way now, through another route or in a disguise, and what moves onto
-    /// such a route leaves its old one. A browser let out goes back at once too, and Tailscale stops as it is turned off.
+    /// While a provider is asked for a server, apps moving off Direct already leave through their new route, or wait
+    /// blocked if that is the one still waiting (`ready`): never on their real address for the time it takes. A tunnel
+    /// whose account was signed out or refused stops now too, not once the others are found. So does one whose server
+    /// its provider's settings rule out, and one that goes another way now, through another route or in a disguise, and
+    /// what moves onto such a route leaves its old one. A browser let out goes back at once too, and Tailscale stops as
+    /// it is turned off. So does NetBird, and what it answers and reaches changes at once.
     fn cant_wait(&self, setup: &Setup, ready: &Picked) -> bool {
         let was = self.applied.as_ref();
         let running = |id: &String| self.links.contains_key(id);
@@ -1431,7 +1504,13 @@ impl Session {
                 || was.is_some_and(|w| link_picker::moved_onto_disguised(w, setup, id))
         };
         let routes: IndexSet<String> = setup.active_routes().into_iter().map(|r| r.id.clone()).collect();
+        let netbird = |i: &Input| {
+            self.stale_nb(i)
+                || nb_home(&i.setup, &i.nb_nets) != nb_home(setup, &self.nb_map(setup))
+                || NbNames::new(&i.setup) != NbNames::new(setup)
+        };
         ready.blocked.iter().any(blocked)
+            || self.last_input.as_ref().is_some_and(netbird)
             || self.lets_out() != self.let_out_now()
             || self.last_input.as_ref().is_some_and(|i| i.setup.tailscale()) && !setup.tailscale()
             || self.links.keys().any(|id| via(setup, id) != was.and_then(|w| via(w, id)))
@@ -1538,6 +1617,14 @@ impl Session {
                     false if self.ts.is_some() => self.leave_tailscale(),
                     _ => {}
                 }
+                match setup.netbird() {
+                    true if self.nb.is_none() => self.watch_netbird(),
+                    false if self.nb.is_some() => {
+                        cancel(&mut self.nb);
+                        self.live.state.send_modify(|v| v.nb = None);
+                    }
+                    _ => {}
+                }
                 return true;
             }
             Err(e) => e,
@@ -1548,7 +1635,20 @@ impl Session {
         // The engine stops the old service before starting the new one: only then bring the last good config back. It
         // comes back with a new probe pair too: the old password may have been seen while the old engine's port was free.
         // One that kept running doesn't go on where that was taken back since.
-        let exposed = self.last_input.as_ref().is_some_and(|i| !self.taken_back(i).is_empty())
+        // Nor on NetBird networks that changed meanwhile: the refused edit would keep the new ones out until it is undone.
+        let page_closed = |i: &Input| {
+            i.setup.home.nb_sign_in_host.is_some()
+                && i.setup.home.nb_sign_in() != self.store.current().home.nb_sign_in()
+        };
+        // Nor does NetBird go on answering a domain it may not any more.
+        let domain_closed = |i: &Input| {
+            let ran = &i.setup.home.nb_suffix_allowed;
+            ran.is_some() && *ran != self.store.current().home.nb_suffix_allowed
+        };
+        let exposed = self.moved_nb()
+            || self.last_input.as_ref().is_some_and(|i| {
+                !self.taken_back(i).is_empty() || self.stale_nb(i) || page_closed(i) || domain_closed(i)
+            })
             || self.lets_out().is_some_and(|b| Some(b) != self.let_out_now());
         let restarted = self.restarting || exposed;
         if restarted && self.run_last().await != Outcome::Ran {
@@ -2069,6 +2169,129 @@ impl Session {
         }
     }
 
+    /// Polls NetBird while the engine runs it: its state, devices and exit nodes for the window, and its networks for the
+    /// engine's rules, as they are known only once it is connected.
+    fn watch_netbird(&mut self) {
+        (self.nb_saved, self.nb_reloads) = (None, Reloads::default());
+        let (mine, e, me) = (self.session, self.engine, self.me.clone());
+        replace(&mut self.nb, async move {
+            loop {
+                // Which engine, account and setup key the answer is about: one of an earlier engine says nothing.
+                match locked(&me, |s| s.ask_netbird()).await {
+                    Some(Some(ask)) => {
+                        let status = e.netbird_status().await.unwrap_or_default();
+                        let _ = me.send(Msg::Netbird(mine, ask, status));
+                    }
+                    Some(None) => {}
+                    None => return,
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+
+    fn ask_netbird(&self) -> Option<NbAsk> {
+        let ran = self.last_input.as_ref().filter(|i| i.setup.netbird() && !self.stale_nb(i));
+        let ask = ran.and_then(|i| {
+            let h = &i.setup.home;
+            Some(NbAsk { generation: self.generation, account: h.nb_account()?, key: h.nb_setup_key.clone() })
+        });
+        if ask.is_none() {
+            // The engine runs no NetBird of this account (rolled back, or not applied yet): nothing of another shows.
+            self.live.state.send_if_modified(|v| v.nb.take().is_some());
+        }
+        ask
+    }
+
+    /// What NetBird answered `ask`.
+    async fn netbird(&mut self, ask: NbAsk, status: String) {
+        let home = self.store.current().home;
+        if ask.generation != self.generation || home.nb_account().as_ref() != Some(&ask.account) {
+            return;
+        }
+        let st = NbStatus::parse(&status);
+        let shown = Some(st.clone()).filter(|s| s.state != "off");
+        self.live.state.send_if_modified(|v| {
+            let changed = v.nb != shown;
+            v.nb = shown;
+            changed
+        });
+        // Its server doesn't take this computer any more: nobody is asked its rules' names until it does again.
+        if st.needs_login && !home.nb_refused {
+            self.edit_nb(&ask.account, |h| h.nb_refused = true).await;
+        }
+        // The setup key is used once the server takes this computer, even if NetBird isn't connected yet.
+        if let Some(key) = ask.key.filter(|_| st.registered) {
+            let (store, account, used) = (self.store.clone(), ask.account.clone(), key.clone());
+            blocking(move || {
+                store.update(|s| nb_status::after_registration(s, &account, &used).unwrap_or_else(|| s.clone()))
+            })
+            .await;
+            // A rollback forgets it too. Erasing it alone needn't restart what is still connecting.
+            let ran = self.last_input.as_mut().zip(self.last_good.as_mut());
+            if let Some((input, json)) = ran
+                && let Some(setup) = nb_status::after_registration(&input.setup, &ask.account, &key)
+            {
+                input.setup = setup;
+                if let Ok(now) = compile(input, &self.own).await {
+                    *json = now;
+                }
+            }
+        }
+        if !st.running() {
+            return;
+        }
+        // The filter's servers it carries, noted before the networks that say so are replaced.
+        let kept = self.last_input.as_ref().map(compiler::nb_filter).filter(|f| !f.is_empty() && *f != home.nb_filter);
+        if let Some(kept) = kept {
+            self.edit_nb(&ask.account, |h| h.nb_filter = kept).await;
+        }
+        self.nb_nets = Some((ask.account.clone(), st.networks()));
+        // For the next start and the picker; written only when it changed.
+        let exits = st.exit_nodes.iter().map(|n| (n.id.clone(), n.name.clone())).collect();
+        let map = (ask.account.clone(), st.networks(), exits);
+        if self.nb_saved.as_ref() != Some(&map) {
+            let (store, account) = (self.store.clone(), ask.account.clone());
+            if blocking(move || store.save_nb_map(&account, &status)).await {
+                self.nb_saved = Some(map);
+            } else {
+                log::w(TAG, "NetBird's networks weren't saved");
+            }
+        }
+        // A name that is new, or answered by other servers, doesn't wait as long as a network that is gone.
+        let dns = st.dns_routes();
+        let answers = |l: &[TsDnsRoute]| -> Vec<(String, Vec<String>)> {
+            l.iter().map(|r| (r.names.clone(), r.servers.iter().map(|s| s.addr.clone()).collect())).collect()
+        };
+        let moved = self.moved_nb();
+        let named = if moved { answers(&dns) != answers(&home.nb_dns) } else { dns != home.nb_dns };
+        let ran = self.last_input.as_ref().filter(|_| moved || named);
+        let now = clock::elapsed_realtime();
+        let due = ran.is_some_and(|i| self.nb_reloads.due(&i.nb_nets, &st.networks(), now, named));
+        // Saved before the reload, so one restart takes both; else they wait with the networks.
+        if home.nb_refused || dns != home.nb_dns && due {
+            self.edit_nb(&ask.account, |h| (h.nb_dns, h.nb_refused) = (dns, false)).await;
+        }
+        if moved && due {
+            self.reload(Reload::default()).await;
+        }
+    }
+
+    /// Changes what is saved of NetBird, while `account` is still the one signed in.
+    async fn edit_nb(&self, account: &str, f: impl FnOnce(&mut Home) + Send + 'static) {
+        let (store, account) = (self.store.clone(), account.to_string());
+        blocking(move || {
+            store.update(|s| {
+                let mut s = s.clone();
+                if s.home.nb_account().as_ref() == Some(&account) {
+                    f(&mut s.home);
+                }
+                s
+            })
+        })
+        .await;
+    }
+
     /// The engine's service: one that stops or fails while it runs ours (the system service restarted, a crash) is acted on
     /// once it stays stopped, since every reload stops and starts it too. An engine that was gone and is back is told at
     /// once.
@@ -2165,9 +2388,15 @@ impl Session {
                 return false;
             }
         }
-        for job in
-            [&mut self.watch, &mut self.health, &mut self.pool, &mut self.retry, &mut self.ts, &mut self.engine_watch]
-        {
+        for job in [
+            &mut self.watch,
+            &mut self.health,
+            &mut self.pool,
+            &mut self.retry,
+            &mut self.ts,
+            &mut self.nb,
+            &mut self.engine_watch,
+        ] {
             cancel(job);
         }
         self.net.set_on_same_interface(None);
@@ -4217,6 +4446,64 @@ mod tests {
         assert_eq!((1, 1, 0), after(false, true)); // a sleep
     }
 
+    /// NetBird's status: a sign-in it needs is noted, an accepted setup key is forgotten without a new start, and its
+    /// networks and DNS rules are kept for the next one. What an earlier engine or account said changes nothing.
+    #[tokio::test]
+    async fn netbird_status_is_taken_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let home = Home {
+            netbird: true,
+            nb_management_url: Some("https://nb.example.org".into()),
+            nb_private_key: Some(crate::compiler::tests::KEY.into()),
+            nb_setup_key: Some("first-key".into()),
+            nb_new: true,
+            ..Home::default()
+        };
+        let setup = Setup { home, ..base() };
+        connected(&mut s, &setup);
+        let nets = NbNets { own: Some("100.101.0.0/16".into()), routed: vec!["192.168.50.0/24".into()] };
+        s.last_input = Some(Input { nb_nets: nets.clone(), ..crate::compiler::tests::input(&setup) });
+        s.last_good = Some("first-key".into());
+        let starts = s.starts;
+        let login = r#"{"state":"failed","error":"login: denied","needs_login":true}"#;
+
+        let ask = s.ask_netbird().unwrap();
+        s.netbird(NbAsk { generation: ask.generation - 1, ..ask }, login.into()).await;
+        assert!(s.live.state().nb.is_none() && !s.store.current().home.nb_refused, "an earlier engine");
+        let ask = s.ask_netbird().unwrap();
+        s.netbird(ask, login.into()).await;
+        assert!(s.live.state().nb.unwrap().needs_login && s.store.current().home.nb_refused);
+        assert_eq!(Some("first-key"), s.store.current().home.nb_setup_key.as_deref());
+
+        let ask = s.ask_netbird().unwrap();
+        s.netbird(ask, r#"{"state":"starting","registered":true}"#.into()).await;
+        let saved = s.store.current().home;
+        assert_eq!((None, false), (saved.nb_setup_key, saved.nb_new));
+        assert_eq!(None, s.last_input.as_ref().unwrap().setup.home.nb_setup_key);
+        assert!(!s.last_good.as_ref().unwrap().contains("first-key"));
+
+        let running = r#"{"state":"running","registered":true,"network":"100.101.0.0/16","routes":["192.168.50.0/24"],
+            "dns":[{"names":"corp.example","servers":["192.168.50.53:53"]}]}"#;
+        let ask = s.ask_netbird().unwrap();
+        s.netbird(ask, running.into()).await;
+        let now = s.store.current();
+        assert_eq!((false, "corp.example"), (now.home.nb_refused, now.home.nb_dns[0].names.as_str()));
+        assert_eq!((nets.clone(), starts), (s.nb_map(&now), s.starts));
+        s.nb_nets = None;
+        assert_eq!(nets, s.nb_map(&now), "from its file, as the next start");
+
+        // Another account: nothing of the first shows, and its networks aren't the second's.
+        let late = s.ask_netbird().unwrap();
+        let key = Some(OTHER_KEY.to_string());
+        s.store.update(|s| Setup { home: Home { nb_private_key: key, ..s.home.clone() }, ..s.clone() });
+        assert!(s.ask_netbird().is_none() && s.live.state().nb.is_none());
+        s.netbird(late, running.into()).await;
+        assert!(s.live.state().nb.is_none());
+        assert_eq!(NbNets::default(), s.nb_map(&s.store.current()));
+        assert!(s.stale_nb(s.last_input.as_ref().unwrap()));
+    }
+
     /// Tailscale's status: its sign-in link while it waits for one, its exit nodes by name, and once signed in its
     /// tailnet's domain, kept for the next start.
     #[tokio::test]
@@ -4730,6 +5017,172 @@ mod tests {
         assert!(s.ts.is_none() && !s.ts_login_pending);
         s.engine.forget().await.unwrap();
         assert_eq!(Phase::On, s.phase());
+    }
+
+    /// A connection with NetBird on the real engine, with an exit that a browser uses to sign in, and its first setup and
+    /// tunnels applied. NetBird's server can't be reached, and no packet leaves this computer.
+    async fn on_netbird(dir: &Path) -> Option<(Daemon, Session, Setup, Picked)> {
+        let (daemon, bin) = daemon(dir)?;
+        let mut engine = Engine::new(&dir.join("engine.sock"), &bin, dir);
+        engine.adapt = Some(Box::new(|config| {
+            let mut c: serde_json::Value = serde_json::from_str(config).unwrap();
+            c["inbounds"] = json!([]);
+            c["route"]["rules"] = json!([]);
+            for e in c["endpoints"].as_array_mut().into_iter().flatten() {
+                if e["type"] == "netbird" {
+                    e["management_url"] = "https://127.0.0.1:9".into();
+                } else {
+                    (e["peers"][0]["address"], e["peers"][0]["port"]) = ("127.0.0.1".into(), 9.into());
+                }
+            }
+            c.to_string()
+        }));
+        let store = dir.join("store");
+        std::fs::create_dir(&store).unwrap();
+        let mut s = session_on(&store, engine).0;
+        let home = Home {
+            netbird: true,
+            nb_management_url: Some("https://nb.example.org".into()),
+            nb_private_key: Some(crate::compiler::tests::KEY.into()),
+            nb_suffix_allowed: Some("mesh.example".into()),
+            nb_sign_in_host: Some("login.example.org".into()),
+            nb_sign_in_app: Some("/x/browser".into()),
+            ..Home::default()
+        };
+        let filter = crate::model::Filter {
+            id: Some(crate::model::OWN.into()),
+            value: "192.168.50.53".into(),
+            routes: true,
+            ..Default::default()
+        };
+        let exit = Route { nb_exit: Some("exit-home".into()), ..Route::new("nb", Location::default()) };
+        let setup = Setup {
+            routes: vec![base().routes[0].clone(), exit],
+            default_route: "nl".into(),
+            apps: [("/x/browser".to_string(), "nb".to_string())].into(),
+            prefs: Prefs { filter, ..Prefs::default() },
+            home,
+            ..Setup::default()
+        };
+        connected(&mut s, &setup);
+        s.nb_nets = Some((setup.home.nb_account().unwrap(), behind(&["192.168.50.0/24"])));
+        let exit = Link::Nb { server: Server { host: "exit-home".into(), ..Server::default() } };
+        let links = [("nl".to_string(), disguisable("194.0.0.1")), ("nb".to_string(), exit)].into();
+        let good = Picked { links, remember: IndexMap::new(), blocked: IndexMap::new() };
+        assert!(s.install(&setup, &good, &IndexMap::new(), false).await);
+        Some((daemon, s, setup, good))
+    }
+
+    fn behind(routed: &[&str]) -> NbNets {
+        NbNets { own: Some("100.101.0.0/16".into()), routed: routed.iter().map(|n| n.to_string()).collect() }
+    }
+
+    /// The key of another NetBird sign-in.
+    const OTHER_KEY: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=";
+
+    /// A change the engine refuses brings back what ran, but not what was taken back from NetBird since: an account signed
+    /// out of or replaced, a domain it may no longer answer, and the way around its exit to a sign-in page that is closed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_change_gives_netbird_nothing_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((_engine, mut s, setup, good)) = on_netbird(dir.path()).await else { return };
+        let accounts = IndexMap::new();
+        // Whether NetBird runs, answers that domain, and lets the page and the browser past its exit.
+        let runs = |s: &Session| {
+            let text = s.last_good.as_ref().unwrap();
+            let config: serde_json::Value = serde_json::from_str(text).unwrap();
+            let out = json!({"process_path": ["/x/browser"], "outbound": "direct"});
+            let browser = config["route"]["rules"].as_array().unwrap().contains(&out);
+            let has = |t: &str| text.contains(t);
+            [has(r#""type":"netbird""#), has("mesh.example"), has("login.example.org"), browser]
+        };
+        assert_eq!([true; 4], runs(&s));
+        let mut bad = Picked { links: good.links.clone(), remember: IndexMap::new(), blocked: IndexMap::new() };
+        if let Some(Link::Wg { peer, .. }) = bad.links.get_mut("nl") {
+            peer.private_key = "x".into(); // refused before the engine hears of it
+        }
+        let h = &setup.home;
+        for (what, home, want) in [
+            ("signed out", h.clone().without_netbird(), [false; 4]),
+            ("replaced", Home { nb_private_key: Some(OTHER_KEY.into()), ..h.clone() }, [false; 4]),
+            ("domain", Home { nb_suffix_allowed: None, ..h.clone() }, [true, false, true, true]),
+            ("page", Home { nb_sign_in_host: None, nb_sign_in_app: None, ..h.clone() }, [true, true, false, false]),
+        ] {
+            let changed = Setup { home, ..setup.clone() };
+            s.store.update(|_| changed.clone());
+            let starts = s.starts;
+            assert!(!s.install(&changed, &bad, &accounts, false).await, "{what}");
+            assert_eq!((Phase::On, starts + 1, want), (s.phase(), s.starts, runs(&s)), "{what}");
+            assert_eq!(!want[0], s.last_input.as_ref().unwrap().blocked.contains("nb"), "{what}: its exit waits");
+            s.store.update(|_| setup.clone());
+            assert!(s.install(&setup, &good, &accounts, false).await, "{what}");
+            assert_eq!([true; 4], runs(&s), "{what}");
+        }
+
+        // Networks that changed meanwhile come with it. The filter's server behind one that is gone stays NetBird's.
+        s.nb_nets = Some((h.nb_account().unwrap(), behind(&["192.168.60.0/24"])));
+        assert!(!s.install(&setup, &bad, &accounts, false).await);
+        assert_eq!(behind(&["192.168.60.0/24"]), s.last_input.as_ref().unwrap().nb_nets);
+        let config: serde_json::Value = serde_json::from_str(s.last_good.as_ref().unwrap()).unwrap();
+        let filters: Vec<_> = config["dns"]["servers"].as_array().unwrap().iter().collect();
+        let filters: Vec<_> = filters.into_iter().filter(|d| d["server"] == "192.168.50.53").collect();
+        assert!(!filters.is_empty() && filters.iter().all(|d| d["detour"] == NB_TAG), "{filters:?}");
+    }
+
+    /// New networks reach the engine, and a new browser sign-in starts it again though its config is the same: NetBird's
+    /// client gave up on the last one. The same answer or sign-in once more doesn't.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_networks_and_sign_ins_of_netbird_start_the_engine_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((_engine, mut s, setup, good)) = on_netbird(dir.path()).await else { return };
+        let status = r#"{"state":"running","registered":true,"network":"100.101.0.0/16","routes":["192.168.60.0/24"]}"#;
+        let starts = s.starts;
+        for _ in 0..2 {
+            let ask = s.ask_netbird().unwrap();
+            s.netbird(ask, status.into()).await;
+            assert_eq!((Phase::On, starts + 1), (s.phase(), s.starts));
+            assert_eq!(behind(&["192.168.60.0/24"]), s.last_input.as_ref().unwrap().nb_nets);
+        }
+        assert!(s.last_good.as_ref().unwrap().contains("192.168.60.0/24"));
+
+        let mut again = s.store.current();
+        assert_eq!(setup.home.nb_browser_sign_in, again.home.nb_browser_sign_in);
+        again.home.nb_browser_sign_in = Some(1_800_000_000);
+        s.store.update(|_| again.clone());
+        for _ in 0..2 {
+            assert!(s.install(&again, &good, &IndexMap::new(), false).await);
+            assert_eq!(starts + 2, s.starts);
+        }
+    }
+
+    /// NetBird signed out of, replaced or reaching other networks is applied at once, not when a slow provider answers.
+    #[tokio::test]
+    async fn changes_to_netbird_wait_for_no_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = session(dir.path());
+        let home = Home {
+            netbird: true,
+            nb_management_url: Some("https://nb.example.org".into()),
+            nb_private_key: Some(crate::compiler::tests::KEY.into()),
+            ..Home::default()
+        };
+        let account = home.nb_account().unwrap();
+        let setup = Setup { home, ..base() };
+        connected(&mut s, &setup);
+        s.nb_nets = Some((account.clone(), behind(&[])));
+        s.last_input = Some(Input { nb_nets: behind(&[]), ..crate::compiler::tests::input(&setup) });
+        let ready = Picked { links: IndexMap::new(), remember: IndexMap::new(), blocked: IndexMap::new() };
+        assert!(!s.cant_wait(&setup, &ready));
+        let other = Home { nb_private_key: Some(OTHER_KEY.into()), ..setup.home.clone() };
+        for home in [setup.home.clone().without_netbird(), other] {
+            let changed = Setup { home, ..setup.clone() };
+            s.store.update(|_| changed.clone());
+            assert!(s.cant_wait(&changed, &ready));
+        }
+        s.store.update(|_| setup.clone());
+        assert!(!s.cant_wait(&setup, &ready));
+        s.nb_nets = Some((account, behind(&["192.168.60.0/24"])));
+        assert!(s.cant_wait(&setup, &ready));
     }
 
     /// Signed in, or waiting only for an approval, the browser goes back; while it still has to sign in it stays out.

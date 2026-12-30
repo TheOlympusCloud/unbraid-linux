@@ -1,8 +1,10 @@
 //! *Local names*, the user's own DNS rules ("names ending in lan are answered by 192.168.1.1 through Tailscale"), and
-//! the tailnet's: how a rule's name and server are written, which can never have one, and which rules a setup runs.
+//! those of the tailnet and of NetBird: how a rule's name and server are written, which can never have one, and which
+//! rules a setup runs.
 
 use crate::compiler::{
-    LOCAL_NAMES, TAILNET, canonical as network, home_cidrs, home_subnets, ts_domains, ts_suffix, within,
+    LOCAL_NAMES, NbNames, TAILNET, canonical as network, home_cidrs, home_subnets, is_private, ts_domains, ts_suffix,
+    within,
 };
 use crate::model::{BLOCK, DIRECT, DnsRule, Setup, TsDnsRoute, WgPeer, is_ipv4};
 use crate::sites::{carried, shares, under};
@@ -15,7 +17,8 @@ use url::quirks::domain_to_ascii;
 
 /// How many rules a setup holds.
 pub const MAX: usize = 32;
-/// The tunnels a rule of the user's goes through: Tailscale, or the home WireGuard tunnel.
+/// The tunnels a rule of the user's goes through: Tailscale, NetBird, or the home WireGuard tunnel. NetBird's own rules go
+/// through it too.
 pub const VIA_TS: &str = "ts";
 pub const VIA_NB: &str = "nb";
 pub const VIA_WG: &str = "wg";
@@ -33,6 +36,32 @@ pub fn canonical(name: &str) -> Option<String> {
     let ascii = domain_to_ascii(name.trim());
     let name = ascii.strip_suffix('.').unwrap_or(&ascii);
     (name.len() <= 253 && name.split('.').all(|l| LABEL.is_match(l))).then(|| name.to_string())
+}
+
+/// One of NetBird's own records, which it answers itself: it covers the names it is written with ([`covers`]), none under
+/// them.
+pub fn record(r: &DnsRule) -> bool {
+    r.via == VIA_NB && r.server.is_empty()
+}
+
+/// The ending `names` is about: a record may stand for the names under one ("*.dev.lan").
+pub fn ending(names: &str) -> &str {
+    names.strip_prefix("*.").unwrap_or(names)
+}
+
+/// Whether `r` answers `name`: its names and every name under them; a [`record`] only its own, and "*.dev.lan" the names
+/// under dev.lan.
+fn covers(r: &DnsRule, name: &str) -> bool {
+    match r.names.strip_prefix('*') {
+        Some(below) => name.ends_with(below),
+        None if record(r) => name == r.names,
+        None => under(name, &r.names),
+    }
+}
+
+/// How specific `r` is, the highest answering a name: the longest ending, and a [`record`] before a rule for the same one.
+fn rank(r: &DnsRule) -> usize {
+    ending(&r.names).len() * 2 + usize::from(record(r))
 }
 
 /// Why `name` (as [`canonical`] writes it) can never have a rule; none when it can.
@@ -103,19 +132,25 @@ pub fn placeable(rule: &DnsRule, s: &Setup, unusable: &IndexSet<String>) -> bool
     if rule.via == VIA_TAILNET {
         return s.home.tailscale;
     }
+    let netbird = s.home.netbird && s.home.netbird_ready();
+    if record(rule) {
+        return netbird && !s.home.nb_refused;
+    }
     server(&rule.server).as_deref() == Some(rule.server.as_str())
         && match rule.via.as_str() {
             VIA_TS => s.home.tailscale && (within(&rule.server, TAILNET) || reached(&home_subnets(s))),
+            VIA_NB => netbird && is_private(&rule.server),
             VIA_WG => s.home.wg.as_ref().is_some_and(|w| routes_all(w) || reached(&home_cidrs(w))),
             VIA_EXIT => exit(s, unusable).is_some(),
             _ => false,
         }
 }
 
-/// Why a tailnet rule's names are refused.
+/// Why the names of a tailnet rule, or of one of NetBird's, are refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// Whose rules these are is in doubt until Tailscale is signed in ([`crate::model::TailnetDns::confirmed`]).
+    /// Whose rules these are is in doubt until Tailscale is signed in ([`crate::model::TailnetDns::confirmed`]), or NetBird
+    /// ([`crate::model::Home::nb_refused`]).
     SignIn,
     /// Its public server is asked through the default route, which has no tunnel.
     NoExit,
@@ -135,21 +170,44 @@ pub fn resolver(addr: &str) -> Option<String> {
 /// asked through Tailscale, a public one through the default route's tunnel; an IPv6 or named one outside the tailnet is
 /// passed over. A damaged one, or one in the tailnet the app can't use, refuses the names: never a later public server.
 pub fn tailnet(r: &TsDnsRoute, s: &Setup, unusable: &IndexSet<String>, confirmed: bool) -> Result<DnsRule, Refused> {
-    let rule = |server: &str, via: &str| DnsRule { names: r.names.clone(), server: server.into(), via: via.into() };
     if !confirmed {
         return Err(Refused::SignIn);
     }
     if r.servers.is_empty() {
-        return Ok(rule(TAILNET_DNS, VIA_TAILNET));
+        return Ok(DnsRule { names: r.names.clone(), server: TAILNET_DNS.into(), via: VIA_TAILNET.into() });
     }
+    first_server(r, s, unusable, VIA_TAILNET)
+}
+
+/// Route `r` of NetBird's own DNS as it runs, read as the tailnet's is with NetBird in Tailscale's place. Only the first
+/// server decides for a private one NetBird doesn't reach (now): its names are private too, so no later public one is
+/// asked them.
+pub fn netbird(r: &TsDnsRoute, s: &Setup, unusable: &IndexSet<String>) -> Result<DnsRule, Refused> {
+    if s.home.nb_refused {
+        return Err(Refused::SignIn);
+    }
+    if r.servers.is_empty() {
+        return Ok(DnsRule { names: r.names.clone(), server: String::new(), via: VIA_NB.into() });
+    }
+    first_server(r, s, unusable, VIA_NB)
+}
+
+/// The first server of `r` that can be used: one inside the network that gave the rule is asked through `via`.
+fn first_server(r: &TsDnsRoute, s: &Setup, unusable: &IndexSet<String>, via: &str) -> Result<DnsRule, Refused> {
+    let rule = |server: &str, via: &str| DnsRule { names: r.names.clone(), server: server.into(), via: via.into() };
     let (mut no_exit, mut outside) = (false, None);
     for x in &r.servers {
         match resolver(&x.addr) {
-            Some(ip) if x.tailnet => return Ok(rule(&ip, VIA_TAILNET)),
-            Some(ip) if crate::compiler::is_private(&ip) => outside = outside.or(Some(ip)),
+            Some(ip) if x.tailnet => return Ok(rule(&ip, via)),
+            Some(ip) if is_private(&ip) => {
+                outside = outside.or(Some(ip));
+                if via == VIA_NB {
+                    break;
+                }
+            }
             Some(ip) if exit(s, unusable).is_some() => return Ok(rule(&ip, VIA_EXIT)),
             Some(_) => no_exit = true,
-            None if x.addr.is_empty() || x.tailnet => break,
+            None if x.addr.is_empty() || x.tailnet || via == VIA_NB => break,
             None => {}
         }
     }
@@ -160,8 +218,11 @@ pub fn tailnet(r: &TsDnsRoute, s: &Setup, unusable: &IndexSet<String>, confirmed
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Running {
     pub rule: DnsRule,
-    /// The tailnet's, not the user's: the local network and the networks this computer is on answer their names first.
+    /// The tailnet's or NetBird's, not the user's: the local network and the networks this computer is on answer their
+    /// names first.
     pub tailnets: bool,
+    /// NetBird's, of those.
+    pub netbird: bool,
     /// Its tunnel is there and reaches its server; else its names are refused, never asked elsewhere.
     pub placed: bool,
     /// Endings under its own that it leaves alone: what the user sends through a route or Tailscale by name, and for a
@@ -172,10 +233,12 @@ pub struct Running {
 /// The rules one setup runs.
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
-    /// The user's, then the tailnet's; in each the longest ending first, so the most specific rule answers a name.
+    /// The user's, then the tailnet's, then NetBird's; in each the longest ending first, so the most specific rule
+    /// answers a name.
     pub list: Vec<Running>,
-    /// The domains the tailnet's DNS answers before any rule.
+    /// The domains the tailnet's DNS answers before any rule, and those NetBird's does.
     tailnet: Vec<String>,
+    netbird: NbNames,
 }
 
 impl Rules {
@@ -183,44 +246,50 @@ impl Rules {
     ///
     /// A rule for a name the user already sends through a route, or Tailscale, is left out: that choice stands. So is a
     /// tailnet rule for a name under one, under a rule of the user's, under the local network's names, or one the tailnet
-    /// answers anyway, and one never applied. An admin's reverse lookup is refused, so it isn't asked elsewhere.
+    /// answers anyway, and one never applied. An admin's reverse lookup is refused, so it isn't asked elsewhere. NetBird's
+    /// are held to the same, and to the tailnet's before them.
     pub fn new(s: &Setup, reported: Option<&str>, unusable: &IndexSet<String>) -> Rules {
         let h = &s.home;
         let tailnet_names = if h.tailscale { ts_domains(h, reported) } else { vec![] };
         let copy = h.ts_dns.as_ref().filter(|c| {
             s.prefs.tailnet_dns && h.tailscale && same_server(h.ts_control_url.as_deref(), Some(&c.control_url))
         });
-        if s.prefs.dns_rules.is_empty() && copy.is_none() {
-            return Rules { list: vec![], tailnet: tailnet_names };
+        let theirs = s.prefs.netbird_dns && h.netbird && h.netbird_ready() && !h.nb_dns.is_empty();
+        if s.prefs.dns_rules.is_empty() && copy.is_none() && !theirs {
+            return Rules { list: vec![], tailnet: tailnet_names, netbird: NbNames::new(s) };
         }
         let carried: Vec<&str> = carried(s).into_keys().collect();
         let run = |rule: DnsRule, tailnets: bool, taken: &[&str]| Running {
             placed: placeable(&rule, s, unusable),
             except: taken
                 .iter()
-                .filter(|n| under(n, &rule.names))
+                .filter(|n| under(n, ending(&rule.names)))
                 .map(|n| n.to_string())
                 .collect::<IndexSet<_>>()
                 .into_iter()
                 .collect(),
+            netbird: false,
             rule,
             tailnets,
         };
         let own = s.prefs.dns_rules.iter().filter(|r| !carried.contains(&r.names.as_str()));
         let mut list: Vec<Running> = own.map(|r| run(r.clone(), false, &carried)).collect();
         list.sort_by_key(|r| std::cmp::Reverse(r.rule.names.len()));
+        let magic = ts_suffix(reported);
+        let kept = [carried.as_slice(), if s.prefs.lan { &LOCAL_NAMES } else { &[] }].concat();
+        let own = s.prefs.dns_rules.iter().map(|r| r.names.as_str());
+        let first: Vec<&str> = kept.iter().copied().chain(own).chain(["ts.net"]).chain(magic.as_deref()).collect();
+        let refused = |names: &str| DnsRule { names: names.into(), server: String::new(), via: String::new() };
+        let asked = |r: &&TsDnsRoute| {
+            if is_reverse(&r.names) { !r.servers.is_empty() } else { r.applies && r.names != "." }
+        };
         if let Some(copy) = copy {
-            let magic = ts_suffix(reported);
-            let kept = [carried.as_slice(), if s.prefs.lan { &LOCAL_NAMES } else { &[] }].concat();
-            let own = s.prefs.dns_rules.iter().map(|r| r.names.as_str());
-            let first: Vec<&str> = kept.iter().copied().chain(own).chain(["ts.net"]).chain(magic.as_deref()).collect();
             let carved = magic.as_deref().filter(|m| !tailnet_names.iter().any(|d| d == m));
             let taken: Vec<&str> = kept.iter().copied().chain(carved).collect();
-            let refused = |names: &str| DnsRule { names: names.into(), server: String::new(), via: String::new() };
             let mut theirs: Vec<Running> = copy
                 .routes
                 .iter()
-                .filter(|r| if is_reverse(&r.names) { !r.servers.is_empty() } else { r.applies && r.names != "." })
+                .filter(asked)
                 .filter(|r| !first.iter().any(|n| under(&r.names, n)))
                 .map(|r| match tailnet(r, s, unusable, copy.confirmed) {
                     Ok(rule) if !is_reverse(&r.names) => run(rule, true, &taken),
@@ -230,11 +299,35 @@ impl Rules {
             theirs.sort_by_key(|r| std::cmp::Reverse(r.rule.names.len()));
             list.extend(theirs);
         }
-        Rules { list, tailnet: tailnet_names }
+        if theirs {
+            // One under a rule of the tailnet's never answers, but for the names that rule leaves alone.
+            let shadowed = |names: &str| {
+                let cut = |r: &Running| r.except.iter().any(|n| under(names, n) || under(n, ending(names)));
+                list.iter().any(|r| r.tailnets && under(names, &r.rule.names) && !cut(r))
+            };
+            let mut netbirds: Vec<Running> = h
+                .nb_dns
+                .iter()
+                .filter(asked)
+                .filter(|r| !first.iter().any(|n| under(&r.names, n)) && !shadowed(&r.names))
+                .map(|r| {
+                    let rule = match netbird(r, s, unusable) {
+                        Ok(rule) if !is_reverse(&r.names) => rule,
+                        // A record in doubt is refused as one: the names under it are not its own.
+                        _ if r.servers.is_empty() => DnsRule { via: VIA_NB.into(), ..refused(&r.names) },
+                        _ => refused(&r.names),
+                    };
+                    Running { netbird: true, ..run(rule, true, &kept) }
+                })
+                .collect();
+            netbirds.sort_by_key(|r| std::cmp::Reverse(rank(&r.rule)));
+            list.extend(netbirds);
+        }
+        Rules { list, tailnet: tailnet_names, netbird: NbNames::new(s) }
     }
 
-    /// The rule that answers `name` (any case, a final dot or not); none when no rule does, or the tailnet's own lookup
-    /// does first.
+    /// The rule that answers `name` (any case, a final dot or not); none when no rule does, or the own lookup of the
+    /// tailnet or NetBird does first.
     pub fn answer(&self, name: &str) -> Option<&Running> {
         self.which(name).map(|n| &self.list[n])
     }
@@ -244,7 +337,8 @@ impl Rules {
         let name = name.to_lowercase();
         let name = name.trim_end_matches('.');
         let any = |l: &[String]| l.iter().any(|n| under(name, n));
-        self.list.iter().position(|r| under(name, &r.rule.names) && !any(&r.except)).filter(|_| !any(&self.tailnet))
+        let first = any(&self.tailnet) || self.netbird.answers(name);
+        self.list.iter().position(|r| covers(&r.rule, name) && !any(&r.except)).filter(|_| !first)
     }
 }
 
@@ -253,9 +347,14 @@ impl Rules {
 pub fn held(ran: Setup, saved: &Setup) -> Setup {
     let none = IndexSet::new();
     let same_ts = ran.home.tailscale == saved.home.tailscale && ran.home.ts_control_url == saved.home.ts_control_url;
+    let same_nb = ran.home.netbird == saved.home.netbird && ran.home.nb_account() == saved.home.nb_account();
     let keeps = |r: &DnsRule| {
         ran.prefs.dns_rules.contains(r)
-            && if r.via == VIA_WG { ran.home.wg == saved.home.wg } else { same_ts }
+            && match r.via.as_str() {
+                VIA_WG => ran.home.wg == saved.home.wg,
+                VIA_NB => same_nb,
+                _ => same_ts,
+            }
             && placeable(r, saved, &none)
     };
     let own = saved
@@ -265,8 +364,13 @@ pub fn held(ran: Setup, saved: &Setup) -> Setup {
         .map(|r| if keeps(r) { r.clone() } else { DnsRule { via: String::new(), ..r.clone() } });
     let dns_rules = own.collect();
     let exit = |s: &Setup| s.route(Some(&s.default_route)).cloned();
-    let as_ran = same_ts && ran.home.ts_dns == saved.home.ts_dns && exit(&ran) == exit(saved);
+    let same_exit = exit(&ran) == exit(saved);
+    let as_ran = same_ts && ran.home.ts_dns == saved.home.ts_dns && same_exit;
+    let nb_as_ran = same_nb && ran.home.nb_dns == saved.home.nb_dns && same_exit && ran.prefs.netbird_dns;
     let mut s = ran;
+    s.home.nb_dns = saved.home.nb_dns.clone();
+    s.home.nb_refused = saved.home.nb_refused || !nb_as_ran && !s.home.nb_dns.is_empty();
+    s.prefs.netbird_dns = saved.prefs.netbird_dns;
     s.home.ts_dns = saved.home.ts_dns.clone();
     if let Some(copy) = s.home.ts_dns.as_mut().filter(|_| !(as_ran && s.prefs.tailnet_dns)) {
         copy.confirmed = false;

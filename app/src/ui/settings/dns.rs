@@ -2,7 +2,7 @@
 
 use super::local_names::local_names_row;
 use super::*;
-use crate::compiler::{TS_TAG, filter_via};
+use crate::compiler::{NB_TAG, NbNets, TS_TAG, filter_via};
 use crate::model::{DIRECT, Dns, filters};
 use crate::providers::PROTECT;
 
@@ -27,7 +27,7 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
     }));
     let own = f.id.as_deref() == Some(OWN);
     let own_sub = if own {
-        own_servers_sub(s, i.vpn.ts_suffix.as_deref())
+        own_servers_sub(s, i.vpn.ts_suffix.as_deref(), &i.vpn.nb.as_ref().map(|n| n.networks()).unwrap_or_default())
     } else {
         "https://… (DNS over HTTPS) or tls://… (DNS over TLS)".into()
     };
@@ -114,16 +114,17 @@ pub(super) fn dns_page(i: &Inputs) -> (Vec<Group>, Vec<Dialog>) {
 
 /// Each of the user's own servers with how it is asked: through the tunnel to where it lives (or what that still needs),
 /// else that it isn't encrypted; "" for one that is.
-fn own_server_notes(s: &Setup, reported: Option<&str>) -> Vec<(String, &'static str)> {
+fn own_server_notes(s: &Setup, reported: Option<&str>, nets: &NbNets) -> Vec<(String, &'static str)> {
     let reached = {
         let mut s = s.clone();
         s.home.tailscale = true;
         s
     };
-    let note = |d: &Dns| match filter_via(s, d, reported) {
+    let note = |d: &Dns| match filter_via(s, d, reported, nets) {
         Some(TS_TAG) => "through Tailscale",
+        Some(NB_TAG) => "through NetBird",
         Some(_) => "through your home tunnel",
-        None if filter_via(&reached, d, reported).is_some() => "needs Reach your tailnet on, under Tailscale",
+        None if filter_via(&reached, d, reported, nets).is_some() => "needs Reach your tailnet on, under Tailscale",
         None if d.tls.is_none() && d.path.is_none() => "not encrypted",
         None => "",
     };
@@ -131,9 +132,9 @@ fn own_server_notes(s: &Setup, reported: Option<&str>) -> Vec<(String, &'static 
 }
 
 /// The own servers' line: as typed, with one note for all of them, or each with its own.
-fn own_servers_sub(s: &Setup, reported: Option<&str>) -> String {
+fn own_servers_sub(s: &Setup, reported: Option<&str>, nets: &NbNets) -> String {
     let typed = &s.prefs.filter.value;
-    let notes = own_server_notes(s, reported);
+    let notes = own_server_notes(s, reported, nets);
     let Some((_, first)) = notes.first() else { return format!("{typed} · not encrypted") };
     if notes.iter().all(|(_, n)| n == first) {
         return if first.is_empty() { typed.clone() } else { format!("{typed} · {first}") };
@@ -247,7 +248,7 @@ mod tests {
         w.setup = save_filter(&w.setup, OWN, "192.168.1.53");
         let id = w.setup.default_route.clone();
         w.setup.routes.iter_mut().find(|r| r.id == id).unwrap().destinations = nets();
-        assert_eq!("192.168.1.53 · not encrypted", own_servers_sub(&w.setup, None));
+        assert_eq!("192.168.1.53 · not encrypted", own_servers_sub(&w.setup, None, &NbNets::default()));
         // By a name that a DNS rule answers, it goes where the rule does.
         for (via, server, on, note) in [
             ("wg", "192.168.1.1", true, "through your home tunnel"),
@@ -259,7 +260,7 @@ mod tests {
             w.setup.prefs.dns_rules =
                 vec![DnsRule { names: "corp.example".into(), server: server.into(), via: via.into() }];
             w.setup = save_filter(&w.setup, OWN, "tls://dns.corp.example");
-            assert_eq!(format!("tls://dns.corp.example · {note}"), own_servers_sub(&w.setup, None));
+            assert_eq!(format!("tls://dns.corp.example · {note}"), own_servers_sub(&w.setup, None, &NbNets::default()));
         }
         // Several, each on its own.
         assert_eq!(

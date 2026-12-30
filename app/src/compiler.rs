@@ -13,7 +13,8 @@ use crate::fortinet;
 use crate::linux_pass::ACTION;
 use crate::manual::{self, invalid, require};
 use crate::model::{
-    BLOCK, DIRECT, Dns, DnsRule, Home, Link, Location, Route, Setup, Socks5Profile, SsHop, Vmess, WgPeer, by_name,
+    BLOCK, DIRECT, Dns, DnsRule, Home, Link, Location, Route, Setup, Socks5Profile, SsHop, TsDnsRoute, Vmess, WgPeer,
+    by_name,
 };
 use crate::providers::{MTU_MAX, MTU_MIN};
 use crate::ts_login;
@@ -28,6 +29,7 @@ use std::sync::LazyLock;
 pub const NORD_DNS: &str = "103.86.96.100";
 pub const NORD_TP: &str = "103.86.96.108";
 pub const TS_TAG: &str = "home-ts";
+pub const NB_TAG: &str = "home-nb";
 /// Inbound tag of the app's own way into a chosen exit, for speed and health tests: a proxy on 127.0.0.1 whose user
 /// name is the exit's tunnel tag. The app itself leaves the VPN directly, so this is its only path into a tunnel; the
 /// password is random per connection, so no other app on the computer can use it.
@@ -91,6 +93,8 @@ pub struct Input {
     /// The browser the user let connect directly until Tailscale is signed in ([`crate::let_out`]): only while that waits,
     /// and only one that goes through its exit node.
     pub ts_login_app: Option<String>,
+    /// NetBird's networks as its server reports them.
+    pub nb_nets: NbNets,
 }
 
 impl Input {
@@ -116,6 +120,7 @@ impl Input {
             blocked: IndexSet::new(),
             ts_login_pending: false,
             ts_login_app: None,
+            nb_nets: NbNets::default(),
         }
     }
 }
@@ -160,7 +165,7 @@ pub fn shared(
     let mut owners: IndexMap<String, String> = IndexMap::new();
     require!(clashes(s, links).is_empty(), "{CLASH}"); // the link picker blocks them first
     let mut out = IndexMap::new();
-    for r in s.active_routes().into_iter().filter(|r| r.ts_exit.is_none() && !blocked.contains(&r.id)) {
+    for r in s.active_routes().into_iter().filter(|r| !r.mesh_exit() && !blocked.contains(&r.id)) {
         let link = links.get(&r.id).ok_or_else(|| Error::State(format!("No server for {}", r.name())))?;
         // A tunnel through another route is one of its own, never shared with one that goes straight to that server.
         let tag = owners.entry(by_path(link_key(link), r)).or_insert_with(|| format!("r-{}", r.id)).clone();
@@ -179,43 +184,51 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     // Blocked routes get no tunnel, DNS server or probe; their apps still match, to be refused. So do apps on a route
     // that no longer exists, and what is set to Block.
-    // Tailscale has one exit node at a time: the routes on another one are refused with them.
+    // Tailscale and NetBird have one exit node at a time each: the routes on another one are refused with them.
     let blocked: IndexSet<String> = i.blocked.iter().cloned().chain(s.other_nodes().into_keys()).collect();
     let refused = |id: &str| blocked.contains(id) || (id != DIRECT && id != FILTERED && s.route(Some(id)).is_none());
     let active: Vec<&Route> = s.active_routes().into_iter().filter(|r| !blocked.contains(&r.id)).collect();
     let default_blocked = blocked.contains(&s.default_route);
     // Tailscale-exit routes have no tunnel of their own: they ride the Tailscale endpoint, whose exit node is set below.
+    // So do NetBird's.
     // Routes that resolve to the same server with the same credentials share one tunnel: two with one key would fight over it.
     let shared = shared(s, &i.links, &blocked)?;
     let on_ts = |id: &str| s.route(Some(id)).is_some_and(|r| r.ts_exit.is_some());
+    let on_nb = |id: &str| s.route(Some(id)).is_some_and(|r| r.nb_exit.is_some());
     let tag = |id: &str| -> String {
         if id == DIRECT || id == FILTERED {
             "direct".into()
         } else if on_ts(id) {
             TS_TAG.into()
+        } else if on_nb(id) {
+            NB_TAG.into()
         } else {
             shared.get(id).cloned().unwrap_or_else(|| format!("r-{id}"))
         }
     };
     let ts_domains = ts_domains(&s.home, i.ts_suffix.as_deref());
+    let nb_names = NbNames::new(s);
+    let nb_nets = nb_home(s, &i.nb_nets);
     // unbraid's filter, when set: on VPN routes (through each route's tunnel) it replaces their own DNS and blocking.
     let filter = s.prefs.filter.servers();
     let filter_routes = !filter.is_empty() && s.prefs.filter.routes;
-    // The user's own DNS rules, then the tailnet's: the DNS server and tunnel of each, never another tunnel that happens
-    // to cover the same address.
+    // The user's own DNS rules, then the tailnet's and NetBird's: the DNS server and tunnel of each, never another
+    // tunnel that happens to cover the same address.
     let names = Rules::new(s, i.ts_suffix.as_deref(), &blocked);
     let named = &names.list;
     let named_dns = |n: usize| match &named[n].rule {
         r if r.via == dns_rules::VIA_TAILNET && r.server == dns_rules::TAILNET_DNS => "dns-tailnet".to_string(),
+        r if dns_rules::record(r) => "dns-netbird".to_string(),
         _ => format!("dns-rule-{n}"),
     };
     // How each of the filter's servers is reached.
     let asked: Vec<Asked> = filter
         .iter()
-        .map(|d| match home_via(s, d, &ts_domains) {
+        .map(|d| match home_via(s, d, &ts_domains, &nb_nets) {
             // Tailscale's own range is no local network's: it stays in the tunnel on trusted Wi-Fi.
             Some(HOME_WG) if !within(&d.ip, TAILNET) => Asked { via: Some(home_out(&s.home)), boot: None },
             Some(HOME_WG) => Asked { via: Some(HOME_WG), boot: None },
+            Some(NB_TAG) => Asked { via: Some(NB_TAG), boot: Some("dns-netbird".into()) },
             Some(t) => Asked { via: Some(t), boot: Some("dns-tailnet".into()) },
             // Looked up as any app would look its name up: by the rule that answers it, or not at all while that can't
             // run. On trusted Wi-Fi it stays in the rule's tunnel, as what address the name has isn't known here.
@@ -243,6 +256,9 @@ pub fn compile(i: &Input) -> Result<String> {
     };
     // An exit keeps the endpoint running, but only the home toggle grants every app tailnet access.
     let home_ts = s.home.tailscale;
+    // The same for NetBird.
+    let nb_exit = active.iter().find_map(|r| r.nb_exit.as_ref());
+    let nb = s.home.netbird_ready() && (s.home.netbird || nb_exit.is_some());
     let is_ovpn = |id: &str| matches!(i.links.get(id), Some(Link::Ovpn { .. }));
     let is_forti = |id: &str| matches!(i.links.get(id), Some(Link::Forti { .. }));
     // A Shadowsocks plugin (obfs-local, v2ray-plugin) carries TCP only: the engine sends UDP straight to the server, past
@@ -337,6 +353,9 @@ pub fn compile(i: &Input) -> Result<String> {
     if ts {
         probe_tags.entry(TS_TAG.into()).or_insert_with(|| default_dns.clone());
     }
+    if nb {
+        probe_tags.entry(NB_TAG.into()).or_insert_with(|| default_dns.clone());
+    }
     // On a tunnel several routes share, each of them also has a user of its own ([`crate::speed_test::combined_user`]).
     let probe_users = |t: &str| -> Vec<String> {
         let on: Vec<&&Route> = active.iter().filter(|r| tag(&r.id) == t).collect();
@@ -397,9 +416,19 @@ pub fn compile(i: &Input) -> Result<String> {
     }
     // One the network or the tailnet answers first must only stay out of a block above it. It has no exit here: nothing
     // gets past their answer to be refused. Listed with the others, it also keeps a block below it a rule of its own.
+    // With NetBird on, one on a route that can't run stays under the block too, where a rule or a NetBird domain answers it
+    // or a name under it: the block would be left for NetBird's answer.
+    let past_block = |name: &str, id: &str| {
+        let touches = |n: &str| crate::sites::under(name, n) || crate::sites::under(n, name);
+        !nb_names.domains.is_empty()
+            && refused(id)
+            && (nb_names.domains.iter().any(|d| touches(d))
+                || named.iter().any(|r| touches(dns_rules::ending(&r.rule.names))))
+    };
     let answered = s.sites.iter().filter(|(name, id)| {
         let blocked = |(dot, _)| s.sites.get(&name[dot + 1..]).is_some_and(|id| id == BLOCK);
         *id != BLOCK
+            && !past_block(name, id)
             && !applied.contains_key(name.as_str())
             && name.match_indices('.').any(blocked)
             && !carried.iter().any(|c| c.domains.contains(name))
@@ -433,10 +462,19 @@ pub fn compile(i: &Input) -> Result<String> {
             network.push(json!({"ip_cidr": cidrs, "outbound": out}));
         }
     }
+    // Before the tailnet: NetBird's own network is a part of the same 100.64.0.0/10.
+    if let Some(own) = &nb_nets.own {
+        network.push(json!({"ip_cidr": [own], "outbound": NB_TAG}));
+    }
     if home_ts {
         let cidrs = [vec![TAILNET.to_string()], home_subnets(s)].concat();
         network.push(json!({"ip_cidr": cidrs, "outbound": TS_TAG}));
     }
+    // After every network the user set up: a NetBird server may name any private range, and never takes one of those.
+    if !nb_nets.routed.is_empty() {
+        network.push(json!({"ip_cidr": nb_nets.routed, "outbound": NB_TAG}));
+    }
+    let beyond = network.clone(); // all but the local network's
     if s.prefs.lan {
         network.push(json!({"ip_cidr": LAN, "outbound": "direct"}));
     }
@@ -454,7 +492,10 @@ pub fn compile(i: &Input) -> Result<String> {
 
     let mut servers =
         vec![json!({"type": "fakeip", "tag": "fake", "inet4_range": block}), json!({"type": "local", "tag": "local"})];
-    for (n, r) in named.iter().enumerate().filter(|(n, r)| r.placed && named_dns(*n) != "dns-tailnet") {
+    for (n, r) in named.iter().enumerate().filter(|(_, r)| r.placed) {
+        if ["dns-tailnet", "dns-netbird"].contains(&named_dns(n).as_str()) {
+            continue;
+        }
         let tcp = r.rule.via == dns_rules::VIA_EXIT && tcp_only(&s.default_route); // as that route's own lookups go
         let out = if rule_pauses(&r.rule) { home_out(&s.home).to_string() } else { named_out(r) };
         servers.push(json!({"type": if tcp { "tcp" } else { "udp" }, "tag": named_dns(n), "server": r.rule.server, "detour": out}));
@@ -508,6 +549,9 @@ pub fn compile(i: &Input) -> Result<String> {
         }
         servers.push(tailnet);
     }
+    if !nb_names.domains.is_empty() || named.iter().any(|r| r.placed && dns_rules::record(&r.rule)) {
+        servers.push(json!({"type": "netbird", "tag": "dns-netbird", "endpoint": NB_TAG}));
+    }
 
     // Blocked apps and websites come first: nobody answers them.
     let mut dns_rules = vec![];
@@ -517,8 +561,12 @@ pub fn compile(i: &Input) -> Result<String> {
     let banned = by_domain.iter().filter(|(_, c)| c.blocked()).map(|(domains, _)| {
         // A name under one keeps what was chosen for it.
         let own = |d: &&String| d.match_indices('.').any(|(i, _)| domains.iter().any(|b| *b == d[i + 1..]));
-        let kept: Vec<&String> =
-            by_domain.iter().filter(|(_, c)| !c.blocked()).flat_map(|(list, _)| list).filter(own).collect();
+        let kept: Vec<&String> = by_domain
+            .iter()
+            .filter(|(_, c)| !c.blocked())
+            .flat_map(|(list, c)| list.iter().filter(|d| !c.site.as_deref().is_some_and(|id| past_block(d, id))))
+            .filter(own)
+            .collect();
         if kept.is_empty() {
             json!({"domain_suffix": domains, "action": "reject"})
         } else {
@@ -536,10 +584,72 @@ pub fn compile(i: &Input) -> Result<String> {
             when([vec![json!({"inbound": ["tun"]}), unnamed.clone()], names].concat(), json!({"action": "reject"}))
         })
     };
+    // The names the tailnet and NetBird answer themselves, by the server that does: one's domain under the other's comes
+    // first, and the tailnet's where both have the same.
+    let mut mesh = vec![];
+    if !nb_names.domains.is_empty() {
+        mesh.push((nb_names.rule(), "dns-netbird"));
+    }
     if home_ts && !ts_domains.is_empty() {
-        let names = json!({"domain_suffix": ts_domains});
-        dns_rules.extend(held(vec![names.clone()]));
-        dns_rules.push(when(vec![names], json!({"server": "dns-tailnet"})));
+        mesh.push((vec![json!({"domain_suffix": ts_domains})], "dns-tailnet"));
+        if ts_domains.iter().any(|t| nb_names.domains.iter().any(|d| crate::sites::under(t, d))) {
+            mesh.reverse();
+        }
+    }
+    // NetBird's own network, where a tailnet device can have the same address as one of NetBird's.
+    let overlap = nb_nets.own.as_ref().filter(|_| home_ts && !ts_domains.is_empty());
+    for (names, server) in &mesh {
+        dns_rules.extend(held(names.clone()));
+        let ask = |also: Vec<Value>, then: Value| {
+            when([names.clone(), vec![json!({"inbound": ["tun"], "query_type": ["A"]})], also].concat(), then)
+        };
+        let evaluate = json!({"action": "evaluate", "server": server, "disable_optimistic_cache": true});
+        let answer = |more: Value| {
+            let mut all = json!({"match_response": true});
+            all.as_object_mut().expect("an object").extend(more.as_object().expect("an object").clone());
+            vec![all]
+        };
+        if *server == "dns-tailnet"
+            && let Some(own) = overlap
+        {
+            // A tailnet address in NetBird's own range needs a stand-in to keep its name. An address the app gives itself
+            // still goes to NetBird. The engine's own lookups need the real address.
+            dns_rules.extend([
+                ask(vec![], evaluate),
+                ask(answer(json!({"ip_cidr": [own]})), json!({"server": "fake", "rewrite_ttl": 1})),
+                ask(answer(json!({})), json!({"action": "respond"})),
+                ask(vec![], json!({"action": "reject"})),
+            ]);
+        } else if *server == "dns-netbird" {
+            // Another VPN beside unbraid that gives these names (NetBird's own app) keeps them.
+            dns_rules.push(when(
+                [names.clone(), vec![json!({"preferred_by": ["local"]})]].concat(),
+                json!({"server": "local"}),
+            ));
+            // A record under the same domain may point anywhere. NetBird leaves devices out of its list of records.
+            let below = |r: &&TsDnsRoute| {
+                let name = dns_rules::ending(&r.names);
+                r.servers.is_empty() && nb_names.domains.iter().any(|d| name != d && crate::sites::under(name, d))
+            };
+            for r in s.home.nb_dns.iter().filter(below) {
+                dns_rules.push(ask(vec![record_match(&r.names)], json!({"server": server})));
+            }
+            // NetBird can answer for a new map before the engine has its networks. A program gets a device's address only
+            // if the first rule for that address sends it to NetBird.
+            dns_rules.push(ask(vec![], evaluate));
+            for r in &network {
+                let nets = r.get("ip_cidr").or_else(|| r["rules"].as_array()?.iter().find_map(|r| r.get("ip_cidr")));
+                let then = if r["outbound"] == NB_TAG { "respond" } else { "reject" };
+                dns_rules.push(ask(answer(json!({"ip_cidr": nets})), json!({"action": then})));
+            }
+            dns_rules.extend([
+                ask(answer(json!({"ip_accept_any": true})), json!({"action": "reject"})),
+                // An answer without an address is still NetBird's to give.
+                ask(answer(json!({})), json!({"action": "respond"})),
+                ask(vec![], json!({"action": "reject"})),
+            ]);
+        }
+        dns_rules.push(when(names.clone(), json!({"server": server})));
     }
     let named_lookups =
         |n: usize| held(names_of(&named[n], json!({}))).into_iter().chain(lookups(&named[n], &named_dns(n)));
@@ -601,8 +711,13 @@ pub fn compile(i: &Input) -> Result<String> {
         // LAN never enters the tunnel: the system sends it straight to the network. Home subnets reached through a
         // tunnel stay routed, because the more specific route wins.
         let mine = carried.iter().flat_map(|t| t.cidrs.iter().filter(|c| is_private(c)).cloned()).collect();
-        let home = [if home_ts { home_subnets(s) } else { vec![] }, home_wg.map(home_cidrs).unwrap_or_default(), mine]
-            .concat();
+        let home = [
+            if home_ts { home_subnets(s) } else { vec![] },
+            nb_nets.all(),
+            home_wg.map(home_cidrs).unwrap_or_default(),
+            mine,
+        ]
+        .concat();
         let routed = [vec!["0.0.0.0/0".to_string()], home.clone()].concat();
         tun["route_address"] = json!(routed);
         // Exclusions apply after inclusions, so an exclusion equal to a home prefix would win.
@@ -688,6 +803,23 @@ pub fn compile(i: &Input) -> Result<String> {
         }
         endpoints.push(Value::Object(e));
     }
+    if nb && let (Some(url), Some(key)) = (&s.home.nb_management_url, &s.home.nb_private_key) {
+        // Over plain HTTP a network attacker could act as the management server and hand out the network.
+        require!(
+            ts_login::control(url).is_some(),
+            "NetBird needs an https:// management address. Change it in Settings."
+        );
+        // Checked here so the engine's error for a bad key can't quote it.
+        require!(valid_wg_key(key), "Invalid NetBird key. Sign out of NetBird in Settings and sign in again.");
+        let mut e = json!({"type": "netbird", "tag": NB_TAG, "management_url": url, "private_key": key, "hostname": s.home.nb_host.as_deref().unwrap_or("unbraid")});
+        if let Some(k) = &s.home.nb_setup_key {
+            e["setup_key"] = json!(k);
+        }
+        if let Some(x) = nb_exit {
+            e["exit_node"] = json!(x);
+        }
+        endpoints.push(e);
+    }
 
     let mut outbounds = vec![json!({"type": "direct", "tag": "direct"})];
     if !proxies.is_empty() {
@@ -728,6 +860,7 @@ pub fn compile(i: &Input) -> Result<String> {
         .collect();
     tunnels.extend(home_wg.map(|_| HOME_WG.to_string()));
     tunnels.extend(ts.then(|| TS_TAG.to_string()));
+    tunnels.extend(nb.then(|| NB_TAG.to_string()));
     if !tunnels.is_empty() {
         rules.push(json!({"inbound": tunnels, "action": "reject"}));
     }
@@ -764,16 +897,24 @@ pub fn compile(i: &Input) -> Result<String> {
         }
     }
     rules.extend(network.iter().cloned());
-    if !named.is_empty() {
-        // Block, and the tailnet's own names (a stand-in address an app kept from before the tailnet answered one: refused,
-        // so the app looks it up again), come before the rules here as they do at the lookup.
-        let mut refused: Vec<Value> = banned;
-        if home_ts && !ts_domains.is_empty() {
-            refused.push(json!({"domain_suffix": ts_domains, "action": "reject"}));
-        }
-        for mut r in refused {
+    if !named.is_empty() || !nb_names.domains.is_empty() {
+        // Block, and the own names of the tailnet and NetBird (a stand-in address an app kept from before one of them
+        // answered it: refused, so the app looks it up again), come before the rules here as they do at the lookup.
+        for mut r in banned {
             r["no_drop"] = json!(true);
             rules.push(r);
+        }
+        for (names, server) in &mesh {
+            // Only the tailnet gives stand-ins of its own, for addresses NetBird would take: it is asked again.
+            if *server == "dns-tailnet"
+                && let Some(own) = overlap
+            {
+                let resolve = json!({"action": "resolve", "server": server, "strategy": "ipv4_only", "disable_optimistic_cache": true});
+                rules.push(when([names.clone(), vec![json!({"inbound": ["tun"]})]].concat(), resolve));
+                rules
+                    .push(when([names.clone(), vec![json!({"ip_cidr": [own]})]].concat(), json!({"outbound": TS_TAG})));
+            }
+            rules.push(when(names.clone(), json!({"action": "reject", "no_drop": true})));
         }
     }
     for (n, r) in named.iter().enumerate() {
@@ -783,34 +924,52 @@ pub fn compile(i: &Input) -> Result<String> {
                 Some(w.allowed_ips.iter().filter_map(|c| canonical(c)).chain(home_cidrs(w)).collect::<IndexSet<_>>())
             }
             (dns_rules::VIA_EXIT, _) => None,
+            (dns_rules::VIA_NB, _) => nb_exit.is_none().then(|| PRIVATE.iter().map(|c| c.to_string()).collect()),
             _ => ts_exit.is_none().then(|| PRIVATE.iter().map(|c| c.to_string()).collect()),
         };
         let at_home = home_wg.filter(|_| rule_pauses(&r.rule)).map(|w| (lan_cidrs(w), home_out(&s.home)));
         let carries = carries.filter(|c| !c.contains("0.0.0.0/0"));
         rules.extend(not_its_own(r, json!({"action": "reject", "no_drop": true})));
-        rules.extend(connections(r, &named_dns(n), &named_out(r), carries, at_home));
+        let mut all = connections(r, &named_dns(n), &named_out(r), carries, at_home);
+        // What the user set up for an address holds whoever named it: right after the name is looked up.
+        if r.netbird && r.placed {
+            all.splice(1..1, beyond.iter().cloned());
+        }
+        rules.extend(all);
     }
     // While Tailscale waits for a sign-in, its login pages skip the tailnet for apps on a Tailscale exit: the exit node
     // can't carry them before the sign-in. Other apps keep their own exits, and once signed in these sites follow the
     // exit too (the engine's own control traffic never needs the rule).
+    // A sign-in page's host as a rule names it. An address only when it truly is one (no lookup): "1hs.example.com" is a
+    // name.
+    let page = |h: &str| match h.strip_prefix('[') {
+        _ if ipv4(h).is_some() => Some(("ip_cidr", json!([format!("{h}/32")]))),
+        // A zone can't be routed on.
+        Some(v6) => Some(v6.trim_end_matches(']'))
+            .filter(|a| !a.contains('%'))
+            .map(|a| ("ip_cidr", json!([format!("{a}/128")]))),
+        None => Some(("domain", json!([h]))),
+    };
     let mut login_sites: Vec<(&str, Value)> = vec![];
     if ts && i.ts_login_pending {
         if ts_exit.is_some() && official_ts(&s.home) {
             login_sites.push(("domain_suffix", json!(["tailscale.com", "tailscale.io"])));
         }
-        // An address only when it truly is one (no lookup): "1hs.example.com" is a name.
-        login_sites.extend(ts_control.as_ref().map(|c| c.host.as_str()).and_then(|h| {
-            match h.strip_prefix('[') {
-                _ if ipv4(h).is_some() => Some(("ip_cidr", json!([format!("{h}/32")]))),
-                Some(v6) => Some(v6.trim_end_matches(']'))
-                    .filter(|a| !a.contains('%'))
-                    .map(|a| ("ip_cidr", json!([format!("{a}/128")]))), // a zone can't be routed on
-                None => Some(("domain", json!([h]))),
-            }
-        }));
+        login_sites.extend(ts_control.as_ref().and_then(|c| page(&c.host)));
     }
-    let login_rules = |base: Value| {
-        login_sites.iter().map(move |(k, v)| {
+    // NetBird's the same for apps on its exit, only while the user has its sign-in page open: that page, which may be on
+    // another host, and its server. The exit may be gone, or refused because this computer isn't signed in.
+    let nb_login: Vec<(&str, Value)> = match s.home.nb_sign_in_host {
+        Some(_) => nb_hosts(&s.home).iter().filter_map(|h| page(h)).collect(),
+        None => vec![],
+    };
+    let login = |id: &str| match () {
+        _ if on_ts(id) => login_sites.as_slice(),
+        _ if on_nb(id) => nb_login.as_slice(),
+        _ => &[],
+    };
+    let login_rules = |id: &str, base: Value| {
+        login(id).iter().map(move |(k, v)| {
             let mut o = base.clone();
             o[*k] = v.clone();
             o
@@ -822,15 +981,17 @@ pub fn compile(i: &Input) -> Result<String> {
     let way_out = |b: &String| json!({"package_name": [b], "outbound": "direct"});
     // The user's domains and websites beat any app's route: looked up on their route's DNS, then out through it.
     for (domains, Carried { dns, out, site, .. }) in &by_domain {
+        // One on a Tailscale or NetBird exit that is itself its sign-in page skips the exit, as for an app; NetBird's also
+        // while the exit can't run.
+        if let Some(id) = site.as_ref().filter(|id| out.is_some() || on_nb(id)) {
+            for (k, v) in login(id) {
+                rules.push(json!({"type": "logical", "mode": "and", "outbound": "direct", "rules": [{"domain_suffix": domains}, {(*k): v}]}));
+            }
+        }
         let Some(t) = out else {
             rules.push(json!({"domain_suffix": domains, "action": "reject", "no_drop": true}));
             continue;
         };
-        if site.as_ref().is_some_and(|id| on_ts(id)) {
-            for (k, v) in &login_sites {
-                rules.push(json!({"type": "logical", "mode": "and", "outbound": "direct", "rules": [{"domain_suffix": domains}, {(*k): v}]}));
-            }
-        }
         rules.push(spare(json!({"domain_suffix": domains, "action": "resolve", "server": dns}), t));
         // A website may turn out to be at home or on the local network; a route's own domain never leaves its route.
         if site.is_some() {
@@ -844,15 +1005,22 @@ pub fn compile(i: &Input) -> Result<String> {
         }
         rules.push(spare(json!({"domain_suffix": domains, "outbound": t}), t));
     }
+    // The browser let out while NetBird's sign-in page is open: that page may send it on to any host.
+    if let Some(b) =
+        s.home.nb_sign_in_app.as_ref().filter(|b| s.home.nb_sign_in_host.is_some() && on_nb(&s.route_of(b)))
+    {
+        rules.push(way_out(b));
+    }
     for (id, p) in &per_app {
         if refused(id) {
+            if on_nb(id) {
+                rules.extend(login_rules(id, json!({"package_name": p, "outbound": "direct"})));
+            }
             rules.push(json!({"package_name": p, "action": "reject", "no_drop": true}));
             continue;
         }
         // Before its exit's DNS, which an exit node not yet signed in can't answer; Direct resolves locally.
-        if on_ts(id) {
-            rules.extend(login_rules(json!({"package_name": p, "outbound": "direct"})));
-        }
+        rules.extend(login_rules(id, json!({"package_name": p, "outbound": "direct"})));
         rules.extend(let_out.filter(|b| s.apps.get(*b) == Some(id)).map(way_out));
         rules.push(json!({"package_name": p, "action": "resolve", "server": dns_for(id)}));
         rules.extend(network.iter().cloned());
@@ -862,23 +1030,30 @@ pub fn compile(i: &Input) -> Result<String> {
         rules.push(json!({"package_name": p, "outbound": tag(id)}));
     }
     // Everything left follows the default: refused while it has no tunnel, after the LAN and home rules above.
+    let ownerless = {
+        let not_ping = json!({"network": "icmp", "invert": true});
+        json!({"type": "logical", "mode": "and", "rules": [unnamed, not_ping], "action": "reject"})
+    };
     if default_blocked {
+        if on_nb(&s.default_route) && !nb_login.is_empty() {
+            if barred.is_empty() {
+                rules.push(ownerless); // it may be an app of another route
+            }
+            rules.extend(login_rules(&s.default_route, json!({"outbound": "direct"})));
+        }
         rules.push(json!({"action": "reject", "no_drop": true}));
     } else {
         // Refused before the default's sign-in exception and its lookup, so the name isn't asked there either; after the
         // LAN and home rules for addresses. A ping never has an app: it follows a VPN default, and with Direct as the
         // default it is refused too, unless the user lets it out.
         if unnamed_refused && (s.default_route != DIRECT || s.prefs.direct_ping) {
-            let not_ping = json!({"network": "icmp", "invert": true});
-            rules.push(json!({"type": "logical", "mode": "and", "rules": [unnamed, not_ping], "action": "reject"}));
+            rules.push(ownerless);
         } else if unnamed_refused {
             let mut all = unnamed;
             all["action"] = json!("reject");
             rules.push(all);
         }
-        if on_ts(&s.default_route) {
-            rules.extend(login_rules(json!({"outbound": "direct"})));
-        }
+        rules.extend(login_rules(&s.default_route, json!({"outbound": "direct"})));
         rules.extend(let_out.filter(|b| s.route_of(b) == s.default_route).map(way_out));
         rules.push(json!({"action": "resolve", "server": default_dns}));
         rules.extend(network.iter().cloned());
@@ -940,6 +1115,7 @@ pub fn offline(i: Input) -> Input {
         ts_suffix: None,
         ts_login_pending: false,
         ts_login_app: None,
+        nb_nets: NbNets::default(),
         blocked,
         ..i
     }
@@ -1015,9 +1191,19 @@ fn when(mut all: Vec<Value>, then: Value) -> Value {
     rule
 }
 
+/// What matches the names of a NetBird record: that one alone, or with "*." those under it.
+fn record_match(names: &str) -> Value {
+    match names.strip_prefix('*') {
+        Some(below) => json!({"domain_suffix": [below]}),
+        None => json!({"domain": [names]}),
+    }
+}
+
 /// The names DNS rule `r` answers, with `also` beside them.
 fn names_of(r: &Running, also: Value) -> Vec<Value> {
-    let mut all = vec![when(vec![json!({"domain_suffix": [r.rule.names]})], also)];
+    let own =
+        if dns_rules::record(&r.rule) { record_match(&r.rule.names) } else { json!({"domain_suffix": [r.rule.names]}) };
+    let mut all = vec![when(vec![own], also)];
     if !r.except.is_empty() {
         all.push(json!({"domain_suffix": r.except, "invert": true}));
     }
@@ -1216,14 +1402,15 @@ fn rule_tunnel(r: &Running) -> Option<&'static str> {
     match r.rule.via.as_str() {
         dns_rules::VIA_WG => Some(HOME_WG),
         dns_rules::VIA_EXIT => None,
+        dns_rules::VIA_NB => Some(NB_TAG),
         _ => Some(TS_TAG),
     }
 }
 
 /// [`home_via`], or the tunnel of the DNS rule that answers `d`'s name. `reported`: the tailnet's domain as Tailscale gave
-/// it.
-pub fn filter_via(s: &Setup, d: &Dns, reported: Option<&str>) -> Option<&'static str> {
-    home_via(s, d, &ts_domains(&s.home, reported)).or_else(|| {
+/// it. `nets`: NetBird's networks as it reported them.
+pub fn filter_via(s: &Setup, d: &Dns, reported: Option<&str>, nets: &NbNets) -> Option<&'static str> {
+    home_via(s, d, &ts_domains(&s.home, reported), &nb_home(s, nets)).or_else(|| {
         let rules = Rules::new(s, reported, &IndexSet::new());
         rules.answer(&d.ip).filter(|r| by_name(d) && r.placed).and_then(rule_tunnel)
     })
@@ -1240,11 +1427,12 @@ struct Asked {
 /// Answers a filter's name with no address, while the DNS rule for it can't run: nothing else is asked for it.
 const NO_DNS: &str = "dns-none";
 
-/// The home tunnel that reaches DNS server `d`, none when it is elsewhere: the home WireGuard tunnel for an address inside
-/// it; Tailscale for one in the tailnet or a home subnet, or for a name the tailnet's DNS answers (`ts_domains`, and the
-/// home domains). An address on the local network only is left out: there it is whoever holds it. So is a server in a
-/// network or domain the user sends through a route, as those come before the home tunnels: each route asks it itself.
-fn home_via(s: &Setup, d: &Dns, ts_domains: &[String]) -> Option<&'static str> {
+/// The home tunnel that reaches DNS server `d`, none when it is elsewhere: the home WireGuard tunnel for an address
+/// inside it; Tailscale for one in the tailnet or a home subnet, or for a name the tailnet's DNS answers (`ts_domains`,
+/// and the home domains); NetBird for one in its networks (`nets`, as [`nb_home`] gives them) or under a name it
+/// answers. An address on the local network only is left out: there it is whoever holds it. So is a server in a network
+/// or domain the user sends through a route, as those come before the home tunnels: each route asks it itself.
+fn home_via(s: &Setup, d: &Dns, ts_domains: &[String], nets: &NbNets) -> Option<&'static str> {
     let routed: Vec<&String> = s.with_destinations().into_iter().flat_map(|r| &r.destinations).collect();
     if routed.iter().any(|c| within(&d.ip, c)) {
         return None;
@@ -1252,13 +1440,79 @@ fn home_via(s: &Setup, d: &Dns, ts_domains: &[String]) -> Option<&'static str> {
     if s.home.wg.as_ref().is_some_and(|w| home_cidrs(w).iter().any(|c| within(&d.ip, c))) {
         return Some(HOME_WG);
     }
+    if nets.own.as_ref().is_some_and(|n| within(&d.ip, n)) || by_name(d) && NbNames::new(s).first(&d.ip, ts_domains) {
+        return Some(NB_TAG);
+    }
     let reached = within(&d.ip, TAILNET) || home_subnets(s).iter().any(|c| within(&d.ip, c));
     let under = |n: &&String| crate::sites::under(&d.ip, n);
     // The longer of a route's domain and a home one has the name; the tailnet's own come before both.
     let routed = routed.into_iter().filter(under).map(|n| n.len()).max();
     let home = s.home.domains.iter().filter(under).map(|n| n.len()).max();
     let named = by_name(d) && (ts_domains.iter().any(|n| under(&n)) || home.is_some() && home >= routed);
-    (s.home.tailscale && (reached || named)).then_some(TS_TAG)
+    if s.home.tailscale && (reached || named) {
+        return Some(TS_TAG);
+    }
+    // Remembered from before its network went: still NetBird's, unless a tunnel above holds it now.
+    let kept = s.home.netbird && s.home.netbird_ready() && s.home.nb_filter.contains(&d.ip);
+    (kept || nets.routed.iter().any(|n| within(&d.ip, n))).then_some(NB_TAG)
+}
+
+/// NetBird's networks: its own, where its devices are, and those behind its routing peers. The first comes before the
+/// tailnet's range, which holds it; the others after every network the user set up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NbNets {
+    pub own: Option<String>,
+    pub routed: Vec<String>,
+}
+
+impl NbNets {
+    pub fn all(&self) -> Vec<String> {
+        self.own.iter().chain(&self.routed).cloned().collect()
+    }
+}
+
+/// What the rules use of `nets`: private networks only, as the system routes them. One that a server gives as its own goes
+/// before the tailnet only as what NetBird gives out, a /16 or less of 100.64.0.0/10: else it is a routed one.
+pub fn nb_used(nets: &NbNets) -> NbNets {
+    let small = |n: &String| within(n, TAILNET) && ipv4(n).is_some_and(|(_, len)| len >= 16);
+    let own = nets.own.as_deref().and_then(canonical).filter(small);
+    let all = nets.all().iter().filter_map(|n| canonical(n)).collect::<IndexSet<_>>();
+    let routed = all.into_iter().filter(|n| is_private(n) && Some(n) != own.as_ref()).collect();
+    NbNets { own, routed }
+}
+
+/// What the rules of `s` use of the networks NetBird reported ([`nb_used`]): nothing with its home toggle off.
+pub fn nb_home(s: &Setup, nets: &NbNets) -> NbNets {
+    if !(s.home.netbird && s.home.netbird_ready()) {
+        return NbNets::default();
+    }
+    let used = nb_used(nets);
+    // One outbound covers a network and the ones inside it; beside the local network each may be the more specific route.
+    if s.prefs.lan {
+        return used;
+    }
+    let inside = |n: &String| used.routed.iter().any(|o| o != n && within(n, o));
+    NbNets { routed: used.routed.iter().filter(|n| !inside(n)).cloned().collect(), own: used.own.clone() }
+}
+
+/// The filter's servers to keep on NetBird when its networks change ([`Home::nb_filter`]): private addresses it reaches now
+/// and something asks, never one on the local network alone.
+pub fn nb_filter(i: &Input) -> Vec<String> {
+    let (s, f) = (&i.setup, &i.setup.prefs.filter);
+    let nets = nb_home(s, &i.nb_nets);
+    let asked = f.routes && s.active_routes().iter().any(|r| !i.blocked.contains(&r.id))
+        || f.direct && s.default_route == DIRECT
+        || s.apps.iter().any(|(k, v)| v == DIRECT && f.through(k));
+    let servers = f.servers();
+    let on_nb = servers.iter().filter(|d| is_private(&d.ip) && home_via(s, d, &[], &nets) == Some(NB_TAG));
+    on_nb.map(|d| d.ip.clone()).filter(|ip| asked || s.home.nb_filter.contains(ip)).collect()
+}
+
+/// The NetBird exit routes in the compiled setup: active and not blocked, as [`compile`] sends them to the endpoint.
+pub fn netbird_routes(i: &Input) -> IndexSet<String> {
+    let other = i.setup.other_nodes();
+    let runs = |r: &&Route| r.nb_exit.is_some() && !i.blocked.contains(&r.id) && !other.contains_key(&r.id);
+    i.setup.active_routes().into_iter().filter(runs).map(|r| r.id.clone()).collect()
 }
 
 /// The engine's DNS server `tag` for the filter: its one resolver, or several asked in their order (an engine patch).
@@ -1447,6 +1701,87 @@ pub fn ts_domains(h: &Home, reported: Option<&str>) -> Vec<String> {
 pub fn trusted_suffix(raw: Option<&str>, h: &Home) -> Option<String> {
     ts_suffix(raw)
         .filter(|t| if official_ts(h) { t.ends_with(".ts.net") } else { Some(t) == h.ts_suffix_allowed.as_ref() })
+}
+
+/// The domains NetBird names devices under: on its own servers, and by default on the user's. No website is in either.
+const NB_DOMAINS: [&str; 2] = ["netbird.cloud", "netbird.selfhosted"];
+
+/// NetBird's own server, and the sign-in page open now: a domain of the user's may hold them too, and NetBird's DNS doesn't
+/// know them.
+fn nb_hosts(h: &Home) -> Vec<String> {
+    let server = h.nb_management_url.as_deref().and_then(ts_login::control).map(|c| c.host);
+    server.into_iter().chain(h.nb_sign_in_host.clone()).collect::<IndexSet<_>>().into_iter().collect()
+}
+
+/// The names NetBird answers itself while Reach your NetBird network is on, a device's or not: those under its own two
+/// domains, and under the one the user allowed ([`Home::nb_suffix_allowed`]), as a server of their own can name any, even a
+/// public website's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NbNames {
+    pub domains: Vec<String>,
+    /// What the user sends through a route or Tailscale by name, and NetBird's own hosts: never its to answer.
+    except: Vec<String>,
+    hosts: Vec<String>,
+}
+
+impl NbNames {
+    pub fn new(s: &Setup) -> NbNames {
+        let h = &s.home;
+        if !(h.netbird && h.netbird_ready()) {
+            return NbNames::default();
+        }
+        let under = crate::sites::under;
+        let carried: Vec<&str> = crate::sites::carried(s).into_keys().collect();
+        let domains = NB_DOMAINS.iter().map(|d| d.to_string()).chain(nb_suffix(h.nb_suffix_allowed.as_deref()));
+        let domains: IndexSet<String> = domains.filter(|d| !carried.iter().any(|c| under(d, c))).collect();
+        let inside = |n: &str| domains.iter().any(|d| under(n, d));
+        let mut except: Vec<String> = carried.iter().filter(|c| inside(c)).map(|c| c.to_string()).collect();
+        except.sort();
+        let hosts = nb_hosts(h).into_iter().filter(|n| inside(n)).collect();
+        NbNames { domains: domains.into_iter().collect(), except, hosts }
+    }
+
+    /// Whether NetBird answers `name`.
+    pub fn answers(&self, name: &str) -> bool {
+        let any = |l: &[String]| l.iter().any(|d| crate::sites::under(name, d));
+        any(&self.domains) && !any(&self.except) && !self.hosts.iter().any(|h| h == name)
+    }
+
+    /// Whether NetBird answers `name` rather than the tailnet, whose domains are `ts`: the one with the domain further
+    /// inside does, the tailnet for the same one.
+    fn first(&self, name: &str, ts: &[String]) -> bool {
+        let longest = |l: &[String]| l.iter().filter(|d| crate::sites::under(name, d)).map(String::len).max();
+        self.answers(name) && longest(&self.domains) > longest(ts)
+    }
+
+    /// What matches them.
+    fn rule(&self) -> Vec<Value> {
+        let mut all = vec![json!({"domain_suffix": self.domains})];
+        if !self.except.is_empty() {
+            all.push(json!({"domain_suffix": self.except, "invert": true}));
+        }
+        if !self.hosts.is_empty() {
+            all.push(json!({"domain": self.hosts, "invert": true}));
+        }
+        all
+    }
+}
+
+/// A domain NetBird may answer whole once the user says so; none for ts.net and an ending many websites share.
+fn nb_suffix(raw: Option<&str>) -> Option<String> {
+    let t = raw?.trim().to_lowercase();
+    let t = t.trim_matches('.');
+    (is_domain(t) && !crate::sites::under(t, "ts.net") && !crate::sites::shares(t)).then(|| t.to_string())
+}
+
+/// The domain `reported` by NetBird that needs the user's yes, given or not ([`Home::nb_suffix_allowed`]); none for
+/// NetBird's own, one a yes can't open and the tailnet's (`tailnet` as reported now, or allowed before).
+pub fn nb_suffix_ask(reported: Option<&str>, h: &Home, tailnet: Option<&str>) -> Option<String> {
+    nb_suffix(reported).filter(|d| {
+        !NB_DOMAINS.iter().any(|n| crate::sites::under(d, n))
+            && ts_suffix(tailnet).as_ref() != Some(d)
+            && h.ts_suffix_allowed.as_ref() != Some(d)
+    })
 }
 
 fn sha(s: &str) -> String {
@@ -3994,6 +4329,7 @@ PersistentKeepalive = 25
         refused: &'static [(&'static str, &'static str)],
         linux: bool,
         offline: bool,
+        nb_nets: NbNets,
     }
 
     fn g(setup: Setup) -> Golden {
@@ -4006,6 +4342,7 @@ PersistentKeepalive = 25
             refused: &[],
             linux: true,
             offline: false,
+            nb_nets: NbNets::default(),
         }
     }
 
@@ -4063,6 +4400,7 @@ PersistentKeepalive = 25
             fake_block: g.fake_block,
             blocked: picked.blocked.keys().cloned().collect(),
             ts_login_pending: g.login,
+            nb_nets: g.nb_nets,
             ..Input::new(g.setup.clone(), links, "app.unbraid", g.linux, "tailscale", "cache.db")
         };
         let mut config = raw(&if g.offline { offline(i) } else { i });
@@ -4754,6 +5092,38 @@ PersistentKeepalive = 25
         };
         let s = Setup { home, ..g_setup(vec![g_nl(), g_ts()], "nl", &[("firefox", "ts")]) };
         golden("headscale", Golden { ts_suffix: Some("corp.example"), login: true, ..g(s) });
+    }
+
+    /// NetBird beside Tailscale, a FortiGate with networks and domains of its own, one exit device, a filter server and a
+    /// name behind it, and its server's DNS rules.
+    #[test]
+    fn golden_netbird() {
+        let rule = |names: &str, servers: &[&str]| TsDnsRoute {
+            names: names.into(),
+            servers: servers.iter().map(|a| TsDnsServer { addr: a.to_string(), tailnet: true }).collect(),
+            applies: true,
+        };
+        let home = Home {
+            tailscale: true,
+            netbird: true,
+            nb_management_url: Some("https://nb.example.org".into()),
+            nb_private_key: Some(KEY.into()),
+            nb_host: Some("laptop".into()),
+            nb_suffix_allowed: Some("nb.example.org".into()),
+            nb_dns: vec![rule("corp.example", &["192.168.50.53:53"]), rule("work.example", &["192.168.50.53:53"])],
+            ..Home::default()
+        };
+        let forti = Route { destinations: strs(&["10.20.0.0/16", "work.example"]), ..g_fg() };
+        let exit = Route { nb_exit: Some("exit-home".into()), hue: 7, ..Route::new("nb", Location::default()) };
+        let filter = Filter { id: Some(OWN.into()), value: "192.168.50.54".into(), routes: true, ..Filter::default() };
+        let lab = DnsRule { names: "lab".into(), server: "192.168.50.55".into(), via: dns_rules::VIA_NB.into() };
+        let s = Setup {
+            home,
+            prefs: Prefs { filter, dns_rules: vec![lab], ..Prefs::default() },
+            ..g_setup(vec![g_nl(), forti, exit], "nl", &[("firefox", "nb"), ("steam", "fg"), ("spotify", DIRECT)])
+        };
+        let nb_nets = NbNets { own: Some("100.101.0.0/16".into()), routed: strs(&["10.0.0.0/8", "192.168.50.0/24"]) };
+        golden("netbird", Golden { ts_suffix: Some("tail1234.ts.net"), nb_nets, ..g(s) });
     }
 
     #[test]

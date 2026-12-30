@@ -1,7 +1,7 @@
 //! Chooses the tunnel each active route runs. Kept free of the engine and the window so it can be tested.
 
 use crate::addr;
-use crate::compiler::{CLASH, clashes, home_subnets};
+use crate::compiler::{CLASH, NbNames, clashes, home_subnets};
 use crate::dns_rules::Rules;
 use crate::error::{Error, Result};
 use crate::manual;
@@ -295,6 +295,13 @@ pub fn pick<'p>(
             })
         } else if let Some(node) = &r.ts_exit {
             Ok(Link::Ts { server: Server { name: r.name(), host: node.clone(), ..Server::default() } })
+        } else if let Some(node) = &r.nb_exit {
+            // Signed out of NetBird: the route waits for it, as one of a provider signed out of.
+            if setup.home.netbird_ready() {
+                Ok(Link::Nb { server: Server { name: r.name(), host: node.clone(), ..Server::default() } })
+            } else {
+                Err(Error::Auth { message: format!("Sign in to NetBird in Settings for {}", r.name()), url: None })
+            }
         } else {
             let unchanged = applied.and_then(|a| a.route(Some(&r.id))).is_some_and(|a| !a.imported() && a.loc == r.loc)
                 && same_account(&r.loc.provider, applied_accounts.get(&r.loc.provider), accounts.get(&r.loc.provider));
@@ -847,6 +854,8 @@ pub fn leaves_direct(old: Option<&Setup>, new: &Setup, routes: &IndexSet<String>
         || old.sites.iter().any(uncovered)
         || rules(old) != rules(new)
         || home_names(old) != home_names(new)
+        || NbNames::new(old) != NbNames::new(new)
+        || old.home.nb_sign_in() != new.home.nb_sign_in()
         || old.prefs.lan && !new.prefs.lan
         || old.prefs.direct_ping && !new.prefs.direct_ping
     {

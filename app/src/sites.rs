@@ -1,8 +1,8 @@
 //! Websites with a route of their own ([`Setup::sites`]): how an address is written, which names can have a rule, and
 //! whether a website's rule applies now.
 
-use crate::compiler::{LOCAL_NAMES, ipv4, is_domain, official_ts, ts_domains};
-use crate::dns_rules::Rules;
+use crate::compiler::{LOCAL_NAMES, NbNames, ipv4, is_domain, official_ts, ts_domains};
+use crate::dns_rules::{Rules, ending, record};
 use crate::model::{BLOCK, Setup};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
@@ -129,6 +129,7 @@ pub struct Answered<'a> {
     s: &'a Setup,
     carried: HashMap<&'a str, String>,
     tailnet: Vec<String>,
+    netbird: NbNames,
     rules: Rules,
 }
 
@@ -136,7 +137,13 @@ impl<'a> Answered<'a> {
     /// `reported`: the tailnet's domain as Tailscale gave it, which a Headscale tailnet's own names need.
     pub fn new(s: &'a Setup, reported: Option<&str>) -> Self {
         let tailnet = if s.home.tailscale { ts_domains(&s.home, reported) } else { vec![] };
-        Answered { s, carried: carried(s), tailnet, rules: Rules::new(s, reported, &IndexSet::new()) }
+        Answered {
+            s,
+            carried: carried(s),
+            tailnet,
+            netbird: NbNames::new(s),
+            rules: Rules::new(s, reported, &IndexSet::new()),
+        }
     }
 
     /// Why the rule of website `name`, set to route `id`, doesn't apply now: something else carries that very name or
@@ -157,8 +164,12 @@ impl<'a> Answered<'a> {
             };
             return Some(format!("{who} while Reach your tailnet is on"));
         }
-        if let Some(r) = self.rules.answer(name) {
-            return Some(format!("a DNS rule answers this name (names ending in {})", r.rule.names));
+        if self.netbird.answers(name) {
+            return Some("NetBird answers this name while Reach your NetBird network is on".into());
+        }
+        // One of NetBird's records answers that name alone: the names under it keep the website's rule.
+        if let Some(r) = self.rules.answer(name).filter(|r| !record(&r.rule) || r.rule.names.starts_with("*.")) {
+            return Some(format!("a DNS rule answers this name (names ending in {})", ending(&r.rule.names)));
         }
         (self.s.prefs.lan && LOCAL_NAMES.iter().any(|d| under(name, d)))
             .then(|| "your network answers this name while Local network bypasses the VPN is on".into())
@@ -581,6 +592,8 @@ pub(crate) mod tests {
     #[derive(Clone, Copy, PartialEq)]
     pub(crate) enum Says {
         Address,
+        /// This address.
+        At(&'static str),
         /// No such name, no address, or an error.
         NoAddress,
         /// Nothing: its tunnel is down, or it can't be reached.
@@ -590,24 +603,36 @@ pub(crate) mod tests {
     /// Whether rule `r` matches `a`: all its fields do. One this doesn't know fails the test. `said`: the answer an
     /// earlier rule got.
     fn matches(r: &Value, a: Asked, said: Says) -> bool {
+        // Beside `match_response` a rule reads the answer's address, not the connection's.
+        let address = match said {
+            Says::At(ip) if r["match_response"] == true => Some(ip),
+            _ if r["match_response"] == true => None,
+            _ => Some(a.ip),
+        };
         let list = |v: &Value| v.as_array().map_or_else(|| vec![v.as_str().unwrap().into()], |_| strings(v));
         let hit = r.as_object().unwrap().iter().all(|(k, v)| match k.as_str() {
             "rules" => {
                 let mut parts = v.as_array().unwrap().iter().map(|p| matches(p, a, said));
                 if r["mode"] == "and" { parts.all(|m| m) } else { parts.any(|m| m) }
             }
-            "domain_suffix" => a.name.is_some_and(|n| list(v).iter().any(|s| under(n, s))),
+            // One that starts with a dot leaves its own name out.
+            "domain_suffix" => a
+                .name
+                .is_some_and(|n| list(v).iter().any(|s| if s.starts_with('.') { n.ends_with(s) } else { under(n, s) })),
             "package_name" => has(v, a.app),
             "package_name_regex" => !a.app.is_empty(),
             "query_type" => has(v, a.kind),
             "network" => *v == a.kind,
             "inbound" => list(v).iter().any(|i| i == "tun"),
-            "ip_cidr" => list(v).iter().any(|c| {
-                let ((net, len), (ip, _)) = (ipv4(c).unwrap(), ipv4(a.ip).unwrap());
-                (net ^ ip) >> (32 - len) == 0
+            "domain" => a.name.is_some_and(|n| list(v).iter().any(|d| d == n)),
+            "ip_cidr" => address.is_some_and(|ip| {
+                list(v).iter().any(|c| {
+                    let ((net, len), (ip, _)) = (ipv4(c).unwrap(), ipv4(ip).unwrap());
+                    (net ^ ip) >> (32 - len) == 0
+                })
             }),
             "match_response" => said != Says::Nothing,
-            "ip_accept_any" => said == Says::Address,
+            "ip_accept_any" => matches!(said, Says::Address | Says::At(_)),
             // The names a network of this computer gives: none here (see linux_pass.rs).
             "auth_user" | "protocol" | "port" | "preferred_by" => false,
             "type"
