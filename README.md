@@ -2,9 +2,9 @@
 
 unbraid is a split tunneling VPN client that gives every app its own route, and any website too. Your banking app can
 skip the VPN while a streaming app leaves from the US, a second app from Italy and everything else from the Netherlands,
-all at the same time. If you use Tailscale, your home network stays reachable too.
+all at the same time. If you use Tailscale or NetBird, your home network stays reachable too.
 
-This is the Linux version of [unbraid for Android](https://github.com/Quiet-Crafts/unbraid) 3.7.4, made by Quiet
+This is the Linux version of [unbraid for Android](https://github.com/Quiet-Crafts/unbraid) 3.9.3, made by Quiet
 Crafts: the same look laid out for a computer, the same code where Linux allows it, and the same features but for
 [a few](#differences-from-the-android-app). It runs on Debian 13 and later, Ubuntu 24.04 and later, Arch Linux, and the
 distributions built on them, on x86-64.
@@ -21,11 +21,11 @@ You bring the VPN. unbraid has no servers of its own and works with the accounts
 You can sign in with NordVPN (NordLynx, OpenVPN, Double VPN and Onion over VPN), Mullvad, Private Internet Access, IVPN,
 AirVPN (with an API key: WireGuard, OpenVPN, or whichever gets through) or ExpressVPN. For Surfshark you add your
 WireGuard key once, and for Windscribe (or AirVPN without an API key) you paste one WireGuard config from their website.
-After that you choose from the servers your plan includes. For Proton VPN (Free included) you add the WireGuard config of
-the server you want; [its other servers](#proton-vpns-server-lists) take one more step. You can also import your own
+After that you choose from the servers your plan includes. For Proton VPN (Free included) you add the WireGuard config
+of the server you want; [its other servers](#proton-vpns-server-lists) take one more step. You can also import your own
 WireGuard or OpenVPN config, paste a Shadowsocks key, add a FortiGate SSL VPN gateway (the work VPN FortiClient and
 openfortivpn connect to), use a SOCKS5 proxy that runs on your computer (`ssh -D`, a proxy client), or join a Tailscale
-tailnet (a self-hosted Headscale works as well).
+or NetBird network (a self-hosted Headscale or NetBird server works as well).
 
 Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan. A WireGuard route can
 also go through another route first (*Via*), even one from another provider.
@@ -36,7 +36,7 @@ also go through another route first (*Via*), even one from another provider.
 apps -> TUN -> unbraid-engine -> rules: DNS, your domains, networks and websites, home, LAN, the app's route, default
                                  |- one WireGuard, OpenVPN, Shadowsocks or FortiGate exit per location
                                  |- a SOCKS5 proxy on this computer
-                                 |- Tailscale node (home)
+                                 |- Tailscale and NetBird nodes (home)
                                  '- direct
 ```
 
@@ -217,10 +217,10 @@ unbraid quit
 
 ### The command line
 
-Everything the window sets up can be set up from a terminal too: providers, your own servers, Tailscale, routes and
-their domains and networks, apps, websites, profiles, protection and the app's settings. The running unbraid carries out
-each command exactly as the window does it, so a change shows in the window at once, and the other way round. A command
-starts unbraid in the background when it isn't running (it needs your desktop session, as the window does).
+Everything the window sets up can be set up from a terminal too: providers, your own servers, Tailscale, NetBird, routes
+and their domains and networks, apps, websites, profiles, protection and the app's settings. The running unbraid carries
+out each command exactly as the window does it, so a change shows in the window at once, and the other way round. A
+command starts unbraid in the background when it isn't running (it needs your desktop session, as the window does).
 
 ```bash
 echo "$MULLVAD_ACCOUNT" | unbraid provider sign-in mullvad --stdin account
@@ -239,6 +239,7 @@ unbraid route via Japan Sweden                            # Japan's tunnel goes 
 unbraid route check-internet Work off                     # a server that only reaches a private network
 unbraid route default direct --profile Travel             # edit a saved profile, not the one in use
 unbraid profile use Travel                                # what no profile holds yet is saved first, as Previous
+unbraid profile move Travel -1                            # one place up in the list; 1 is down
 unbraid profile network wifi Travel                       # switch to it by itself on any Wi-Fi; cable too
 unbraid profile network wifi Home --name "My house"       # one Wi-Fi's own profile; --off ends it
 unbraid home trusted-wifi add                             # trust the Wi-Fi you're on
@@ -254,6 +255,10 @@ unbraid tailscale devices                                 # everything on your t
 unbraid tailscale ping my-phone                           # directly or through a relay, and how long it takes
 unbraid tailscale send my-phone ~/photo.jpg
 unbraid tailscale receive off                             # refuse files other devices send here
+unbraid tailscale incoming on                             # let your tailnet's devices connect to programs here
+unbraid netbird sign-in                                   # gives the page to open; --setup-key-file for a key instead
+unbraid netbird devices                                   # your NetBird network's devices; ping NAME asks one
+unbraid route add --netbird-exit gateway                  # a route through one of its exit nodes
 unbraid dns set adguard                                   # your first filter covers VPN routes at once
 unbraid dns set own --value "https://dns.example.com/dns-query, 9.9.9.9"  # up to three, asked in this order
 unbraid dns names set lan 192.168.1.1 --through tailscale  # printer.lan and the like, answered at home
@@ -265,9 +270,9 @@ unbraid route list --json                                 # every command: --jso
 
 Secrets (accounts, keys, passwords, auth keys, Shadowsocks keys) are read from stdin or a file, never from the command
 line, where other users can see them. Nothing asks a question: what needs your answer first, such as a provider's
-connection limit, a weak cipher, a sign-in's second step, a Tailscale server change that removes routes or erasing
-statistics, stops with exit code 4 and says which option gives it. `unbraid --help` lists the exit codes. The package
-installs the manual (`man unbraid`, `man unbraid-route-add`) and completions for bash, zsh and fish; `unbraid
+connection limit, a weak cipher, a sign-in's second step, a Tailscale or NetBird server change that removes routes or
+erasing statistics, stops with exit code 4 and says which option gives it. `unbraid --help` lists the exit codes. The
+package installs the manual (`man unbraid`, `man unbraid-route-add`) and completions for bash, zsh and fish; `unbraid
 completions <shell>` prints them.
 
 Starting and connecting at login (Settings, Desktop) is the Linux counterpart of Android's Always-on.
@@ -321,6 +326,55 @@ most 32 arrive at once, 8 from one device. One that can't be saved because the d
 left with less than 1 GB, or for any other reason, waits in the engine and a notification says so. unbraid tries again
 every ten minutes while it is connected, and deletes the file if it still can't be saved after 24 hours. On a computer
 with one disk, a file needs room for itself twice while it moves to Downloads.
+
+### Letting your tailnet's devices in
+
+Settings, Tailscale, Let devices reach this computer lets the devices on your tailnet connect to programs here, such as
+SSH or a file server. It is experimental, off until you turn it on, and needs Reach your tailnet. On the other device,
+use the address the page shows with the program's port. `unbraid tailscale incoming on` and `off` do the same.
+
+Your tailnet's access rules decide who can connect: if nobody has changed them, usually every device on it. People
+outside your tailnet stay out. Almost every program that accepts connections can be reached, system services included,
+and this computer's own firewall still applies. Refused are apps on Block, apps you set to Direct, apps whose route
+can't be used, the program of your SOCKS5 proxy, other users' programs and unbraid itself. While it is on, every program
+here can see this computer's tailnet address.
+
+It works over IPv4 and while unbraid is connected. A change to your setup closes these connections for a moment, and
+turning it off, signing out of Tailscale or turning off Reach your tailnet closes them for good.
+
+### NetBird
+
+NetBird links your own devices as Tailscale does, and works beside it or without it. It is new here and experimental.
+Settings, NetBird signs this computer in with your browser or with a setup key, on NetBird's service or on a server of
+your own (set Server first). Your own server needs an https:// address and a certificate from a public authority, and
+browser sign-in works there if it offers it. The setup key is erased once the server has accepted it.
+
+```bash
+unbraid netbird sign-in --server https://netbird.example.com --setup-key-file ~/.nb-key
+unbraid netbird status                                    # the connection, this computer's address, the exit nodes
+unbraid netbird devices
+unbraid netbird ping nas
+unbraid netbird reach off                                 # stop reaching the network; a route's exit node still works
+unbraid netbird domain on                                 # let your own server answer the names under its domain
+unbraid netbird sign-out                                  # also removes this computer from the network
+```
+
+With Reach your NetBird network on, apps that go through unbraid reach its devices by address and by name, and the
+private networks behind them. Devices lists them, to copy an address or ping one. Networks shared by website name only,
+or with public addresses, aren't reached yet, and other devices can't connect to this computer through NetBird.
+
+What you set up yourself comes first. A network or a domain that a route, your home WireGuard tunnel, Tailscale or
+another VPN beside unbraid has stays there, whatever your NetBird server names. The one exception is the range of its
+own devices, a /16 or smaller in 100.64.0.0/10, which comes before Tailscale's; a device's MagicDNS name still reaches
+your tailnet. NetBird answers the names under its own domains. If your own server uses another domain, it answers there
+only after you allow it, under Advanced.
+
+A NetBird exit node can be a route's exit, chosen like a location. The routes of a profile share one: a route on a
+second one is blocked and says why. While the node is offline, its apps have no internet.
+
+unbraid leaves out what would identify this computer: its serial number, hardware ID and network card addresses are not
+sent, and questions about its files, programs and certificates are not answered. A company server that checks them may
+refuse this computer. [PRIVACY.md](PRIVACY.md) says what is sent.
 
 ### Domains and networks through a route
 
@@ -379,14 +433,14 @@ first sees only that you connect to the second. Right-click the route on Routes,
 route under *Via*; it is saved at once, apart from the location. The route's mark then has two slashes, and the first
 route's code stands beside its place.
 
-The first route goes straight to its server and may be of any kind but a Tailscale exit, a SOCKS5 proxy or a Shadowsocks
-server with a plugin. The second must be WireGuard: a provider's route that isn't on OpenVPN (Private Internet Access
-can't, as setting its tunnel up contacts its server directly), or a server of your own given by its IPv4 address. While
-the first route can't connect, the second one's apps have no internet: it never goes around it. If you remove the first
-route, the second says *Entry route removed* and stays blocked until you choose another or *Straight to the server*.
-A choice that can't work, or that would break a route already going through this one, isn't saved, and unbraid says why.
-Both count towards a provider's connection limit, and the second is slower, as its traffic takes both servers. Its
-packets are as large as the first route leaves room for.
+The first route goes straight to its server and may be of any kind but a Tailscale or NetBird exit, a SOCKS5 proxy or a
+Shadowsocks server with a plugin. The second must be WireGuard: a provider's route that isn't on OpenVPN (Private
+Internet Access can't, as setting its tunnel up contacts its server directly), or a server of your own given by its IPv4
+address. While the first route can't connect, the second one's apps have no internet: it never goes around it. If you
+remove the first route, the second says *Entry route removed* and stays blocked until you choose another or *Straight to
+the server*. A choice that can't work, or that would break a route already going through this one, isn't saved, and
+unbraid says why. Both count towards a provider's connection limit, and the second is slower, as its traffic takes both
+servers. Its packets are as large as the first route leaves room for.
 
 Between two IVPN routes in different countries, the choice marked *one tunnel* uses IVPN's own multi-hop: the first
 server passes the second route's tunnel on.
@@ -507,13 +561,13 @@ unbraid website import ~/blocklist.txt                    # block every website 
 ```
 
 Websites and the routes' own domains are one list: the more specific name wins, and a name in both stays with Domains
-and networks. A name your tailnet or your local network answers keeps its answer, unless the website is on Block. A
-website opened at an address on your local network goes there. One on Direct whose name one of your networks gives stays
-with that network, so a work site still loads over the work VPN beside unbraid. If such a site has a public address, the
-connection usually follows the route of the app that opens it instead, also when the work VPN takes all traffic. A name
-that many websites share, such as `co.uk`, can't be added. A service that uses other names too needs each one added, and
-a browser that uses its own secure DNS keeps its app's route, since unbraid knows a website by the name that is looked
-up.
+and networks. A name your tailnet, NetBird or your local network answers keeps its answer, unless the website is on
+Block. A website opened at an address on your local network goes there. One on Direct whose name one of your networks
+gives stays with that network, so a work site still loads over the work VPN beside unbraid. If such a site has a public
+address, the connection usually follows the route of the app that opens it instead, also when the work VPN takes all
+traffic. A name that many websites share, such as `co.uk`, can't be added. A service that uses other names too needs
+each one added, and a browser that uses its own secure DNS keeps its app's route, since unbraid knows a website by the
+name that is looked up.
 
 Import list blocks many websites at once: one a line, or a hosts file (`0.0.0.0 ads.example.com`), up to 512 KB and
 5,000 websites a profile. It says first what it adds and which lines it skips: ad blockers' filters, names a route
@@ -534,29 +588,30 @@ failed one goes last for 30 seconds, or until its answer comes. Any other answer
 asked of the next one. While a server goes last, though, the others answer first, so a name only it blocks can get
 through.
 
-A server on your tailnet, in a home subnet or behind your home WireGuard tunnel is asked through that tunnel, whichever
-route the app is on, and the page says so beside it. So `192.168.1.53, https://dns.example.com/dns-query` asks the one
-at home first and the public one while home doesn't answer. A server in a network that you send through a route (Domains
-and networks) is not asked at home: each route asks it through its own tunnel, so only apps on that route reach it. Apps
-on other routes need a second server.
+A server on your tailnet, in a home subnet, in your NetBird network or behind your home WireGuard tunnel is asked
+through that tunnel, whichever route the app is on, and the page says so beside it. So `192.168.1.53,
+https://dns.example.com/dns-query` asks the one at home first and the public one while home doesn't answer. A server in
+a network that you send through a route (Domains and networks) is not asked at home: each route asks it through its own
+tunnel, so only apps on that route reach it. Apps on other routes need a second server.
 
 A server given by a name that one of your *Local names* covers (`tls://dns.corp.example` with a rule for `corp.example`)
 is looked up by that rule's server and reached through its tunnel. While the rule can't run, the filter doesn't answer:
-its name is asked nowhere else.
+its name is asked nowhere else, and the page says so.
 
 If your only server is on your tailnet, apps on a VPN route can't look up Tailscale's sign-in page when it asks you to
 sign in again. Turn the filter off until you have, or keep a public server second.
 
 ### Local names
 
-Names only your home network knows, such as `printer.lan`, are answered by a server you choose, through Tailscale or
-your home WireGuard tunnel: Settings, Protection (or Tailscale), Local names, or
+Names only your home network knows, such as `printer.lan`, are answered by a server you choose, through Tailscale,
+NetBird or your home WireGuard tunnel: Settings, Protection (or Tailscale, or NetBird), Local names, or
 
 ```bash
-unbraid dns names set lan 192.168.1.1 --through tailscale # or home
+unbraid dns names set lan 192.168.1.1 --through tailscale # or home, netbird
 unbraid dns names list                                    # yours and your tailnet's, and whether each applies
 unbraid dns names remove lan
 unbraid dns tailnet-rules off                             # leave your tailnet's own DNS rules alone
+unbraid dns netbird-rules off                             # and your NetBird network's
 ```
 
 A rule covers the ending and every name under it; the longest ending wins. Its names go into that tunnel only. While
@@ -573,6 +628,10 @@ Your tailnet's admin can set such rules too. Use your tailnet's rules applies th
 names and those of a work VPN. One in your tailnet is asked through Tailscale, a public one through your default route,
 and the names are refused while that is Direct, Block or without a tunnel. The switch is on in a new setup and off in one
 that comes from an earlier version, so nothing changes until you turn it on.
+
+Your NetBird network can have such rules as well. They come after the tailnet's, *Local names* lists them with what each
+one does, and Use your NetBird network's rules turns them off. A server that claims an ending many websites share, such
+as `com` or `co.uk`, is listed and never used.
 
 ### Statistics
 
@@ -600,9 +659,10 @@ Before a restore, unbraid says what the file holds and what would be less protec
 networks that would go from a VPN to Direct, stop being blocked or lose the DNS filter, and lookups that would go out
 Direct. It says when traffic would leave through another Tailscale or NetBird device, when the default route would go to
 a proxy on this computer instead of a VPN, and when a route would no longer go through another one first (*Via*), or
-would go through a proxy there. It also names the DNS rules and own servers that change. The setups that switching by
-network would run, and the profiles both setups have, are compared too. Then it asks. If it is connected, it reconnects
-with the restored setup.
+would be blocked because that one is now a proxy on this computer. It also names the DNS rules and own servers that
+change. The setups that switching by network would run, and the profiles both setups have, are compared too. Then it
+asks. If it is connected, it reconnects with the restored setup.
+
 With *Keep my current setup* on, the setup in use stays as one more profile; your other profiles are replaced. Provider
 sign-ins on this computer stay; on a new one, sign in to each provider again. A server restored without its keys keeps
 its routes' apps offline until you give it its config again, in Settings, Providers & servers, or with `--for` as above.
@@ -716,6 +776,9 @@ and an X display (an `Xvfb :99` is fine), and no root.
   a setup already uses it.
 - There are no quick-settings tiles, home-screen widget or Share menu: the launcher's actions, the tray and the command
   line do their jobs. What only a phone has, such as its lock screen, permissions and nearby devices, is left out.
+- One of your own servers given by a name is reached over IPv4 only; Android reaches it over IPv6 too.
+- There is no *Wi-Fi Calling* setting, as a computer makes no such calls.
+- A change that starts the connection again opens the tunnel anew, where Android can hand the old one over.
 - Android's Always-on and "Block connections without VPN" have no Linux counterpart. unbraid can start at login.
 - QR codes are read from a picture or screenshot (there is no camera app to take one).
 - Files sent to this computer over your tailnet (Taildrop) are also accepted from devices your tailnet's access rules
@@ -757,7 +820,7 @@ unbraid was created by [Quiet Crafts](https://unbraid.app). This Linux version i
 [Android app](https://github.com/Quiet-Crafts/unbraid): its design, its features and most of its code are theirs. If you
 find it useful, you can support its creator at [unbraid.app/donate](https://unbraid.app/donate/).
 
-It is a modified version of [unbraid](https://github.com/Quiet-Crafts/unbraid) 3.7.4, changed in November and December
+It is a modified version of [unbraid](https://github.com/Quiet-Crafts/unbraid) 3.9.3, changed in November and December
 2026 to run on Linux, and keeps the original's licence and its notice below: the GNU General Public License, version 3
 or later.
 

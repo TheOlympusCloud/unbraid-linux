@@ -15,6 +15,8 @@ connects to, and why.
   until unbraid has saved it in your Downloads folder, stay in the engine's own folder, which only root can read. A file
   that can't be saved for 24 hours is deleted the next time unbraid is connected with Tailscale on. While it waits, its
   name and when it arrived are noted in unbraid's own folder, which only you can open.
+- Your NetBird key is sealed with your logins, and so is a setup key until the server has accepted it. unbraid also keeps
+  the last list of your NetBird network's devices and networks in its own folder. Signing out deletes them.
 - The list of installed apps is read on your computer, so you can assign routes, and never leaves it.
 - The names of the Wi-Fi networks you give a profile of their own, or trust, are kept with your setup. The name of the
   Wi-Fi you're on is read from NetworkManager on this computer: it is not kept unless you add it, not written to a log,
@@ -68,6 +70,14 @@ connects to, and why.
     server in its own config, until you sign in again with the whole file.
 - **Tailscale**, when you turn it on: its control server (Tailscale's own, or your Headscale server), the relay servers
   that the control server names, and your own devices. The engine is built without Tailscale's log upload.
+  When you let your tailnet's devices reach this computer, the ones its access rules allow can connect to programs here,
+  and every program here can see this computer's tailnet address.
+- **NetBird**, when you sign in to it: its management server (NetBird's own, or yours), the signal, relay and STUN
+  servers that this one names, and your own devices. The browser sign-in opens the page the server gives. The server
+  gets this computer's NetBird key, the name you gave it (`unbraid` unless you change it), the versions of NetBird and
+  of your system, the computer's model, maker and number of processors, and its network addresses. unbraid leaves out
+  its serial number, its hardware ID and its network cards' addresses, and doesn't answer when the server asks about
+  files, running programs or certificates. Signing out removes this computer from your NetBird network.
 - **Connection checks**, while connected. Through each tunnel, a small STUN query to `stun.l.google.com` or
   `stun.cloudflare.com`, or a TLS handshake with `www.google.com` or `www.cloudflare.com`, shows that the tunnel still
   carries traffic. When every tunnel fails, an HTTPS request to `www.google.com` over your own network, and one to
@@ -90,7 +100,9 @@ connects to, and why.
   - A name under one of your *Local names* is looked up by the server you chose for it, through the tunnel you chose,
     and unbraid asks no other. That includes the name of your own DNS filter. One your tailnet's admin set a rule for is
     looked up by the admin's server: through Tailscale when that is on your tailnet, else through your default route.
-    *Use your tailnet's rules* turns this second kind off.
+    *Use your tailnet's rules* turns this second kind off. Rules of your NetBird network work the same way, through
+    NetBird, and have a switch of their own. NetBird itself answers the names under its own domains, and those under the
+    domain of your own server once you allow it.
   - A name under a domain one of your networks gives (your router's own, a work VPN's) is looked up by that network's
     resolver, through that network, for every app and whatever the filter: no other resolver knows it. Those domains are
     systemd-resolved's for each network, or else the `search` line of `/etc/resolv.conf`, which without one is the
