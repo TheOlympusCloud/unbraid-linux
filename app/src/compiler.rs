@@ -58,6 +58,20 @@ const OPENVPN_ROUTING: [&str; 7] = [
 /// The UDP port Tailscale listens on: the same after every reload, so other devices' direct connections last, and another
 /// one each time the app starts.
 static TS_PORT: LazyLock<u16> = LazyLock::new(|| rand::random_range(49_152..=u16::MAX));
+/// This computer's name on the tailnet. Read once, so that a network that renames the computer doesn't restart the tunnel.
+static TS_HOST: LazyLock<String> =
+    LazyLock::new(|| ts_host(&std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default()));
+
+/// `hostname` as a device name: its first label, in the lower case and characters that Tailscale and Headscale take. A
+/// computer without a name of its own is "unbraid".
+fn ts_host(hostname: &str) -> String {
+    let label = hostname.trim().split('.').next().unwrap_or_default().to_ascii_lowercase();
+    let name: String = label.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(63).collect();
+    match name.trim_matches('-') {
+        "" | "localhost" | "none" => "unbraid".into(), // "(none)" is the kernel's own, before a name is set
+        name => name.into(),
+    }
+}
 
 static IPV4: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:/(\d{1,2}))?$").unwrap());
@@ -794,7 +808,7 @@ pub fn compile(i: &Input) -> Result<String> {
         e.insert("type".into(), json!("tailscale"));
         e.insert("tag".into(), json!(TS_TAG));
         e.insert("state_directory".into(), json!(i.ts_dir));
-        e.insert("hostname".into(), json!("unbraid"));
+        e.insert("hostname".into(), json!(*TS_HOST));
         e.insert("accept_routes".into(), json!(true));
         e.insert("listen_port".into(), json!(*TS_PORT));
         if let Some(k) = &s.home.ts_auth_key {
@@ -3179,6 +3193,25 @@ PersistentKeepalive = 25
         assert!(!official("https://tailscale.com.example.net."));
     }
 
+    #[test]
+    fn a_computer_joins_the_tailnet_under_its_own_name() {
+        for (hostname, name) in [
+            ("ares\n", "ares"),
+            ("Anas-Laptop", "anas-laptop"),
+            ("nas.home.example", "nas"),
+            ("my_pc 2", "my-pc-2"),
+            ("-caf\u{e9}-", "caf"),
+            ("", "unbraid"),
+            ("(none)", "unbraid"),
+            ("localhost.localdomain", "unbraid"),
+        ] {
+            assert_eq!(name, ts_host(hostname), "{hostname:?}");
+        }
+        assert_eq!(63, ts_host(&"a".repeat(64)).len());
+        let c = compiled(&plus(example(), vec![ts_route("ts", "100.101.102.103", 4)], &[("com.n", "ts")]));
+        assert_eq!(*TS_HOST, single(c["endpoints"].as_array().unwrap(), |e| e["type"] == "tailscale")["hostname"]);
+    }
+
     /// Receiving files switched off is in the endpoint itself. A setup without the switch, as 2.8.2 wrote it, receives,
     /// and its config is the one it always was.
     #[test]
@@ -4481,6 +4514,7 @@ PersistentKeepalive = 25
         }
         // Another port in every run of the app, and none in the files.
         config = config.replace(&format!(r#""listen_port":{},"#, *TS_PORT), "");
+        config = config.replace(&format!(r#""hostname":"{}""#, *TS_HOST), r#""hostname":"unbraid""#);
         let want: Value = serde_json::from_str(&fixture(&format!("golden-{name}.json"))).unwrap();
         if want != serde_json::from_str::<Value>(&config).unwrap() {
             let mine = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/golden-{name}.json"));

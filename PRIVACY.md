@@ -69,7 +69,8 @@ connects to, and why.
     With the third-party list off, an account from an earlier version of unbraid still reads it to find the address of the
     server in its own config, until you sign in again with the whole file.
 - **Tailscale**, when you turn it on: its control server (Tailscale's own, or your Headscale server), the relay servers
-  that the control server names, and your own devices. The engine is built without Tailscale's log upload.
+  that the control server names, and your own devices. The control server gets this computer's hostname, which your
+  tailnet's devices see as its name. The engine is built without Tailscale's log upload.
   When you let your tailnet's devices reach this computer, the ones its access rules allow can connect to programs here,
   and every program here can see this computer's tailnet address.
 - **NetBird**, when you sign in to it: its management server (NetBird's own, or yours), the signal, relay and STUN
