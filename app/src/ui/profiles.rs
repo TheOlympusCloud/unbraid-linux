@@ -34,7 +34,7 @@ pub fn keep_name(s: &Setup, raw: &str, target: &str) -> Result<String, String> {
 pub fn goes_with(s: &Setup, name: &str, go: &str) -> Option<String> {
     let left = s.forget(name);
     let gone: Vec<&Route> = s.routes.iter().filter(|r| left.route(Some(&r.id)).is_none()).collect();
-    let names: Vec<String> = gone.iter().map(|r| r.name()).collect();
+    let names: Vec<String> = gone.iter().map(|r| r.choice_name()).collect();
     let names = names.join(", ");
     (!gone.is_empty()).then(|| format!("Routes no other profile lists {go} removed with it: {names}."))
 }
@@ -364,6 +364,10 @@ mod tests {
         let s = Setup { routes: s.routes.iter().cloned().chain([de]).collect(), ..s }
             .editing(Some("Trip"), |p| Profile { default_route: "nl".into(), added: vec!["de".into()], ..p });
         assert_eq!("Routes no other profile lists are removed with it: Germany.", text(&s));
+        let mut pinned = s.clone();
+        pinned.routes.last_mut().unwrap().loc.pinned =
+            Some(crate::model::Server { name: "de7".into(), ..Default::default() });
+        assert_eq!("Routes no other profile lists are removed with it: de7.", text(&pinned));
         // The profile in use goes through it first, as the Via menu offers what any profile lists: it stays.
         let mut through = s.clone();
         through.routes[0].via = Some("de".into());

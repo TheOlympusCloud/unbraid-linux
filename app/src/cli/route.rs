@@ -80,7 +80,8 @@ pub enum Protection {
 
 const MISSING_DEFAULT: &str = "The default route no longer exists. Choose another: unbraid route default ROUTE";
 
-/// Route `key` in `s`: its id, "default", or its name when no other route has it.
+/// Route `key` in `s`: its id, "default", or its name or pinned server ([`Route::choice_name`], as the lists show it)
+/// when no other route has it.
 pub(super) fn find_route<'a>(s: &'a Setup, key: &str) -> Result<&'a Route, Reply> {
     if key == "default" && s.default_missing() {
         return Err(Reply::fail(NOT_FOUND, MISSING_DEFAULT));
@@ -89,7 +90,7 @@ pub(super) fn find_route<'a>(s: &'a Setup, key: &str) -> Result<&'a Route, Reply
     if let Some(r) = s.route(Some(key)) {
         return Ok(r);
     }
-    let hits: Vec<&Route> = s.routes.iter().filter(|r| same(&r.name(), key)).collect();
+    let hits: Vec<&Route> = s.routes.iter().filter(|r| same(&r.name(), key) || same(&r.choice_name(), key)).collect();
     match hits.as_slice() {
         [one] => Ok(one),
         [] => Err(Reply::fail(NOT_FOUND, format!("No route {key} (unbraid route list)"))),
@@ -428,7 +429,7 @@ mod tests {
     use crate::cli::serve::answer;
     use crate::cli::serve::tests::{ask, at, nord};
     use crate::limits::LIMIT_OPT;
-    use crate::model::{Location, Profile};
+    use crate::model::{Location, Profile, Server};
     use crate::ui::tests::base;
     use indexmap::IndexMap;
 
@@ -676,6 +677,21 @@ mod tests {
             assert_eq!((OK, said), (r.code, r.text.as_str()));
             assert_eq!(left, w.setup().routes.len());
         }
+    }
+
+    /// A route pinned to a server is found by the server, as the lists name it, and by its country while that is enough.
+    #[test]
+    fn a_pinned_route_is_found_by_its_server() {
+        let mut s = base();
+        let pin = |name: &str| Some(Server { name: name.into(), ..Default::default() });
+        s.routes[1].loc.pinned = pin("us-123");
+        assert_eq!("us-123", s.route_name("us"));
+        for key in ["us-123", "US-123", "United States", "us"] {
+            assert_eq!(Ok("us"), find_route(&s, key).map(|r| r.id.as_str()).map_err(|e| e.text), "{key}");
+        }
+        s.routes[0].loc = Location { pinned: pin("us-456"), ..s.routes[1].loc.clone() };
+        assert_eq!(Ok("nl"), find_route(&s, "us-456").map(|r| r.id.as_str()).map_err(|e| e.text));
+        assert!(find_route(&s, "United States").is_err_and(|e| e.text.contains("(nl, us)")));
     }
 
     /// A default or an app's route that no longer exists is said, and another default can be chosen.
