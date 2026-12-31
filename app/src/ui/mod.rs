@@ -4076,8 +4076,12 @@ pub(crate) mod tests {
         let mut s = base();
         s.routes[0].via = Some("us".into());
         s.apps = IndexMap::new();
-        let s =
-            s.save_as("Home").add("Trip", true).editing(Some("Trip"), |p| Profile { default_route: "us".into(), ..p });
+        let s = s
+            .save_as("Home")
+            .editing(None, |p| Profile { added: vec![], ..p })
+            .add("Trip", true)
+            .editing(Some("Trip"), |p| Profile { default_route: "us".into(), ..p });
+        assert!(!profile(&s, "Home").own().contains("us"));
         assert!(shared(&s, Some("Trip"), "us") && !shared(&s, Some("Trip"), "nope"));
         let saved = Setup { profile: None, default_route: DIRECT.into(), added: vec![], ..s.clone() };
         assert!(shared(&saved, Some("Trip"), "us"), "only a saved profile goes through it");
