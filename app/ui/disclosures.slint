@@ -152,11 +152,11 @@ export component VpnDisclosure inherits InfoSheet {
     foot: "The tunnel itself runs in the unbraid-engine system service.";
     SheetLine {
         icon: Icons.routes;
-        text: "unbraid creates a VPN on this computer to route each app through the exit you chose.";
+        text: "unbraid creates a VPN on this computer to route each app through the route you chose.";
     }
     SheetLine {
         icon: Icons.dns;
-        text: "Traffic goes to the exits you chose: VPN providers, your own servers or Tailscale.";
+        text: "Traffic goes through the routes you chose: VPN providers, your own servers, Tailscale or NetBird.";
     }
     SheetLine {
         icon: Icons.direct;
@@ -185,7 +185,7 @@ export component AppsDisclosure inherits InfoSheet {
     }
     SheetLine {
         icon: Icons.routes;
-        text: "It needs the list to let you give each app its own exit.";
+        text: "It needs the list to let you give each app its own route.";
     }
     SheetLine {
         icon: Icons.phone;

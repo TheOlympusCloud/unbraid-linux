@@ -99,9 +99,11 @@ pub fn parse(text: &str, name: &str) -> Result<FortiProfile> {
 pub fn read(text: &str, name: &str) -> Result<FortiProfile> {
     let (mut host, mut port, mut user, mut pass, mut realm, mut certs) =
         (None, None, String::new(), String::new(), String::new(), vec![]);
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    let lines = text.lines().map(str::trim).zip(1..).filter(|(l, _)| !l.is_empty() && !l.starts_with('#'));
+    for (line, n) in lines {
+        // The line is not quoted: it could be a password.
         let Some((k, v)) = line.split_once('=') else {
-            return Err(Error::Invalid(format!("Not an openfortivpn config: \"{}\" has no =", short(line))));
+            return Err(Error::Invalid(format!("Not an openfortivpn config: line {n} has no =")));
         };
         let (k, v) = (k.trim(), v.trim());
         if let Some((_, why)) = REFUSED.iter().find(|(r, _)| *r == k)
@@ -127,10 +129,6 @@ pub fn read(text: &str, name: &str) -> Result<FortiProfile> {
         None => host,
     };
     Ok(FortiProfile { name: name.into(), gateway, username: user, password: pass, realm, trusted_cert: certs })
-}
-
-fn short(line: &str) -> String {
-    line.chars().take(40).collect()
 }
 
 /// Whether `text` reads as an openfortivpn config rather than an OpenVPN one: a `host = …` line, `key = value` only.
@@ -262,6 +260,11 @@ mod tests {
             assert!(e.contains(why), "{line}: {e}");
         }
         assert!(parse("username = ana\npassword = x\n", "W").unwrap_err().to_string().contains("no host"));
+        assert_eq!(
+            "Not an openfortivpn config: line 3 has no =",
+            read("host = vpn.example.com\n\nhunter2\n", "W").unwrap_err().to_string(),
+            "never what the line says"
+        );
         assert!(parse("host = vpn.example.com\nusername = ana\n", "W").unwrap_err().to_string().contains("password"));
         let ovpn = "client\nremote vpn.example.com 1194\n";
         assert!(!looks_like(ovpn));

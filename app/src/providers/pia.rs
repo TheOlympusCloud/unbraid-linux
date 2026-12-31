@@ -4,12 +4,13 @@
 //! TLS to a WireGuard server is by IP, pinned to PIA's CA, with the server's `cn` as host name.
 
 use super::mullvad::wg_keys;
-use super::{Field, Opt, PROTECT, Provider, encode, is_io};
+use super::{Field, Limit, Opt, PROTECT, Provider, encode, is_io};
 use crate::error::{Error, Result};
-use crate::http;
 use crate::manual::require;
 use crate::model::{City, Country, Link, Location, Server, WgPeer, eq_ignore_case, stable_id};
-use indexmap::IndexMap;
+use crate::wg_conf::{ipv6, valid_wg_key};
+use crate::{addr, http};
+use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
@@ -21,7 +22,6 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 /// "US Denver" → "Denver": compiled once, it runs inside sort comparators.
 static COUNTRY_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Z]{2} .").unwrap());
 static CN: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Za-z0-9._-]+$").unwrap());
-static IP: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[0-9.]+$").unwrap());
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -125,12 +125,21 @@ impl Provider for Pia {
         "Private Internet Access"
     }
 
+    fn via_unsafe(&self) -> bool {
+        true
+    }
+
     fn protection(&self) -> Option<Opt> {
         Some(Opt::new(PROTECT, "MACE", "Ads, trackers and malware"))
     }
 
     fn defaults(&self) -> IndexMap<String, String> {
         IndexMap::from([(PROTECT.to_string(), "off".to_string())])
+    }
+
+    /// No plan has a connection limit; a number the user set still warns.
+    fn limit(&self, _account: &str) -> Limit {
+        Limit { unit: "connection".into(), per_tunnel: true, value: None, no_fixed_cap: true }
     }
 
     fn blocking_dns(&self, _opts: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -176,7 +185,10 @@ impl Provider for Pia {
     fn connect(&self, loc: &Location, blob: &str) -> Result<Link> {
         let a = account(blob)?;
         let targets: Vec<(Wg, Server)> = match &loc.pinned {
-            Some(p) => vec![(Wg { ip: p.ip.clone(), cn: p.host.clone() }, p.clone())],
+            Some(_) => {
+                let p = refreshed(loc, regions().ok().as_deref())?;
+                vec![(Wg { ip: p.ip.clone(), cn: p.host.clone() }, p)]
+            }
             None => {
                 let list = regions()?;
                 let r = pick(&list, loc)?;
@@ -187,7 +199,7 @@ impl Provider for Pia {
                     public_key: String::new(),
                     load: 0,
                     city: r.city(),
-                    country: String::new(),
+                    ..Server::default()
                 };
                 r.servers.wg.iter().take(TRIES).map(|w| (w.clone(), base(w))).collect()
             }
@@ -202,6 +214,8 @@ impl Provider for Pia {
                         server,
                         ports: vec![],
                         entries: vec![],
+                        port_entry: Default::default(),
+                        ways: Default::default(),
                     });
                 }
                 Err(e @ Error::Auth { .. }) => return Err(e),
@@ -214,11 +228,7 @@ impl Provider for Pia {
 
     fn servers(&self, loc: &Location, _account: &str, limit: usize) -> Result<Vec<Server>> {
         let list = regions()?;
-        let mut rs: Vec<&Region> = match (&loc.region, &loc.country_code) {
-            (Some(id), _) => list.iter().filter(|r| r.id == *id).collect(),
-            (None, Some(c)) => list.iter().filter(|r| eq_ignore_case(&r.country, c)).collect(),
-            (None, None) => list.iter().collect(),
-        };
+        let mut rs: Vec<&Region> = in_place(&list, loc).collect();
         rs.sort_by_key(|r| r.geo);
         let servers = rs.iter().flat_map(|r| {
             r.servers.wg.iter().map(|w| Server {
@@ -228,7 +238,7 @@ impl Provider for Pia {
                 public_key: String::new(),
                 load: 0,
                 city: r.city(),
-                country: String::new(),
+                ..Server::default()
             })
         });
         Ok(servers.take(limit).collect())
@@ -258,8 +268,41 @@ fn peer(sv: &Server, k: &AddKey, private_key: &str) -> WgPeer {
     }
 }
 
+/// The regions at `loc`: its own, else those of its city, in its country.
+fn in_place<'a>(list: &'a [Region], loc: &'a Location) -> impl Iterator<Item = &'a Region> {
+    list.iter().filter(|r| {
+        loc.country_code.as_ref().is_none_or(|c| eq_ignore_case(&r.country, c))
+            && match (&loc.region, &loc.city) {
+                (Some(id), _) => r.id == *id,
+                (None, Some(city)) => r.city() == *city,
+                (None, None) => true,
+            }
+    })
+}
+
+/// `loc`'s pinned server under the address PIA's list gives it now. Servers in different cities can share a name, so
+/// only the pin's own city counts. The saved address stands when the list can't be read or lacks the name altogether
+/// (it shows only some servers).
+pub(crate) fn refreshed(loc: &Location, listed: Option<&[Region]>) -> Result<Server> {
+    let pin = loc.pinned.clone().ok_or_else(|| Error::State(String::new()))?;
+    let Some(listed) = listed else { return Ok(pin) };
+    let named =
+        |r: &'_ Region| r.servers.wg.iter().filter(|w| w.cn == pin.host).map(|w| w.ip.clone()).collect::<Vec<_>>();
+    let now: IndexSet<String> = in_place(listed, loc)
+        .filter(|r| loc.region.is_some() || pin.city.trim().is_empty() || r.city() == pin.city)
+        .flat_map(named)
+        .collect();
+    if now.contains(&pin.ip) || !pin.ip.is_empty() && listed.iter().all(|r| named(r).is_empty()) {
+        return Ok(pin);
+    }
+    match now.len() {
+        1 => Ok(Server { ip: now[0].clone(), ..pin }),
+        _ => Err(Error::Unsupported(format!("PIA can't confirm {} in this location. Pick the server again", pin.name))),
+    }
+}
+
 fn regions() -> Result<Vec<Region>> {
-    parse_regions(&http::get(LIST_URL, &[], None, None)?)
+    parse_regions(&http::get(LIST_URL, &[])?)
 }
 
 fn pick<'a>(list: &'a [Region], loc: &Location) -> Result<&'a Region> {
@@ -278,8 +321,13 @@ fn pick<'a>(list: &'a [Region], loc: &Location) -> Result<&'a Region> {
 }
 
 /// The server list is one line of JSON, then a blank line and a signature (not checked here, as in PIA's scripts).
+/// Servers at an address no server can have are left out.
 pub(crate) fn parse_regions(body: &str) -> Result<Vec<Region>> {
-    let list: ServerList = http::parsed("PIA", || serde_json::from_str(body.split('\n').next().unwrap_or_default()))?;
+    let mut list: ServerList =
+        http::parsed("PIA", || serde_json::from_str(body.split('\n').next().unwrap_or_default()))?;
+    for r in &mut list.regions {
+        r.servers.wg.retain(|w| addr::server(&w.ip));
+    }
     Ok(list.regions.into_iter().filter(|r| !r.offline && !r.servers.wg.is_empty()).collect())
 }
 
@@ -311,13 +359,11 @@ pub(crate) fn countries(regions: &[Region]) -> Vec<Country> {
 }
 
 fn fetch_token(user: &str, pass: &str) -> Result<String> {
-    let refused = || Error::Auth { message: "PIA refused that username or password".into(), url: None };
-    let body = match http::post_form(TOKEN_URL, &[("username", user), ("password", pass)], &[]) {
-        Err(Error::Auth { .. }) => return Err(refused()),
-        body => body?,
-    };
+    let refused = "PIA refused that username or password";
+    let form = [("username", user), ("password", pass)];
+    let body = http::signing_in(refused, None, || http::post_form(TOKEN_URL, &form, &[]))?;
     let reply: TokenReply = http::parsed("PIA", || serde_json::from_str(&body))?;
-    reply.token.filter(|t| !t.trim().is_empty()).ok_or_else(refused)
+    reply.token.filter(|t| !t.trim().is_empty()).ok_or_else(|| Error::Auth { message: refused.into(), url: None })
 }
 
 /// A token younger than ~20 h (the blob's or the newest refreshed one), else a new one. PIA tokens last 24 h.
@@ -347,9 +393,15 @@ fn register(sv: &Wg, a: &Account) -> Result<AddKey> {
 
 /// `curl --connect-to cn::ip: --cacert ca.rsa.4096.crt https://cn:1337/addKey?pt=..&pubkey=..`
 fn add_key(sv: &Wg, token: &str, pub_key: &str) -> Result<AddKey> {
-    require!(CN.is_match(&sv.cn) && IP.is_match(&sv.ip), "Unexpected PIA server {}", sv.cn);
+    // Neither value is quoted: a server saved earlier, or a reply, could hold anything.
+    if !CN.is_match(&sv.cn) {
+        return Err(addr::unexpected("PIA"));
+    }
+    if !addr::server(&sv.ip) {
+        return Err(Error::BadAddress("This PIA server".into()));
+    }
     let url = format!("https://{}:1337/addKey?pt={}&pubkey={}", sv.ip, http::enc(token), http::enc(pub_key));
-    parse_add_key(&http::get(&url, &[], Some(&TLS), Some(&sv.cn))?)
+    parse_add_key(&http::get_pinned(&url, &TLS, &sv.cn)?)
 }
 
 pub(crate) fn parse_add_key(body: &str) -> Result<AddKey> {
@@ -358,12 +410,19 @@ pub(crate) fn parse_add_key(body: &str) -> Result<AddKey> {
         return Err(Error::Io("PIA refused the key".into()));
     }
     let missing = |field: &str| Error::Io(format!("PIA's reply has no {field}"));
-    Ok(AddKey {
-        server_key: r.server_key.ok_or_else(|| missing("server_key"))?,
-        server_port: r.server_port.ok_or_else(|| missing("server_port"))?,
-        peer_ip: r.peer_ip.ok_or_else(|| missing("peer_ip"))?,
-        dns: r.dns,
-    })
+    let server_key = r.server_key.ok_or_else(|| missing("server_key"))?;
+    let server_port = r.server_port.ok_or_else(|| missing("server_port"))?;
+    let peer_ip = r.peer_ip.ok_or_else(|| missing("peer_ip"))?;
+    let dns: Vec<String> = r.dns.iter().map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).collect();
+    // Only the first resolver is ever asked (the compiler takes the tunnel's first), so a later one that isn't an address
+    // is harmless. A port the engine's 16-bit field can't hold, or a first resolver it can't read, would fail the whole
+    // config after `connect` has returned: refused here, `connect` moves on to the next server.
+    if !(1..=65535).contains(&server_port) || dns.first().is_some_and(|d| !addr::bare(d) && !ipv6(d)) {
+        return Err(addr::unexpected("PIA"));
+    }
+    let peer_ip = addr::assigned(&peer_ip).filter(|_| valid_wg_key(&server_key));
+    let peer_ip = peer_ip.ok_or_else(|| addr::unexpected("PIA"))?.into();
+    Ok(AddKey { server_key, server_port, peer_ip, dns })
 }
 
 /// TLS trust limited to PIA's own CA, as the scripts do with `--cacert`.
@@ -425,7 +484,7 @@ iyd1Fzx0yujuiXDROLhISLQDRjVVAvawrAtLZWYK31bY7KlezPlQnl/D9Asxe85l
 mod tests {
     use super::*;
     use crate::providers::is_io;
-    use crate::providers::tests::fixture;
+    use crate::providers::tests::{fixture, pinned_to};
     use std::collections::HashSet;
 
     fn list() -> String {
@@ -458,6 +517,67 @@ mod tests {
         assert_eq!("181.41.206.151", denver.servers.wg[0].ip);
         assert!(denver.country == "US" && !denver.geo && !denver.port_forward);
         assert!(rs.iter().find(|r| r.id == "dz").unwrap().geo);
+    }
+
+    /// A pinned server follows the address PIA's list gives its name now, and nothing else about it changes.
+    #[test]
+    fn pinned_server_takes_the_listed_address() {
+        let rs = parse_regions(&list()).unwrap();
+        let pin = |ip: &str, host: &str| Server {
+            name: "d".into(),
+            host: host.into(),
+            ip: ip.into(),
+            public_key: "k".into(),
+            city: "Denver".into(),
+            ..Server::default()
+        };
+        let refreshed = |p: Server, rs: Option<&[Region]>| refreshed(&pinned_to("pia", p), rs).unwrap();
+        assert_eq!(pin("181.41.206.151", "denver425"), refreshed(pin("10.9.9.9", "denver425"), Some(&rs)));
+        assert_eq!(pin("10.9.9.9", "gone1"), refreshed(pin("10.9.9.9", "gone1"), Some(&rs)));
+        assert_eq!(pin("10.9.9.9", "denver425"), refreshed(pin("10.9.9.9", "denver425"), None));
+    }
+
+    /// Servers in two cities share a name: a pin is the one of its own city, and its saved address stands only there.
+    #[test]
+    fn pia_pin_selection_uses_the_region_and_address() {
+        let region = |country: &str, city: &str, n: i32| {
+            format!(
+                r#"{{"id":"{country}-{city}","name":"{city}","country":"{country}","servers":{{"wg":[{{"ip":"203.0.113.{n}","cn":"shared"}}]}}}}"#
+            )
+        };
+        let list = |rows: &[&String]| {
+            let rows = rows.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(",");
+            parse_regions(&format!("{{\"regions\":[{rows}]}}\n\nc2ln")).unwrap()
+        };
+        let (ca, west, east) = (region("CA", "East", 1), region("US", "West", 2), region("US", "East", 3));
+        let at = |city: &str, ip: &str| Location {
+            country_code: Some("US".into()),
+            ..pinned_to(
+                "pia",
+                Server {
+                    name: "shared".into(),
+                    host: "shared".into(),
+                    ip: ip.into(),
+                    city: city.into(),
+                    ..Server::default()
+                },
+            )
+        };
+        let (in_east, bare_east, bare_west) = (at("East", "203.0.113.3"), at("East", ""), at("West", ""));
+        assert_ne!(bare_east.fav_key(), bare_west.fav_key());
+        assert_eq!("East · shared", bare_east.label());
+        let key = |l: &Location| crate::link_picker::cache_key(&crate::model::Route::new("r", l.clone()));
+        assert_ne!(key(&bare_east), key(&bare_west));
+        let all = list(&[&ca, &west, &east]);
+        let ip = |l: &Location, rs: &[Region]| refreshed(l, Some(rs)).map(|s| s.ip);
+        assert_eq!("203.0.113.3", ip(&bare_east, &all).unwrap());
+        assert_eq!("203.0.113.2", ip(&bare_west, &all).unwrap());
+        let moved = region("US", "East", 4);
+        assert_eq!("203.0.113.3", ip(&in_east, &list(&[&moved, &ca, &west, &east])).unwrap());
+        assert_eq!("203.0.113.4", ip(&in_east, &list(&[&ca, &west, &moved])).unwrap());
+        for unsure in [list(&[&ca, &west, &east, &moved]), list(&[&ca, &west])] {
+            assert!(matches!(ip(&bare_east, &unsure), Err(Error::Unsupported(_))));
+        }
     }
 
     #[test]
@@ -521,6 +641,41 @@ mod tests {
         );
         assert!(parse_add_key(r#"{"status":"OK"}"#).is_err_and(|e| is_io(&e)));
         assert!(parse_add_key("not json").is_err_and(|e| is_io(&e)));
+    }
+
+    /// A key, port or address the engine can't take, or a first resolver that isn't an address, is refused here: past
+    /// connect it would fail the whole config, and PIA's next server would never be tried.
+    #[test]
+    fn add_key_reply_with_an_unusable_part_is_refused() {
+        let good = fixture("providers/pia_addkey.json");
+        let key = "eo8n2+EwTSaTW8R/q9uJ813QuBY8uaF+vccoM5WNDEs=";
+        for (from, to) in [
+            ("\"server_port\":1337", "\"server_port\":70000"),
+            ("\"server_port\":1337", "\"server_port\":0"),
+            ("\"server_port\":1337", "\"server_port\":-1"),
+            ("10.0.0.243", "not-an-address"),
+            ("10.0.0.243", "10.0.0.243/32"),
+            ("10.0.0.243", "10.0.0.243/8"),
+            ("10.0.0.243", "10.0.0.243:53"),
+            ("10.0.0.243", "1.2.3.4:5.6"),
+            ("10.0.0.243", "10.0.0.243.5"),
+            ("10.30.128.2", "10.1.2.3.4"),
+            (key, "not-a-key"),
+            (key, key.trim_end_matches('=')),
+        ] {
+            let bad = good.replace(from, to);
+            assert_ne!(good, bad, "{from}");
+            assert!(parse_add_key(&bad).is_err_and(|e| is_io(&e) && !e.to_string().contains(to)), "{to}");
+        }
+    }
+
+    /// The compiler gives the tunnel only the reply's first resolver, so that is the one checked.
+    #[test]
+    fn only_the_first_resolver_is_checked() {
+        let good = fixture("providers/pia_addkey.json");
+        let dns = |from: &str, to: &str| parse_add_key(&good.replace(from, to)).unwrap().dns;
+        assert_eq!(vec!["10.0.0.243", "not-a-address"], dns("10.0.0.242", "not-a-address"));
+        assert_eq!(vec!["2606:4700:4700::1111", "10.0.0.242"], dns("10.0.0.243", "2606:4700:4700::1111"));
     }
 
     /// The built-in CA is PIA's own, and makes a working TLS setup.

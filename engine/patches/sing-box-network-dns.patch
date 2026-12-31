@@ -1,5 +1,5 @@
 diff --git a/dns/transport/local/local.go b/dns/transport/local/local.go
-index 275fe04..d65033a 100644
+index 86ff655..3c0dee5 100644
 --- a/dns/transport/local/local.go
 +++ b/dns/transport/local/local.go
 @@ -2,6 +2,7 @@ package local
@@ -7,10 +7,10 @@ index 275fe04..d65033a 100644
  import (
  	"context"
 +	"reflect"
+ 	"strconv"
  	"sync"
  	"sync/atomic"
- 
-@@ -54,6 +55,10 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
+@@ -58,6 +59,10 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
  	if err != nil {
  		return nil, err
  	}
@@ -21,7 +21,7 @@ index 275fe04..d65033a 100644
  	return &Transport{
  		TransportAdapter:  dns.NewTransportAdapterWithLocalOptions(C.DNSTypeLocal, tag, options),
  		ctx:               ctx,
-@@ -129,7 +134,7 @@ func (t *Transport) Reset() {
+@@ -134,7 +139,7 @@ func (t *Transport) Reset() {
  }
  
  func (t *Transport) PreferredDomain(domain string) bool {
@@ -29,7 +29,7 @@ index 275fe04..d65033a 100644
 +	return t.preferredResolver.PreferredDomain(domain) || t.networkDomain(domain)
  }
  
- func (t *Transport) Environment() []string {
+ func (t *Transport) useSystemResolver() bool {
 diff --git a/dns/transport/local/local_network.go b/dns/transport/local/local_network.go
 new file mode 100644
 index 0000000..907397a
@@ -403,10 +403,10 @@ index efd5eab..34aa6a8 100644
 +	NetworkDomain(name string) bool
  }
 diff --git a/dns/transport/local/local_resolved_linux.go b/dns/transport/local/local_resolved_linux.go
-index 5707843..9dd2d67 100644
+index c439fb4..2c22a9a 100644
 --- a/dns/transport/local/local_resolved_linux.go
 +++ b/dns/transport/local/local_resolved_linux.go
-@@ -256,6 +256,13 @@ func (t *DBusResolvedResolver) ExchangeAsync(ctx context.Context, message *mDNS.
+@@ -259,6 +259,13 @@ func (t *DBusResolvedResolver) ExchangeAsync(ctx context.Context, message *mDNS.
  	})
  }
  

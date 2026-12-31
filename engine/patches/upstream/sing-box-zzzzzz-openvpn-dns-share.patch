@@ -1,0 +1,536 @@
+Changes to sing-box 1.14.7 (GPL-3.0-or-later), made by the unbraid authors on 2026-12-27:
+The second pushed DNS server gets its share of the time when the first one is silent.
+Move on to the next remote at the usual retry interval after a failed lookup.
+Build resolver lists and preferred routes from all the numbered DNS groups.
+Leave out a DNS group that cannot be used and keep the others.
+Stop on a login challenge that the app cannot answer.
+
+diff --git a/protocol/openvpn/dns_resolvers_test.go b/protocol/openvpn/dns_resolvers_test.go
+new file mode 100644
+index 0000000..9894afe
+--- /dev/null
++++ b/protocol/openvpn/dns_resolvers_test.go
+@@ -0,0 +1,269 @@
++package openvpn
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	boxDNS "github.com/sagernet/sing-box/dns"
++	dnsTransport "github.com/sagernet/sing-box/dns/transport"
++	"github.com/sagernet/sing-box/log"
++	ovpntransport "github.com/sagernet/sing-box/transport/openvpn"
++	ovpn "github.com/sagernet/sing-openvpn"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	mDNS "github.com/miekg/dns"
++)
++
++type pushedResolver struct {
++	adapter.DNSTransport
++	rcode int // -1: silent
++	asked int
++}
++
++func (r *pushedResolver) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
++	r.asked++
++	if r.rcode < 0 {
++		context.AfterFunc(ctx, func() { callback(nil, ctx.Err()) })
++		return
++	}
++	callback(new(mDNS.Msg).SetRcode(message, r.rcode), nil)
++}
++
++// Unbraid: of two resolvers the server pushed, the second answers when the first is silent or fails to look the name up,
++// within the lookup's own time. "No such name" is an answer.
++func TestSecondPushedResolver(t *testing.T) {
++	for _, c := range []struct{ first, asked, rcode int }{
++		{-1, 1, mDNS.RcodeSuccess},
++		{mDNS.RcodeServerFailure, 1, mDNS.RcodeSuccess},
++		{mDNS.RcodeNameError, 0, mDNS.RcodeNameError},
++	} {
++		synctest.Test(t, func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			first, second := &pushedResolver{rcode: c.first}, &pushedResolver{}
++			var response *mDNS.Msg
++			var err error
++			dnsTransport.ExchangeSequential(ctx, openVPNResolverExchangers([]adapter.DNSTransport{first, second},
++				new(mDNS.Msg).SetQuestion("a.example.", mDNS.TypeA)), openVPNAnswered, func(r *mDNS.Msg, e error) { response, err = r, e })
++			time.Sleep(4 * time.Second)
++			synctest.Wait()
++			if err != nil || response == nil || response.Rcode != c.rcode || second.asked != c.asked {
++				t.Fatalf("first %d: %v, %v, second asked %d times", c.first, response, err, second.asked)
++			}
++		})
++	}
++}
++
++type remoteLookup struct {
++	adapter.DNSRouter
++	err error
++}
++
++func (r remoteLookup) Lookup(context.Context, string, adapter.DNSQueryOptions) ([]netip.Addr, error) {
++	return nil, r.err
++}
++
++type remoteDialer struct {
++	N.Dialer
++	access sync.Mutex // the client dials on its own goroutine
++	dials  []string
++}
++
++func (d *remoteDialer) dialed() []string {
++	d.access.Lock()
++	defer d.access.Unlock()
++	return slices.Clone(d.dials)
++}
++
++func (d *remoteDialer) DialContext(_ context.Context, _ string, dest M.Socksaddr) (net.Conn, error) {
++	d.access.Lock()
++	defer d.access.Unlock()
++	d.dials = append(d.dials, dest.String())
++	return nil, errors.New("offline")
++}
++
++func TestRemoteLookupRetry(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		dialer := new(remoteDialer)
++		missing := errors.New("no address")
++		c := &ClientEndpoint{dnsRouter: remoteLookup{err: missing}, outboundDialer: dialer}
++		client, err := ovpn.NewClient(ovpn.ClientOptions{
++			Mode: ovpn.ModeTLS,
++			TLS:  ovpn.ClientTLSOptions{PeerFingerprint: []string{strings.Repeat("0", 64)}},
++			Transport: ovpn.ClientTransportOptions{
++				Protocol: "udp",
++				Remotes: []ovpn.Remote{
++					{Host: "gone.example", Port: 1194, Protocol: "udp"},
++					{Host: "192.0.2.1", Port: 443, Protocol: "tcp"},
++				},
++				DialContextWithAddressIndex: c.transportDialContextWithAddressIndex,
++			},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer client.Close()
++		if err = client.Start(); err != nil {
++			t.Fatal(err)
++		}
++		time.Sleep(999 * time.Millisecond)
++		synctest.Wait()
++		if len(dialer.dialed()) != 0 {
++			t.Fatal("skipped the retry delay")
++		}
++		time.Sleep(time.Millisecond)
++		synctest.Wait()
++		if dials := dialer.dialed(); len(dials) != 1 || dials[0] != "192.0.2.1:443" {
++			t.Fatalf("want backup after one retry, got %v", dials)
++		}
++		_, err = c.transportDialContextWithAddressIndex(t.Context(), "udp", "gone.example:1194", 0)
++		if !errors.Is(err, missing) || !errors.Is(err, ovpn.ErrRemoteAddressExhausted) {
++			t.Fatalf("lookup failure: %v", err)
++		}
++		ctx, cancel := context.WithCancel(t.Context())
++		cancel()
++		if _, err := c.transportDialContextWithAddressIndex(ctx, "udp", "gone.example:1194", 0); err != context.Canceled {
++			t.Fatalf("canceled lookup: %v", err)
++		}
++	})
++}
++
++type groupDevice struct {
++	ovpntransport.Device
++	asked []string
++}
++
++func (d *groupDevice) UpdateConfiguration(ovpntransport.Configuration) error { return nil }
++
++func (d *groupDevice) DialContext(_ context.Context, _ string, dest M.Socksaddr) (net.Conn, error) {
++	d.asked = append(d.asked, dest.String())
++	return nil, errors.New("try next")
++}
++
++func TestPushedDNSGroups(t *testing.T) {
++	group := func(priority int, address string, domains ...string) ovpn.TunnelDNSServer {
++		return ovpn.TunnelDNSServer{Priority: priority, Addresses: []netip.AddrPort{netip.MustParseAddrPort(address)}, ResolveDomains: domains}
++	}
++	for _, scopedFirst := range []bool{false, true} {
++		device := new(groupDevice)
++		d := &DNSTransport{
++			TransportAdapter: boxDNS.NewTransportAdapter(C.DNSTypeOpenVPN, "test", nil),
++			ctx:              t.Context(), logger: log.NewNOPFactory().NewLogger("test"), dialer: device, acceptDefaultResolvers: true,
++		}
++		c := &ClientEndpoint{device: device, deviceStarted: true, dnsTransport: d, statusUpdated: make(chan struct{})}
++		c.state.Store(new(clientState))
++		groups := []ovpn.TunnelDNSServer{
++			group(4, "10.0.0.4:53"),
++			group(3, "10.0.0.3:53", "corp.example"),
++			group(2, "10.0.0.2:53", "corp.example"),
++			group(1, "10.0.0.1:53"),
++			group(5, "10.0.0.5:53", "lab.corp.example"),
++		}
++		if scopedFirst {
++			groups[2].Priority = 0
++		}
++		err := c.handleTunnelConfiguration(ovpn.TunnelConfigurationEvent{Configuration: ovpn.TunnelConfiguration{
++			DNSServers: groups, SearchDomains: []string{"team.corp.example"},
++		}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		check := func(name string, want ...string) {
++			t.Helper()
++			device.asked = nil
++			_, err := d.Exchange(t.Context(), new(mDNS.Msg).SetQuestion(name, mDNS.TypeA))
++			if len(want) == 0 && !errors.Is(err, boxDNS.RcodeNameError) {
++				t.Errorf("%s: expected NXDOMAIN, got %v", name, err)
++			}
++			if !slices.Equal(device.asked, want) {
++				t.Errorf("scoped first %t, %s: got %v, want %v", scopedFirst, name, device.asked, want)
++			}
++		}
++		check("www.example.", "10.0.0.1:53", "10.0.0.4:53")
++		check("a.corp.example.", "10.0.0.2:53", "10.0.0.3:53")
++		check("a.team.corp.example.", "10.0.0.2:53", "10.0.0.3:53")
++		check("a.lab.corp.example.", "10.0.0.5:53")
++		state := c.state.Load()
++		if !slices.Contains(state.preferredDomains, "lab.corp.example") || !state.routeSet.Contains(netip.MustParseAddr("10.0.0.5")) {
++			t.Error("last DNS group missing from preferred routes")
++		}
++		groups[2].DNSSEC = "yes"
++		err = c.handleTunnelConfiguration(ovpn.TunnelConfigurationEvent{Configuration: ovpn.TunnelConfiguration{
++			DNSServers: []ovpn.TunnelDNSServer{groups[0], groups[2], groups[3], groups[4]}, SearchDomains: []string{"team.corp.example"},
++		}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		check("www.example.", "10.0.0.1:53", "10.0.0.4:53")
++		check("corp.example.")
++		check("a.team.corp.example.")
++		check("a.lab.corp.example.", "10.0.0.5:53")
++		// A default group that can't be used leaves the names to the other default groups; without any, they go nowhere.
++		groups[2].DNSSEC = ""
++		groups[3].DNSSEC = "yes"
++		push := func(groups ...ovpn.TunnelDNSServer) {
++			t.Helper()
++			if err := c.handleTunnelConfiguration(ovpn.TunnelConfigurationEvent{Configuration: ovpn.TunnelConfiguration{DNSServers: groups}}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		push(groups...)
++		check("www.example.", "10.0.0.4:53")
++		check("a.corp.example.", "10.0.0.2:53", "10.0.0.3:53")
++		d.fallback = netip.MustParseAddr("10.0.0.9")
++		push(groups[3], groups[4])
++		check("www.example.")
++		check("a.lab.corp.example.", "10.0.0.5:53")
++		push(groups[3])
++		check("www.example.")
++		if d.resolverScope != nil {
++			d.resolverScope.Close()
++		}
++	}
++}
++
++func TestUnsupportedLoginChallenge(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		client, err := ovpn.NewClient(ovpn.ClientOptions{
++			Mode: ovpn.ModeTLS,
++			TLS:  ovpn.ClientTLSOptions{PeerFingerprint: []string{strings.Repeat("0", 64)}},
++			Transport: ovpn.ClientTransportOptions{
++				Protocol: "tcp",
++				Remotes:  []ovpn.Remote{{Host: "192.0.2.1", Port: 443}},
++				DialContext: func(context.Context, string, string) (net.Conn, error) {
++					return nil, &ovpn.AuthChallengeError{Challenge: ovpn.CRV1Challenge{ChallengeText: "sample prompt"}}
++				},
++			},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer client.Close()
++		c := &ClientEndpoint{client: client, statusUpdated: make(chan struct{})}
++		c.logger = log.NewNOPFactory().NewLogger("test")
++		c.state.Store(new(clientState))
++		ctx, cancel := context.WithCancel(t.Context())
++		defer cancel()
++		if err = client.Start(); err != nil {
++			t.Fatal(err)
++		}
++		go c.watchChallenges(ctx)
++		go c.readLoop(ctx)
++		synctest.Wait()
++		status := c.OpenVPNStatus()
++		if status.State != adapter.OpenVPNStateError || status.Challenge != nil || !strings.Contains(status.Error, "authentication failed") || strings.Contains(status.Error, "sample prompt") {
++			t.Fatalf("want terminal login failure, got %v", status)
++		}
++	})
++}
+diff --git a/protocol/openvpn/dns_transport.go b/protocol/openvpn/dns_transport.go
+index 5395222..89613b0 100644
+--- a/protocol/openvpn/dns_transport.go
++++ b/protocol/openvpn/dns_transport.go
+@@ -11,6 +11,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	boxTLS "github.com/sagernet/sing-box/common/tls"
+@@ -142,37 +143,26 @@ func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration
+ 	slices.SortFunc(servers, func(left ovpntransport.DNSServer, right ovpntransport.DNSServer) int {
+ 		return left.Priority - right.Priority
+ 	})
+-	var selectedResolvers []adapter.DNSTransport
+-	if len(servers) > 0 {
+-		server := servers[0]
+-		if server.DNSSEC == "yes" {
+-			return t.failResolverUpdate(resolverScope, E.New("DNSSEC validation is required but is not supported"))
+-		}
+-		for _, address := range server.Addresses {
+-			resolver, err := t.createResolver(server, address)
+-			if err != nil {
+-				return t.failResolverUpdate(resolverScope, err)
+-			}
+-			err = resolver.Start(adapter.StartStateStart, resolverScope)
+-			if err != nil {
+-				return t.failResolverUpdate(resolverScope, err)
+-			}
+-			selectedResolvers = append(selectedResolvers, resolver)
+-		}
+-		if len(selectedResolvers) == 0 {
+-			return t.failResolverUpdate(resolverScope, E.New("DNS server ", server.Priority, " has no addresses"))
++	for _, server := range servers {
++		selectedResolvers, err := t.startResolverGroup(server, resolverScope)
++		if err != nil {
++			// Left out. A suffix with no working group keeps an empty route; without a working default group no other
++			// name is looked up.
++			t.logger.Error(E.Cause(err, "start DNS group ", server.Priority))
+ 		}
+ 		if len(server.ResolveDomains) == 0 {
+-			defaultResolvers = slices.Clone(selectedResolvers)
++			defaultResolvers = append(defaultResolvers, selectedResolvers...)
+ 		} else {
+ 			for _, domain := range server.ResolveDomains {
+ 				normalizedDomain := normalizeOpenVPNDomain(domain)
+ 				if normalizedDomain != "" {
+-					routes[normalizedDomain] = slices.Clone(selectedResolvers)
++					routes[normalizedDomain] = append(routes[normalizedDomain], selectedResolvers...)
+ 				}
+ 			}
+ 		}
+-	} else {
++	}
++	selectedResolvers := defaultResolvers
++	if len(servers) == 0 {
+ 		for _, address := range configuration.DNS {
+ 			resolver := dnsTransport.NewUDPRaw(t.logger, t.TransportAdapter, t.dialer, M.SocksaddrFrom(address, 53))
+ 			err := resolver.Start(adapter.StartStateStart, resolverScope)
+@@ -204,11 +194,20 @@ func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration
+ 			defaultResolvers = []adapter.DNSTransport{resolver}
+ 		}
+ 	}
+-	if len(searchDomains) > 0 && len(selectedResolvers) == 0 {
++	if len(searchDomains) > 0 && len(selectedResolvers) == 0 && len(servers) == 0 {
+ 		return t.failResolverUpdate(resolverScope, E.New("search domains require pushed DNS servers"))
+ 	}
++search:
+ 	for _, searchDomain := range searchDomains {
+-		routes[searchDomain] = slices.Clone(selectedResolvers)
++		// A search suffix within a group's domain uses that group.
++		for domain := range routes {
++			if openVPNDomainMatches(domain, searchDomain) {
++				continue search
++			}
++		}
++		if len(selectedResolvers) > 0 {
++			routes[searchDomain] = slices.Clone(selectedResolvers)
++		}
+ 	}
+ 
+ 	t.access.Lock()
+@@ -242,6 +241,27 @@ func (t *DNSTransport) failResolverUpdate(resolverScope *adapter.Scope, updateEr
+ 	return E.Errors(updateErr, newCloseErr, oldCloseErr)
+ }
+ 
++func (t *DNSTransport) startResolverGroup(server ovpntransport.DNSServer, scope *adapter.Scope) ([]adapter.DNSTransport, error) {
++	if server.DNSSEC == "yes" {
++		return nil, E.New("DNSSEC validation is required but is not supported")
++	}
++	if len(server.Addresses) == 0 {
++		return nil, E.New("DNS server ", server.Priority, " has no addresses")
++	}
++	var resolvers []adapter.DNSTransport
++	for _, address := range server.Addresses {
++		resolver, err := t.createResolver(server, address)
++		if err != nil {
++			return nil, err
++		}
++		if err = resolver.Start(adapter.StartStateStart, scope); err != nil {
++			return nil, err
++		}
++		resolvers = append(resolvers, resolver)
++	}
++	return resolvers, nil
++}
++
+ func (t *DNSTransport) createResolver(server ovpntransport.DNSServer, address netip.AddrPort) (adapter.DNSTransport, error) {
+ 	transportType := strings.ToLower(server.Transport)
+ 	if transportType == "" {
+@@ -393,19 +413,34 @@ func (t *DNSTransport) exchangeOnce(ctx context.Context, message *mDNS.Msg, allo
+ 	defaultResolvers := slices.Clone(t.defaultResolvers)
+ 	t.access.RUnlock()
+ 	if len(matchedResolvers) > 0 {
+-		dnsTransport.ExchangeSequential(ctx, openVPNResolverExchangers(matchedResolvers, message), nil, callback)
++		dnsTransport.ExchangeSequential(ctx, openVPNResolverExchangers(matchedResolvers, message), openVPNAnswered, callback)
+ 		return
+ 	}
+-	if allowDefaultResolvers && len(defaultResolvers) > 0 {
+-		dnsTransport.ExchangeSequential(ctx, openVPNResolverExchangers(defaultResolvers, message), nil, callback)
++	if matchedLength < 0 && allowDefaultResolvers && len(defaultResolvers) > 0 {
++		dnsTransport.ExchangeSequential(ctx, openVPNResolverExchangers(defaultResolvers, message), openVPNAnswered, callback)
+ 		return
+ 	}
+ 	callback(nil, boxDNS.RcodeNameError)
+ }
+ 
++// Unbraid: a resolver that fails to look the name up leaves it to the next one the server pushed.
++func openVPNAnswered(response *mDNS.Msg, err error) bool {
++	return err == nil && response.Rcode != mDNS.RcodeServerFailure
++}
++
++// Unbraid: the pushed resolvers share the lookup's time, so a silent one leaves the next ones their part.
+ func openVPNResolverExchangers(resolvers []adapter.DNSTransport, message *mDNS.Msg) []dnsTransport.AsyncExchanger {
+-	return common.Map(resolvers, func(resolver adapter.DNSTransport) dnsTransport.AsyncExchanger {
++	return common.MapIndexed(resolvers, func(index int, resolver adapter.DNSTransport) dnsTransport.AsyncExchanger {
+ 		return func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
++			deadline, limited := ctx.Deadline()
++			if left := len(resolvers) - index; limited && left > 1 {
++				part, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(left))
++				resolver.ExchangeAsync(part, message, func(response *mDNS.Msg, err error) {
++					cancel()
++					callback(response, err)
++				})
++				return
++			}
+ 			resolver.ExchangeAsync(ctx, message, callback)
+ 		}
+ 	})
+diff --git a/protocol/openvpn/client.go b/protocol/openvpn/client.go
+index 65f7d8a..1ea52bc 100644
+--- a/protocol/openvpn/client.go
++++ b/protocol/openvpn/client.go
+@@ -480,7 +480,11 @@ func (c *ClientEndpoint) transportDialContextWithAddressIndex(ctx context.Contex
+ 	if destination.IsDomain() {
+ 		destinationAddresses, lookupErr := c.dnsRouter.Lookup(ctx, destination.Fqdn, c.queryOptions)
+ 		if lookupErr != nil {
+-			return nil, lookupErr
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			// A failed lookup leaves no address to try. The supervisor waits before the next remote.
++			return nil, E.Errors(ovpn.ErrRemoteAddressExhausted, lookupErr)
+ 		}
+ 		if addressIndex < 0 || addressIndex >= len(destinationAddresses) {
+ 			return nil, ovpn.ErrRemoteAddressExhausted
+@@ -537,12 +541,8 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
+ 	}
+ 	preferredDomains := slices.Clone(configuration.DNSRoutes)
+ 	preferredDomains = append(preferredDomains, configuration.SearchDomains...)
+-	if len(configuration.DNSServers) > 0 {
+-		servers := slices.Clone(configuration.DNSServers)
+-		slices.SortFunc(servers, func(left ovpntransport.DNSServer, right ovpntransport.DNSServer) int {
+-			return left.Priority - right.Priority
+-		})
+-		preferredDomains = append(preferredDomains, servers[0].ResolveDomains...)
++	for _, server := range configuration.DNSServers {
++		preferredDomains = append(preferredDomains, server.ResolveDomains...)
+ 	}
+ 	c.updateState(func(state *clientState) {
+ 		state.tunnelConfigured = true
+@@ -645,6 +645,9 @@ func (c *ClientEndpoint) readLoop(ctx context.Context) {
+ 			if E.IsClosedOrCanceled(err) || ctx.Err() != nil {
+ 				return
+ 			}
++			if E.IsMulti(err, ovpn.ErrChallengeCanceled) {
++				err = E.Extend(ovpn.ErrAuthenticationFailed, "this server requires an extra login step that unbraid doesn't support")
++			}
+ 			c.logger.Error(E.Cause(err, "client terminated"))
+ 			c.setTerminalError(err)
+ 			return
+diff --git a/protocol/openvpn/endpoint.go b/protocol/openvpn/endpoint.go
+index 33cd43a1..218e0c5c 100644
+--- a/protocol/openvpn/endpoint.go
++++ b/protocol/openvpn/endpoint.go
+@@ -232,13 +232,11 @@ func configurationFromClientEvent(event ovpn.TunnelConfigurationEvent, logger lo
+ 	}
+ 	var dnsAddresses []netip.Addr
+ 	if len(configuration.DNSServers) > 0 {
+-		servers := slices.Clone(configuration.DNSServers)
+-		slices.SortFunc(servers, func(left ovpn.TunnelDNSServer, right ovpn.TunnelDNSServer) int {
+-			return left.Priority - right.Priority
+-		})
+-		for _, address := range servers[0].Addresses {
+-			if address.Addr().IsValid() && !slices.Contains(dnsAddresses, address.Addr()) {
+-				dnsAddresses = append(dnsAddresses, address.Addr())
++		for _, server := range configuration.DNSServers {
++			for _, address := range server.Addresses {
++				if address.Addr().IsValid() && !slices.Contains(dnsAddresses, address.Addr()) {
++					dnsAddresses = append(dnsAddresses, address.Addr())
++				}
+ 			}
+ 		}
+ 	} else {
+diff --git a/protocol/openvpn/status.go b/protocol/openvpn/status.go
+index 6e4032ef..c8aef646 100644
+--- a/protocol/openvpn/status.go
++++ b/protocol/openvpn/status.go
+@@ -83,13 +83,11 @@ func (c *ClientEndpoint) setTerminalError(err error) {
+ }
+ 
+ func (c *ClientEndpoint) watchChallenges(ctx context.Context) {
+-	var loggedChallengeID string
+ 	for {
+ 		challengeUpdated := c.client.ChallengeUpdated()
+-		challenge := c.client.PendingChallenge()
+-		if challenge != nil && challenge.ID != loggedChallengeID {
+-			loggedChallengeID = challenge.ID
+-			c.logChallenge(challenge)
++		// Unbraid has no interactive login during a connection. Informational messages need no reply.
++		if challenge := c.client.PendingChallenge(); challenge != nil && challenge.Kind != ovpn.ChallengeMessage {
++			_ = c.client.CancelChallenge(challenge.ID)
+ 		}
+ 		c.notifyStatusUpdated()
+ 		select {
+@@ -99,16 +97,3 @@ func (c *ClientEndpoint) watchChallenges(ctx context.Context) {
+ 		}
+ 	}
+ }
+-
+-func (c *ClientEndpoint) logChallenge(challenge *ovpn.Challenge) {
+-	switch challenge.Kind {
+-	case ovpn.ChallengeCredentials:
+-		c.logger.Info("waiting for credentials")
+-	case ovpn.ChallengeSecret:
+-		c.logger.Info("waiting for challenge response: ", challenge.Message)
+-	case ovpn.ChallengeMessage:
+-		c.logger.Info("authentication message: ", challenge.Message)
+-	case ovpn.ChallengeOpenURL:
+-		c.logger.Info("waiting for authentication: ", challenge.URL)
+-	}
+-}

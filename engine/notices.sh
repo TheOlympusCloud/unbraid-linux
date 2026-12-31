@@ -52,9 +52,11 @@ PY
   for f in "$ROOT"/engine/notices/*.txt; do [ "${f##*/}" = apache-2.0.txt ] || { echo; cat "$f"; }; done
   rust
   echo; echo "=== Go standard library and runtime"; cat "$(cd "$SB" && go env GOROOT)/LICENSE"
-  deps '{{with .Module}}{{.Path}} {{or .Version "-"}} {{.Dir}}{{end}}' | while read -r p v d; do
+  # A module that another one takes the place of is named with that one: its licence is read from there.
+  deps '{{with .Module}}{{.Path}} {{or .Version "-"}} {{with .Replace}}{{if .Version}}{{.Path}}@{{.Version}}{{else}}-{{end}}{{else}}-{{end}} {{.Dir}}{{end}}' | while read -r p v r d; do
       [ "$v" = - ] && v= # the main module (sing-box) has no version
-      echo; echo "=== $p${v:+ $v}"
+      [ "$r" = - ] && r=
+      echo; echo "=== $p${v:+ $v}${r:+, replaced by $r}"
       show "$d/$(licence "$d")"
       # NOTICE/COPYRIGHT files, and the licences in subfolders that hold (or sit above) linked code.
       { find "$d" -maxdepth 1 -type f \( -iname 'NOTICE*' -o -iname 'COPYRIGHT*' \)

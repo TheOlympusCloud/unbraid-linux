@@ -1,0 +1,150 @@
+syntax = "proto3";
+
+// Unbraid: what its Android app calls in libbox and sing-box's own services don't offer, by libbox's names. The app
+// keeps a copy of this file in app/proto/boxdd, which its client is made from.
+package unbraid;
+option go_package = "github.com/sagernet/sing-box/experimental/boxdd;main";
+
+import "google/protobuf/empty.proto";
+
+// The running engine, served by the daemon to the user who owns it.
+service EngineService {
+  // Stand-in addresses left before lookups of new names fail.
+  rpc FakeIPRemaining(google.protobuf.Empty) returns (FakeIPCount) {}
+  // The DNS settings the tailnet's administrator set.
+  rpc TailscaleDNSConfig(TailscaleDNSRequest) returns (TailscaleDNS) {}
+  // Receiving files, on or off until the daemon ends, whatever starts or stops meanwhile. Off also ends running uploads.
+  rpc SetTaildropReceiveAllowed(TaildropReceive) returns (google.protobuf.Empty) {}
+  // The running NetBird endpoint.
+  rpc NetbirdStatus(google.protobuf.Empty) returns (NetbirdState) {}
+  // One echo request to a NetBird peer, until the call's deadline.
+  rpc NetbirdPing(NetbirdPingRequest) returns (NetbirdPong) {}
+  // Another network on the same interface, which the engine doesn't notice itself: names are looked up again and NetBird
+  // connects again, while established connections stay.
+  rpc NetworkChanged(google.protobuf.Empty) returns (google.protobuf.Empty) {}
+  // Devices of the tailnet reaching programs here: take an arm, look at everything that must allow it, then open with that
+  // arm. Closing makes every arm taken before worthless. Whether it is open is in the Tailscale status (inbound).
+  rpc NextTailnetInboundArm(google.protobuf.Empty) returns (TailnetInboundArm) {}
+  rpc OpenTailnetInbound(TailnetInbound) returns (TailnetInboundOpened) {}
+  rpc CloseTailnetInbound(google.protobuf.Empty) returns (google.protobuf.Empty) {}
+}
+
+// Signing in to a provider or to NetBird, served by the app's own worker: it comes before anybody owns the daemon, and an account's
+// password has no business in a system service.
+service SignInService {
+  rpc Kyber1024KeyPair(google.protobuf.Empty) returns (KyberKeyPair) {}
+  rpc Kyber1024PSK(KyberExchange) returns (KyberPSK) {}
+  rpc ProtonSignInProof(ProtonSignIn) returns (ProtonProof) {}
+  // Gives the page to open in the browser, then ends without an error once the server registered this computer under the
+  // key, or renewed its login. Ending the call cancels the sign-in.
+  rpc NetbirdSignIn(NetbirdSignInRequest) returns (stream NetbirdSignInPage) {}
+  // Removes this computer from its server; one the server doesn't know is no error.
+  rpc NetbirdSignOut(NetbirdAccount) returns (google.protobuf.Empty) {}
+}
+
+message FakeIPCount {
+  int32 remaining = 1; // -1 while the engine runs no stand-in addresses
+}
+
+message TailscaleDNSRequest {
+  string endpoint_tag = 1;
+}
+
+message TailscaleDNS {
+  string json = 1; // {"available":false} while there is nothing to read
+}
+
+message TaildropReceive {
+  bool allowed = 1;
+}
+
+message NetbirdState {
+  string json = 1; // {"state":"off",...} while there is none
+}
+
+message NetbirdPingRequest {
+  string address = 1;
+}
+
+message NetbirdPong {
+  double milliseconds = 1;
+}
+
+message TailnetInboundArm {
+  uint64 arm = 1;
+  uint64 instance = 2; // the running engine; 0 when it can't let devices in
+}
+
+message TailnetInbound {
+  uint64 arm = 1;
+  uint64 instance = 2;
+  // This computer's node, as the Tailscale status gave it: another one is never opened.
+  string stable_id = 3;
+  int64 user_id = 4;
+  repeated string addresses = 5;
+  // Programs no device may reach. The engine adds itself, and the programs of other people on this computer.
+  Programs refused = 6;
+  // Programs reached although others_refused; one that is in refused too isn't.
+  Programs allowed = 7;
+  bool others_refused = 8;
+  // Networks whose addresses belong to something else than the tailnet: no UDP is taken from them.
+  repeated string refused_udp_sources = 9;
+}
+
+// Programs as a config's rules know them.
+message Programs {
+  repeated string paths = 1;
+  repeated string folders = 2; // with the slash at the end
+  repeated string names = 3;
+}
+
+message TailnetInboundOpened {
+  bool open = 1; // false: the arm was closed, the engine is another one, or the node isn't the one named
+}
+
+// Round-3 Kyber-1024 (not ML-KEM), base64.
+message KyberKeyPair {
+  string public_key = 1;
+  string private_key = 2;
+}
+
+message KyberExchange {
+  string private_key = 1;
+  string ciphertext = 2;
+}
+
+message KyberPSK {
+  string psk = 1; // the WireGuard preshared key, base64
+}
+
+message ProtonSignIn {
+  int32 version = 1;
+  string username = 2;
+  bytes password = 3;
+  string salt = 4;
+  string modulus = 5; // signed by Proton, as its API gives it
+  string server_ephemeral = 6;
+}
+
+// Base64, as Proton's API takes and gives them.
+message ProtonProof {
+  string client_ephemeral = 1;
+  string client_proof = 2;
+  string expected_server_proof = 3;
+}
+
+message NetbirdAccount {
+  string management_url = 1; // https only
+  string private_key = 2; // the WireGuard key this computer is known by there
+}
+
+message NetbirdSignInRequest {
+  NetbirdAccount account = 1;
+  string hostname = 2;
+  bool new_key = 3; // made for this sign-in: when it is cancelled, the server forgets the key again
+}
+
+message NetbirdSignInPage {
+  string url = 1;
+  string code = 2; // to check or enter there; empty when there is none
+}

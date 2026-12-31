@@ -11,6 +11,8 @@ use std::rc::Rc;
 pub struct Glue {
     /// The provider whose form is open; none lists the providers.
     step: Option<String>,
+    /// It is for Proton's own server list, for the account that provider has: opened from its page in Settings.
+    list: bool,
     last: Option<logic::SignInView>,
     fields: Rc<VecModel<FormField>>,
 }
@@ -39,6 +41,9 @@ fn field(x: &logic::FormField) -> FormField {
         qr: x.qr,
         file: x.file,
         file_note: text(&x.file_note),
+        switch: x.switch,
+        on: x.on,
+        note: text(&x.note),
         last: x.last,
         asked: x.asked,
     }
@@ -60,19 +65,57 @@ fn view(win: &Win, adding: bool) -> logic::SignInView {
     let forms = ui.forms.borrow().clone();
     let signing = ui.signing.borrow().clone();
     let import_error = super::settings::import_error(win);
-    let step = win.sign_in.borrow().step.clone();
+    let (step, list) = (win.sign_in.borrow().step.clone(), win.sign_in.borrow().list);
     logic::view(&logic::Inputs {
         adding,
         accounts: &accounts,
         notice: notice.as_deref(),
         import_error: import_error.as_deref(),
         step: step.as_deref(),
+        list,
         form: &forms.form,
         signing: &signing,
         errors: &forms.errors,
         links: &forms.links,
         challenges: &forms.challenges,
+        full: &forms.full,
     })
+}
+
+/// Add provider opens: on `list`'s form for Proton's own server list, or without one on the step it was left on, unless
+/// that was such a form.
+pub(super) fn opens(win: &Win, list: Option<&str>) {
+    let mut g = win.sign_in.borrow_mut();
+    if g.list || list.is_some() {
+        (g.step, g.list) = (list.map(String::from), list.is_some());
+    }
+}
+
+/// Sends the open form, once it is filled; `agreed`: the account's other devices may be signed out for it.
+fn submit(id: &str, agreed: bool) {
+    with(|win| {
+        let adding = win.s.borrow().adding;
+        let ui = &win.ui;
+        let (accounts, forms, signing) =
+            (ui.accounts().borrow().clone(), ui.forms.borrow().clone(), ui.signing.borrow().clone());
+        let answers = logic::submit(&logic::Inputs {
+            adding,
+            accounts: &accounts,
+            notice: None,
+            import_error: None,
+            step: Some(id),
+            list: win.sign_in.borrow().list,
+            form: &forms.form,
+            signing: &signing,
+            errors: &forms.errors,
+            links: &forms.links,
+            challenges: &forms.challenges,
+            full: &forms.full,
+        });
+        if let Some(a) = answers {
+            ui.sign_in(id, a, agreed);
+        }
+    });
 }
 
 /// A file picked for field `key` of provider `id`'s form, `picture` for a QR code.
@@ -98,7 +141,7 @@ pub(super) fn wire(w: &AppWindow) {
         });
     });
     p.on_dismiss_notice(|| {
-        with(|win| win.ui.notice.send_replace(None));
+        with(|win| win.ui.dismiss_notice());
     });
     p.on_pick(|id| page(|g| g.step = Some(id.into())));
     // Back, or Esc in the form: the provider's half-filled form is forgotten.
@@ -106,6 +149,10 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| {
             win.ui.discard_form(&id);
             win.sign_in.borrow_mut().step = None;
+            // Back to the provider's page, which is under it.
+            if std::mem::take(&mut win.sign_in.borrow_mut().list) {
+                win.s.borrow_mut().adding = false;
+            }
             win.refresh();
         });
     });
@@ -115,37 +162,14 @@ pub(super) fn wire(w: &AppWindow) {
                 f.form.insert(form_key(&id, &key), typed.into());
                 // An edit clears the last error, unless it is the answer to the provider's question.
                 if f.challenges.get(id.as_str()).is_none_or(|c| c.field.key != key.as_str()) {
-                    f.errors.shift_remove(id.as_str());
-                    f.links.shift_remove(id.as_str());
-                    f.challenges.shift_remove(id.as_str());
+                    f.forget_answer(&id);
                 }
             });
             win.refresh();
         });
     });
-    p.on_submit(|id| {
-        with(|win| {
-            let adding = win.s.borrow().adding;
-            let ui = &win.ui;
-            let (accounts, forms, signing) =
-                (ui.accounts().borrow().clone(), ui.forms.borrow().clone(), ui.signing.borrow().clone());
-            let answers = logic::submit(&logic::Inputs {
-                adding,
-                accounts: &accounts,
-                notice: None,
-                import_error: None,
-                step: Some(id.as_str()),
-                form: &forms.form,
-                signing: &signing,
-                errors: &forms.errors,
-                links: &forms.links,
-                challenges: &forms.challenges,
-            });
-            if let Some(a) = answers {
-                ui.sign_in(&id, a);
-            }
-        });
-    });
+    p.on_submit(|id| submit(&id, false));
+    p.on_sign_out_others(|id| submit(&id, true));
     p.on_scan_qr(|id, key| {
         with(|win| pick_for(win, &id, &key, true));
     });
@@ -153,7 +177,7 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| pick_for(win, &id, &key, false));
     });
     p.on_import_file(|| {
-        with(|win| super::settings::import_file(win, "any", None));
+        with(|win| super::settings::import_file(win, "any", None, None));
     });
     p.on_shadowsocks(|| {
         with(|win| win.ui.import_draft.send_modify(crate::ui::importer::Draft::shadowsocks));
@@ -161,8 +185,17 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_fortinet(|| {
         with(|win| win.ui.import_draft.send_modify(crate::ui::importer::Draft::fortinet));
     });
+    p.on_socks5(|| {
+        with(|win| win.ui.import_draft.send_modify(|d| d.socks5(None)));
+    });
     p.on_tailscale_only(|| {
         with(|win| win.ui.use_tailscale_only());
+    });
+    p.on_netbird_only(|| {
+        with(|win| win.ui.use_netbird_only());
+    });
+    p.on_restore(|| {
+        with(super::backup::restore);
     });
     p.on_open_link(|url| desktop::open(&url));
 }
@@ -171,7 +204,9 @@ pub(super) fn show(win: &Win, adding: bool) {
     let v = view(win, adding);
     // The sign-in landed: Add provider closes, and the form starts afresh next time.
     if v.form.done {
-        win.sign_in.borrow_mut().step = None;
+        let mut g = win.sign_in.borrow_mut();
+        (g.step, g.list) = (None, false);
+        drop(g);
         if adding {
             win.s.borrow_mut().adding = false;
             super::poke();
@@ -200,7 +235,10 @@ pub(super) fn show(win: &Win, adding: bool) {
         logic::Other::File => Other::File,
         logic::Other::Shadowsocks => Other::Shadowsocks,
         logic::Other::Fortinet => Other::Fortinet,
+        logic::Other::Socks5 => Other::Socks5,
         logic::Other::Tailscale => Other::Tailscale,
+        logic::Other::Netbird => Other::Netbird,
+        logic::Other::Restore => Other::Restore,
     };
     if old.is_none_or(|o| o.others != v.others) {
         page.set_others(list(
@@ -222,6 +260,8 @@ pub(super) fn show(win: &Win, adding: bool) {
         question: f.question,
         link: text(&f.link),
         link_label: text(&f.link_label),
+        offer: text(&f.offer),
+        confirm: text(&f.confirm),
         help: text(&f.help),
         ready: f.ready,
         busy: f.busy,

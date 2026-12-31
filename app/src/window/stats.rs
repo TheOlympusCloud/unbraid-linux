@@ -3,14 +3,14 @@
 use super::{
     AppBar, AppWindow, ChartPart, ChartSeries, DaySpan, Decision, ExitBar, Fact, FlowRow, FlowsView, Gauge, GoButton,
     HistoryRow, HistoryView, HubView, Ink, JournalView, Lane, LegBar, LegPick, LegResult, Legend, LiveRow, LiveView,
-    Member, MonthMark, Named, NumPart, OffView, Part, Pill, Segment, ServerCard, ServerRow, Share, SpeedBar, SpeedCard,
-    SpeedChoice, SpeedView, StatsPage, Together, TunnelRow, TunnelView, TunnelsView, UsageView, Win, list, post, text,
-    with,
+    Member, MonthMark, Named, NumPart, OffView, Part, Pill, QualityView, Segment, ServerCard, ServerRow, Share,
+    SpeedBar, SpeedCard, SpeedChoice, SpeedView, StatsPage, Together, TunnelRow, TunnelView, TunnelsView, UsageView,
+    Win, list, post, text, with,
 };
 use crate::model::Setup;
 use crate::ui::stats::{self as logic, Data, Period, SpeedInputs};
 use crate::vpn::{self, VpnState};
-use crate::{app, desktop, speed_test, stats};
+use crate::{app, desktop, providers, speed_test, stats};
 use indexmap::{IndexMap, IndexSet};
 use slint::{Global, ModelRc, SharedString};
 use std::time::{Duration, Instant};
@@ -21,11 +21,14 @@ pub struct Glue {
     section: String,
     flows_exit: Option<String>,
     flows_all: bool,
+    asked: Option<logic::Asked>,
     journal_day: Option<i64>,
-    /// The speed test's exit, routes unticked for a combined run, and exits it leaves out.
+    /// The speed test's exit, routes the person unticked for a combined run, and exits it leaves out.
     chosen: Option<String>,
     unticked: Vec<String>,
     leave_out: Vec<String>,
+    /// The last GO for all routes together started nothing.
+    refused: bool,
     data: Option<Data>,
     /// What the data was read for, and when.
     read_for: Option<(Period, String)>,
@@ -34,6 +37,18 @@ pub struct Glue {
     last: Option<logic::StatsView>,
     light: bool,
     seen: bool,
+    /// Runs out a while after a page with one-second samples closed.
+    quiet: Option<slint::Timer>,
+}
+
+impl Glue {
+    /// Opens `section`. What a route's provider was asked goes with its page: opened again, it can be asked again.
+    fn open(&mut self, section: &str) {
+        if self.section != section {
+            self.asked = None;
+        }
+        self.section = section.into();
+    }
 }
 
 fn strings(v: &[String]) -> ModelRc<SharedString> {
@@ -73,6 +88,7 @@ fn go_button(g: &logic::GoButton) -> GoButton {
         label: text(&g.label),
         working: g.working,
         bloom: g.bloom,
+        enabled: g.enabled,
     }
 }
 
@@ -101,6 +117,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
     SpeedView {
         overline: text(&v.overline),
         empty: v.empty,
+        why: text(&v.why),
         all_chip: v.all_chip,
         all_on: v.all_on,
         all_hues: list(v.all_hues.clone()),
@@ -154,6 +171,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
                         hue: r.hue,
                         name: text(&r.name),
                         line: text(&r.line),
+                        share: text(&r.share),
                         failed: r.failed,
                         down: text(&r.down),
                         up: text(&r.up),
@@ -180,6 +198,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
             ),
             nodes: choices(&t.nodes),
             go: go_button(&t.go),
+            start_error: text(&t.start_error),
             note: text(&t.note),
             start: strings(&t.start),
             deciding: t.deciding,
@@ -211,6 +230,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
 fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
     let changed = |f: &dyn Fn(&logic::StatsView) -> bool| old.is_none_or(|o| !f(o));
     page.set_recording(v.recording);
+    page.set_ask_sites(text(&v.ask_sites));
     page.set_off(OffView {
         overline: text(&v.off.overline),
         title: text(&v.off.title),
@@ -219,8 +239,10 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
         saved: v.off.saved,
     });
     page.set_loaded(v.loaded);
+    page.set_unread(v.unread);
     page.set_period(v.period);
     page.set_section(text(&v.section));
+    page.set_from(text(&v.from));
     page.set_back(text(&v.back));
     page.set_range(text(&v.range));
     if changed(&|o| o.labels == v.labels) {
@@ -245,6 +267,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             spark: list(h.spark.clone()),
             week: nums(&h.week),
             week_hours: list(h.week_hours.clone()),
+            week_summary: text(&h.week_summary),
             today: h.today,
             tested: h.tested,
             best: text(&h.best),
@@ -255,6 +278,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             legend: list(h.legend.iter().map(|l| Legend { name: text(&l.name), hue: l.hue }).collect()),
             columns: columns(page, &h.columns),
             summary: text(&h.summary),
+            sites: h.sites,
             apps: list(
                 h.apps
                     .iter()
@@ -317,7 +341,8 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                         hue: r.hue,
                         name: text(&r.name),
                         via: text(&r.via),
-                        now: num(&r.now),
+                        spark: list(r.spark.clone()),
+                        line: text(&r.line),
                     })
                     .collect(),
             ),
@@ -327,6 +352,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
     if changed(&|o| o.flows == v.flows) {
         page.set_flows(FlowsView {
             sub: text(&f.sub),
+            sites: f.sites,
             empty: f.empty,
             share: list(f.share.iter().map(part).collect()),
             lanes: list(
@@ -363,6 +389,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                     .iter()
                     .map(|r| FlowRow {
                         pkg: text(&r.pkg),
+                        site: r.site,
                         letter: text(&r.letter),
                         name: text(&r.name),
                         code: text(&r.code),
@@ -372,6 +399,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                     })
                     .collect(),
             ),
+            none: text(&f.none),
             more: text(&f.more),
         });
     }
@@ -381,6 +409,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             week: nums(&j.week),
             sub: text(&j.sub),
             heat: list(j.heat.clone()),
+            heat_summary: text(&j.heat_summary),
             months: list(j.months.iter().map(|m| MonthMark { week: m.week, name: text(&m.name) }).collect()),
             index: j.index,
             day: j.day,
@@ -388,6 +417,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             has_prev: j.has_prev,
             has_next: j.has_next,
             spans: list(j.spans.iter().map(|x| DaySpan { from: x.from, to: x.to, paused: x.paused }).collect()),
+            ticks: list(j.ticks.clone()),
             summary: text(&j.summary),
             facts: list(j.facts.iter().map(|x| Fact { parts: nums(&x.parts), label: text(&x.label) }).collect()),
         });
@@ -428,6 +458,15 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
             servers: list(
                 t.servers.iter().map(|x| ServerRow { name: text(&x.name), pct: text(&x.pct), frac: x.frac }).collect(),
             ),
+            quality: QualityView {
+                ask: text(&t.quality.ask),
+                offer: text(&t.quality.offer),
+                note: text(&t.quality.note),
+                label: text(&t.quality.label),
+                delay: list(t.quality.delay.clone()),
+                loss: list(t.quality.loss.clone()),
+                line: text(&t.quality.line),
+            },
         });
     }
     if changed(&|o| o.speed == v.speed) {
@@ -452,6 +491,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                         up: text(&r.up),
                         ping: text(&r.ping),
                         line: text(&r.line),
+                        label: text(&r.label),
                         members: list(
                             r.members
                                 .iter()
@@ -462,6 +502,7 @@ fn set(page: &StatsPage, v: &logic::StatsView, old: Option<&logic::StatsView>) {
                                     down: text(&m.down),
                                     up: text(&m.up),
                                     ping: text(&m.ping),
+                                    label: text(&m.label),
                                 })
                                 .collect(),
                         ),
@@ -491,14 +532,24 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_icon(|pkg| with(|win| win.icon(&pkg)).unwrap_or_default());
     p.on_go(|section| {
         page(|g| {
+            let (was, (to, from)) = (logic::opened(&g.section).0, logic::opened(&section));
             // Leaving the speed test ends a test under way.
-            if g.section == "speed" && section != "speed" {
+            if was == "speed" && to != "speed" {
                 rt(|| {
                     speed_test::cancel();
                     speed_test::clear();
                 });
             }
-            g.section = section.into();
+            g.refused = false;
+            // Opened from a route's page, it starts at that route.
+            if to == "speed" && was != "history" && !from.is_empty() {
+                g.chosen = None;
+            }
+            if to == "flows" {
+                g.flows_exit = Some(from.to_string()).filter(|f| !f.is_empty());
+                g.flows_all = false;
+            }
+            g.open(&section);
         })
     });
     p.on_pick_period(|i| page(|g| g.period = Period::ALL[i.clamp(0, 2) as usize]));
@@ -509,33 +560,44 @@ pub(super) fn wire(w: &AppWindow) {
         })
     });
     p.on_toggle_all_flows(|| page(|g| g.flows_all = !g.flows_all));
+    p.on_ask_quality(|| {
+        with(|win| {
+            ask_quality(win);
+            win.refresh();
+        });
+    });
     p.on_pick_day(|day| page(|g| g.journal_day = Some(i64::from(day))));
     p.on_turn_on(|| {
         with(|win| win.ui.set_stats(true));
     });
+    p.on_sites_answered(|on| {
+        with(|win| win.ui.set_stats_sites(on));
+    });
     p.on_choose(|id| {
-        page(|g| g.chosen = Some(id.into()));
+        page(|g| (g.chosen, g.refused) = (Some(id.into()), false));
         rt(speed_test::clear);
     });
     p.on_start_test(|exit, anywhere| {
         rt(|| speed_test::start(&exit, anywhere));
     });
     p.on_agree_mlab(|| {
-        app::store().set_mlab_consent(true);
+        let saved = app::store().set_mlab_consent(true);
         super::poke();
+        saved
     });
     p.on_start_all(|| {
         with(|win| {
             let start = win.stats.borrow().last.as_ref().map(|v| v.speed.together.start.clone()).unwrap_or_default();
-            rt(|| speed_test::start_all(&start, vpn::live().metered()));
+            let started = rt(|| speed_test::start_all(&start, vpn::live().metered()));
+            win.stats.borrow_mut().refused = !started;
+            win.refresh();
         });
     });
-    p.on_tick(|id, on| {
+    p.on_tick(|id| {
         page(|g| {
-            g.unticked.retain(|u| *u != id.as_str());
-            if !on {
-                g.unticked.push(id.into());
-            }
+            let picks = g.last.as_ref().map(|v| &v.speed.together.picks[..]).unwrap_or_default();
+            let now: Vec<String> = picks.iter().map(|p| p.id.clone()).collect();
+            g.unticked = logic::toggled(&g.unticked, &now, &id);
         })
     });
     p.on_decide(|exit, via| {
@@ -562,16 +624,32 @@ pub(super) fn wire(w: &AppWindow) {
     p.on_privacy(|| desktop::open("https://www.measurementlab.net/privacy/"));
 }
 
+/// Asks the provider of the route on screen how its server did.
+fn ask_quality(win: &Win) {
+    let mut g = win.stats.borrow_mut();
+    let Some(t) = g.last.as_ref().map(|v| &v.tunnel) else { return };
+    let (provider, server, id) = (t.quality.provider.clone(), t.quality.server.clone(), t.id.clone());
+    g.asked = Some(logic::Asked { id: id.clone(), server: server.clone(), answer: None });
+    app::runtime().spawn_blocking(move || {
+        let answer = providers::get(&provider).and_then(|p| p.quality(&server));
+        post(move |win| {
+            if let Some(a) = win.stats.borrow_mut().asked.as_mut().filter(|a| a.id == id && a.server == server) {
+                a.answer = Some(answer);
+            }
+        });
+    });
+}
+
 /// Stats again: back to the hub.
 pub(super) fn reselected(win: &Win) {
-    win.stats.borrow_mut().section.clear();
+    win.stats.borrow_mut().open("");
 }
 
 /// Stats left the screen: no more one-second samples, and a test under way ends.
 pub(super) fn left(win: &Win) {
     stats::set_watching(false);
     let mut g = win.stats.borrow_mut();
-    if g.section == "speed" {
+    if logic::opened(&g.section).0 == "speed" {
         rt(|| {
             speed_test::cancel();
             speed_test::clear();
@@ -582,9 +660,22 @@ pub(super) fn left(win: &Win) {
     *g = Glue { data, read_for, read_at, seen: true, ..Glue::default() };
 }
 
+/// The live chart needs one-second samples: only the pages that show it ask for them, and a look at another one for a
+/// moment doesn't start its minute again.
+fn watch(win: &Win) {
+    let mut g = win.stats.borrow_mut();
+    if logic::shows_live_stats(&g.section) {
+        g.quiet = None;
+        stats::set_watching(true);
+    } else if g.quiet.is_none() && stats::watching() {
+        let t = slint::Timer::default();
+        t.start(slint::TimerMode::SingleShot, Duration::from_secs(3), || stats::set_watching(false));
+        g.quiet = Some(t);
+    }
+}
+
 pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
-    // Peaks and the live chart need one-second samples: only while Stats is on screen.
-    stats::set_watching(true);
+    watch(win);
     let now = chrono::Local::now().naive_local();
     read(win, now.date());
     let labels: IndexMap<String, String> =
@@ -614,6 +705,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
         has_data: stats::size() > 0,
         flows_exit: g.flows_exit.as_deref(),
         flows_all: g.flows_all,
+        asked: g.asked.as_ref(),
         journal_day: g.journal_day,
         speed: SpeedInputs {
             run: run.as_ref(),
@@ -624,6 +716,7 @@ pub(super) fn show(win: &Win, setup: &Setup, vpn: &VpnState) {
             unticked: &g.unticked,
             leave_out: &g.leave_out,
             tests_today: app::store().tests_today(),
+            refused: g.refused,
         },
     });
     let p = StatsPage::get(&win.w);
@@ -655,7 +748,7 @@ fn read(win: &Win, today: chrono::NaiveDate) {
         post(move |win| {
             let mut g = win.stats.borrow_mut();
             if g.read_for.as_ref().is_some_and(|(p, t)| *p == period && t.as_str() == tunnel.as_str()) {
-                g.data = data;
+                g.data = Some(data);
             }
         });
     });
@@ -664,4 +757,20 @@ fn read(win: &Win, today: chrono::NaiveDate) {
 /// Shows everything again on the next redraw.
 pub(super) fn forget(win: &Win) {
     win.stats.borrow_mut().last = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A question is forgotten when another page opens, answered or not, so the button is back the next time.
+    #[test]
+    fn a_question_goes_with_its_page() {
+        let asked = logic::Asked { id: "nl".into(), server: "Chara".into(), answer: Some(None) };
+        let mut g = Glue { section: "tunnel:nl".into(), asked: Some(asked), ..Glue::default() };
+        g.open("tunnel:nl");
+        assert!(g.asked.is_some());
+        g.open("");
+        assert!(g.asked.is_none() && g.section.is_empty());
+    }
 }

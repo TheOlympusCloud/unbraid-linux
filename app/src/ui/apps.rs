@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::APP;
-use crate::model::{DIRECT, Prefs, Route, Setup, take_graphemes};
+use crate::model::{BLOCK, DIRECT, Prefs, Route, Setup, take_graphemes};
 
 /// An app the Apps page lists, by `pkg`: the key the setup routes it by (a desktop entry's id, or a program's path).
 /// `routable`: the engine can tell its traffic apart (not a script, an interpreter or an AppImage,
@@ -60,11 +60,12 @@ impl Sort {
 }
 
 /// What the page keeps while it shows: the search, the exit filter, whether system apps show, the order and the
-/// selected app.
+/// selected app. The Websites list keeps one of its own, without the order and the system apps.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Table {
     pub query: String,
-    /// The exit the table is narrowed to: a route's id, [`DIRECT`], or "" for apps without one yet; none for all.
+    /// The exit the table is narrowed to: a route's id, [`DIRECT`], [`BLOCK`], or "" for apps without one yet; none for
+    /// all.
     pub filter: Option<String>,
     pub system: bool,
     pub sort: Sort,
@@ -85,11 +86,11 @@ impl Table {
     }
 
     /// The arrow keys walk the table, as in any desktop list: `by` rows on from the selected one, or the first.
-    pub fn step(&mut self, rows: &[AppRow], by: i32) {
-        let at = rows.iter().position(|r| self.selected.as_deref() == Some(r.key.as_str()));
+    pub fn step(&mut self, rows: &[&str], by: i32) {
+        let at = rows.iter().position(|key| self.selected.as_deref() == Some(*key));
         let i = at.map_or(0, |at| (at as i32 + by).clamp(0, rows.len() as i32 - 1) as usize);
-        if let Some(r) = rows.get(i) {
-            self.selected = Some(r.key.clone());
+        if let Some(key) = rows.get(i) {
+            self.selected = Some(key.to_string());
         }
     }
 
@@ -109,6 +110,11 @@ impl Table {
         false
     }
 
+    /// Another page shows: the selection goes; the search, the filters and the order are still there on coming back.
+    pub fn left(&mut self) {
+        self.selected = None;
+    }
+
     /// A program just added: shown and selected, whatever the search and the filter would leave out.
     pub fn added(&mut self, key: &str) {
         self.query.clear();
@@ -117,15 +123,16 @@ impl Table {
     }
 }
 
-/// An exit filter: a route's chip (a dot in its colour), "Not set" (no dot) or Direct (its glyph).
+/// An exit filter: a route's chip (a dot in its colour), "Not set" (no dot), Direct or Block (their glyphs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExitChip {
-    /// What the filter becomes: a route's id, "" for apps without an exit, or [`DIRECT`].
+    /// What the filter becomes: a route's id, "" for apps without an exit, [`DIRECT`] or [`BLOCK`].
     pub id: String,
     pub label: String,
     /// The route's colour; -1 for none.
     pub hue: i32,
     pub direct: bool,
+    pub block: bool,
     pub on: bool,
 }
 
@@ -148,32 +155,39 @@ pub struct AppRow {
     /// "Not set", in place of the route's mark, while the app has no exit (an empty profile's default); "" otherwise.
     pub unset: String,
     /// The route it goes out through, as its mark: the code, the colour (-1: Direct's), filled for the app's own
-    /// choice and outlined when it follows the default or another app, Direct's glyph.
+    /// choice and outlined when it follows the default or another app, Direct's or Block's glyph.
     pub code: String,
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
     pub hue: i32,
     pub filled: bool,
     pub direct: bool,
-    /// Beside the mark: "Runs as Firefox", "Default only", or "".
+    pub block: bool,
+    /// Beside the mark: "Runs as Firefox", "Default only", a route that no longer exists, or "".
     pub note: String,
     /// Today's data, "—" for none; "" while statistics are off.
     pub today: String,
 }
 
-/// A route the selected app can take: a tile in the panel, a row of its menu.
+/// Where the selected app or website can go: a tile in the panel, a row of the app's menu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteChoice {
-    /// The route's id, or [`DIRECT`].
+    /// The route's id, [`DIRECT`], [`BLOCK`], or "" to follow the default.
     pub id: String,
     pub name: String,
-    /// The tile's second line: "Default · Nord", the city or who carries it; "No VPN" for Direct.
+    /// The tile's second line: "Default · Nord", the city or who carries it; "No VPN" for Direct; "No traffic" for
+    /// Block; the default's name for Follow default.
     pub sub: String,
     /// The menu's words: the name, with "(default)" after the default route's.
     pub menu: String,
     pub code: String,
-    /// The route's colour; -1 for Direct.
+    /// Two slashes in its mark: it goes through another route first.
+    pub via: bool,
+    /// The route's colour; -1 for Direct and Block.
     pub hue: i32,
     pub direct: bool,
-    /// The app goes out through it now.
+    pub block: bool,
+    /// What the app chose; an app that chose nothing follows the default.
     pub on: bool,
 }
 
@@ -204,16 +218,19 @@ pub struct AppDetail {
     pub show_leader: String,
     /// It can only follow the default route: the engine can't tell its traffic apart.
     pub default_only: bool,
-    /// The routes it can take, the default's first, then Direct; none when it can't have its own.
+    /// What it can choose: Follow default, the routes of the profile shown (the default's first: a choice that stays when
+    /// the default changes), then Direct and Block; none when it can't have its own.
     pub choices: Vec<RouteChoice>,
+    /// It can go to a new route as well.
+    pub can_add: bool,
+    /// Why it has no other choice, or what Block means for it; "" else.
+    pub note: String,
     /// The apps that take its route.
     pub also: Vec<AlsoRow>,
     /// The switch for a Direct app's lookups, offered while unbraid's filter is set: its line, and its state.
     pub lookups: bool,
     pub lookups_sub: String,
     pub lookups_on: bool,
-    /// It has a route of its own, so Use the default route is offered.
-    pub own: bool,
     /// Today's data and where it went; "" while statistics are off.
     pub today: String,
 }
@@ -221,7 +238,7 @@ pub struct AppDetail {
 /// What the Apps page shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppsView {
-    /// The overline: "14 installed · 4 routed · 2 direct".
+    /// The overline: "14 installed · 4 routed · 2 direct · 1 blocked".
     pub counts: String,
     /// The installed apps may be read. Until then the page asks, and lists nothing.
     pub disclosed: bool,
@@ -241,10 +258,109 @@ pub struct AppsView {
     /// Statistics are recorded: the Today column, and today's data in the panel.
     pub stats: bool,
     pub rows: Vec<AppRow>,
+    /// With no rows, why ("" otherwise), and the button that brings apps back ("" for none): the system apps with
+    /// `empty_system`, else every exit's.
+    pub empty: String,
+    pub empty_action: String,
+    pub empty_system: bool,
     pub selected: String,
     /// The selected app's row, -1 when it has none.
     pub selected_index: i32,
     pub detail: AppDetail,
+}
+
+/// Why the list shows nothing, and the button that brings apps back ("" for none): `query` typed, `filter` the exit it
+/// is narrowed to by name, `hidden` matching system apps left out.
+fn empty_apps(query: &str, filter: Option<&str>, hidden: usize) -> (String, &'static str) {
+    match filter {
+        _ if hidden == 1 => ("1 system app matches. System apps are hidden.".into(), "Show system apps"),
+        _ if hidden > 1 => (format!("{hidden} system apps match. System apps are hidden."), "Show system apps"),
+        Some("") if query.is_empty() => ("Every app has a route.".into(), "Show all"),
+        Some(f) if query.is_empty() => (format!("No apps use {f}."), "Show all"),
+        Some("") => (format!("No apps match \"{query}\"."), "Show all"),
+        Some(f) => (format!("No apps on {f} match \"{query}\"."), "Show all"),
+        None if !query.is_empty() => (format!("No apps match \"{query}\"."), ""),
+        None => ("No apps".into(), ""),
+    }
+}
+
+/// What Block means for an app, where that isn't plain: what goes around the engine, or comes from another program.
+const BLOCK_NOTE: &str = "Block: this app can't connect to anything through unbraid while unbraid is connected. Devices \
+                          on your local network and another VPN's networks stay reachable, and names it asks the \
+                          system for may still be looked up. Paused or disconnected, unbraid blocks nothing.";
+
+/// The exit a list is narrowed to; one no longer `offered` (its route went) filters nothing.
+pub(super) fn narrowed<'a>(setup: &Setup, offered: &[&Route], filter: Option<&'a str>) -> Option<&'a str> {
+    filter.filter(|f| {
+        [DIRECT, BLOCK].contains(f)
+            || (f.is_empty() && setup.default_route.is_empty())
+            || offered.iter().any(|r| r.id == *f)
+    })
+}
+
+/// The exits' filters, `filter` the one on: the routes `offered`, Not set where it applies (`unset`), Direct and Block.
+pub(super) fn exits(offered: &[&Route], filter: Option<&str>, unset: bool) -> Vec<ExitChip> {
+    let chip = |id: &str, label: &str| ExitChip {
+        id: id.into(),
+        label: label.into(),
+        hue: -1,
+        direct: id == DIRECT,
+        block: id == BLOCK,
+        on: filter == Some(id),
+    };
+    let routes = offered.iter().map(|r| {
+        let code = r.code();
+        // Two routes with one country code are told apart by provider (NordVPN NL, Mullvad NL), or by name when that is
+        // the same too (two servers of the user's own, or two a provider's routes are pinned to).
+        let alike: Vec<_> = offered.iter().filter(|o| o.id != r.id && o.code() == code).collect();
+        let label = if alike.is_empty() {
+            code
+        } else if alike.iter().any(|o| o.source() == r.source()) {
+            format!("{code} · {}", r.choice_name())
+        } else {
+            format!("{code} · {}", r.source())
+        };
+        ExitChip { hue: r.hue, ..chip(&r.id, &label) }
+    });
+    routes.chain(unset.then(|| chip("", "Not set"))).chain([chip(DIRECT, "Direct"), chip(BLOCK, "Block")]).collect()
+}
+
+/// What an app or a website can be given, `on` what it has: the routes `offered`, the default's first, then Direct and
+/// Block.
+pub(super) fn choices(setup: &Setup, offered: &[&Route], on: Option<&str>) -> Vec<RouteChoice> {
+    let mut routes = offered.to_vec();
+    routes.sort_by_key(|r| r.id != setup.default_route);
+    let routes = routes.into_iter().map(|r| {
+        let default = r.id == setup.default_route;
+        RouteChoice {
+            id: r.id.clone(),
+            name: r.choice_name(),
+            sub: if default {
+                format!("Default · {}", r.source())
+            } else {
+                r.loc.city.clone().unwrap_or_else(|| r.source())
+            },
+            menu: if default { format!("{} (default)", r.choice_name()) } else { r.choice_name() },
+            code: r.code(),
+            via: r.via.is_some(),
+            hue: r.hue,
+            on: on == Some(&r.id),
+            ..RouteChoice::default()
+        }
+    });
+    let built_in = [(DIRECT, "Direct", "No VPN"), (BLOCK, "Block", "No traffic")].map(|(id, name, sub)| RouteChoice {
+        id: id.into(),
+        name: name.into(),
+        sub: sub.into(),
+        menu: name.into(),
+        code: String::new(),
+        via: false,
+        hue: -1,
+        direct: id == DIRECT,
+        block: id == BLOCK,
+        on: on == Some(id),
+    });
+    routes.chain(built_in).collect()
 }
 
 /// The page: `apps` as `setup` routes them (the profile shown, `viewing`, or the one in use for none), each app's data
@@ -262,12 +378,12 @@ pub fn view(
     let stats = setup.prefs.stats;
     let draft = viewing.is_some() && viewing != setup.profile.as_deref();
     let place = |a: &AppInfo| setup.route_of(a.follows(setup).unwrap_or(&a.pkg));
-    let name_of = |id: &str| {
-        setup.route(Some(id)).map_or_else(|| if id == DIRECT { "Direct".into() } else { String::new() }, Route::name)
-    };
+    let name_of = |id: &str| if id.is_empty() { String::new() } else { setup.route_name(id) };
     let label_of = |key: &str| apps.iter().find(|a| a.pkg == key).map_or(key, |a| a.label.as_str()).to_string();
-    let direct = apps.iter().filter(|a| setup.apps.get(&a.pkg).is_some_and(|r| r == DIRECT)).count();
-    let routed = apps.iter().filter(|a| setup.apps.contains_key(&a.pkg)).count() - direct;
+    let on = |id: &str| apps.iter().filter(|a| setup.apps.get(&a.pkg).is_some_and(|r| r == id)).count();
+    let (direct, blocked) = (on(DIRECT), on(BLOCK));
+    let routed = apps.iter().filter(|a| setup.apps.contains_key(&a.pkg)).count() - direct - blocked;
+    let blocked = if blocked > 0 { format!(" · {blocked} blocked") } else { String::new() };
 
     let (editing, editing_hint, back_label, use_label) = match viewing.filter(|_| draft) {
         Some(v) => (
@@ -282,37 +398,10 @@ pub fn view(
         None => Default::default(),
     };
 
-    let filter = table.filter.as_deref();
-    let mut chips: Vec<ExitChip> = setup
-        .routes
-        .iter()
-        .map(|r| {
-            let code = r.code();
-            // Two routes with one country code (NordVPN NL, Mullvad NL) are told apart by provider.
-            let label = if setup.routes.iter().filter(|o| o.code() == code).count() > 1 {
-                format!("{code} · {}", r.source())
-            } else {
-                code
-            };
-            ExitChip { id: r.id.clone(), label, hue: r.hue, direct: false, on: filter == Some(r.id.as_str()) }
-        })
-        .collect();
-    if setup.default_route.is_empty() {
-        chips.push(ExitChip {
-            id: String::new(),
-            label: "Not set".into(),
-            hue: -1,
-            direct: false,
-            on: filter == Some(""),
-        });
-    }
-    chips.push(ExitChip {
-        id: DIRECT.into(),
-        label: "Direct".into(),
-        hue: -1,
-        direct: true,
-        on: filter == Some(DIRECT),
-    });
+    // Only the routes the profile shown lists: another one's would be added to it by a choice here.
+    let offered = setup.offered(viewing);
+    let filter = narrowed(setup, &offered, table.filter.as_deref());
+    let chips = exits(&offered, filter, setup.default_route.is_empty());
 
     let heads = Sort::ALL
         .into_iter()
@@ -333,16 +422,20 @@ pub fn view(
         .collect();
 
     let query = table.query.trim().to_lowercase();
-    let shown: Vec<&AppInfo> = apps
+    let (shown, hidden): (Vec<&AppInfo>, Vec<&AppInfo>) = apps
         .iter()
         .filter(|a| {
-            (table.system || !a.system || setup.apps.contains_key(&a.pkg))
-                && filter.is_none_or(|f| place(a) == f)
+            filter.is_none_or(|f| place(a) == f)
                 && (query.is_empty()
                     || a.label.to_lowercase().contains(&query)
                     || a.pkg.to_lowercase().contains(&query))
         })
-        .collect();
+        .partition(|a| table.system || !a.system || setup.apps.contains_key(&a.pkg));
+    let (empty, empty_action) = if shown.is_empty() {
+        empty_apps(table.query.trim(), filter.map(name_of).as_deref(), hidden.len())
+    } else {
+        Default::default()
+    };
     let keys: Vec<_> = shown
         .iter()
         .map(|a| {
@@ -372,6 +465,9 @@ pub fn view(
             let note = match follows {
                 Some(o) => format!("Runs as {}", label_of(o)),
                 None if !a.routable => "Default only".into(),
+                None if route.is_none() && ![DIRECT, BLOCK, ""].contains(&current.as_str()) => {
+                    setup.route_name(&current)
+                }
                 None => String::new(),
             };
             AppRow {
@@ -381,9 +477,11 @@ pub fn view(
                 kind: a.kind.into(),
                 unset,
                 code: route.map_or_else(|| "··".into(), Route::code),
+                via: route.is_some_and(|r| r.via.is_some()),
                 hue: route.map_or(-1, |r| r.hue),
                 filled: setup.apps.contains_key(&a.pkg),
                 direct: current == DIRECT,
+                block: current == BLOCK,
                 note,
                 today: if stats {
                     today.get(&a.pkg).map_or_else(|| "—".into(), |b| bytes_text(*b))
@@ -411,10 +509,11 @@ pub fn view(
             default_only: follows.is_none() && !a.routable,
             today: match today.get(&a.pkg) {
                 _ if !stats => String::new(),
+                Some(b) if current == BLOCK => bytes_text(*b),
                 Some(b) => {
                     let to = setup.route(Some(&current)).map_or_else(
                         || if current == DIRECT { "your own connection".into() } else { "the default route".into() },
-                        Route::name,
+                        Route::choice_name,
                     );
                     format!("{} through {to}", bytes_text(*b))
                 }
@@ -429,38 +528,28 @@ pub fn view(
             d.show_leader = format!("Show {o}");
         }
         if own_route {
-            let mut tiles: Vec<&Route> = setup.routes.iter().collect();
-            tiles.sort_by_key(|r| r.id != setup.default_route);
-            d.choices = tiles
-                .into_iter()
-                .map(|r| {
-                    let default = r.id == setup.default_route;
-                    RouteChoice {
-                        id: r.id.clone(),
-                        name: r.name(),
-                        sub: if default {
-                            format!("Default · {}", r.source())
-                        } else {
-                            r.loc.city.clone().unwrap_or_else(|| r.source())
-                        },
-                        menu: if default { format!("{} (default)", r.name()) } else { r.name() },
-                        code: r.code(),
-                        hue: r.hue,
-                        direct: false,
-                        on: current == r.id,
-                    }
-                })
-                .collect();
-            d.choices.push(RouteChoice {
-                id: DIRECT.into(),
-                name: "Direct".into(),
-                sub: "No VPN".into(),
-                menu: "Direct".into(),
-                code: String::new(),
-                hue: -1,
-                direct: true,
-                on: current == DIRECT,
-            });
+            let default = setup.route(Some(&setup.default_route));
+            let to = name_of(&setup.default_route);
+            d.choices = vec![RouteChoice {
+                id: String::new(),
+                name: "Follow default".into(),
+                menu: if to.is_empty() { "Follow default".into() } else { format!("Follow default ({to})") },
+                sub: if to.is_empty() { "Not set yet".into() } else { to },
+                code: default.map_or_else(|| "··".into(), Route::code),
+                via: default.is_some_and(|r| r.via.is_some()),
+                hue: default.map_or(-1, |r| r.hue),
+                direct: setup.default_route == DIRECT,
+                block: false,
+                on: explicit.is_none(),
+            }];
+            d.choices.extend(choices(setup, &offered, explicit.map(String::as_str)));
+            d.note = if current == BLOCK { BLOCK_NOTE.into() } else { String::new() };
+            d.can_add = true;
+            if let Some(why) = setup.stays_direct(&a.pkg) {
+                d.can_add = false;
+                d.choices.retain(|c| c.id == DIRECT);
+                d.note = why;
+            }
             d.also = apps
                 .iter()
                 .filter(|f| f.follows(setup) == Some(a.pkg.as_str()))
@@ -484,13 +573,12 @@ pub fn view(
                     format!("Outside {APP}, with the computer's DNS")
                 };
             }
-            d.own = explicit.is_some();
         }
         d
     });
 
     AppsView {
-        counts: format!("{} installed · {routed} routed · {direct} direct", apps.len()),
+        counts: format!("{} installed · {routed} routed · {direct} direct{blocked}", apps.len()),
         disclosed,
         editing,
         editing_hint,
@@ -503,6 +591,9 @@ pub fn view(
         heads,
         stats,
         rows,
+        empty,
+        empty_system: !hidden.is_empty(),
+        empty_action: empty_action.into(),
         selected,
         selected_index,
         detail: detail.unwrap_or_default(),
@@ -529,7 +620,7 @@ fn letter(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Filter, Location, Profile, WgPeer};
+    use crate::model::{Filter, Location, OwnServer, Profile, Server, Socks5Profile, WgPeer};
 
     const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 
@@ -565,6 +656,7 @@ mod tests {
                 Profile::with_apps("Work", "nl", &[("firefox-private", "it")]),
                 Profile::with_apps("Home", "nl", &[("firefox", "us")]),
             ],
+            added: vec!["lab".into()],
             ..Setup::default()
         };
         for (k, v) in [
@@ -725,7 +817,7 @@ mod tests {
         assert_eq!(("Sort by Name", true), (v.heads[0].label.as_str(), v.heads[0].on));
         assert!(v.all && !v.system && v.disclosed && v.stats);
         assert_eq!(
-            vec!["NL", "US", "IT", "WG", "Direct"],
+            vec!["NL", "US", "IT", "WG", "Direct", "Block"],
             v.chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>()
         );
         assert_eq!((3, true), (v.chips[3].hue, v.chips[4].direct));
@@ -757,7 +849,7 @@ mod tests {
                 ("firefox", "Takes Firefox's route", "Show Firefox"),
                 (d.leader.as_str(), d.leader_menu.as_str(), d.show_leader.as_str())
             );
-            assert!(d.choices.is_empty() && !d.own && !d.default_only);
+            assert!(d.choices.is_empty() && !d.default_only);
             assert_eq!("No traffic yet today", d.today);
         }
         let firefox = page(&selected("firefox")).detail;
@@ -771,15 +863,38 @@ mod tests {
         assert_eq!("25 MB through United States", firefox.today);
     }
 
+    /// The program that runs a proxy stays on Direct: nothing else to choose, and why.
+    #[test]
+    fn the_program_of_a_proxy_stays_on_direct() {
+        let mut s = setup();
+        let p =
+            Socks5Profile { name: "Tunnel".into(), port: 1080, program: Some("firefox".into()), ..Default::default() };
+        s.servers = vec![OwnServer {
+            id: "p".into(),
+            wg: None,
+            ovpn: None,
+            ss: None,
+            forti: None,
+            socks5: Some(p),
+            keyless: false,
+        }];
+        s.apps.insert("firefox".into(), DIRECT.into());
+        let d = view(&apps(), &s, None, true, &today(), &selected("firefox"), program).detail;
+        assert_eq!(vec![(DIRECT, true)], d.choices.iter().map(|c| (c.id.as_str(), c.on)).collect::<Vec<_>>());
+        assert_eq!("It runs Tunnel, a proxy server, so it stays on Direct.", d.note);
+        assert!(!d.can_add);
+        assert!(view(&apps(), &s, None, true, &today(), &selected("discord"), program).detail.can_add);
+    }
+
     /// A script, an interpreter or an AppImage only follows the default route: no choices, in the panel or the menu.
     #[test]
     fn an_app_that_cannot_be_told_apart_follows_the_default() {
         let d = page(&selected("org.example.Tool")).detail;
-        assert!(d.default_only && d.choices.is_empty() && d.leader.is_empty() && !d.own);
+        assert!(d.default_only && d.choices.is_empty() && d.leader.is_empty());
         assert_eq!("/tmp/unbraid-ui-test/opt/org.example.Tool/org.example.Tool", d.copy);
     }
 
-    /// The routes to choose, the default's first, then Direct; the one in use checked, the default route's offered back.
+    /// What to choose: Follow default, the routes with the default's first, then Direct; what the app chose checked.
     #[test]
     fn the_panel_and_the_menu_offer_every_route() {
         let d = page(&selected("spotify")).detail;
@@ -787,29 +902,34 @@ mod tests {
             d.choices.iter().map(|c| (c.id.as_str(), c.name.as_str(), c.sub.as_str(), c.menu.as_str(), c.on)).collect();
         assert_eq!(
             vec![
+                ("", "Follow default", "Netherlands", "Follow default (Netherlands)", false),
                 ("nl", "Netherlands", "Default · Nord", "Netherlands (default)", false),
                 ("us", "United States", "Nord", "United States", false),
                 ("it", "Italy", "Nord", "Italy", true),
                 ("lab", "Home lab", "WireGuard", "Home lab", false),
                 (DIRECT, "Direct", "No VPN", "Direct", false),
+                (BLOCK, "Block", "No traffic", "Block", false),
             ],
             tiles
         );
         assert_eq!(
             ("WG", 3, -1, true),
-            (d.choices[3].code.as_str(), d.choices[3].hue, d.choices[4].hue, d.choices[4].direct)
+            (d.choices[4].code.as_str(), d.choices[4].hue, d.choices[5].hue, d.choices[5].direct)
         );
         assert_eq!(
             ("Spotify", "S", "/tmp/unbraid-ui-test/opt/spotify/spotify"),
             (d.label.as_str(), d.letter.as_str(), d.program.as_str())
         );
         assert_eq!("/tmp/unbraid-ui-test/opt/spotify/spotify", d.copy);
-        assert!(d.own && d.also.is_empty() && !d.lookups);
+        assert!(d.also.is_empty() && !d.lookups);
         assert_eq!("10 MB through Italy", d.today);
         let v = page(&selected("spotify"));
         assert_eq!((9, "spotify"), (v.selected_index, v.selected.as_str()));
         let chromium = page(&selected("chromium")).detail;
-        assert!(!chromium.own, "it follows the default route: nothing to go back to");
+        let on = |d: &AppDetail| {
+            d.choices.iter().filter(|c| c.on).map(|c| (c.id.clone(), c.code.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(vec![(String::new(), "NL".to_string())], on(&chromium), "it follows the default route");
         assert_eq!("16 MB through Netherlands", chromium.today);
         let terminal = page(&selected("org.gnome.Terminal")).detail;
         assert_eq!("No traffic yet today", terminal.today);
@@ -819,6 +939,88 @@ mod tests {
             (unknown.program.as_str(), unknown.copy.as_str()),
             "no program known: its key, and nothing to copy"
         );
+    }
+
+    /// An app on Block counts as blocked, not as routed, wears Block's mark, and its panel says what still gets through.
+    #[test]
+    fn a_blocked_app_says_so() {
+        let mut s = setup();
+        s.apps.insert("firefox".into(), BLOCK.into());
+        let at = |t: &Table| view(&apps(), &s, None, true, &today(), t, program);
+        let v = at(&selected("firefox"));
+        assert_eq!("15 installed · 3 routed · 2 direct · 1 blocked", v.counts);
+        let r = row(&v, "firefox");
+        assert_eq!((true, false, true, ""), (r.block, r.direct, r.filled, r.note.as_str()));
+        assert!(row(&v, "firefox-private").block, "one that runs as it is blocked with it");
+        assert_eq!(vec![BLOCK], v.detail.choices.iter().filter(|c| c.on).map(|c| c.id.as_str()).collect::<Vec<_>>());
+        assert!(v.detail.choices.last().unwrap().block);
+        assert!(v.detail.note.contains("names it asks the system for may still be looked up"), "{}", v.detail.note);
+        assert_eq!("", at(&selected("spotify")).detail.note);
+        let blocked = at(&Table { filter: Some(BLOCK.into()), ..Table::default() });
+        assert_eq!(vec!["alacarte-made-1", "firefox", "firefox-private"], keys(&blocked));
+        assert!(blocked.chips.last().unwrap().on);
+    }
+
+    /// The default's own route is a choice too: it stays when the default changes, so it isn't Follow default.
+    #[test]
+    fn choosing_the_default_route_is_not_following_it() {
+        let detail = |s: &Setup| view(&apps(), s, None, true, &today(), &selected("spotify"), program).detail;
+        let on = |s: &Setup| detail(s).choices.iter().filter(|c| c.on).map(|c| c.id.clone()).collect::<Vec<_>>();
+        let mut s = setup();
+        s.apps.insert("spotify".into(), "nl".into());
+        assert_eq!(vec!["nl"], on(&s));
+        s.apps.shift_remove("spotify");
+        assert_eq!(vec![""], on(&s));
+        // With Direct as the default, Follow default says so, and Direct is still a choice of its own.
+        s.default_route = DIRECT.into();
+        let d = detail(&s);
+        assert_eq!(("Direct", true, true), (d.choices[0].sub.as_str(), d.choices[0].direct, d.choices[0].on));
+        assert!(!d.choices.iter().any(|c| c.id == DIRECT && c.on));
+        s.default_route = String::new();
+        let follow = detail(&s).choices[0].clone();
+        assert_eq!(("Not set yet", "Follow default"), (follow.sub.as_str(), follow.menu.as_str()));
+    }
+
+    /// The chips and the choices are the shown profile's routes only.
+    #[test]
+    fn only_the_shown_profiles_routes_are_offered() {
+        let s = setup();
+        let ids = |v: &AppsView| v.chips.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let at = |name: &str, t: &Table| view(&apps(), &s.view_as(Some(name)), Some(name), true, &today(), t, program);
+        let work = at("Work", &selected("spotify"));
+        assert_eq!(vec!["nl", "it", DIRECT, BLOCK], ids(&work));
+        assert_eq!(
+            vec!["", "nl", "it", DIRECT, BLOCK],
+            work.detail.choices.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(vec!["nl", "us", DIRECT, BLOCK], ids(&at("Home", &Table::default())));
+        // A filter by an exit that isn't offered any more hides nothing.
+        let stale = at("Work", &Table { filter: Some("us".into()), ..Table::default() });
+        assert!(stale.all && stale.rows.len() == 15);
+    }
+
+    /// An empty list says why, and offers what brings apps back.
+    #[test]
+    fn an_empty_list_says_why() {
+        let mut listed = apps();
+        listed.push(AppInfo { system: true, ..app("nm-applet", "Network") });
+        let at = |query: &str, filter: Option<&str>| {
+            let t = Table { query: query.into(), filter: filter.map(str::to_string), ..Table::default() };
+            let v = view(&listed, &setup(), None, true, &today(), &t, program);
+            (v.empty, v.empty_action, v.empty_system)
+        };
+        let says = |text: &str, action: &str, system: bool| (text.to_string(), action.to_string(), system);
+        assert_eq!(says("", "", true), at("", None), "nothing to say while apps show");
+        assert_eq!(says("No apps use Home lab.", "Show all", false), at("", Some("lab")));
+        assert_eq!(says("No apps on Italy match \"fire\".", "Show all", false), at(" fire ", Some("it")));
+        assert_eq!(says("No apps match \"zzz\".", "", false), at("zzz", None));
+        assert_eq!(
+            says("1 system app matches. System apps are hidden.", "Show system apps", true),
+            at("network", None)
+        );
+        assert_eq!("2 system apps match. System apps are hidden.", empty_apps("", None, 2).0);
+        assert_eq!(("No apps".to_string(), ""), empty_apps("", None, 0));
+        assert_eq!(("Every app has a route.".to_string(), "Show all"), empty_apps("", Some(""), 0));
     }
 
     /// A Direct app's lookups go through unbraid's filter or around it, while one is set and the profile in use is shown.
@@ -935,22 +1137,56 @@ mod tests {
         assert!(keys(&v).contains(&"nm-applet") && v.system);
     }
 
-    /// Routes with one code are told apart by provider; an empty profile's apps have no exit, and a chip finds them.
+    /// Two routes pinned to servers of one country show the servers' names wherever one is chosen or named.
+    #[test]
+    fn pinned_routes_read_apart() {
+        let mut s = setup();
+        for (id, server) in [("nl", "nl1"), ("us", "nl2")] {
+            let r = s.routes.iter_mut().find(|r| r.id == id).unwrap();
+            let pinned = Some(Server { name: server.into(), ..Server::default() });
+            r.loc = Location { pinned, ..Location::country("nord", 153, "NL", "Netherlands") };
+        }
+        let table = |filter: Option<&str>| Table {
+            selected: Some("firefox".into()),
+            filter: filter.map(String::from),
+            query: filter.map_or("", |_| "zzz").into(),
+            ..Table::default()
+        };
+        let v = view(&apps(), &s, None, true, &HashMap::new(), &table(None), |_| None);
+        assert_eq!(["NL · nl1", "NL · nl2"], [&v.chips[0].label, &v.chips[1].label].map(String::as_str));
+        let chosen: Vec<_> = v.detail.choices.iter().take(3).map(|c| (c.name.as_str(), c.menu.as_str())).collect();
+        assert_eq!([("Follow default", "Follow default (nl1)"), ("nl1", "nl1 (default)"), ("nl2", "nl2")], chosen[..]);
+        let v = view(&apps(), &s, None, true, &HashMap::new(), &table(Some("us")), |_| None);
+        assert_eq!("No apps on nl2 match \"zzz\".", v.empty);
+    }
+
+    /// Routes with one code are told apart by provider, or by name when that is one too; an empty profile's apps have no exit, and a chip finds them.
     #[test]
     fn chips_and_marks_for_odd_setups() {
         let mut s = setup();
         s.routes.push(Route { hue: 4, ..Route::new("mnl", Location::country("mullvad", 153, "NL", "Netherlands")) });
+        s.added.push("mnl".into());
         let v = view(&apps(), &s, None, true, &today(), &Table::default(), program);
         assert_eq!(
-            vec!["NL · Nord", "US", "IT", "WG", "NL · Mullvad", "Direct"],
+            vec!["NL · Nord", "US", "IT", "WG", "NL · Mullvad", "Direct", "Block"],
             v.chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>()
         );
-        s.profiles.push(Profile::new("Travel", ""));
+        let mut two = s.clone();
+        two.routes.push(Route {
+            hue: 5,
+            wg: s.routes[3].wg.clone().map(|w| WgPeer { name: "Office".into(), ..w }),
+            ..Route::new("office", Location::default())
+        });
+        two.added.push("office".into());
+        let v2 = view(&apps(), &two, None, true, &today(), &Table::default(), program);
+        assert_eq!(("WG · Home lab", "WG · Office"), (v2.chips[3].label.as_str(), v2.chips[5].label.as_str()));
+        s.profiles
+            .push(Profile { added: s.routes.iter().map(|r| r.id.clone()).collect(), ..Profile::new("Travel", "") });
         let travel = s.view_as(Some("Travel"));
         let t = Table { filter: Some(String::new()), ..Table::default() };
         let v = view(&apps(), &travel, Some("Travel"), true, &today(), &t, program);
         assert_eq!(
-            vec!["NL · Nord", "US", "IT", "WG", "NL · Mullvad", "Not set", "Direct"],
+            vec!["NL · Nord", "US", "IT", "WG", "NL · Mullvad", "Not set", "Direct", "Block"],
             v.chips.iter().map(|c| c.label.as_str()).collect::<Vec<_>>()
         );
         assert!(v.chips[5].on && v.chips[5].hue == -1);
@@ -962,11 +1198,10 @@ mod tests {
         );
         s.apps.insert("chromium".into(), "gone".into());
         let v = view(&apps(), &s, None, true, &today(), &Table::default(), program);
-        assert_eq!(
-            ("··", -1, false),
-            (row(&v, "chromium").code.as_str(), row(&v, "chromium").hue, row(&v, "chromium").direct),
-            "a route that no longer exists"
-        );
+        assert_eq!(("··", -1, false, "A route that no longer exists"), {
+            let r = row(&v, "chromium");
+            (r.code.as_str(), r.hue, r.direct, r.note.as_str())
+        });
     }
 
     /// Showing a profile not in use says so, and how to go back or use it.
@@ -994,7 +1229,8 @@ mod tests {
     #[test]
     fn the_arrow_keys_walk_the_table() {
         let mut t = Table::default();
-        let rows = page(&t).rows;
+        let v = page(&t);
+        let rows = keys(&v);
         t.step(&rows, 1);
         assert_eq!(Some("alacarte-made-1"), t.selected.as_deref());
         t.step(&rows, -1);
@@ -1030,6 +1266,11 @@ mod tests {
         t.filter = Some(DIRECT.into());
         t.added("/usr/bin/true");
         assert_eq!(Table { selected: Some("/usr/bin/true".into()), ..Table::default() }, t);
+        // Another page: only the selection goes.
+        t = Table { query: "fire".into(), filter: Some("us".into()), system: true, down: true, ..t };
+        let kept = Table { selected: None, ..t.clone() };
+        t.left();
+        assert_eq!(kept, t);
     }
 
     /// Data reads as on the Stats page, rounded half up.

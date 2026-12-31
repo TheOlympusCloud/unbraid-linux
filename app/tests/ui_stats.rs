@@ -11,6 +11,7 @@ use slint::platform::WindowEvent;
 use slint::{ComponentHandle, ModelRc, Rgb8Pixel, SharedString, VecModel};
 use unbraid::model::{Location, Prefs, Route, Server, Setup, WgPeer};
 use unbraid::ndt7::{self, Ping};
+use unbraid::providers::Quality;
 use unbraid::speed_test::{self, All, Leg, Phase as Stage, Run};
 use unbraid::stats::{self, Bytes, Live, Test};
 use unbraid::ui::stats::{self as logic, Data, Inputs, Period, SpeedInputs};
@@ -21,12 +22,14 @@ slint::slint! {
     import { StatsScreen, StatsPage } from "../ui/stats.slint";
     import { Ink } from "../ui/theme.slint";
     import { Motion } from "../ui/motion.slint";
-    export { StatsPage, Ink, Motion }
-    export { NumPart, Part, Legend, Share, SpeedBar, AppBar, ExitBar, HubView, UsageView, LiveRow, LiveView, Named, Segment, Lane, Pill, FlowRow, FlowsView, Fact, JournalView, TunnelRow, TunnelsView, ServerRow, TunnelView, Member, HistoryRow, HistoryView, OffView, ChartPart, ChartSeries, DaySpan, MonthMark } from "../ui/stats.slint";
+    import { Charts } from "../ui/charts.slint";
+    export { StatsPage, Ink, Motion, Charts }
+    export { NumPart, Part, Legend, Share, SpeedBar, AppBar, ExitBar, HubView, UsageView, LiveRow, LiveView, Named, Segment, Lane, Pill, FlowRow, FlowsView, Fact, JournalView, TunnelRow, TunnelsView, ServerRow, TunnelView, Member, HistoryRow, HistoryView, OffView, QualityView, ChartPart, ChartSeries, DaySpan, MonthMark } from "../ui/stats.slint";
     export { Choice, SpeedCard, Gauge, GoButton, ServerCard, LegBar, LegResult, LegPick, Decision, Together, SpeedView } from "../ui/stats.slint";
 
     // The window as it will be: the sidebar, then the page.
     export component Shot inherits Window {
+        in property <string> version;
         in property <bool> wide: true;
         in property <[ProfileChip]> chips: [{ name: "Work" }, { name: "Home" }];
         background: Ink.ground;
@@ -34,7 +37,7 @@ slint::slint! {
             Sidebar {
                 wide: root.wide;
                 current: 2;
-                version: "2.8.2";
+                version: root.version;
                 profiles: root.chips;
             }
             StatsScreen { }
@@ -83,7 +86,15 @@ fn columns(page: &StatsPage, v: &[Vec<logic::Part>]) -> ModelRc<ModelRc<ChartPar
 }
 
 fn go_button(g: &logic::GoButton) -> GoButton {
-    GoButton { text: s(&g.text), size: g.size, hue: g.hue, label: s(&g.label), working: g.working, bloom: g.bloom }
+    GoButton {
+        text: s(&g.text),
+        size: g.size,
+        hue: g.hue,
+        label: s(&g.label),
+        working: g.working,
+        bloom: g.bloom,
+        enabled: g.enabled,
+    }
 }
 
 fn gauge(g: &logic::Gauge) -> Gauge {
@@ -107,6 +118,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
     SpeedView {
         overline: s(&v.overline),
         empty: v.empty,
+        why: s(&v.why),
         all_chip: v.all_chip,
         all_on: v.all_on,
         all_hues: list(v.all_hues.clone()),
@@ -154,6 +166,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
                         hue: r.hue,
                         name: s(&r.name),
                         line: s(&r.line),
+                        share: s(&r.share),
                         failed: r.failed,
                         down: s(&r.down),
                         up: s(&r.up),
@@ -180,6 +193,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
             ),
             nodes: choices(&t.nodes),
             go: go_button(&t.go),
+            start_error: s(&t.start_error),
             note: s(&t.note),
             start: strings(&t.start),
             deciding: t.deciding,
@@ -211,6 +225,7 @@ fn speed_view(v: &logic::SpeedView) -> SpeedView {
 fn show(shot: &Shot, v: &logic::StatsView) {
     let page = StatsPage::get(shot);
     page.set_recording(v.recording);
+    page.set_ask_sites(s(&v.ask_sites));
     page.set_off(OffView {
         overline: s(&v.off.overline),
         title: s(&v.off.title),
@@ -219,8 +234,10 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         saved: v.off.saved,
     });
     page.set_loaded(v.loaded);
+    page.set_unread(v.unread);
     page.set_period(v.period);
     page.set_section(s(&v.section));
+    page.set_from(s(&v.from));
     page.set_back(s(&v.back));
     page.set_range(s(&v.range));
     page.set_labels(strings(&v.labels));
@@ -240,6 +257,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         spark: list(h.spark.clone()),
         week: nums(&h.week),
         week_hours: list(h.week_hours.clone()),
+        week_summary: s(&h.week_summary),
         today: h.today,
         tested: h.tested,
         best: s(&h.best),
@@ -248,6 +266,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         legend: list(h.legend.iter().map(|l| Legend { name: s(&l.name), hue: l.hue }).collect()),
         columns: columns(&page, &h.columns),
         summary: s(&h.summary),
+        sites: h.sites,
         apps: list(
             h.apps
                 .iter()
@@ -295,13 +314,21 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         rows: list(
             l.rows
                 .iter()
-                .map(|r| LiveRow { code: s(&r.code), hue: r.hue, name: s(&r.name), via: s(&r.via), now: num(&r.now) })
+                .map(|r| LiveRow {
+                    code: s(&r.code),
+                    hue: r.hue,
+                    name: s(&r.name),
+                    via: s(&r.via),
+                    spark: list(r.spark.clone()),
+                    line: s(&r.line),
+                })
                 .collect(),
         ),
     });
     let f = &v.flows;
     page.set_flows(FlowsView {
         sub: s(&f.sub),
+        sites: f.sites,
         empty: f.empty,
         share: list(f.share.iter().map(part).collect()),
         lanes: list(
@@ -334,6 +361,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
                 .iter()
                 .map(|r| FlowRow {
                     pkg: s(&r.pkg),
+                    site: r.site,
                     letter: s(&r.letter),
                     name: s(&r.name),
                     code: s(&r.code),
@@ -343,6 +371,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
                 })
                 .collect(),
         ),
+        none: s(&f.none),
         more: s(&f.more),
     });
     let j = &v.journal;
@@ -350,6 +379,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         week: nums(&j.week),
         sub: s(&j.sub),
         heat: list(j.heat.clone()),
+        heat_summary: s(&j.heat_summary),
         months: list(j.months.iter().map(|m| MonthMark { week: m.week, name: s(&m.name) }).collect()),
         index: j.index,
         day: j.day,
@@ -357,6 +387,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         has_prev: j.has_prev,
         has_next: j.has_next,
         spans: list(j.spans.iter().map(|x| DaySpan { from: x.from, to: x.to, paused: x.paused }).collect()),
+        ticks: list(j.ticks.clone()),
         summary: s(&j.summary),
         facts: list(j.facts.iter().map(|x| Fact { parts: nums(&x.parts), label: s(&x.label) }).collect()),
     });
@@ -391,6 +422,15 @@ fn show(shot: &Shot, v: &logic::StatsView) {
         best: s(&t.best),
         sub: s(&t.sub),
         servers: list(t.servers.iter().map(|x| ServerRow { name: s(&x.name), pct: s(&x.pct), frac: x.frac }).collect()),
+        quality: QualityView {
+            ask: s(&t.quality.ask),
+            offer: s(&t.quality.offer),
+            note: s(&t.quality.note),
+            label: s(&t.quality.label),
+            delay: list(t.quality.delay.clone()),
+            loss: list(t.quality.loss.clone()),
+            line: s(&t.quality.line),
+        },
     });
     page.set_speed(speed_view(&v.speed));
     page.set_mlab_consent(true);
@@ -412,6 +452,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
                     up: s(&r.up),
                     ping: s(&r.ping),
                     line: s(&r.line),
+                    label: s(&r.label),
                     members: list(
                         r.members
                             .iter()
@@ -422,6 +463,7 @@ fn show(shot: &Shot, v: &logic::StatsView) {
                                 down: s(&m.down),
                                 up: s(&m.up),
                                 ping: s(&m.ping),
+                                label: s(&m.label),
                             })
                             .collect(),
                     ),
@@ -443,7 +485,7 @@ fn set_up() -> Setup {
             Route { wg: Some(lab), hue: 3, ..Route::new("lab", Location::default()) },
         ],
         default_route: "nl".into(),
-        prefs: Prefs { stats: true, ..Prefs::default() },
+        prefs: Prefs { stats: true, stats_sites: Some(true), ..Prefs::default() },
         ..Setup::default()
     }
 }
@@ -457,7 +499,7 @@ fn now() -> NaiveDateTime {
 /// lighter at night; as the window reads it for `period`.
 fn week_of_traffic(s: &Setup, period: Period) -> Data {
     let now_ms = Local.from_local_datetime(&now()).earliest().expect("a local time").timestamp_millis();
-    let exit = |id: &str| stats::id_of(s.route(Some(id)).expect("a route"));
+    let exit = |id: &str| stats::id_in(id, s);
     let apps = [
         ("firefox", "us", 3e6, 60e6),
         ("spotify", "it", 1e6, 24e6),
@@ -519,6 +561,7 @@ fn stats_view(s: &Setup, data: &Data, period: Period, section: &str) -> logic::S
         vpn: VpnState::default(),
         tags: IndexMap::new(),
         live: Live::default(),
+        asked: None,
     }
     .view(period, section, None)
 }
@@ -530,6 +573,7 @@ struct World {
     vpn: VpnState,
     tags: IndexMap<String, String>,
     live: Live,
+    asked: Option<logic::Asked>,
 }
 
 impl World {
@@ -557,8 +601,9 @@ impl World {
             live: &self.live,
             labels: &labels(),
             has_data: true,
-            flows_exit: None,
+            flows_exit: Some(logic::opened(section).1).filter(|e| section.starts_with("flows:") && !e.is_empty()),
             flows_all: false,
+            asked: self.asked.as_ref(),
             journal_day,
             speed,
         })
@@ -599,7 +644,7 @@ fn test(at: i64, exit: &str, server: &str, down: f64, up: f64, ping: i32, run: (
 fn connected() -> World {
     let setup = set_up();
     let mut data = week_of_traffic(&setup, Period::Week);
-    let id = |r: &str| stats::id_of(setup.route(Some(r)).expect("a route"));
+    let id = |r: &str| stats::id_in(r, &setup);
     let (nl, us, it) = (id("nl"), id("us"), id("it"));
     let together = ms(10, 21, 0);
     data.tests = vec![
@@ -628,11 +673,9 @@ fn connected() -> World {
     let server = |name: &str, city: &str| Server {
         name: name.into(),
         host: format!("{name}.nordvpn.com"),
-        ip: String::new(),
-        public_key: String::new(),
         load: 9,
         city: city.into(),
-        country: String::new(),
+        ..Server::default()
     };
     let vpn = VpnState {
         phase: VpnPhase::On,
@@ -662,11 +705,12 @@ fn connected() -> World {
     };
     let live = Live { down_now: live.down.values().map(|s| s[59] as i64).sum(), ..live };
     let tags = ["nl", "us", "it"].iter().map(|r| (r.to_string(), r.to_string())).collect();
-    World { setup, data, vpn, tags, live }
+    World { setup, data, vpn, tags, live, asked: None }
 }
 
 fn shot_of(v: &logic::StatsView, light: bool, wide: bool) -> Shot {
     let shot = Shot::new().expect("create the window");
+    shot.set_version(env!("CARGO_PKG_VERSION").into());
     Ink::get(&shot).set_light(light);
     shot.set_wide(wide);
     show(&shot, v);
@@ -682,6 +726,8 @@ const GROUND: [u8; 3] = [0x0f, 0x12, 0x14];
 const SURFACE: [u8; 3] = [0x17, 0x1b, 0x1e];
 const SURFACE_TOP: [u8; 3] = [0x23, 0x2a, 0x2e];
 const ACCENT_CONTAINER: [u8; 3] = [0x3a, 0x2a, 0x1f];
+const ACCENT: [u8; 3] = [0xff, 0xa6, 0x6b];
+const GOOD: [u8; 3] = [0x8e, 0xe0, 0xa8];
 
 /// The hub, as approved: dark and light at the default size, and at the smallest window with the sidebar a rail.
 #[test]
@@ -732,9 +778,10 @@ fn sections() {
     headless();
     let dir = shots_dir();
     let w = connected();
-    let nl = stats::id_of(w.setup.route(Some("nl")).expect("a route"));
+    let nl = stats::id_in("nl", &w.setup);
     let tuesday = logic::epoch_day(NaiveDate::from_ymd_opt(2026, 11, 10).expect("a date"));
     let tunnel = format!("tunnel:{nl}");
+    let its_apps = format!("flows:{nl}");
     for (section, file, day) in [
         ("", "stats-connected.png", None),
         ("live", "stats-live.png", None),
@@ -742,6 +789,7 @@ fn sections() {
         ("journal", "stats-journal.png", Some(tuesday)),
         ("tunnels", "stats-tunnels.png", None),
         (tunnel.as_str(), "stats-tunnel.png", None),
+        (its_apps.as_str(), "stats-tunnel-flows.png", None),
         ("history", "stats-history.png", None),
     ] {
         let v = w.view(Period::Week, section, day);
@@ -751,7 +799,7 @@ fn sections() {
             assert_eq!(GROUND, at(&px, 1280, 1200, 400), "{file}: the ground beside the reading width");
         }
         if section == "live" {
-            assert_eq!("Now · 3 exits", v.live.overline);
+            assert_eq!("Now · 3 routes", v.live.overline);
             assert_eq!(SURFACE_TOP, at(&px, 1280, 700, 230), "{file}: the hero card");
         }
         if section == "journal" {
@@ -765,13 +813,91 @@ fn sections() {
                     .map(|f| f.parts.iter().map(|p| format!("{} {}", p.value, p.unit)).collect::<Vec<_>>().join(" "))
                     .collect::<Vec<_>>()
             );
-            assert_eq!("pauses · 25 m", v.journal.facts[2].label);
+            assert_eq!("pause · 25 m", v.journal.facts[2].label);
+            assert_eq!(GOOD, at(&px, 1280, 305, 626), "{file}: connected in the key");
+            assert_eq!(ACCENT, at(&px, 1280, 410, 637), "{file}: paused in the key");
+            let row = |y: u32, ink: [u8; 3]| (296..1116).filter(|x| at(&px, 1280, *x, y) == ink).count();
+            assert!((440..470).contains(&row(574, GOOD)), "{file}: 13 h 20 m of the track: {}", row(574, GOOD));
+            assert!((8..18).contains(&row(585, ACCENT)), "{file}: 25 m of the track: {}", row(585, ACCENT));
         }
         if section == "history" {
             assert_eq!("6 tests", v.history.overline);
             assert_eq!(3, v.history.rows[0].members.len(), "the combined run lists its exits");
         }
     }
+}
+
+/// Websites with a route of their own stand among the apps in Flows, with their own mark.
+#[test]
+fn websites_in_flows() {
+    headless();
+    let mut w = connected();
+    let exit = |id: &str| stats::id_in(id, &w.setup);
+    w.data.apps.extend([
+        ("site:video.example".into(), exit("it"), 900_000_000),
+        ("site:xn--bcher-kva.example".into(), exit("us"), 160_000_000),
+    ]);
+    w.data.apps.sort_by_key(|a| std::cmp::Reverse(a.2));
+    let v = w.view(Period::Week, "flows", None);
+    assert_eq!("6 apps and 2 websites into 3 routes · Direct traffic not shown", v.flows.sub);
+    render(&shot_of(&v, false, true), 1280, 1300, &shots_dir().join("stats-flows-websites.png"));
+    render(&shot_of(&v, true, true), 1280, 1300, &shots_dir().join("stats-flows-websites-light.png"));
+}
+
+/// A route through AirVPN offers to ask how its main server did, and then shows it.
+#[test]
+fn a_servers_measurements() {
+    headless();
+    let mut w = connected();
+    w.setup.routes.iter_mut().find(|r| r.id == "nl").expect("a route").loc.provider = "airvpn".into();
+    w.data.servers = vec![("Chara".into(), 820_000_000), ("Aladfar".into(), 310_000_000)];
+    let id = stats::id_in("nl", &w.setup);
+    let section = format!("tunnel:{id}");
+    let mut shown = |answer: Option<Option<Quality>>, asked: bool, file: &str| {
+        w.asked = asked.then(|| logic::Asked { id: id.clone(), server: "Chara".into(), answer });
+        let shot = shot_of(&w.view(Period::Week, &section, None), false, true);
+        render(&shot, 1280, 800, &shots_dir().join(file))
+    };
+    shown(None, false, "stats-server-ask.png");
+    shown(Some(None), true, "stats-server-no-answer.png");
+    let wave = |base: f64, k: f64| (0..168).map(|i| base + (f64::from(i) / k).sin().abs() * base).collect::<Vec<f64>>();
+    let q = Quality { delay: wave(2.0, 9.0), loss: wave(0.2, 23.0), days: 7 };
+    let px = shown(Some(Some(q)), true, "stats-server-measured.png");
+    let bad = px.iter().filter(|p| [p.r, p.g, p.b] == [0xFF, 0x8A, 0x80]).count();
+    assert!(bad > 100, "the packet loss is drawn: {bad} pixels of its colour");
+}
+
+/// Every calendar level is told apart, and a day with no time connected is outlined instead.
+#[test]
+fn calendar_levels_differ() {
+    headless();
+    let shot = Shot::new().expect("create the window");
+    shot.set_version(env!("CARGO_PKG_VERSION").into());
+    let alpha = |h: f32| Charts::get(&shot).invoke_heat_alpha(h);
+    assert_eq!(0.0, alpha(0.0));
+    let levels = [0.5, 2.0, 4.0, 8.0].map(alpha);
+    assert!(levels[0] > 0.0 && levels.windows(2).all(|l| l[1] - l[0] >= 0.15), "{levels:?}");
+}
+
+/// A file that can't be read is said where its figures would stand, and what needs no file still opens.
+#[test]
+fn an_unreadable_file_is_no_empty_one() {
+    headless();
+    let mut w = connected();
+    let missing = |w: &World, section: &str, file: &str| {
+        let v = w.view(Period::Week, section, None);
+        assert!(v.loaded, "{section}: a page, not a blank");
+        let shot = shot_of(&v, false, true);
+        render(&shot, 1280, 800, &shots_dir().join(file));
+        StatsPage::get(&shot).invoke_missing("No data".into()).to_string()
+    };
+    w.data = Data::default();
+    assert_eq!("No data", missing(&w, "", "stats-empty.png"));
+    w.data.unread = true;
+    for (section, file) in [("", "stats-unread.png"), ("journal", "stats-unread-journal.png")] {
+        assert_eq!("Couldn't read the statistics.", missing(&w, section, file));
+    }
+    assert!(!w.view(Period::Week, "speed", None).speed.empty, "connected: a speed test can still run");
 }
 
 /// Recording off with statistics kept: the page that offers them, and its consent sheet over the whole window.
@@ -790,11 +916,48 @@ fn off_and_consent() {
     // Turn back on asks first, in a sheet over the whole window; Esc closes it.
     click(&shot, 357.0, 444.0);
     let px = render(&shot, 1280, 800, &dir.join("stats-consent.png"));
-    assert!(near(at(&px, 1280, 640, 780), SURFACE), "the sheet: {:?}", at(&px, 1280, 640, 780));
+    whole_sheet(&px);
     shot.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
     shot.window().dispatch_event(WindowEvent::KeyReleased { text: slint::platform::Key::Escape.into() });
     let px = common::shoot(&shot, 1280, 800, std::time::Duration::from_secs(1));
     assert_eq!(GROUND, at(&px, 1280, 640, 780), "Esc closed the sheet");
+}
+
+/// Who had statistics on before they held websites is asked about those, once, on the hub; the rest stays as it was.
+#[test]
+fn websites_are_asked_about() {
+    headless();
+    let dir = shots_dir();
+    let mut s = set_up();
+    s.prefs.stats_sites = None;
+    let data = week_of_traffic(&s, Period::Week);
+    assert_ne!("", stats_view(&s, &data, Period::Week, "").ask_sites);
+    let v = stats_view(&s, &data, Period::Week, "");
+    render(&shot_of(&v, true, true), 1280, 800, &dir.join("stats-websites-light.png"));
+    render(&shot_of(&v, false, false), 880, 600, &dir.join("stats-websites-small.png"));
+    let longer = logic::StatsView { ask_sites: v.ask_sites.repeat(2), ..v.clone() };
+    let px = render(&shot_of(&longer, false, true), 1280, 800, &dir.join("stats-websites-long.png"));
+    assert_eq!((SURFACE, GROUND), (at(&px, 1280, 640, 230), at(&px, 1280, 640, 239)), "five lines");
+    let shot = shot_of(&v, false, true);
+    let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let heard = answers.clone();
+    StatsPage::get(&shot).on_sites_answered(move |yes| heard.borrow_mut().push(yes));
+    let px = render(&shot, 1280, 800, &dir.join("stats-websites.png"));
+    // The tiles start under the card, however many lines it has.
+    assert_eq!(GROUND, at(&px, 1280, 640, 185));
+    click(&shot, 1134.0, 151.0);
+    click(&shot, 1210.0, 151.0);
+    assert_eq!(vec![true, false], *answers.borrow());
+    for (on, sites) in [(true, Some(true)), (true, Some(false)), (false, None)] {
+        (s.prefs.stats, s.prefs.stats_sites) = (on, sites);
+        assert_eq!("", stats_view(&s, &data, Period::Week, "").ask_sites);
+    }
+}
+
+/// A sheet's last row, its buttons, and the 24 px under them are in the window, however many lines its texts wrap to.
+fn whole_sheet(px: &[Rgb8Pixel]) {
+    let (yes, under) = (at(px, 1280, 910, 750), at(px, 1280, 640, 788));
+    assert!(near(yes, ACCENT) && near(under, SURFACE), "the button {yes:?}, under it {under:?}");
 }
 
 fn click(shot: &Shot, x: f32, y: f32) {
@@ -842,8 +1005,9 @@ fn combined(phase: Stage, legs: Vec<Leg>) -> All {
         down: None,
         up: None,
         elapsed_ms: 7_200,
-        window_ms: 9_400,
+        window_ms: 8_000,
         error: None,
+        download_bytes: IndexMap::new(),
     }
 }
 
@@ -873,6 +1037,7 @@ fn speed() {
     let all_done = All {
         down: Some(1_284_000_000),
         up: Some(302_000_000),
+        download_bytes: [("nl", 611), ("us", 402), ("it", 270)].map(|(id, mb)| (id.to_string(), mb * 1_000_000)).into(),
         ..combined(
             Stage::Done,
             vec![
@@ -935,8 +1100,14 @@ fn speed() {
                     v.speed.together.note.ends_with("restarts for a moment before and after."),
                     "the Home lab route has no apps"
                 );
+                // The first GO asks about M-Lab before anything is sent.
+                StatsPage::get(&shot).set_mlab_consent(false);
+                click(&shot, 706.0, 660.0);
+                whole_sheet(&render(&shot, 1280, 800, &dir.join("stats-mlab.png")));
             }
-            "stats-speed-all-done.png" => assert_eq!("3 exits, same 9 s", v.speed.together.window),
+            "stats-speed-all-done.png" => {
+                assert_eq!("Download share · 3 routes together for 8.0 s", v.speed.together.window)
+            }
             "stats-speed-deciding.png" => {
                 assert_eq!(
                     vec!["lab"],
@@ -944,7 +1115,7 @@ fn speed() {
                     "an exit without a server at home goes via the nearest one"
                 );
                 assert_eq!("Start 3 together", v.speed.together.yes);
-                assert!(near(at(&px, 1280, 900, 460), SURFACE), "the sheet over the page");
+                whole_sheet(&px);
             }
             _ => {}
         }

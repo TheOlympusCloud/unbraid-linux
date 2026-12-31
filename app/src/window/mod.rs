@@ -5,23 +5,31 @@
 slint::include_modules!();
 
 mod apps;
+mod backup;
 mod intro;
 mod keys;
 mod picker;
+mod recovery;
 mod routes;
 mod settings;
 mod sign_in;
 mod start;
 mod stats;
+mod websites;
 
 pub use keys::{Ask, keys};
 
 use crate::desktop_settings as ds;
 use crate::instance::{self, Args};
+use crate::let_out::NbPage;
 use crate::model::Setup;
+use crate::nb_sign_in::State as NbState;
+use crate::ts_login::{Check, SignIn, Verdict};
+use crate::ui::settings::AwaitedLink;
+use crate::ui::settings::backup::Step;
 use crate::ui::{Ui, tour};
 use crate::vpn::{self, VpnState};
-use crate::{APP, VERSION_NAME, app, cli, desktop, stats as recorded, tray};
+use crate::{APP, VERSION_NAME, app, cli, desktop, let_out, stats as recorded, tray};
 use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{
     CloseRequestResponse, ComponentHandle, Global, LogicalPosition, LogicalSize, ModelRc, SharedString, VecModel,
@@ -31,7 +39,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The sidebar's pages, by index.
 pub const ROUTES: usize = 0;
@@ -61,11 +69,32 @@ pub struct State {
     /// It was on at a redraw, and no redraw has seen it off since ([`ds::quits_when_hidden`]).
     pub was_on: bool,
     /// A Tailscale sign-in link to ask about (a host other than the control server's), or one refused.
-    pub ts: Option<crate::ts_login::Check>,
+    pub ts: Option<Check>,
+    /// A Tailscale sign-in in the browser that waits for its link.
+    pub ts_link: Option<AwaitedLink>,
+    /// Where a browser's way out for that sign-in stands.
+    pub ts_way: TsWay,
+    /// A NetBird sign-in link to ask about, or one refused.
+    pub nb: Option<Check>,
+    /// Asks to let this browser connect directly, to open this NetBird link.
+    pub nb_way: Option<(Check, String)>,
     /// The page last shown, to let it go when another shows.
     pub shown: Option<usize>,
     /// What showed at the last redraw, pages and dialogs: when it changes, the window's keys get the focus back.
-    pub layer: (i32, usize, bool, i32, bool, bool),
+    pub layer: (i32, usize, bool, i32, bool, bool, (bool, bool)),
+}
+
+/// A browser's way out for a Tailscale sign-in ([`crate::let_out`]), from the question to its new link.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum TsWay {
+    #[default]
+    None,
+    /// Asks to let this browser connect directly, to open this link.
+    Ask(Check, String),
+    /// The user said yes: the engine starts again, and Tailscale then gives a new link.
+    Asked,
+    /// It gave none in time.
+    Failed,
 }
 
 /// The window, its model, and each page's own state.
@@ -75,8 +104,10 @@ pub struct Win {
     pub s: RefCell<State>,
     routes: RefCell<routes::Glue>,
     apps: RefCell<apps::Glue>,
+    websites: RefCell<websites::Glue>,
     stats: RefCell<stats::Glue>,
     settings: RefCell<settings::Glue>,
+    backup: RefCell<backup::Glue>,
     picker: RefCell<picker::Glue>,
     sign_in: RefCell<sign_in::Glue>,
     start: RefCell<start::Glue>,
@@ -127,6 +158,12 @@ pub fn poke() {
     }
 }
 
+/// [`poke`] once `wait` is over. The toolkit counts whole milliseconds, so its timer can come up to one too early: the
+/// window would find nothing over yet, and show it only at the next change.
+fn poke_after(wait: Duration) {
+    slint::Timer::single_shot(wait + Duration::from_millis(1), poke);
+}
+
 fn drain() {
     if DIRTY.swap(false, Ordering::SeqCst) {
         with(|win| {
@@ -167,8 +204,10 @@ pub fn open() -> Rc<Win> {
         s: RefCell::default(),
         routes: RefCell::default(),
         apps: RefCell::default(),
+        websites: RefCell::default(),
         stats: RefCell::default(),
         settings: RefCell::default(),
+        backup: RefCell::default(),
         picker: RefCell::default(),
         sign_in: RefCell::default(),
         start: RefCell::default(),
@@ -181,11 +220,20 @@ pub fn open() -> Rc<Win> {
     win.wire();
     routes::wire(&win.w);
     apps::wire(&win.w);
+    websites::wire(&win.w);
     stats::wire(&win.w);
     settings::wire(&win.w);
+    backup::wire(&win.w);
     picker::wire(&win.w);
     sign_in::wire(&win.w);
     start::wire(&win.w);
+    recovery::wire(&win.w);
+    // An open dialog holds back a switch by network; one in a hidden window doesn't.
+    Dialogs::get(&win.w).on_shows(|| {
+        if VISIBLE.load(Ordering::SeqCst) {
+            vpn::live().auto.dialog_shows();
+        }
+    });
     follow_all(&win.ui);
     // What was asked before the window opened (a start's connect, a later start's show): done now, redrawn below.
     DIRTY.store(false, Ordering::SeqCst);
@@ -308,9 +356,10 @@ fn end() {
     });
 }
 
-/// Everything for a command line connect: the welcome done, the VPN disclosure accepted, and a provider or a server.
+/// Everything for a command line connect: the saved settings open, the welcome done, the VPN disclosure accepted, and a
+/// provider or a server.
 fn ready() -> bool {
-    cli::serve::unready(&app::store().current(), &app::store().current_accounts()).is_none()
+    cli::connection::unready(app::store()).is_none()
 }
 
 /// Shows the window, from any thread.
@@ -356,7 +405,7 @@ pub fn handle(line: &str) -> String {
             show();
             "ok".into()
         }
-        "status" => cli::serve::status_line(&vpn::live().state(), &vpn::live().summary.borrow()),
+        "status" => cli::connection::status_line(&vpn::live().state(), &vpn::live().summary.borrow()),
         "quit" => {
             quit();
             "ok".into()
@@ -412,17 +461,25 @@ fn tray_shown() -> bool {
 /// The tray, showing the connection as it goes; its clicks do what the window's own buttons do.
 fn start_tray() {
     let live = vpn::live();
-    let state = tray::state(&live.state(), &live.summary.borrow(), &app::store().current());
+    let paused = live.home_paused.borrow().is_some();
+    let state = tray::state(&live.state(), &live.summary.borrow(), &app::store().current(), paused);
     let t = TRAY.get_or_init(|| tray::Tray::start(state, tray_action));
     let (mut state, mut summary, mut setup) = (live.state.subscribe(), live.summary.subscribe(), app::store().setup());
+    let mut paused = live.home_paused.subscribe();
     app::runtime().spawn(async move {
         loop {
-            let now = tray::state(&state.borrow_and_update(), &summary.borrow_and_update(), &setup.borrow_and_update());
+            let now = tray::state(
+                &state.borrow_and_update(),
+                &summary.borrow_and_update(),
+                &setup.borrow_and_update(),
+                paused.borrow_and_update().is_some(),
+            );
             t.show(now);
             tokio::select! {
                 r = state.changed() => if r.is_err() { break },
                 r = summary.changed() => if r.is_err() { break },
                 r = setup.changed() => if r.is_err() { break },
+                r = paused.changed() => if r.is_err() { break },
             }
         }
     });
@@ -438,7 +495,8 @@ pub fn tray_action(a: tray::Action) {
         tray::Action::Disconnect => vpn::stop(),
         tray::Action::Pause(m) => vpn::pause(m),
         tray::Action::Resume => vpn::start(),
-        // A switch that waits on the window (an empty profile, a provider's limit to answer) opens it on Routes.
+        // A switch that waits on the window (an empty profile, a setup to save first, a provider's limit to answer) opens
+        // it on Routes.
         tray::Action::Profile(name) => post(move |win| {
             if win.ui.use_profile_outside(&name) {
                 win.set_tab(ROUTES);
@@ -467,28 +525,44 @@ fn follow_all(ui: &Arc<Ui>) {
     follow(live.asked.subscribe());
     follow(vpn::profiles::switching().subscribe());
     follow(vpn::profiles::refused().subscribe());
+    follow(live.home_paused.subscribe());
+    follow(live.network.subscribe());
+    follow(live.auto.model.subscribe());
+    follow(live.auto.not_switched.subscribe());
     follow(app::store().unsaved.subscribe());
+    follow(app::store().unreadable.subscribe());
+    follow(app::store().updates.subscribe());
     follow(ui.signed_in.subscribe());
     follow(ui.apps.subscribe());
     follow(ui.disclosed.subscribe());
+    follow(ui.site_undo.subscribe());
     follow(ui.exits.subscribe());
     follow(ui.notice.subscribe());
     follow(ui.forms.subscribe());
     follow(ui.signing.subscribe());
     follow(ui.import_draft.subscribe());
+    follow(ui.backup.subscribe());
     follow(ui.limit_ask.subscribe());
+    follow(ui.switch_ask.subscribe());
     follow(ui.viewing.subscribe());
     follow(ui.routes_wanted.subscribe());
     follow(ui.countries.subscribe());
     follow(ui.catalogs_read.subscribe());
+    follow(ui.fetches.subscribe());
     follow(ui.refreshed.subscribe());
-    follow(ui.ts_stored.subscribe());
+    follow(crate::providers::proton_directory::changes());
+    follow(app::store().ts_node.subscribe());
+    follow(app::store().incoming.subscribe());
+    follow(live.ts_try.subscribe());
+    follow(live.let_out.subscribe());
+    follow(ui.nb_sign_in.state.subscribe());
     follow(ds::theme().subscribe());
     follow(ds::close_to_tray().subscribe());
     follow(ds::remember_window().subscribe());
     follow(recorded::live());
     follow(crate::speed_test::run());
     follow(crate::taildrop::sending().subscribe());
+    follow(crate::ts_ping::pinging().subscribe());
     follow(crate::speed_test::all());
 }
 
@@ -524,7 +598,10 @@ impl Win {
         let mut s = self.s.borrow_mut();
         s.tab = tab;
         s.picker = None;
-        s.adding = false;
+        if std::mem::take(&mut s.adding) {
+            self.ui.discard_forced();
+        }
+        websites::close(self);
     }
 
     /// The sidebar's page `tab`: the one shown again goes back to its start, or to its top.
@@ -536,6 +613,7 @@ impl Win {
         if again {
             match tab {
                 ROUTES => routes::reselected(self),
+                APPS if websites::layer(self).0 => websites::reselected(self),
                 APPS => apps::reselected(self),
                 STATS => stats::reselected(self),
                 _ => settings::reselected(self),
@@ -564,6 +642,13 @@ impl Win {
         self.refresh();
     }
 
+    /// The picker for the default route of saved profile `name`, or of the setup in use with "": over Routes, showing it.
+    pub fn choose_default(&self, name: &str) {
+        self.ui.view(Some(name).filter(|n| !n.is_empty()));
+        self.set_tab(ROUTES);
+        self.open_picker("default");
+    }
+
     pub fn close_picker(&self) {
         self.s.borrow_mut().picker = None;
         self.refresh();
@@ -571,6 +656,12 @@ impl Win {
 
     /// Add provider, beside the sidebar.
     pub fn add_provider(&self) {
+        self.add(None);
+    }
+
+    /// Add provider, or with `list` that provider's sign-in to Proton for Proton's own server list.
+    pub(crate) fn add(&self, list: Option<&str>) {
+        sign_in::opens(self, list);
         let mut s = self.s.borrow_mut();
         s.picker = None;
         s.adding = true;
@@ -639,6 +730,7 @@ impl Win {
         let first = !self.w.window().is_visible();
         VISIBLE.store(true, Ordering::SeqCst);
         let _ = self.w.show();
+        self.ui.shown.send_replace(true);
         if !first {
             // Already shown, maybe behind other windows or minimised: it comes to the front. On Wayland the compositor
             // decides; without an activation token it may only flag the window.
@@ -661,6 +753,7 @@ impl Win {
         self.save_place();
         VISIBLE.store(false, Ordering::SeqCst);
         let _ = self.w.hide();
+        self.ui.shown.send_replace(false);
         self.refresh();
     }
 
@@ -782,9 +875,9 @@ impl Win {
         });
         w.on_ts_open(|| {
             with(|win| {
-                let url = win.s.borrow_mut().ts.take().and_then(|c| c.url);
-                if let Some(u) = url {
-                    desktop::open(&u);
+                let link = win.s.borrow_mut().ts.take();
+                if let Some(c) = link {
+                    win.ts_open(c);
                 }
                 win.refresh();
             });
@@ -792,6 +885,44 @@ impl Win {
         w.on_ts_dismissed(|| {
             with(|win| {
                 win.s.borrow_mut().ts = None;
+                win.refresh();
+            });
+        });
+        w.on_ts_let_out(|| {
+            with(Win::ts_let_out);
+        });
+        w.on_ts_way_closed(|| {
+            with(|win| {
+                win.s.borrow_mut().ts_way = TsWay::None;
+                win.refresh();
+            });
+        });
+        w.on_nb_open(|| {
+            with(|win| {
+                let link = win.s.borrow_mut().nb.take();
+                if let Some(c) = link {
+                    win.nb_open(c);
+                }
+                win.refresh();
+            });
+        });
+        w.on_nb_let_out(|| {
+            with(|win| {
+                let asked = win.s.borrow_mut().nb_way.take();
+                if let Some((c, browser)) = asked {
+                    win.nb_let_out(c, browser);
+                }
+                win.refresh();
+            });
+        });
+        // No to its page is no to the sign-in: the server would wait for it.
+        w.on_nb_dismissed(|| {
+            with(|win| {
+                {
+                    let mut s = win.s.borrow_mut();
+                    (s.nb, s.nb_way) = (None, None);
+                }
+                win.ui.nb_sign_in.cancel();
                 win.refresh();
             });
         });
@@ -834,18 +965,159 @@ impl Win {
         stats::forget(self);
     }
 
+    /// Signs in to Tailscale with the browser, not with a saved key: its page opens at once, or as soon as the engine has
+    /// it, which takes a connection.
+    pub(crate) fn ts_browser(&self) {
+        if self.s.borrow().ts_link.is_some() || self.s.borrow().ts_way == TsWay::Asked {
+            return; // clicked again while it is on its way
+        }
+        let had_key = self.ui.setup().borrow().home.ts_auth_key.is_some();
+        let vpn = self.ui.vpn().borrow().clone();
+        self.ui.forget_ts_key();
+        match vpn.ts_login_url {
+            Some(url) if !had_key => self.ts_login(&url),
+            old => {
+                self.s.borrow_mut().ts_link = Some(AwaitedLink { since: Instant::now(), old });
+                poke_after(AwaitedLink::LIMIT);
+                if matches!(vpn.phase, vpn::Phase::Off | vpn::Phase::Paused) {
+                    self.connect();
+                } else {
+                    self.refresh();
+                }
+            }
+        }
+    }
+
+    /// The link a browser sign-in waits for, opened once it is there.
+    fn awaited_link(&self, vpn: &vpn::VpnState) {
+        let look = self.s.borrow().ts_link.as_ref().map(|l| l.look(vpn, Instant::now()));
+        let Some((link, true)) = look else { return };
+        self.s.borrow_mut().ts_link = None;
+        if let Some(url) = link {
+            self.ts_login(&url);
+        }
+    }
+
     /// A Tailscale sign-in link: opened when it goes to the control server, asked about when it goes elsewhere,
     /// refused when it isn't a secure web address.
     pub(crate) fn ts_login(&self, url: &str) {
+        self.ui.live().ts_try.send_replace(Some(SignIn::Browser));
         let control = self.ui.setup().borrow().home.ts_control_url.clone();
-        let c = crate::ts_login::check(url, control.as_deref());
-        if c.verdict == crate::ts_login::Verdict::Open {
-            if let Some(u) = &c.url {
-                desktop::open(u);
-            }
-            return;
+        let c = crate::ts_login::check(url, control.as_deref(), crate::ts_login::tailscale_host);
+        if c.verdict == Verdict::Open {
+            return self.ts_open(c);
         }
         self.s.borrow_mut().ts = Some(c);
+        self.refresh();
+    }
+
+    /// Opens a sign-in link, unless the browser goes through the exit node that waits for this very sign-in: then the user
+    /// is asked to let it connect directly.
+    fn ts_open(&self, c: Check) {
+        let (live, setup, vpn) = (self.ui.live(), self.ui.setup().borrow().clone(), self.ui.vpn().borrow().clone());
+        let out = live.let_out.borrow().clone();
+        app::runtime().spawn_blocking(move || match let_out::cut_off(&setup, &vpn, out.as_ref()) {
+            Some(browser) => post(move |win| win.s.borrow_mut().ts_way = TsWay::Ask(c, browser)),
+            None => c.url.iter().for_each(|u| desktop::open(u)),
+        });
+    }
+
+    /// The user's yes: the browser is let out, and the link that comes then is opened if it goes where the one seen did,
+    /// else looked at as any other.
+    fn ts_let_out(&self) {
+        let TsWay::Ask(seen, browser) = std::mem::replace(&mut self.s.borrow_mut().ts_way, TsWay::Asked) else {
+            return;
+        };
+        self.refresh();
+        app::runtime().spawn(async move {
+            let link = vpn::let_out(browser).await;
+            post(move |win| {
+                win.s.borrow_mut().ts_way = if link == let_out::Link::Late { TsWay::Failed } else { TsWay::None };
+                let let_out::Link::Came(url) = link else { return };
+                let control = win.ui.setup().borrow().home.ts_control_url.clone();
+                let c = crate::ts_login::check(&url, control.as_deref(), crate::ts_login::tailscale_host);
+                match &c.url {
+                    Some(u) if c.verdict == Verdict::Open || c.destination == seen.destination => {
+                        desktop::open(u);
+                    }
+                    _ => win.s.borrow_mut().ts = Some(c),
+                }
+            });
+        });
+    }
+
+    /// The page of a NetBird sign-in, opened by itself once the server gave it; a question about one goes with its sign-in.
+    fn nb_page(&self) {
+        let state = self.ui.nb_sign_in.state.borrow().clone();
+        match state {
+            Some(NbState { page: Some(url), opened: false, .. }) => {
+                self.ui.nb_sign_in.opened();
+                self.nb_login(&url);
+            }
+            Some(s) if s.waiting() => {}
+            _ => {
+                let mut s = self.s.borrow_mut();
+                s.nb_way = None;
+                s.nb.take_if(|c| c.verdict == Verdict::Ask);
+            }
+        }
+    }
+
+    /// A NetBird sign-in link: opened when it goes to NetBird's own hosts or to the user's server, asked about when it goes
+    /// elsewhere. One that isn't a secure web address ends the sign-in.
+    pub(crate) fn nb_login(&self, url: &str) {
+        let server = self.ui.setup().borrow().home.nb_management_url.clone();
+        let own = crate::ui::settings::nb_own_server(server.as_deref());
+        let c = crate::ts_login::check(url, own, crate::ts_login::netbird_host);
+        match c.verdict {
+            Verdict::Open => return self.nb_open(c),
+            Verdict::Ask => {}
+            Verdict::Refuse => self.ui.nb_sign_in.cancel(),
+        }
+        self.s.borrow_mut().nb = Some(c);
+        poke();
+    }
+
+    /// Opens a NetBird sign-in link, unless the browser goes through the exit node that waits for this very sign-in: then
+    /// the user is asked, once, to let it connect directly.
+    fn nb_open(&self, c: Check) {
+        let (setup, vpn) = (self.ui.setup().borrow().clone(), self.ui.vpn().borrow().clone());
+        let sign_in = self.ui.nb_sign_in.clone();
+        app::runtime().spawn_blocking(move || {
+            let page = let_out::nb_page(&setup, let_out::nb_cut_off(&setup, &vpn));
+            if let NbPage::Ask(browser) = page {
+                return post(move |win| win.s.borrow_mut().nb_way = Some((c, browser)));
+            }
+            if let Some(u) = c.url.filter(|u| page == NbPage::Again || sign_in.opening(u, None)) {
+                desktop::open(&u);
+            }
+        });
+    }
+
+    /// The user's yes: the page keeps its link, so it opens once the engine has the browser out. Before that, its first
+    /// page would be refused.
+    fn nb_let_out(&self, c: Check, browser: String) {
+        let Some(url) = c.url.filter(|u| self.ui.nb_sign_in.opening(u, Some(browser.clone()))) else { return };
+        let ui = self.ui.clone();
+        app::runtime().spawn(async move {
+            let out = |s: &Setup| s.home.nb_sign_in_app.as_ref() == Some(&browser);
+            for _ in 0..40 {
+                if ui.live().running().as_ref().is_none_or(out) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            // Not for a sign-in cancelled meanwhile.
+            if out(&ui.setup().borrow().clone()) {
+                desktop::open(&url);
+            }
+        });
+    }
+
+    /// Settings on NetBird's page, or on its devices.
+    pub(crate) fn open_netbird(&self, devices: bool) {
+        settings::netbird(self, devices);
+        self.set_tab(SETTINGS);
         self.refresh();
     }
 
@@ -864,6 +1136,8 @@ impl Win {
         let ui = &self.ui;
         let setup = ui.setup().borrow().clone();
         let vpn = ui.vpn().borrow().clone();
+        self.awaited_link(&vpn);
+        self.nb_page();
         let w = &self.w;
         Ink::get(w).set_light(!ds::dark(*ds::theme().borrow(), *locked(&SYSTEM_DARK)));
 
@@ -898,7 +1172,9 @@ impl Win {
             }
         }
         let s = self.s.borrow();
-        let stage = if !welcomed {
+        let stage = if recovery::shown(self) {
+            -1
+        } else if !welcomed {
             0
         } else if !signed_in {
             1
@@ -916,21 +1192,34 @@ impl Win {
         w.set_stats_consent(s.stats_consent);
         w.set_unsaved(*app::store().unsaved.borrow());
         let (tab, picker_open, touring) = (s.tab, s.picker.is_some(), s.tour.is_some());
-        let ts = s.ts.clone();
-        let layer = (stage, tab, picker_open, s.sheet, s.shortcuts || s.stats_consent, ts.is_some());
+        let (ts, way) = (s.ts.clone(), s.ts_way.clone());
+        let (nb, nb_way) = (s.nb.clone(), s.nb_way.is_some());
+        let backing_up = ui.backup.borrow().step != Step::Closed;
+        let layer = (
+            stage,
+            tab,
+            picker_open,
+            s.sheet,
+            s.shortcuts || s.stats_consent || backing_up,
+            ts.is_some() || nb.is_some() || nb_way || matches!(way, TsWay::Ask(..) | TsWay::Failed),
+            websites::layer(self),
+        );
         drop(s);
         // What had the focus may be gone with what closed: the window's keys take it back, before what opens takes it.
         if std::mem::replace(&mut self.s.borrow_mut().layer, layer) != layer {
             w.invoke_refocus();
         }
-        w.set_ts_host(
-            ts.as_ref()
-                .filter(|c| c.verdict == crate::ts_login::Verdict::Ask)
-                .and_then(|c| c.host.as_deref())
-                .unwrap_or("")
-                .into(),
-        );
-        w.set_ts_refused(ts.as_ref().is_some_and(|c| c.verdict == crate::ts_login::Verdict::Refuse));
+        let asks = |c: &Option<Check>| {
+            c.as_ref().filter(|c| c.verdict == Verdict::Ask).and_then(|c| c.destination.clone()).unwrap_or_default()
+        };
+        let refused = |c: &Option<Check>| c.as_ref().is_some_and(|c| c.verdict == Verdict::Refuse);
+        w.set_ts_host(asks(&ts).into());
+        w.set_nb_host(asks(&nb).into());
+        w.set_nb_cut_off(nb_way);
+        w.set_nb_refused(refused(&nb));
+        w.set_ts_cut_off(matches!(way, TsWay::Ask(..)));
+        w.set_ts_no_link(way == TsWay::Failed);
+        w.set_ts_refused(refused(&ts));
         self.sidebar(&setup, &vpn);
         // The page shown before lets go of what it follows (its clock, its samples, its checks), also when the window
         // hides: in the background only the connection and the tray keep running.
@@ -939,7 +1228,10 @@ impl Win {
         if before != page {
             match before {
                 Some(ROUTES) => routes::left(self),
-                Some(APPS) => apps::left(self),
+                Some(APPS) => {
+                    apps::left(self);
+                    websites::left(self);
+                }
                 Some(STATS) => stats::left(self),
                 Some(_) => settings::left(self),
                 None => {}
@@ -949,17 +1241,22 @@ impl Win {
             return;
         }
         match stage {
+            -1 => recovery::show(self),
             0 => start::show_welcome(self),
             1 | 3 => sign_in::show(self, stage == 3),
             _ => match tab {
                 ROUTES => routes::show(self, &setup, &vpn),
-                APPS => apps::show(self, &setup),
+                APPS => {
+                    apps::show(self, &setup);
+                    websites::show(self);
+                }
                 STATS => stats::show(self, &setup, &vpn),
                 _ => settings::show(self, &setup, &vpn),
             },
         }
         if stage >= 2 {
             routes::show_limit(self);
+            routes::show_switch(self, &setup);
             if picker_open {
                 picker::show(self, &setup, &vpn);
             }
@@ -969,6 +1266,7 @@ impl Win {
         }
         if stage >= 1 {
             settings::show_importer(self);
+            backup::show(self);
         }
     }
 
@@ -976,7 +1274,9 @@ impl Win {
     fn sidebar(&self, setup: &Setup, vpn: &VpnState) {
         let w = &self.w;
         w.set_phase(phase(vpn.phase));
-        w.set_exit(setup.route(Some(&setup.default_route)).map_or_else(|| "Direct".into(), |r| r.name()).into());
+        w.set_direct_only(setup.direct_only(vpn.ts_down(), self.ui.live().home_paused.borrow().is_some()));
+        w.set_lost(crate::ui::routes::lost(vpn).unwrap_or_default().into());
+        w.set_exit(setup.default_name().into());
         w.set_summary(vpn::live().summary.borrow().as_str().into());
         let viewing = self.ui.viewing.borrow().clone();
         let shown = viewing.as_ref().or(setup.profile.as_ref());

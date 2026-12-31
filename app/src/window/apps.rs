@@ -7,7 +7,7 @@ use crate::model::Setup;
 use crate::ui::apps::{self as logic, AppsView, Sort, Table};
 use crate::ui::stats::epoch_day;
 use crate::{app, apps as installed, desktop, stats};
-use slint::Global;
+use slint::{Global, ModelRc};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -32,12 +32,48 @@ fn row(win: &Win, r: &logic::AppRow) -> AppRow {
         kind: text(&r.kind),
         unset: text(&r.unset),
         code: text(&r.code),
+        via: r.via,
         hue: r.hue,
         filled: r.filled,
         direct: r.direct,
+        block: r.block,
         note: text(&r.note),
         today: text(&r.today),
     }
+}
+
+pub(super) fn choices(v: &[logic::RouteChoice]) -> ModelRc<RouteChoice> {
+    list(
+        v.iter()
+            .map(|c| RouteChoice {
+                id: text(&c.id),
+                name: text(&c.name),
+                sub: text(&c.sub),
+                menu: text(&c.menu),
+                code: text(&c.code),
+                via: c.via,
+                hue: c.hue,
+                direct: c.direct,
+                block: c.block,
+                on: c.on,
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn chips(v: &[logic::ExitChip]) -> ModelRc<ExitChip> {
+    list(
+        v.iter()
+            .map(|c| ExitChip {
+                id: text(&c.id),
+                label: text(&c.label),
+                hue: c.hue,
+                direct: c.direct,
+                block: c.block,
+                on: c.on,
+            })
+            .collect(),
+    )
 }
 
 fn detail(win: &Win, d: &logic::AppDetail) -> AppDetail {
@@ -53,21 +89,9 @@ fn detail(win: &Win, d: &logic::AppDetail) -> AppDetail {
         leader_menu: text(&d.leader_menu),
         show_leader: text(&d.show_leader),
         default_only: d.default_only,
-        choices: list(
-            d.choices
-                .iter()
-                .map(|c| RouteChoice {
-                    id: text(&c.id),
-                    name: text(&c.name),
-                    sub: text(&c.sub),
-                    menu: text(&c.menu),
-                    code: text(&c.code),
-                    hue: c.hue,
-                    direct: c.direct,
-                    on: c.on,
-                })
-                .collect(),
-        ),
+        choices: choices(&d.choices),
+        can_add: d.can_add,
+        note: text(&d.note),
         also: list(
             d.also
                 .iter()
@@ -83,7 +107,6 @@ fn detail(win: &Win, d: &logic::AppDetail) -> AppDetail {
         lookups: d.lookups,
         lookups_sub: text(&d.lookups_sub),
         lookups_on: d.lookups_on,
-        own: d.own,
         today: text(&d.today),
     }
 }
@@ -126,7 +149,7 @@ pub(super) fn wire(w: &AppWindow) {
         with(|win| {
             let viewing = win.ui.viewing.borrow().clone();
             if let Some(name) = viewing {
-                win.ui.use_profile(&name);
+                win.ui.choose_profile(&name);
             }
         });
     });
@@ -136,17 +159,18 @@ pub(super) fn wire(w: &AppWindow) {
     page.on_toggle_system(|| table(|t, _| t.system = !t.system));
     page.on_sort(|column| table(|t, _| t.sort_by(Sort::ALL[column.clamp(0, Sort::ALL.len() as i32 - 1) as usize])));
     page.on_select(|key| table(|t, _| t.selected = Some(key.into())));
-    page.on_step(|by| table(|t, rows| t.step(rows, by)));
-    page.on_assign(|key, route| {
-        with(|win| win.ui.assign(&key, Some(&route)));
+    page.on_step(|by| {
+        table(|t, rows| t.step(&rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), by));
     });
-    page.on_use_default(|key| {
-        with(|win| win.ui.assign(&key, None));
+    page.on_assign(|key, route| {
+        with(|win| win.ui.assign(&key, Some(route.as_str()).filter(|r| !r.is_empty())));
     });
     page.on_new_route(|key| {
         with(|win| win.open_picker(&format!("app:{key}")));
     });
-    page.on_copy_path(|path| desktop::copy(&path));
+    page.on_copy_path(|path| {
+        desktop::copy(&path);
+    });
     page.on_filter_lookups(|key| {
         with(|win| win.ui.set_prefs(|p| logic::filter_lookups(p, &key)));
     });
@@ -159,13 +183,12 @@ pub(super) fn reselected(win: &Win) {
     }
 }
 
-/// Apps left the screen: its search, filter, order and selection go with it.
+/// Apps left the screen: the selection goes with it; its search, filters and order stay.
 pub(super) fn left(win: &Win) {
     let mut g = win.apps.borrow_mut();
     g.minute = None;
     g.last = None;
-    g.table = Table::default();
-    g.viewing = None;
+    g.table.left();
 }
 
 pub(super) fn show(win: &Win, setup: &Setup) {
@@ -196,12 +219,7 @@ pub(super) fn show(win: &Win, setup: &Setup) {
     }
     page.set_all(v.all);
     if old.is_none_or(|o| o.chips != v.chips) {
-        page.set_chips(list(
-            v.chips
-                .iter()
-                .map(|c| ExitChip { id: text(&c.id), label: text(&c.label), hue: c.hue, direct: c.direct, on: c.on })
-                .collect(),
-        ));
+        page.set_chips(chips(&v.chips));
     }
     page.set_system(v.system);
     if old.is_none_or(|o| o.heads != v.heads) {
@@ -213,6 +231,9 @@ pub(super) fn show(win: &Win, setup: &Setup) {
     if old.is_none_or(|o| o.rows != v.rows) {
         page.set_rows(list(v.rows.iter().map(|r| row(win, r)).collect()));
     }
+    page.set_empty(text(&v.empty));
+    page.set_empty_action(text(&v.empty_action));
+    page.set_empty_system(v.empty_system);
     page.set_selected(text(&v.selected));
     page.set_selected_index(v.selected_index);
     if old.is_none_or(|o| o.detail != v.detail) {

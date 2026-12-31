@@ -1,3 +1,87 @@
+diff --git a/common/process/listener_linux.go b/common/process/listener_linux.go
+new file mode 100644
+index 0000000..43dfebd
+--- /dev/null
++++ b/common/process/listener_linux.go
+@@ -0,0 +1,78 @@
++package process
++
++import (
++	"net/netip"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++)
++
++// Unbraid: the programs of every socket, as read at most a second ago: a device that opens many connections must not
++// have all of /proc read for each.
++var socketPrograms struct {
++	sync.Mutex
++	read     time.Time
++	programs map[uint32][]string
++}
++
++// FindListener finds the socket that gets what remote sends to local, as the kernel picks it: its user, and every program
++// that has it open ("" for one that can't be read). A service systemd listens for is held by both. ErrNotFound when nobody
++// listens. For a TCP listener the port of remote is 0.
++func FindListener(network string, local netip.AddrPort, remote netip.AddrPort) (uid uint32, programs []string, err error) {
++	family, protocol, err := socketDiagSettings(network, local)
++	if err != nil {
++		return 0, nil, err
++	}
++	conn := &socketDiagConn{family: family, protocol: protocol, fd: -1}
++	defer conn.Close()
++	inode, uid, err := conn.query(local, remote)
++	if err != nil {
++		return 0, nil, err
++	}
++	socketPrograms.Lock()
++	defer socketPrograms.Unlock()
++	if socketPrograms.programs[inode] == nil || time.Since(socketPrograms.read) > time.Second {
++		programs, err := readSocketPrograms()
++		if err != nil {
++			return 0, nil, err
++		}
++		socketPrograms.programs, socketPrograms.read = programs, time.Now()
++	}
++	return uid, socketPrograms.programs[inode], nil
++}
++
++func readSocketPrograms() (map[uint32][]string, error) {
++	processes, err := os.ReadDir(pathProc)
++	if err != nil {
++		return nil, err
++	}
++	programs := make(map[uint32][]string)
++	buffer := make([]byte, syscall.PathMax)
++	for _, process := range processes {
++		if !isPid(process.Name()) {
++			continue
++		}
++		directory := filepath.Join(pathProc, process.Name(), "fd")
++		descriptors, err := os.ReadDir(directory)
++		if err != nil { // it ended, or isn't ours to read
++			continue
++		}
++		program, _ := os.Readlink(filepath.Join(pathProc, process.Name(), "exe"))
++		program = strings.TrimSuffix(program, " (deleted)")
++		for _, descriptor := range descriptors {
++			n, err := syscall.Readlink(filepath.Join(directory, descriptor.Name()), buffer)
++			if err != nil {
++				continue
++			}
++			inode, ok := parseSocketInode(buffer[:n])
++			if ok && !slices.Contains(programs[inode], program) {
++				programs[inode] = append(programs[inode], program)
++			}
++		}
++	}
++	return programs, nil
++}
 diff --git a/experimental/boxdd/authorize_linux.go b/experimental/boxdd/authorize_linux.go
 index 9cdf043..6f5a4dc 100644
 --- a/experimental/boxdd/authorize_linux.go
@@ -149,19 +233,38 @@ index d9f4d7c..a157a14 100644
  	serviceUnitName                = serviceName + ".service"
  )
  
+diff --git a/experimental/boxdd/cmd_worker.go b/experimental/boxdd/cmd_worker.go
+index ce43d9f..3b04f75 100644
+--- a/experimental/boxdd/cmd_worker.go
++++ b/experimental/boxdd/cmd_worker.go
+@@ -69,6 +69,7 @@ func runWorker() error {
+ 	RegisterApplicationServiceServer(server, &applicationService{
+ 		startedService: daemon.NewStartedService(daemon.ServiceOptions{Context: include.Context(context.Background())}),
+ 	})
++	RegisterSignInServiceServer(server, &signInService{})
+ 	relayErrorChannel := make(chan error, 1)
+ 	relay, err := startWorkerDaemonRelay(workerDaemonRelaySocketPath, parent, func(relayError error) {
+ 		select {
 diff --git a/experimental/boxdd/desktop_service.go b/experimental/boxdd/desktop_service.go
-index 1942f9f..ee4d7dd 100644
+index 1942f9f..f426fbd 100644
 --- a/experimental/boxdd/desktop_service.go
 +++ b/experimental/boxdd/desktop_service.go
-@@ -9,7 +9,6 @@ import (
+@@ -5,11 +5,13 @@ import (
+ 	"io/fs"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 
++	"github.com/sagernet/sing-box/adapter"
  	C "github.com/sagernet/sing-box/constant"
  	"github.com/sagernet/sing-box/experimental/locale"
  	E "github.com/sagernet/sing/common/exceptions"
 -	"github.com/sagernet/tailscale/atomicfile"
++	"github.com/sagernet/sing/service"
  
  	"google.golang.org/grpc/codes"
  	"google.golang.org/grpc/status"
-@@ -57,6 +56,10 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
+@@ -57,6 +59,10 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
  	if err != nil {
  		return nil, err
  	}
@@ -172,7 +275,7 @@ index 1942f9f..ee4d7dd 100644
  	s.daemon.lifecycleAccess.Lock()
  	defer s.daemon.lifecycleAccess.Unlock()
  	if s.daemon.closed {
-@@ -69,6 +72,9 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
+@@ -69,6 +75,9 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
  	if ownerUserID != "" && ownerUserID != identity.UserID {
  		return nil, status.Error(codes.PermissionDenied, "the service is owned by another user")
  	}
@@ -182,7 +285,7 @@ index 1942f9f..ee4d7dd 100644
  	err = s.daemon.preparePlatformOwnerLocked(identity)
  	if err != nil {
  		return nil, err
-@@ -94,7 +100,11 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
+@@ -94,7 +103,11 @@ func (s *desktopService) StartService(ctx context.Context, request *StartService
  		return nil, s.daemon.cleanFailedStartLocked(identity.UserID, mergedOptions, err)
  	}
  	directory := userWorkingDirectory(identity.UserID)
@@ -195,7 +298,7 @@ index 1942f9f..ee4d7dd 100644
  	optionsError := saveStartOptions(identity.UserID, mergedOptions)
  	if configError != nil || optionsError != nil {
  		return nil, s.daemon.cleanFailedStartLocked(identity.UserID, mergedOptions, E.Errors(configError, optionsError))
-@@ -107,6 +117,10 @@ func (s *desktopService) ClaimService(ctx context.Context, empty *emptypb.Empty)
+@@ -107,6 +120,10 @@ func (s *desktopService) ClaimService(ctx context.Context, empty *emptypb.Empty)
  	if err != nil {
  		return nil, err
  	}
@@ -206,7 +309,7 @@ index 1942f9f..ee4d7dd 100644
  	s.daemon.lifecycleAccess.Lock()
  	defer s.daemon.lifecycleAccess.Unlock()
  	if s.daemon.closed {
-@@ -130,6 +144,9 @@ func (s *desktopService) ClaimService(ctx context.Context, empty *emptypb.Empty)
+@@ -130,6 +147,9 @@ func (s *desktopService) ClaimService(ctx context.Context, empty *emptypb.Empty)
  	if ownerUserID != "" {
  		return nil, status.Error(codes.Aborted, "the service was claimed by another user")
  	}
@@ -216,7 +319,7 @@ index 1942f9f..ee4d7dd 100644
  	err = s.daemon.configureWorkingDirectoryLocked(userWorkingDirectory(identity.UserID))
  	if err != nil {
  		return nil, err
-@@ -150,6 +167,10 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
+@@ -150,6 +170,10 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
  	if err != nil {
  		return nil, err
  	}
@@ -227,7 +330,7 @@ index 1942f9f..ee4d7dd 100644
  	s.daemon.lifecycleAccess.Lock()
  	if s.daemon.closed {
  		s.daemon.lifecycleAccess.Unlock()
-@@ -160,6 +181,10 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
+@@ -160,6 +184,10 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
  		s.daemon.lifecycleAccess.Unlock()
  		return nil, err
  	}
@@ -238,7 +341,7 @@ index 1942f9f..ee4d7dd 100644
  	if ownerUserID == "" || ownerUserID == identity.UserID {
  		err = s.takeOverServiceLocked(identity, ownerUserID)
  		s.daemon.lifecycleAccess.Unlock()
-@@ -189,6 +214,22 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
+@@ -189,6 +217,22 @@ func (s *desktopService) TakeOverService(ctx context.Context, empty *emptypb.Emp
  	return &emptypb.Empty{}, nil
  }
  
@@ -261,6 +364,40 @@ index 1942f9f..ee4d7dd 100644
  func (s *desktopService) takeOverServiceLocked(identity peerIdentity, ownerUserID string) error {
  	if ownerUserID == identity.UserID {
  		err := s.daemon.preparePlatformOwnerLocked(identity)
+@@ -345,7 +389,8 @@ func (s *desktopService) DestroyWorkingDirectory(ctx context.Context, empty *emp
+ 	if s.daemon.closed {
+ 		return nil, os.ErrClosed
+ 	}
+-	if s.daemon.startedService.Instance() != nil {
++	instance := s.daemon.startedService.Instance()
++	if instance != nil && runsTailscale(instance.Context()) {
+ 		return nil, status.Error(codes.FailedPrecondition, "the service must be stopped before destroying the working directory")
+ 	}
+ 	ownerUserID, err := loadOwner()
+@@ -356,6 +401,10 @@ func (s *desktopService) DestroyWorkingDirectory(ctx context.Context, empty *emp
+ 		return nil, status.Error(codes.PermissionDenied, "the service is owned by another user")
+ 	}
+ 	directory := userWorkingDirectory(identity.UserID)
++	if instance != nil {
++		// Unbraid: beside a service that runs without Tailscale, only what its node left goes.
++		return &emptypb.Empty{}, E.Errors(os.RemoveAll(filepath.Join(directory, "tailscale")), os.RemoveAll(filepath.Join(directory, "Taildrop")))
++	}
+ 	err = s.daemon.configureWorkingDirectoryLocked(workingDirectory)
+ 	if err != nil {
+ 		return nil, err
+@@ -372,6 +421,12 @@ func (s *desktopService) DestroyWorkingDirectory(ctx context.Context, empty *emp
+ 	return &emptypb.Empty{}, nil
+ }
+ 
++func runsTailscale(ctx context.Context) bool {
++	return slices.ContainsFunc(service.FromContext[adapter.EndpointManager](ctx).Endpoints(), func(endpoint adapter.Endpoint) bool {
++		return endpoint.Type() == C.TypeTailscale
++	})
++}
++
+ func directorySize(root string) (int64, error) {
+ 	var size int64
+ 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 diff --git a/experimental/boxdd/main.go b/experimental/boxdd/main.go
 index 40df83a..8878ed5 100644
 --- a/experimental/boxdd/main.go
@@ -285,10 +422,18 @@ index 40df83a..8878ed5 100644
  	},
  }
 diff --git a/experimental/boxdd/server.go b/experimental/boxdd/server.go
-index ad9df8a..a6f2585 100644
+index ad9df8a..e5422dd 100644
 --- a/experimental/boxdd/server.go
 +++ b/experimental/boxdd/server.go
-@@ -214,7 +214,8 @@ func (d *Daemon) startServiceLocked(ctx context.Context, ownerUserID string, con
+@@ -88,6 +88,7 @@ func newDaemon() (*Daemon, error) {
+ 	daemon.RegisterStartedServiceServer(d.server, d.startedService)
+ 	daemon.RegisterManagedServiceServer(d.server, managedService)
+ 	RegisterDesktopServiceServer(d.server, &desktopService{daemon: d})
++	RegisterEngineServiceServer(d.server, &engineService{daemon: d})
+ 	healthServer := health.NewServer()
+ 	healthServer.SetServingStatus(daemon.StartedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+ 	healthServer.SetServingStatus(daemon.ManagedService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+@@ -214,7 +215,8 @@ func (d *Daemon) startServiceLocked(ctx context.Context, ownerUserID string, con
  	if err != nil {
  		return err
  	}
@@ -298,12 +443,3716 @@ index ad9df8a..a6f2585 100644
  	libbox.ReloadSetupOptions(&libbox.SetupOptions{
  		OomKillerEnabled:   options.OOMKillerEnabled,
  		OomKillerDisabled:  options.OOMKillerDisabled,
+@@ -406,7 +408,8 @@ func (a *daemonAuthorizer) InvokeUnary(ctx context.Context, method string, handl
+ func ownerProtectedMethod(method string) bool {
+ 	startedPrefix := "/" + daemon.StartedService_ServiceDesc.ServiceName + "/"
+ 	managedPrefix := "/" + daemon.ManagedService_ServiceDesc.ServiceName + "/"
+-	return strings.HasPrefix(method, startedPrefix) || strings.HasPrefix(method, managedPrefix)
++	return strings.HasPrefix(method, startedPrefix) || strings.HasPrefix(method, managedPrefix) ||
++		strings.HasPrefix(method, "/"+EngineService_ServiceDesc.ServiceName+"/") // Unbraid
+ }
+ 
+ func (d *Daemon) authorizeOwnerLocked(userID string) error {
+@@ -425,6 +428,14 @@ func (d *Daemon) authorizeOwnerLocked(userID string) error {
+ 
+ func newUnaryAuthorizeInterceptor(authorizer Authorizer) grpc.UnaryServerInterceptor {
+ 	return func(ctx context.Context, request any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
++		// Unbraid: a ping waits for another device, and InvokeUnary would have every other call of the owner wait with it.
++		if info.FullMethod == EngineService_NetbirdPing_FullMethodName {
++			err := authorizer.Authorize(ctx, info.FullMethod)
++			if err != nil {
++				return nil, err
++			}
++			return handler(ctx, request)
++		}
+ 		return authorizer.InvokeUnary(ctx, info.FullMethod, func() (any, error) {
+ 			return handler(ctx, request)
+ 		})
+diff --git a/experimental/boxdd/snapshot.go b/experimental/boxdd/snapshot.go
+index 408ba86..5bd986a 100644
+--- a/experimental/boxdd/snapshot.go
++++ b/experimental/boxdd/snapshot.go
+@@ -57,7 +57,13 @@ func loadOwnerState() (ownerState, error) {
+ }
+ 
+ func saveOwner(userID string, sessionID uint32) error {
+-	content, err := json.Marshal(ownerState{UserID: userID, SessionID: sessionID})
++	state := ownerState{UserID: userID, SessionID: sessionID}
++	// Unbraid: every call of the owner's comes here, one of them every 15 seconds; only a change is written to the disk.
++	saved, err := loadOwnerState()
++	if err == nil && saved == state {
++		return nil
++	}
++	content, err := json.Marshal(state)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/experimental/boxdd/unbraid_inbound_linux.go b/experimental/boxdd/unbraid_inbound_linux.go
+new file mode 100644
+index 0000000..b618f3b
+--- /dev/null
++++ b/experimental/boxdd/unbraid_inbound_linux.go
+@@ -0,0 +1,114 @@
++package main
++
++import (
++	"errors"
++	"math"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"slices"
++	"strconv"
++	"strings"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/common/process"
++	"github.com/sagernet/sing-tun"
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++
++	"golang.org/x/sys/unix"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// Unbraid: which programs the tailnet's devices may reach. Android asks its app; here the engine looks, as it can read
++// every user's processes, and goes by the lists the app opened with.
++type inboundPolicy struct {
++	request           *TailnetInbound
++	refusedUDPSources []netip.Prefix
++	user              uint32 // who owns the engine
++	engine            string // its own program
++	findListener      func(network string, local, remote netip.AddrPort) (uid uint32, programs []string, err error)
++}
++
++func newInboundPolicy(request *TailnetInbound) (*inboundPolicy, error) {
++	p := &inboundPolicy{request: request, findListener: process.FindListener}
++	for _, network := range request.RefusedUdpSources {
++		prefix, err := netip.ParsePrefix(network)
++		if err != nil {
++			return nil, status.Error(codes.InvalidArgument, "refused UDP source: "+err.Error())
++		}
++		p.refusedUDPSources = append(p.refusedUDPSources, prefix)
++	}
++	owner, err := loadOwner()
++	if err != nil {
++		return nil, err
++	}
++	user, err := strconv.ParseUint(owner, 10, 32)
++	if err != nil {
++		return nil, E.Cause(err, "owner")
++	}
++	p.user = uint32(user)
++	p.engine, err = os.Executable()
++	return p, err
++}
++
++// listener is an adapter.TailnetInboundOwner.
++func (p *inboundPolicy) listener(flow tun.IncomingFlow) (int32, tun.IncomingVerdict) {
++	source := flow.Remote.Addr()
++	if !flow.Local.Addr().Is4() || !source.Is4() { // only over IPv4, as on Android
++		return 0, tun.IncomingRefused
++	}
++	network := N.NetworkTCP
++	if flow.Protocol == unix.IPPROTO_UDP {
++		network = N.NetworkUDP
++		if slices.ContainsFunc(p.refusedUDPSources, func(n netip.Prefix) bool { return n.Contains(source) }) {
++			return 0, tun.IncomingRefused
++		}
++	}
++	uid, programs, err := p.findListener(network, flow.Local, flow.Remote)
++	switch {
++	case errors.Is(err, process.ErrNotFound):
++		return 0, tun.IncomingNobody
++	case err != nil:
++		return 0, tun.IncomingUnknown
++	case uid >= math.MaxInt32 || !p.allows(uid, programs):
++		return 0, tun.IncomingRefused
++	}
++	// The tunnel refuses user 0, which on Android is no app. Here it is SSH's, and the number only tells it when a port
++	// changes hands: one more than the user's.
++	return int32(uid) + 1, tun.IncomingAllowed
++}
++
++// allows goes by every program that has the socket open: one refused program refuses it. One nobody can name (the
++// kernel's own, such as an NFS server) can't be told from a refused one.
++func (p *inboundPolicy) allows(uid uint32, programs []string) bool {
++	uidMin, uidMax := loginUIDRange()
++	// Another person's here. Past 16 bits are the people of a company's directory, and the users in people's containers.
++	if uid != p.user && uint64(uid) >= uidMin && (uint64(uid) <= uidMax || uid > math.MaxUint16) {
++		return false
++	}
++	if len(programs) == 0 || slices.Contains(programs, "") || slices.Contains(programs, p.engine) ||
++		slices.ContainsFunc(programs, p.request.Refused.has) {
++		return false
++	}
++	return !p.request.OthersRefused || slices.ContainsFunc(programs, p.request.Allowed.has)
++}
++
++func (x *Programs) has(program string) bool {
++	return slices.Contains(x.GetPaths(), program) || slices.Contains(x.GetNames(), filepath.Base(program)) ||
++		slices.ContainsFunc(x.GetFolders(), func(folder string) bool { return strings.HasPrefix(program, folder) })
++}
++
++// openTailnetInbound asks the new policy from the moment it opens; when it doesn't, what an earlier arm let in keeps its own.
++func (s *engineService) openTailnetInbound(policy *inboundPolicy, identity adapter.TailnetIdentity) bool {
++	s.inboundAccess.Lock()
++	defer s.inboundAccess.Unlock()
++	previous := adapter.GetTailnetInboundOwner()
++	adapter.SetTailnetInboundOwner(policy.listener)
++	opened := s.daemon.startedService.OpenTailnetInbound(policy.request.Arm, policy.request.Instance, identity)
++	if !opened {
++		adapter.SetTailnetInboundOwner(previous)
++	}
++	return opened
++}
+diff --git a/experimental/boxdd/unbraid_inbound_linux_test.go b/experimental/boxdd/unbraid_inbound_linux_test.go
+new file mode 100644
+index 0000000..7705e14
+--- /dev/null
++++ b/experimental/boxdd/unbraid_inbound_linux_test.go
+@@ -0,0 +1,461 @@
++package main
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"slices"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/endpoint"
++	"github.com/sagernet/sing-box/adapter/inbound"
++	"github.com/sagernet/sing-box/common/process"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-tun"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++
++	"github.com/miekg/dns"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/types/known/emptypb"
++)
++
++const tcp, udp = 6, 17
++
++func flowTo(protocol uint8, local string) tun.IncomingFlow {
++	return tun.IncomingFlow{Protocol: protocol, Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort("100.64.0.9:0")}
++}
++
++// policyFor is one the engine's owner opens with; whatever is asked is held by user uid's programs.
++func policyFor(t *testing.T, request *TailnetInbound, uid uint32, programs ...string) *inboundPolicy {
++	t.Helper()
++	p, err := newInboundPolicy(request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p.findListener = func(string, netip.AddrPort, netip.AddrPort) (uint32, []string, error) { return uid, programs, nil }
++	return p
++}
++
++func TestUnbraidInboundListener(t *testing.T) {
++	unbraidDaemon(t, nil)
++	own(t, 1000)
++	engine, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	refused := &TailnetInbound{Refused: &Programs{Paths: []string{"/usr/bin/blocked"}, Folders: []string{"/opt/blocked/"}, Names: []string{"proxy"}}}
++	only := &TailnetInbound{OthersRefused: true, Allowed: &Programs{Paths: []string{"/usr/bin/chosen", "/opt/blocked/x"}}, Refused: refused.Refused}
++	for _, c := range []struct {
++		name     string
++		request  *TailnetInbound
++		uid      uint32
++		programs []string
++		want     tun.IncomingVerdict
++	}{
++		{"a user's program", refused, 1000, []string{"/usr/bin/python3"}, tun.IncomingAllowed},
++		{"a root service", refused, 0, []string{"/usr/sbin/sshd"}, tun.IncomingAllowed},
++		{"a service systemd listens for", refused, 0, []string{"/usr/lib/systemd/systemd", "/usr/sbin/sshd"}, tun.IncomingAllowed},
++		{"a service with a user of its own", refused, 105, []string{"/usr/sbin/nginx"}, tun.IncomingAllowed},
++		{"another person's program", refused, 1001, []string{"/usr/bin/python3"}, tun.IncomingRefused},
++		{"a user in somebody's container", refused, 100100, []string{"/usr/bin/python3"}, tun.IncomingRefused},
++		{"a service with a user systemd made up", refused, 61200, []string{"/usr/bin/service"}, tun.IncomingAllowed},
++		{"a program by its path", refused, 1000, []string{"/usr/bin/blocked"}, tun.IncomingRefused},
++		{"a program by its folder", refused, 1000, []string{"/opt/blocked/bin/x"}, tun.IncomingRefused},
++		{"a program by its name", refused, 1000, []string{"/home/someone/proxy"}, tun.IncomingRefused},
++		{"a similar name", refused, 1000, []string{"/usr/bin/blocked2"}, tun.IncomingAllowed},
++		{"a refused program with another", refused, 0, []string{"/usr/lib/systemd/systemd", "/usr/bin/blocked"}, tun.IncomingRefused},
++		{"the engine itself", refused, 0, []string{engine}, tun.IncomingRefused},
++		{"no program: the kernel's", refused, 0, nil, tun.IncomingRefused},
++		{"a program that can't be read", refused, 0, []string{""}, tun.IncomingRefused},
++		{"one that can't be read with another", refused, 0, []string{"/usr/sbin/sshd", ""}, tun.IncomingRefused},
++		{"any other, with the default route down", only, 1000, []string{"/usr/bin/python3"}, tun.IncomingRefused},
++		{"one on a route that works", only, 1000, []string{"/usr/bin/chosen"}, tun.IncomingAllowed},
++		{"the same, which systemd listens for", only, 0, []string{"/usr/lib/systemd/systemd", "/usr/bin/chosen"}, tun.IncomingAllowed},
++		{"in both lists", only, 1000, []string{"/opt/blocked/x"}, tun.IncomingRefused},
++		{"no lists", &TailnetInbound{}, 1000, []string{"/usr/bin/python3"}, tun.IncomingAllowed},
++		{"a user number out of range", refused, 1<<32 - 1, []string{"/usr/bin/python3"}, tun.IncomingRefused},
++	} {
++		p := policyFor(t, c.request, c.uid, c.programs...)
++		uid, verdict := p.listener(flowTo(tcp, "100.64.0.1:22"))
++		if verdict != c.want || verdict == tun.IncomingAllowed && uid <= 0 { // the tunnel takes 0 for a refusal
++			t.Errorf("%s: %d, %v", c.name, uid, verdict)
++		}
++	}
++}
++
++func TestUnbraidInboundListenerByAddress(t *testing.T) {
++	unbraidDaemon(t, nil)
++	own(t, 1000)
++	p := policyFor(t, &TailnetInbound{RefusedUdpSources: []string{"100.64.8.0/24", "100.101.0.0/16"}}, 1000, "/usr/bin/python3")
++	from := func(protocol uint8, local, remote string) tun.IncomingVerdict {
++		_, verdict := p.listener(tun.IncomingFlow{Protocol: protocol, Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote)})
++		return verdict
++	}
++	for _, c := range []struct {
++		protocol      uint8
++		local, remote string
++		want          tun.IncomingVerdict
++	}{
++		{udp, "100.64.0.1:53", "100.64.7.255:4000", tun.IncomingAllowed},
++		{udp, "100.64.0.1:53", "100.64.8.7:4000", tun.IncomingRefused},
++		{udp, "100.64.0.1:53", "100.101.1.2:4000", tun.IncomingRefused},
++		{tcp, "100.64.0.1:53", "100.64.8.7:4000", tun.IncomingAllowed},
++		{tcp, "[fd7a:115c:a1e0::1]:53", "[fd7a:115c:a1e0::9]:4000", tun.IncomingRefused},
++	} {
++		if got := from(c.protocol, c.local, c.remote); got != c.want {
++			t.Errorf("%d to %s from %s: %v", c.protocol, c.local, c.remote, got)
++		}
++	}
++	for err, want := range map[error]tun.IncomingVerdict{process.ErrNotFound: tun.IncomingNobody, errors.New("no answer"): tun.IncomingUnknown} {
++		p.findListener = func(string, netip.AddrPort, netip.AddrPort) (uint32, []string, error) { return 0, nil, err }
++		if got := from(tcp, "100.64.0.1:22", "100.64.0.9:0"); got != want {
++			t.Errorf("%v: %v", err, got)
++		}
++	}
++	_, err := newInboundPolicy(&TailnetInbound{RefusedUdpSources: []string{"100.64.8.0"}})
++	if status.Code(err) != codes.InvalidArgument {
++		t.Errorf("a network without its length: %v", err)
++	}
++	err = os.Remove(filepath.Join(workingDirectory, ownerFileName))
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = newInboundPolicy(new(TailnetInbound))
++	if err == nil || status.Code(err) == codes.InvalidArgument { // not the caller's mistake
++		t.Errorf("without a readable owner: %v", err)
++	}
++}
++
++// The kernel's own answers, for another program's sockets.
++func TestUnbraidInboundRealListeners(t *testing.T) {
++	unbraidDaemon(t, nil)
++	own(t, os.Geteuid())
++	python, err := exec.LookPath("python3")
++	if err != nil {
++		t.Skip("no python3 to listen")
++	}
++	program, err := filepath.EvalSymlinks(python)
++	if err != nil {
++		t.Fatal(err)
++	}
++	script := `import socket, sys
++made = []
++for kind, family, address in ((1, 2, "0.0.0.0"), (1, 2, "127.0.0.1"), (1, 10, "::"), (2, 2, "0.0.0.0"), (2, 10, "::")):
++    s = socket.socket(family, kind)
++    s.bind((address, 0))
++    if kind == 1: s.listen()
++    made.append(s)
++print(*(s.getsockname()[1] for s in made), flush=True)
++sys.stdin.read()`
++	listening := exec.Command(python, "-I", "-c", script)
++	input, err := listening.StdinPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	output, err := listening.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	err = listening.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { input.Close(); listening.Wait() })
++	line := make([]byte, 128)
++	n, err := output.Read(line)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ports := strings.Fields(string(line[:n]))
++	ask := func(request *TailnetInbound, protocol uint8, address, port string) (int32, tun.IncomingVerdict) {
++		t.Helper()
++		p, err := newInboundPolicy(request)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return p.listener(flowTo(protocol, address+":"+port))
++	}
++	blocked := &TailnetInbound{Refused: &Programs{Paths: []string{program}}}
++	for _, c := range []struct {
++		name          string
++		protocol      uint8
++		address, port string
++		reached       bool
++	}{
++		{"every IPv4 address", tcp, "127.0.0.5", ports[0], true},
++		{"one address", tcp, "127.0.0.1", ports[1], true},
++		{"one address, asked at another", tcp, "127.0.0.5", ports[1], false},
++		{"every address", tcp, "127.0.0.5", ports[2], true},
++		{"UDP", udp, "127.0.0.5", ports[3], true},
++		{"UDP, every address", udp, "127.0.0.5", ports[4], true},
++	} {
++		uid, verdict := ask(&TailnetInbound{}, c.protocol, c.address, c.port)
++		if c.reached && (verdict != tun.IncomingAllowed || int(uid) != os.Geteuid()+1) || !c.reached && verdict != tun.IncomingNobody {
++			t.Errorf("%s: %d, %v", c.name, uid, verdict)
++		}
++		_, verdict = ask(blocked, c.protocol, c.address, c.port)
++		if c.reached && verdict != tun.IncomingRefused {
++			t.Errorf("%s, blocked: %v", c.name, verdict)
++		}
++	}
++	// This process stands for the engine.
++	mine, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	port := strconv.Itoa(mine.Addr().(*net.TCPAddr).Port)
++	if _, verdict := ask(&TailnetInbound{}, tcp, "127.0.0.1", port); verdict != tun.IncomingRefused {
++		t.Errorf("the engine's own port: %v", verdict)
++	}
++	// Then for a program that just began to listen, after the programs were last read, and that another one shares the
++	// socket with, as systemd does.
++	later, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer later.Close()
++	laterPort := strconv.Itoa(later.Addr().(*net.TCPAddr).Port)
++	notTheEngine := func(request *TailnetInbound) tun.IncomingVerdict {
++		p, err := newInboundPolicy(request)
++		if err != nil {
++			t.Fatal(err)
++		}
++		p.engine = ""
++		_, verdict := p.listener(flowTo(tcp, "127.0.0.1:"+laterPort))
++		return verdict
++	}
++	if verdict := notTheEngine(&TailnetInbound{}); verdict != tun.IncomingAllowed {
++		t.Errorf("a program that just began to listen: %v", verdict)
++	}
++	socket, err := later.(*net.TCPListener).File()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer socket.Close()
++	sharing := exec.Command(python, "-I", "-c", "import sys; print(flush=True); sys.stdin.read()")
++	sharing.ExtraFiles = []*os.File{socket}
++	sharingInput, err := sharing.StdinPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	ready, err := sharing.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	err = sharing.Start()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { sharingInput.Close(); sharing.Wait() })
++	_, err = ready.Read(line)
++	if err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(1100 * time.Millisecond) // what was read of a known socket counts for a second
++	self, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, one := range []string{program, self} {
++		if verdict := notTheEngine(&TailnetInbound{Refused: &Programs{Paths: []string{one}}}); verdict != tun.IncomingRefused {
++			t.Errorf("a socket %s shares: %v", one, verdict)
++		}
++	}
++	mine.Close()
++	if _, verdict := ask(&TailnetInbound{}, tcp, "127.0.0.1", port); verdict != tun.IncomingNobody {
++		t.Errorf("a closed port: %v", verdict)
++	}
++}
++
++// A tunnel and a tailnet with the way in, but nothing behind them.
++type fakeTunnel struct {
++	inbound.Adapter
++	incoming *tun.Incoming
++}
++
++func (f *fakeTunnel) Incoming() *tun.Incoming                      { return f.incoming }
++func (*fakeTunnel) Start(adapter.StartStage, *adapter.Scope) error { return nil }
++
++type fakeTailnet struct {
++	endpoint.Adapter
++	N.Dialer
++	tun.IncomingHost
++}
++
++func (*fakeTailnet) State() tun.IncomingState                       { return tun.IncomingReady }
++func (*fakeTailnet) TailnetInbound() bool                           { return true }
++func (*fakeTailnet) Start(adapter.StartStage, *adapter.Scope) error { return nil }
++func (f *fakeTailnet) OpenTailnetInbound(incoming *tun.Incoming, instance, arm uint64, identity adapter.TailnetIdentity) bool {
++	return identity.StableID == "node" && identity.UserID == 7 && slices.Equal(identity.Addresses, []netip.Addr{netip.MustParseAddr("100.64.0.1")}) &&
++		incoming.Open(instance, arm, f)
++}
++
++type noTunnel struct{ tun.GVisorTun }
++
++func TestUnbraidOpenAndCloseTailnetInbound(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	t.Cleanup(func() { adapter.SetTailnetInboundOwner(nil) })
++	inbound.Register[struct{}](service.FromContext[adapter.InboundRegistry](s.daemon.ctx).(*inbound.Registry), "test-tunnel",
++		func(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Inbound, error) {
++			stack, err := tun.NewStack("gvisor", tun.StackOptions{Context: ctx, Tun: noTunnel{}})
++			if err != nil {
++				return nil, err
++			}
++			return &fakeTunnel{inbound.NewAdapter(C.TypeTun, tag), stack.(*tun.GVisor).Incoming()}, nil
++		})
++	endpoint.Register[struct{}](service.FromContext[adapter.EndpointRegistry](s.daemon.ctx).(*endpoint.Registry), "test-tailnet",
++		func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Endpoint, error) {
++			return &fakeTailnet{Adapter: endpoint.NewAdapter("test-tailnet", tag, nil, nil)}, nil
++		})
++	client, ctx := NewEngineServiceClient(unbraidConnect(t, s.daemon.server)), context.Background()
++	own(t, os.Geteuid())
++	next := func() *TailnetInboundArm {
++		t.Helper()
++		arm, err := client.NextTailnetInboundArm(ctx, &emptypb.Empty{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return arm
++	}
++	if arm := next(); arm.Instance != 0 || arm.Arm == 0 {
++		t.Fatalf("with no engine running: %v", arm)
++	}
++	start := func() {
++		t.Helper()
++		_, err := s.StartService(asUser(owner(t)), &StartServiceRequest{ConfigContent: `{"log":{"level":"error"},
++			"inbounds":[{"type":"test-tunnel","tag":"tun"}],"endpoints":[{"type":"test-tailnet","tag":"ts"}]}`})
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	start()
++	defer s.daemon.startedService.CloseService()
++	open := func(arm *TailnetInboundArm, change func(*TailnetInbound)) bool {
++		t.Helper()
++		request := &TailnetInbound{Arm: arm.Arm, Instance: arm.Instance, StableId: "node", UserId: 7, Addresses: []string{"100.64.0.1"}}
++		change(request)
++		opened, err := client.OpenTailnetInbound(ctx, request)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return opened.Open
++	}
++	asIs := func(*TailnetInbound) {}
++	asked := func(address string) tun.IncomingVerdict { // of whoever answers now
++		if ask := adapter.GetTailnetInboundOwner(); ask != nil {
++			_, verdict := ask(tun.IncomingFlow{Protocol: udp, Local: netip.MustParseAddrPort("127.0.0.1:1"), Remote: netip.MustParseAddrPort(address + ":9")})
++			return verdict
++		}
++		return tun.IncomingUnknown
++	}
++	if open(next(), func(r *TailnetInbound) { r.StableId = "another" }) || asked("100.64.0.9") != tun.IncomingUnknown {
++		t.Fatal("opened for another node")
++	}
++	first := next()
++	if first.Instance == 0 || !open(first, func(r *TailnetInbound) { r.RefusedUdpSources = []string{"100.64.8.0/24"} }) {
++		t.Fatal("not opened")
++	}
++	if got := asked("100.64.8.7"); got != tun.IncomingRefused {
++		t.Fatalf("the engine doesn't go by what it was opened with: %v", got)
++	}
++	// One that doesn't open leaves the rules of the one that did.
++	if open(first, asIs) || asked("100.64.8.7") != tun.IncomingRefused {
++		t.Fatal("an arm opened twice")
++	}
++	closed := next()
++	_, err := client.CloseTailnetInbound(ctx, &emptypb.Empty{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !adapter.TailnetInboundClosed(first.Arm) || open(closed, asIs) {
++		t.Fatal("still open after it was closed")
++	}
++	old := next()
++	if !open(old, asIs) || asked("100.64.8.7") != tun.IncomingNobody {
++		t.Fatal("not opened again")
++	}
++	start()
++	if again := next(); again.Instance == old.Instance || open(&TailnetInboundArm{Arm: again.Arm, Instance: old.Instance}, asIs) || !open(again, asIs) {
++		t.Fatal("an arm for one engine opened another")
++	}
++	for name, change := range map[string]func(*TailnetInbound){
++		"address": func(r *TailnetInbound) { r.Addresses = []string{"100.64.0.1/32"} },
++		"network": func(r *TailnetInbound) { r.RefusedUdpSources = []string{"x"} },
++	} {
++		request := &TailnetInbound{}
++		change(request)
++		_, err = client.OpenTailnetInbound(ctx, request)
++		if status.Code(err) != codes.InvalidArgument {
++			t.Errorf("a bad %s: %v", name, err)
++		}
++	}
++}
++
++// Another Wi-Fi may answer names differently: a kept answer is asked for again.
++func TestUnbraidNetworkChangedLooksNamesUpAgain(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	client := NewEngineServiceClient(unbraidConnect(t, s.daemon.server))
++	own(t, os.Geteuid())
++	listen := func() net.PacketConn {
++		conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { conn.Close() })
++		return conn
++	}
++	port := func(conn net.PacketConn) string { return strconv.Itoa(conn.LocalAddr().(*net.UDPAddr).Port) }
++	conn, answers := listen(), make(chan string, 1)
++	server := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, request *dns.Msg) {
++		reply := new(dns.Msg).SetReply(request)
++		record, _ := dns.NewRR(request.Question[0].Name + " 600 IN A " + <-answers)
++		reply.Answer = []dns.RR{record}
++		_ = w.WriteMsg(reply)
++	})}
++	go server.ActivateAndServe()
++	defer server.Shutdown()
++	free := listen()
++	in := port(free)
++	free.Close()
++	_, err := s.StartService(asUser(owner(t)), &StartServiceRequest{ConfigContent: `{"log":{"level":"error"},
++		"dns":{"servers":[{"type":"udp","tag":"dns","server":"127.0.0.1","server_port":` + port(conn) + `}]},
++		"inbounds":[{"type":"direct","tag":"in","listen":"127.0.0.1","listen_port":` + in + `,"network":"udp"}],
++		"route":{"rules":[{"inbound":["in"],"action":"hijack-dns"}]}}`})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s.daemon.startedService.CloseService()
++	ask := func() string {
++		t.Helper()
++		reply, err := dns.Exchange(new(dns.Msg).SetQuestion("printer.example.", dns.TypeA), "127.0.0.1:"+in)
++		if err != nil || len(reply.Answer) != 1 {
++			t.Fatalf("%v, %v", reply, err)
++		}
++		return reply.Answer[0].(*dns.A).A.String()
++	}
++	answers <- "192.0.2.1"
++	for range 2 { // the second from the cache
++		if got := ask(); got != "192.0.2.1" {
++			t.Fatal(got)
++		}
++	}
++	answers <- "192.0.2.2"
++	_, err = client.NetworkChanged(context.Background(), &emptypb.Empty{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := ask(); got != "192.0.2.2" {
++		t.Fatal(got)
++	}
++}
+diff --git a/experimental/boxdd/unbraid_netbird_test.go b/experimental/boxdd/unbraid_netbird_test.go
+new file mode 100644
+index 0000000..7037dc2
+--- /dev/null
++++ b/experimental/boxdd/unbraid_netbird_test.go
+@@ -0,0 +1,394 @@
++//go:build linux
++
++package main
++
++import (
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"encoding/pem"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/netbirdio/netbird/encryption"
++	mgmProto "github.com/netbirdio/netbird/shared/management/proto"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/types/known/emptypb"
++)
++
++// A NetBird management server and the sign-in pages it names, as far as a sign-in needs them.
++type fakeNetbird struct {
++	mgmProto.UnimplementedManagementServiceServer
++	key wgtypes.Key
++	url string
++	idp *httptest.Server
++
++	access      sync.Mutex
++	confirmed   bool            // by the user, in the browser
++	registered  map[string]bool // public keys
++	signOuts    int
++	registering chan struct{} // gets one for each registration, before its answer
++	answer      chan struct{} // closed once registrations may be answered
++	refusal     error         // instead of a list of sign-ins
++}
++
++func newFakeNetbird(t *testing.T) *fakeNetbird {
++	t.Helper()
++	key, err := wgtypes.GeneratePrivateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	f := &fakeNetbird{key: key, registered: map[string]bool{}, registering: make(chan struct{}, 8), answer: make(chan struct{})}
++	close(f.answer)
++	f.idp = httptest.NewTLSServer(http.HandlerFunc(f.page))
++	t.Cleanup(f.idp.Close)
++	roots := filepath.Join(t.TempDir(), "roots.pem")
++	err = os.WriteFile(roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.idp.Certificate().Raw}), 0o600)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("SSL_CERT_FILE", roots)
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	f.url = "https://" + listener.Addr().String()
++	server := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&f.idp.TLS.Certificates[0])))
++	mgmProto.RegisterManagementServiceServer(server, f)
++	go server.Serve(listener)
++	t.Cleanup(server.Stop)
++	return f
++}
++
++func (f *fakeNetbird) page(w http.ResponseWriter, r *http.Request) {
++	f.access.Lock()
++	defer f.access.Unlock()
++	var answer map[string]any
++	switch {
++	case r.URL.Path == "/device":
++		answer = map[string]any{
++			"device_code": "d", "user_code": "ABCD-EFGH", "verification_uri_complete": "https://sign.in/device?code=ABCD-EFGH",
++			"expires_in": 60, "interval": 1,
++		}
++	case !f.confirmed:
++		answer = map[string]any{"error": "authorization_pending"}
++	default:
++		answer = map[string]any{"access_token": "e30." + base64.RawURLEncoding.EncodeToString([]byte(`{"aud":"netbird"}`)) + ".x"}
++	}
++	_ = json.NewEncoder(w).Encode(answer)
++}
++
++func (f *fakeNetbird) GetServerKey(context.Context, *mgmProto.Empty) (*mgmProto.ServerKeyResponse, error) {
++	return &mgmProto.ServerKeyResponse{Key: f.key.PublicKey().String()}, nil
++}
++
++func (f *fakeNetbird) IsHealthy(context.Context, *mgmProto.Empty) (*mgmProto.Empty, error) {
++	return &mgmProto.Empty{}, nil
++}
++
++func (f *fakeNetbird) GetDeviceAuthorizationFlow(_ context.Context, request *mgmProto.EncryptedMessage) (*mgmProto.EncryptedMessage, error) {
++	if f.refusal != nil {
++		return nil, f.refusal
++	}
++	peer, err := wgtypes.ParseKey(request.WgPubKey)
++	if err != nil {
++		return nil, err
++	}
++	body, err := encryption.EncryptMessage(peer, f.key, &mgmProto.DeviceAuthorizationFlow{ProviderConfig: &mgmProto.ProviderConfig{
++		ClientID: "c", Audience: "netbird", Scope: "openid", DeviceAuthEndpoint: f.idp.URL + "/device", TokenEndpoint: f.idp.URL + "/token",
++	}})
++	return &mgmProto.EncryptedMessage{WgPubKey: f.key.PublicKey().String(), Body: body}, err
++}
++
++func (f *fakeNetbird) Login(_ context.Context, request *mgmProto.EncryptedMessage) (*mgmProto.EncryptedMessage, error) {
++	peer, err := wgtypes.ParseKey(request.WgPubKey)
++	if err != nil {
++		return nil, err
++	}
++	login := &mgmProto.LoginRequest{}
++	err = encryption.DecryptMessage(peer, f.key, request.Body, login)
++	if err != nil || login.JwtToken == "" || login.Meta.GetHostname() != "my-computer" {
++		return nil, status.Error(codes.PermissionDenied, "not a sign-in of my-computer")
++	}
++	f.access.Lock()
++	f.registered[request.WgPubKey] = true
++	f.access.Unlock()
++	f.registering <- struct{}{}
++	<-f.answer
++	body, err := encryption.EncryptMessage(peer, f.key, &mgmProto.LoginResponse{})
++	return &mgmProto.EncryptedMessage{WgPubKey: f.key.PublicKey().String(), Body: body}, err
++}
++
++func (f *fakeNetbird) Logout(_ context.Context, request *mgmProto.EncryptedMessage) (*mgmProto.Empty, error) {
++	f.access.Lock()
++	defer f.access.Unlock()
++	f.signOuts++
++	if !f.registered[request.WgPubKey] {
++		return nil, status.Error(codes.NotFound, "peer is not registered")
++	}
++	delete(f.registered, request.WgPubKey)
++	return &mgmProto.Empty{}, nil
++}
++
++func (f *fakeNetbird) confirm() {
++	f.access.Lock()
++	defer f.access.Unlock()
++	f.confirmed = true
++}
++
++func (f *fakeNetbird) state() (registered int, signOuts int) {
++	f.access.Lock()
++	defer f.access.Unlock()
++	return len(f.registered), f.signOuts
++}
++
++// A sign-in at f through the worker's service, up to its page.
++func (f *fakeNetbird) signIn(t *testing.T, newKey bool) (stream grpc.ServerStreamingClient[NetbirdSignInPage], account *NetbirdAccount, cancel context.CancelFunc) {
++	t.Helper()
++	key, err := wgtypes.GeneratePrivateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	account = &NetbirdAccount{ManagementUrl: f.url, PrivateKey: key.String()}
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	t.Cleanup(cancel)
++	stream, err = unbraidSignInClient(t).NetbirdSignIn(ctx, &NetbirdSignInRequest{Account: account, Hostname: "my-computer", NewKey: newKey})
++	if err != nil {
++		t.Fatal(err)
++	}
++	page, err := stream.Recv()
++	if err != nil || page.Url != "https://sign.in/device?code=ABCD-EFGH" || page.Code != "ABCD-EFGH" {
++		t.Fatalf("the page: %v, %v", page, err)
++	}
++	return stream, account, cancel
++}
++
++func unbraidSignInClient(t *testing.T) SignInServiceClient {
++	t.Helper()
++	server := grpc.NewServer()
++	RegisterSignInServiceServer(server, &signInService{})
++	return NewSignInServiceClient(unbraidConnect(t, server))
++}
++
++func eventually(t *testing.T, what string, is func() bool) {
++	t.Helper()
++	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
++		if is() {
++			return
++		}
++	}
++	t.Fatal(what)
++}
++
++func TestUnbraidNetbirdSignIn(t *testing.T) {
++	f := newFakeNetbird(t)
++	stream, account, _ := f.signIn(t, true)
++	if registered, _ := f.state(); registered != 0 {
++		t.Fatal("registered before the user confirmed")
++	}
++	f.confirm()
++	_, err := stream.Recv()
++	if err != io.EOF {
++		t.Fatal(err)
++	}
++	if registered, signOuts := f.state(); registered != 1 || signOuts != 0 {
++		t.Fatalf("%d registered, %d signed out", registered, signOuts)
++	}
++	client := unbraidSignInClient(t)
++	for _, why := range []string{"signing out", "again, which the server doesn't know any more"} {
++		_, err = client.NetbirdSignOut(context.Background(), account)
++		if err != nil {
++			t.Fatalf("%s: %v", why, err)
++		}
++	}
++	if registered, signOuts := f.state(); registered != 0 || signOuts != 2 {
++		t.Fatalf("%d registered, %d signed out", registered, signOuts)
++	}
++}
++
++// Cancelled while the user is in the browser: confirming there afterwards registers nothing.
++func TestUnbraidNetbirdSignInCancelled(t *testing.T) {
++	f := newFakeNetbird(t)
++	stream, _, cancel := f.signIn(t, true)
++	cancel()
++	_, err := stream.Recv()
++	if status.Code(err) != codes.Canceled {
++		t.Fatal(err)
++	}
++	eventually(t, "the sign-in didn't end", func() bool { _, signOuts := f.state(); return signOuts == 1 })
++	f.confirm()
++	time.Sleep(1500 * time.Millisecond) // past the next look at the token
++	if registered, _ := f.state(); registered != 0 {
++		t.Fatal("registered after it was cancelled")
++	}
++}
++
++// Cancelled while the server registers this computer: a new key is removed again, a known one stays signed in.
++func TestUnbraidNetbirdSignInCancelledTooLate(t *testing.T) {
++	for _, newKey := range []bool{true, false} {
++		f := newFakeNetbird(t)
++		f.answer = make(chan struct{})
++		stream, _, cancel := f.signIn(t, newKey)
++		f.confirm()
++		select {
++		case <-f.registering:
++		case <-time.After(10 * time.Second):
++			t.Fatal("not registered")
++		}
++		cancel()
++		_, _ = stream.Recv()
++		close(f.answer)
++		if newKey {
++			eventually(t, "a cancelled sign-in left this computer registered", func() bool { registered, _ := f.state(); return registered == 0 })
++			continue
++		}
++		time.Sleep(500 * time.Millisecond)
++		if registered, signOuts := f.state(); registered != 1 || signOuts != 0 {
++			t.Errorf("a known key: %d registered, %d signed out", registered, signOuts)
++		}
++	}
++}
++
++// What a server answers never reads as the engine's own state: to the app, UNAVAILABLE is an engine that isn't running.
++func TestUnbraidNetbirdSignInRefused(t *testing.T) {
++	f := newFakeNetbird(t)
++	f.refusal = status.Error(codes.PermissionDenied, "no sign-ins today")
++	client := unbraidSignInClient(t)
++	key, _ := wgtypes.GeneratePrivateKey()
++	stream, err := client.NetbirdSignIn(context.Background(), &NetbirdSignInRequest{Account: &NetbirdAccount{ManagementUrl: f.url, PrivateKey: key.String()}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = stream.Recv()
++	if status.Code(err) != codes.Unknown || !strings.Contains(err.Error(), "ask the management server") || !strings.Contains(err.Error(), "no sign-ins today") {
++		t.Error(err)
++	}
++	for name, account := range map[string]*NetbirdAccount{
++		"plain HTTP": {ManagementUrl: strings.Replace(f.url, "https", "http", 1), PrivateKey: key.String()},
++		"no server":  {PrivateKey: key.String()}, // never NetBird's own instead
++		"nothing":    nil,
++	} {
++		stream, err = client.NetbirdSignIn(context.Background(), &NetbirdSignInRequest{Account: account})
++		if err == nil {
++			_, err = stream.Recv()
++		}
++		if status.Code(err) != codes.InvalidArgument {
++			t.Errorf("%s: %v", name, err)
++		}
++		if account == nil { // a message of its own can't be missing
++			continue
++		}
++		_, err = client.NetbirdSignOut(context.Background(), account)
++		if status.Code(err) != codes.InvalidArgument {
++			t.Errorf("signing out, %s: %v", name, err)
++		}
++	}
++	if err := unknown(status.Error(codes.Unavailable, "down")); status.Code(err) != codes.Unknown || !strings.Contains(err.Error(), "down") {
++		t.Error(err)
++	}
++}
++
++func TestUnbraidNetbirdStatusAndPing(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	client := NewEngineServiceClient(unbraidConnect(t, s.daemon.server))
++	own(t, os.Geteuid())
++	state := func() (state string) {
++		t.Helper()
++		response, err := client.NetbirdStatus(context.Background(), &emptypb.Empty{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		var status struct{ State string }
++		err = json.Unmarshal([]byte(response.Json), &status)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return status.State
++	}
++	ping := func(address, want string) {
++		t.Helper()
++		_, err := client.NetbirdPing(context.Background(), &NetbirdPingRequest{Address: address})
++		if status.Code(err) != codes.Unknown || !strings.Contains(err.Error(), want) {
++			t.Errorf("a ping to %q: %v", address, err)
++		}
++	}
++	if got := state(); got != "off" {
++		t.Fatal(got)
++	}
++	ping("100.90.0.1", "not running")
++	ping("nowhere", "unable to parse")
++	key, _ := wgtypes.GeneratePrivateKey()
++	_, err := s.StartService(asUser(owner(t)), &StartServiceRequest{ConfigContent: `{"log":{"level":"error"},
++		"dns":{"servers":[{"type":"local","tag":"local"}]},"route":{"default_domain_resolver":"local"},
++		"endpoints":[{"type":"netbird","tag":"nb","management_url":"https://127.0.0.1:1","private_key":"` + key.String() + `"}]}`})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s.daemon.startedService.CloseService()
++	if got := state(); got != "starting" { // its server isn't there
++		t.Fatal(got)
++	}
++	ping("100.90.0.1", "NetBird")
++}
++
++// A ping waits for a device that may not answer. Nothing else of the owner's waits with it, another ping included.
++func TestUnbraidNetbirdPingHoldsNothingUp(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	client := NewEngineServiceClient(unbraidConnect(t, s.daemon.server))
++	own(t, os.Geteuid())
++	waiting := make(chan struct{}, 2)
++	real := pingNetbird
++	t.Cleanup(func() { pingNetbird = real })
++	pingNetbird = func(ctx context.Context, address string) (time.Duration, error) {
++		if address == "100.90.0.2" {
++			return 1500 * time.Microsecond, nil
++		}
++		waiting <- struct{}{}
++		<-ctx.Done()
++		return 0, ctx.Err()
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++	defer cancel()
++	ended := make(chan error, 1)
++	go func() {
++		_, err := client.NetbirdPing(ctx, &NetbirdPingRequest{Address: "100.90.0.1"})
++		ended <- err
++	}()
++	<-waiting
++	soon, cancelSoon := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancelSoon()
++	_, err := client.CloseTailnetInbound(soon, &emptypb.Empty{})
++	if err != nil {
++		t.Errorf("closing incoming connections meanwhile: %v", err)
++	}
++	pong, err := client.NetbirdPing(soon, &NetbirdPingRequest{Address: "100.90.0.2"})
++	if err != nil || pong.Milliseconds != 1.5 {
++		t.Errorf("another ping meanwhile: %v, %v", pong, err)
++	}
++	select {
++	case err = <-ended:
++		t.Fatalf("the ping didn't wait: %v", err)
++	default:
++	}
++	cancel()
++	if err = <-ended; status.Code(err) != codes.Canceled {
++		t.Error(err)
++	}
++	own(t, os.Geteuid()+1)
++	_, err = client.NetbirdPing(soon, &NetbirdPingRequest{Address: "100.90.0.2"})
++	if status.Code(err) != codes.PermissionDenied {
++		t.Errorf("a ping of another user: %v", err)
++	}
++}
+diff --git a/experimental/boxdd/unbraid_service.go b/experimental/boxdd/unbraid_service.go
+new file mode 100644
+index 0000000..66d5455
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service.go
+@@ -0,0 +1,183 @@
++package main
++
++import (
++	"context"
++	"net/netip"
++	"net/url"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/experimental/libbox"
++	"github.com/sagernet/sing-box/protocol/netbird"
++	"github.com/sagernet/sing/service"
++
++	"github.com/netbirdio/netbird/client/embed"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/types/known/emptypb"
++)
++
++// Unbraid: the services of unbraid_service.proto. The work is libbox's, the same code the Android app calls.
++
++var (
++	_ EngineServiceServer = (*engineService)(nil)
++	_ SignInServiceServer = (*signInService)(nil)
++)
++
++// For the user who owns the engine: ownerProtectedMethod names this service.
++type engineService struct {
++	UnimplementedEngineServiceServer
++	daemon        *Daemon
++	inboundAccess sync.Mutex
++}
++
++func (s *engineService) FakeIPRemaining(ctx context.Context, empty *emptypb.Empty) (*FakeIPCount, error) {
++	return &FakeIPCount{Remaining: libbox.FakeIPRemaining()}, nil
++}
++
++func (s *engineService) TailscaleDNSConfig(ctx context.Context, request *TailscaleDNSRequest) (*TailscaleDNS, error) {
++	config, err := s.daemon.startedService.TailscaleDNSConfig(request.EndpointTag)
++	if err != nil {
++		return nil, err
++	}
++	return &TailscaleDNS{Json: config}, nil
++}
++
++func (s *engineService) SetTaildropReceiveAllowed(ctx context.Context, request *TaildropReceive) (*emptypb.Empty, error) {
++	libbox.SetTaildropReceiveAllowed(request.Allowed)
++	return &emptypb.Empty{}, nil
++}
++
++func (s *engineService) NetbirdStatus(ctx context.Context, empty *emptypb.Empty) (*NetbirdState, error) {
++	return &NetbirdState{Json: libbox.NetbirdStatus()}, nil
++}
++
++var pingNetbird = netbird.Ping // tests replace it
++
++func (s *engineService) NetbirdPing(ctx context.Context, request *NetbirdPingRequest) (*NetbirdPong, error) {
++	took, err := pingNetbird(ctx, request.Address)
++	if err != nil {
++		return nil, unknown(err)
++	}
++	return &NetbirdPong{Milliseconds: float64(took) / float64(time.Millisecond)}, nil
++}
++
++// libbox's NetworkChanged finds the engine through Android's network monitor.
++func (s *engineService) NetworkChanged(ctx context.Context, empty *emptypb.Empty) (*emptypb.Empty, error) {
++	if instance := s.daemon.startedService.Instance(); instance != nil {
++		manager := service.FromContext[adapter.NetworkManager](instance.Context())
++		if retiring, ok := manager.(interface{ RetireDNSAnswers() }); ok {
++			retiring.RetireDNSAnswers()
++		}
++	}
++	netbird.NetworkChanged()
++	return &emptypb.Empty{}, nil
++}
++
++func (s *engineService) NextTailnetInboundArm(ctx context.Context, empty *emptypb.Empty) (*TailnetInboundArm, error) {
++	arm := adapter.NextTailnetInboundArm() // before the engine is read, so a close in between counts
++	return &TailnetInboundArm{Arm: arm, Instance: s.daemon.startedService.TailnetInboundInstance()}, nil
++}
++
++func (s *engineService) OpenTailnetInbound(ctx context.Context, request *TailnetInbound) (*TailnetInboundOpened, error) {
++	identity := adapter.TailnetIdentity{StableID: request.StableId, UserID: request.UserId}
++	for _, text := range request.Addresses {
++		address, err := netip.ParseAddr(text)
++		if err != nil {
++			return nil, status.Error(codes.InvalidArgument, err.Error())
++		}
++		identity.Addresses = append(identity.Addresses, address)
++	}
++	policy, err := newInboundPolicy(request)
++	if err != nil {
++		return nil, err
++	}
++	return &TailnetInboundOpened{Open: s.openTailnetInbound(policy, identity)}, nil
++}
++
++func (s *engineService) CloseTailnetInbound(ctx context.Context, empty *emptypb.Empty) (*emptypb.Empty, error) {
++	adapter.CloseTailnetInbound()
++	return &emptypb.Empty{}, nil
++}
++
++// unknown keeps the text of an error and drops the gRPC status a server's answer may have in it: that server's
++// "unavailable" would tell the app that the engine isn't running.
++func unknown(err error) error {
++	return status.Error(codes.Unknown, err.Error())
++}
++
++// For the app's own worker only: its socket is what keeps other users out.
++type signInService struct {
++	UnimplementedSignInServiceServer
++}
++
++func (s *signInService) Kyber1024KeyPair(ctx context.Context, empty *emptypb.Empty) (*KyberKeyPair, error) {
++	pair, err := libbox.Kyber1024KeyPair()
++	if err != nil {
++		return nil, err
++	}
++	public, private, _ := strings.Cut(pair, "|")
++	return &KyberKeyPair{PublicKey: public, PrivateKey: private}, nil
++}
++
++func (s *signInService) Kyber1024PSK(ctx context.Context, request *KyberExchange) (*KyberPSK, error) {
++	key, err := libbox.Kyber1024PSK(request.PrivateKey, request.Ciphertext)
++	if err != nil {
++		return nil, status.Error(codes.InvalidArgument, err.Error())
++	}
++	return &KyberPSK{Psk: key}, nil
++}
++
++func (s *signInService) ProtonSignInProof(ctx context.Context, request *ProtonSignIn) (*ProtonProof, error) {
++	proof, err := libbox.ProtonSignInProof(request.Version, request.Username, request.Password, request.Salt, request.Modulus, request.ServerEphemeral)
++	if err != nil {
++		return nil, status.Error(codes.InvalidArgument, err.Error())
++	}
++	lines := strings.Split(proof, "\n")
++	return &ProtonProof{ClientEphemeral: lines[0], ClientProof: lines[1], ExpectedServerProof: lines[2]}, nil
++}
++
++// checkNetbirdAccount refuses what the NetBird endpoint does: over plain HTTP anyone on the way could take the sign-in. And
++// without an address the client would go to NetBird's own servers.
++func checkNetbirdAccount(account *NetbirdAccount) error {
++	server, err := url.Parse(account.GetManagementUrl())
++	if err != nil || server.Scheme != "https" || server.Hostname() == "" {
++		return status.Error(codes.InvalidArgument, "the NetBird server needs an https:// address")
++	}
++	return nil
++}
++
++func (s *signInService) NetbirdSignIn(request *NetbirdSignInRequest, stream grpc.ServerStreamingServer[NetbirdSignInPage]) error {
++	err := checkNetbirdAccount(request.Account)
++	if err != nil {
++		return err
++	}
++	account, shown := request.Account, false
++	err = embed.SignIn(stream.Context(), account.ManagementUrl, account.PrivateKey, request.Hostname, func(page, code string) {
++		shown = true
++		_ = stream.Send(&NetbirdSignInPage{Url: page, Code: code}) // fails only when the call has ended, which ends the sign-in
++	})
++	if shown && request.NewKey && stream.Context().Err() != nil {
++		// The user may have confirmed just before cancelling, and nobody is left to be told.
++		_ = embed.SignOut(context.Background(), account.ManagementUrl, account.PrivateKey)
++	}
++	if err != nil {
++		return unknown(err)
++	}
++	return nil
++}
++
++func (s *signInService) NetbirdSignOut(ctx context.Context, request *NetbirdAccount) (*emptypb.Empty, error) {
++	err := checkNetbirdAccount(request)
++	if err != nil {
++		return nil, err
++	}
++	err = embed.SignOut(ctx, request.ManagementUrl, request.PrivateKey)
++	if err != nil {
++		return nil, unknown(err)
++	}
++	return &emptypb.Empty{}, nil
++}
+diff --git a/experimental/boxdd/unbraid_service.pb.go b/experimental/boxdd/unbraid_service.pb.go
+new file mode 100644
+index 0000000..6243cab
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service.pb.go
+@@ -0,0 +1,1240 @@
++package main
++
++import (
++	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
++	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
++	emptypb "google.golang.org/protobuf/types/known/emptypb"
++	reflect "reflect"
++	sync "sync"
++	unsafe "unsafe"
++)
++
++const (
++	// Verify that this generated code is sufficiently up-to-date.
++	_ = protoimpl.EnforceVersion(20 - protoimpl.MinVersion)
++	// Verify that runtime/protoimpl is sufficiently up-to-date.
++	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
++)
++
++type FakeIPCount struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Remaining     int32                  `protobuf:"varint,1,opt,name=remaining,proto3" json:"remaining,omitempty"` // -1 while the engine runs no stand-in addresses
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *FakeIPCount) Reset() {
++	*x = FakeIPCount{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[0]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *FakeIPCount) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*FakeIPCount) ProtoMessage() {}
++
++func (x *FakeIPCount) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[0]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use FakeIPCount.ProtoReflect.Descriptor instead.
++func (*FakeIPCount) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{0}
++}
++
++func (x *FakeIPCount) GetRemaining() int32 {
++	if x != nil {
++		return x.Remaining
++	}
++	return 0
++}
++
++type TailscaleDNSRequest struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	EndpointTag   string                 `protobuf:"bytes,1,opt,name=endpoint_tag,json=endpointTag,proto3" json:"endpoint_tag,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *TailscaleDNSRequest) Reset() {
++	*x = TailscaleDNSRequest{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[1]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TailscaleDNSRequest) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TailscaleDNSRequest) ProtoMessage() {}
++
++func (x *TailscaleDNSRequest) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[1]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TailscaleDNSRequest.ProtoReflect.Descriptor instead.
++func (*TailscaleDNSRequest) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{1}
++}
++
++func (x *TailscaleDNSRequest) GetEndpointTag() string {
++	if x != nil {
++		return x.EndpointTag
++	}
++	return ""
++}
++
++type TailscaleDNS struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Json          string                 `protobuf:"bytes,1,opt,name=json,proto3" json:"json,omitempty"` // {"available":false} while there is nothing to read
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *TailscaleDNS) Reset() {
++	*x = TailscaleDNS{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[2]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TailscaleDNS) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TailscaleDNS) ProtoMessage() {}
++
++func (x *TailscaleDNS) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[2]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TailscaleDNS.ProtoReflect.Descriptor instead.
++func (*TailscaleDNS) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{2}
++}
++
++func (x *TailscaleDNS) GetJson() string {
++	if x != nil {
++		return x.Json
++	}
++	return ""
++}
++
++type TaildropReceive struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Allowed       bool                   `protobuf:"varint,1,opt,name=allowed,proto3" json:"allowed,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *TaildropReceive) Reset() {
++	*x = TaildropReceive{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[3]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TaildropReceive) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TaildropReceive) ProtoMessage() {}
++
++func (x *TaildropReceive) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[3]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TaildropReceive.ProtoReflect.Descriptor instead.
++func (*TaildropReceive) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{3}
++}
++
++func (x *TaildropReceive) GetAllowed() bool {
++	if x != nil {
++		return x.Allowed
++	}
++	return false
++}
++
++type NetbirdState struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Json          string                 `protobuf:"bytes,1,opt,name=json,proto3" json:"json,omitempty"` // {"state":"off",...} while there is none
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *NetbirdState) Reset() {
++	*x = NetbirdState{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[4]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *NetbirdState) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*NetbirdState) ProtoMessage() {}
++
++func (x *NetbirdState) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[4]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use NetbirdState.ProtoReflect.Descriptor instead.
++func (*NetbirdState) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{4}
++}
++
++func (x *NetbirdState) GetJson() string {
++	if x != nil {
++		return x.Json
++	}
++	return ""
++}
++
++type NetbirdPingRequest struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *NetbirdPingRequest) Reset() {
++	*x = NetbirdPingRequest{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[5]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *NetbirdPingRequest) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*NetbirdPingRequest) ProtoMessage() {}
++
++func (x *NetbirdPingRequest) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[5]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use NetbirdPingRequest.ProtoReflect.Descriptor instead.
++func (*NetbirdPingRequest) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{5}
++}
++
++func (x *NetbirdPingRequest) GetAddress() string {
++	if x != nil {
++		return x.Address
++	}
++	return ""
++}
++
++type NetbirdPong struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Milliseconds  float64                `protobuf:"fixed64,1,opt,name=milliseconds,proto3" json:"milliseconds,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *NetbirdPong) Reset() {
++	*x = NetbirdPong{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[6]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *NetbirdPong) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*NetbirdPong) ProtoMessage() {}
++
++func (x *NetbirdPong) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[6]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use NetbirdPong.ProtoReflect.Descriptor instead.
++func (*NetbirdPong) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{6}
++}
++
++func (x *NetbirdPong) GetMilliseconds() float64 {
++	if x != nil {
++		return x.Milliseconds
++	}
++	return 0
++}
++
++type TailnetInboundArm struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Arm           uint64                 `protobuf:"varint,1,opt,name=arm,proto3" json:"arm,omitempty"`
++	Instance      uint64                 `protobuf:"varint,2,opt,name=instance,proto3" json:"instance,omitempty"` // the running engine; 0 when it can't let devices in
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *TailnetInboundArm) Reset() {
++	*x = TailnetInboundArm{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[7]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TailnetInboundArm) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TailnetInboundArm) ProtoMessage() {}
++
++func (x *TailnetInboundArm) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[7]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TailnetInboundArm.ProtoReflect.Descriptor instead.
++func (*TailnetInboundArm) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{7}
++}
++
++func (x *TailnetInboundArm) GetArm() uint64 {
++	if x != nil {
++		return x.Arm
++	}
++	return 0
++}
++
++func (x *TailnetInboundArm) GetInstance() uint64 {
++	if x != nil {
++		return x.Instance
++	}
++	return 0
++}
++
++type TailnetInbound struct {
++	state    protoimpl.MessageState `protogen:"open.v1"`
++	Arm      uint64                 `protobuf:"varint,1,opt,name=arm,proto3" json:"arm,omitempty"`
++	Instance uint64                 `protobuf:"varint,2,opt,name=instance,proto3" json:"instance,omitempty"`
++	// This computer's node, as the Tailscale status gave it: another one is never opened.
++	StableId  string   `protobuf:"bytes,3,opt,name=stable_id,json=stableId,proto3" json:"stable_id,omitempty"`
++	UserId    int64    `protobuf:"varint,4,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
++	Addresses []string `protobuf:"bytes,5,rep,name=addresses,proto3" json:"addresses,omitempty"`
++	// Programs no device may reach. The engine adds itself, and the programs of other people on this computer.
++	Refused *Programs `protobuf:"bytes,6,opt,name=refused,proto3" json:"refused,omitempty"`
++	// Programs reached although others_refused; one that is in refused too isn't.
++	Allowed       *Programs `protobuf:"bytes,7,opt,name=allowed,proto3" json:"allowed,omitempty"`
++	OthersRefused bool      `protobuf:"varint,8,opt,name=others_refused,json=othersRefused,proto3" json:"others_refused,omitempty"`
++	// Networks whose addresses belong to something else than the tailnet: no UDP is taken from them.
++	RefusedUdpSources []string `protobuf:"bytes,9,rep,name=refused_udp_sources,json=refusedUdpSources,proto3" json:"refused_udp_sources,omitempty"`
++	unknownFields     protoimpl.UnknownFields
++	sizeCache         protoimpl.SizeCache
++}
++
++func (x *TailnetInbound) Reset() {
++	*x = TailnetInbound{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[8]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TailnetInbound) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TailnetInbound) ProtoMessage() {}
++
++func (x *TailnetInbound) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[8]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TailnetInbound.ProtoReflect.Descriptor instead.
++func (*TailnetInbound) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{8}
++}
++
++func (x *TailnetInbound) GetArm() uint64 {
++	if x != nil {
++		return x.Arm
++	}
++	return 0
++}
++
++func (x *TailnetInbound) GetInstance() uint64 {
++	if x != nil {
++		return x.Instance
++	}
++	return 0
++}
++
++func (x *TailnetInbound) GetStableId() string {
++	if x != nil {
++		return x.StableId
++	}
++	return ""
++}
++
++func (x *TailnetInbound) GetUserId() int64 {
++	if x != nil {
++		return x.UserId
++	}
++	return 0
++}
++
++func (x *TailnetInbound) GetAddresses() []string {
++	if x != nil {
++		return x.Addresses
++	}
++	return nil
++}
++
++func (x *TailnetInbound) GetRefused() *Programs {
++	if x != nil {
++		return x.Refused
++	}
++	return nil
++}
++
++func (x *TailnetInbound) GetAllowed() *Programs {
++	if x != nil {
++		return x.Allowed
++	}
++	return nil
++}
++
++func (x *TailnetInbound) GetOthersRefused() bool {
++	if x != nil {
++		return x.OthersRefused
++	}
++	return false
++}
++
++func (x *TailnetInbound) GetRefusedUdpSources() []string {
++	if x != nil {
++		return x.RefusedUdpSources
++	}
++	return nil
++}
++
++// Programs as a config's rules know them.
++type Programs struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Paths         []string               `protobuf:"bytes,1,rep,name=paths,proto3" json:"paths,omitempty"`
++	Folders       []string               `protobuf:"bytes,2,rep,name=folders,proto3" json:"folders,omitempty"` // with the slash at the end
++	Names         []string               `protobuf:"bytes,3,rep,name=names,proto3" json:"names,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *Programs) Reset() {
++	*x = Programs{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[9]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *Programs) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*Programs) ProtoMessage() {}
++
++func (x *Programs) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[9]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use Programs.ProtoReflect.Descriptor instead.
++func (*Programs) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{9}
++}
++
++func (x *Programs) GetPaths() []string {
++	if x != nil {
++		return x.Paths
++	}
++	return nil
++}
++
++func (x *Programs) GetFolders() []string {
++	if x != nil {
++		return x.Folders
++	}
++	return nil
++}
++
++func (x *Programs) GetNames() []string {
++	if x != nil {
++		return x.Names
++	}
++	return nil
++}
++
++type TailnetInboundOpened struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Open          bool                   `protobuf:"varint,1,opt,name=open,proto3" json:"open,omitempty"` // false: the arm was closed, the engine is another one, or the node isn't the one named
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *TailnetInboundOpened) Reset() {
++	*x = TailnetInboundOpened{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[10]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *TailnetInboundOpened) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*TailnetInboundOpened) ProtoMessage() {}
++
++func (x *TailnetInboundOpened) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[10]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use TailnetInboundOpened.ProtoReflect.Descriptor instead.
++func (*TailnetInboundOpened) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{10}
++}
++
++func (x *TailnetInboundOpened) GetOpen() bool {
++	if x != nil {
++		return x.Open
++	}
++	return false
++}
++
++// Round-3 Kyber-1024 (not ML-KEM), base64.
++type KyberKeyPair struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	PublicKey     string                 `protobuf:"bytes,1,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
++	PrivateKey    string                 `protobuf:"bytes,2,opt,name=private_key,json=privateKey,proto3" json:"private_key,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *KyberKeyPair) Reset() {
++	*x = KyberKeyPair{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[11]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *KyberKeyPair) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*KyberKeyPair) ProtoMessage() {}
++
++func (x *KyberKeyPair) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[11]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use KyberKeyPair.ProtoReflect.Descriptor instead.
++func (*KyberKeyPair) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{11}
++}
++
++func (x *KyberKeyPair) GetPublicKey() string {
++	if x != nil {
++		return x.PublicKey
++	}
++	return ""
++}
++
++func (x *KyberKeyPair) GetPrivateKey() string {
++	if x != nil {
++		return x.PrivateKey
++	}
++	return ""
++}
++
++type KyberExchange struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	PrivateKey    string                 `protobuf:"bytes,1,opt,name=private_key,json=privateKey,proto3" json:"private_key,omitempty"`
++	Ciphertext    string                 `protobuf:"bytes,2,opt,name=ciphertext,proto3" json:"ciphertext,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *KyberExchange) Reset() {
++	*x = KyberExchange{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[12]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *KyberExchange) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*KyberExchange) ProtoMessage() {}
++
++func (x *KyberExchange) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[12]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use KyberExchange.ProtoReflect.Descriptor instead.
++func (*KyberExchange) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{12}
++}
++
++func (x *KyberExchange) GetPrivateKey() string {
++	if x != nil {
++		return x.PrivateKey
++	}
++	return ""
++}
++
++func (x *KyberExchange) GetCiphertext() string {
++	if x != nil {
++		return x.Ciphertext
++	}
++	return ""
++}
++
++type KyberPSK struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Psk           string                 `protobuf:"bytes,1,opt,name=psk,proto3" json:"psk,omitempty"` // the WireGuard preshared key, base64
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *KyberPSK) Reset() {
++	*x = KyberPSK{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[13]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *KyberPSK) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*KyberPSK) ProtoMessage() {}
++
++func (x *KyberPSK) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[13]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use KyberPSK.ProtoReflect.Descriptor instead.
++func (*KyberPSK) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{13}
++}
++
++func (x *KyberPSK) GetPsk() string {
++	if x != nil {
++		return x.Psk
++	}
++	return ""
++}
++
++type ProtonSignIn struct {
++	state           protoimpl.MessageState `protogen:"open.v1"`
++	Version         int32                  `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
++	Username        string                 `protobuf:"bytes,2,opt,name=username,proto3" json:"username,omitempty"`
++	Password        []byte                 `protobuf:"bytes,3,opt,name=password,proto3" json:"password,omitempty"`
++	Salt            string                 `protobuf:"bytes,4,opt,name=salt,proto3" json:"salt,omitempty"`
++	Modulus         string                 `protobuf:"bytes,5,opt,name=modulus,proto3" json:"modulus,omitempty"` // signed by Proton, as its API gives it
++	ServerEphemeral string                 `protobuf:"bytes,6,opt,name=server_ephemeral,json=serverEphemeral,proto3" json:"server_ephemeral,omitempty"`
++	unknownFields   protoimpl.UnknownFields
++	sizeCache       protoimpl.SizeCache
++}
++
++func (x *ProtonSignIn) Reset() {
++	*x = ProtonSignIn{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[14]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *ProtonSignIn) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*ProtonSignIn) ProtoMessage() {}
++
++func (x *ProtonSignIn) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[14]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use ProtonSignIn.ProtoReflect.Descriptor instead.
++func (*ProtonSignIn) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{14}
++}
++
++func (x *ProtonSignIn) GetVersion() int32 {
++	if x != nil {
++		return x.Version
++	}
++	return 0
++}
++
++func (x *ProtonSignIn) GetUsername() string {
++	if x != nil {
++		return x.Username
++	}
++	return ""
++}
++
++func (x *ProtonSignIn) GetPassword() []byte {
++	if x != nil {
++		return x.Password
++	}
++	return nil
++}
++
++func (x *ProtonSignIn) GetSalt() string {
++	if x != nil {
++		return x.Salt
++	}
++	return ""
++}
++
++func (x *ProtonSignIn) GetModulus() string {
++	if x != nil {
++		return x.Modulus
++	}
++	return ""
++}
++
++func (x *ProtonSignIn) GetServerEphemeral() string {
++	if x != nil {
++		return x.ServerEphemeral
++	}
++	return ""
++}
++
++// Base64, as Proton's API takes and gives them.
++type ProtonProof struct {
++	state               protoimpl.MessageState `protogen:"open.v1"`
++	ClientEphemeral     string                 `protobuf:"bytes,1,opt,name=client_ephemeral,json=clientEphemeral,proto3" json:"client_ephemeral,omitempty"`
++	ClientProof         string                 `protobuf:"bytes,2,opt,name=client_proof,json=clientProof,proto3" json:"client_proof,omitempty"`
++	ExpectedServerProof string                 `protobuf:"bytes,3,opt,name=expected_server_proof,json=expectedServerProof,proto3" json:"expected_server_proof,omitempty"`
++	unknownFields       protoimpl.UnknownFields
++	sizeCache           protoimpl.SizeCache
++}
++
++func (x *ProtonProof) Reset() {
++	*x = ProtonProof{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[15]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *ProtonProof) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*ProtonProof) ProtoMessage() {}
++
++func (x *ProtonProof) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[15]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use ProtonProof.ProtoReflect.Descriptor instead.
++func (*ProtonProof) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{15}
++}
++
++func (x *ProtonProof) GetClientEphemeral() string {
++	if x != nil {
++		return x.ClientEphemeral
++	}
++	return ""
++}
++
++func (x *ProtonProof) GetClientProof() string {
++	if x != nil {
++		return x.ClientProof
++	}
++	return ""
++}
++
++func (x *ProtonProof) GetExpectedServerProof() string {
++	if x != nil {
++		return x.ExpectedServerProof
++	}
++	return ""
++}
++
++type NetbirdAccount struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	ManagementUrl string                 `protobuf:"bytes,1,opt,name=management_url,json=managementUrl,proto3" json:"management_url,omitempty"` // https only
++	PrivateKey    string                 `protobuf:"bytes,2,opt,name=private_key,json=privateKey,proto3" json:"private_key,omitempty"`          // the WireGuard key this computer is known by there
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *NetbirdAccount) Reset() {
++	*x = NetbirdAccount{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[16]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *NetbirdAccount) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*NetbirdAccount) ProtoMessage() {}
++
++func (x *NetbirdAccount) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[16]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use NetbirdAccount.ProtoReflect.Descriptor instead.
++func (*NetbirdAccount) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{16}
++}
++
++func (x *NetbirdAccount) GetManagementUrl() string {
++	if x != nil {
++		return x.ManagementUrl
++	}
++	return ""
++}
++
++func (x *NetbirdAccount) GetPrivateKey() string {
++	if x != nil {
++		return x.PrivateKey
++	}
++	return ""
++}
++
++type NetbirdSignInRequest struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Account       *NetbirdAccount        `protobuf:"bytes,1,opt,name=account,proto3" json:"account,omitempty"`
++	Hostname      string                 `protobuf:"bytes,2,opt,name=hostname,proto3" json:"hostname,omitempty"`
++	NewKey        bool                   `protobuf:"varint,3,opt,name=new_key,json=newKey,proto3" json:"new_key,omitempty"` // made for this sign-in: when it is cancelled, the server forgets the key again
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *NetbirdSignInRequest) Reset() {
++	*x = NetbirdSignInRequest{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[17]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *NetbirdSignInRequest) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*NetbirdSignInRequest) ProtoMessage() {}
++
++func (x *NetbirdSignInRequest) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[17]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use NetbirdSignInRequest.ProtoReflect.Descriptor instead.
++func (*NetbirdSignInRequest) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{17}
++}
++
++func (x *NetbirdSignInRequest) GetAccount() *NetbirdAccount {
++	if x != nil {
++		return x.Account
++	}
++	return nil
++}
++
++func (x *NetbirdSignInRequest) GetHostname() string {
++	if x != nil {
++		return x.Hostname
++	}
++	return ""
++}
++
++func (x *NetbirdSignInRequest) GetNewKey() bool {
++	if x != nil {
++		return x.NewKey
++	}
++	return false
++}
++
++type NetbirdSignInPage struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Url           string                 `protobuf:"bytes,1,opt,name=url,proto3" json:"url,omitempty"`
++	Code          string                 `protobuf:"bytes,2,opt,name=code,proto3" json:"code,omitempty"` // to check or enter there; empty when there is none
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *NetbirdSignInPage) Reset() {
++	*x = NetbirdSignInPage{}
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[18]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *NetbirdSignInPage) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*NetbirdSignInPage) ProtoMessage() {}
++
++func (x *NetbirdSignInPage) ProtoReflect() protoreflect.Message {
++	mi := &file_experimental_boxdd_unbraid_service_proto_msgTypes[18]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use NetbirdSignInPage.ProtoReflect.Descriptor instead.
++func (*NetbirdSignInPage) Descriptor() ([]byte, []int) {
++	return file_experimental_boxdd_unbraid_service_proto_rawDescGZIP(), []int{18}
++}
++
++func (x *NetbirdSignInPage) GetUrl() string {
++	if x != nil {
++		return x.Url
++	}
++	return ""
++}
++
++func (x *NetbirdSignInPage) GetCode() string {
++	if x != nil {
++		return x.Code
++	}
++	return ""
++}
++
++var File_experimental_boxdd_unbraid_service_proto protoreflect.FileDescriptor
++
++const file_experimental_boxdd_unbraid_service_proto_rawDesc = "" +
++	"\n" +
++	"(experimental/boxdd/unbraid_service.proto\x12\aunbraid\x1a\x1bgoogle/protobuf/empty.proto\"+\n" +
++	"\vFakeIPCount\x12\x1c\n" +
++	"\tremaining\x18\x01 \x01(\x05R\tremaining\"8\n" +
++	"\x13TailscaleDNSRequest\x12!\n" +
++	"\fendpoint_tag\x18\x01 \x01(\tR\vendpointTag\"\"\n" +
++	"\fTailscaleDNS\x12\x12\n" +
++	"\x04json\x18\x01 \x01(\tR\x04json\"+\n" +
++	"\x0fTaildropReceive\x12\x18\n" +
++	"\aallowed\x18\x01 \x01(\bR\aallowed\"\"\n" +
++	"\fNetbirdState\x12\x12\n" +
++	"\x04json\x18\x01 \x01(\tR\x04json\".\n" +
++	"\x12NetbirdPingRequest\x12\x18\n" +
++	"\aaddress\x18\x01 \x01(\tR\aaddress\"1\n" +
++	"\vNetbirdPong\x12\"\n" +
++	"\fmilliseconds\x18\x01 \x01(\x01R\fmilliseconds\"A\n" +
++	"\x11TailnetInboundArm\x12\x10\n" +
++	"\x03arm\x18\x01 \x01(\x04R\x03arm\x12\x1a\n" +
++	"\binstance\x18\x02 \x01(\x04R\binstance\"\xc3\x02\n" +
++	"\x0eTailnetInbound\x12\x10\n" +
++	"\x03arm\x18\x01 \x01(\x04R\x03arm\x12\x1a\n" +
++	"\binstance\x18\x02 \x01(\x04R\binstance\x12\x1b\n" +
++	"\tstable_id\x18\x03 \x01(\tR\bstableId\x12\x17\n" +
++	"\auser_id\x18\x04 \x01(\x03R\x06userId\x12\x1c\n" +
++	"\taddresses\x18\x05 \x03(\tR\taddresses\x12+\n" +
++	"\arefused\x18\x06 \x01(\v2\x11.unbraid.ProgramsR\arefused\x12+\n" +
++	"\aallowed\x18\a \x01(\v2\x11.unbraid.ProgramsR\aallowed\x12%\n" +
++	"\x0eothers_refused\x18\b \x01(\bR\rothersRefused\x12.\n" +
++	"\x13refused_udp_sources\x18\t \x03(\tR\x11refusedUdpSources\"P\n" +
++	"\bPrograms\x12\x14\n" +
++	"\x05paths\x18\x01 \x03(\tR\x05paths\x12\x18\n" +
++	"\afolders\x18\x02 \x03(\tR\afolders\x12\x14\n" +
++	"\x05names\x18\x03 \x03(\tR\x05names\"*\n" +
++	"\x14TailnetInboundOpened\x12\x12\n" +
++	"\x04open\x18\x01 \x01(\bR\x04open\"N\n" +
++	"\fKyberKeyPair\x12\x1d\n" +
++	"\n" +
++	"public_key\x18\x01 \x01(\tR\tpublicKey\x12\x1f\n" +
++	"\vprivate_key\x18\x02 \x01(\tR\n" +
++	"privateKey\"P\n" +
++	"\rKyberExchange\x12\x1f\n" +
++	"\vprivate_key\x18\x01 \x01(\tR\n" +
++	"privateKey\x12\x1e\n" +
++	"\n" +
++	"ciphertext\x18\x02 \x01(\tR\n" +
++	"ciphertext\"\x1c\n" +
++	"\bKyberPSK\x12\x10\n" +
++	"\x03psk\x18\x01 \x01(\tR\x03psk\"\xb9\x01\n" +
++	"\fProtonSignIn\x12\x18\n" +
++	"\aversion\x18\x01 \x01(\x05R\aversion\x12\x1a\n" +
++	"\busername\x18\x02 \x01(\tR\busername\x12\x1a\n" +
++	"\bpassword\x18\x03 \x01(\fR\bpassword\x12\x12\n" +
++	"\x04salt\x18\x04 \x01(\tR\x04salt\x12\x18\n" +
++	"\amodulus\x18\x05 \x01(\tR\amodulus\x12)\n" +
++	"\x10server_ephemeral\x18\x06 \x01(\tR\x0fserverEphemeral\"\x8f\x01\n" +
++	"\vProtonProof\x12)\n" +
++	"\x10client_ephemeral\x18\x01 \x01(\tR\x0fclientEphemeral\x12!\n" +
++	"\fclient_proof\x18\x02 \x01(\tR\vclientProof\x122\n" +
++	"\x15expected_server_proof\x18\x03 \x01(\tR\x13expectedServerProof\"X\n" +
++	"\x0eNetbirdAccount\x12%\n" +
++	"\x0emanagement_url\x18\x01 \x01(\tR\rmanagementUrl\x12\x1f\n" +
++	"\vprivate_key\x18\x02 \x01(\tR\n" +
++	"privateKey\"~\n" +
++	"\x14NetbirdSignInRequest\x121\n" +
++	"\aaccount\x18\x01 \x01(\v2\x17.unbraid.NetbirdAccountR\aaccount\x12\x1a\n" +
++	"\bhostname\x18\x02 \x01(\tR\bhostname\x12\x17\n" +
++	"\anew_key\x18\x03 \x01(\bR\x06newKey\"9\n" +
++	"\x11NetbirdSignInPage\x12\x10\n" +
++	"\x03url\x18\x01 \x01(\tR\x03url\x12\x12\n" +
++	"\x04code\x18\x02 \x01(\tR\x04code2\xa2\x05\n" +
++	"\rEngineService\x12A\n" +
++	"\x0fFakeIPRemaining\x12\x16.google.protobuf.Empty\x1a\x14.unbraid.FakeIPCount\"\x00\x12K\n" +
++	"\x12TailscaleDNSConfig\x12\x1c.unbraid.TailscaleDNSRequest\x1a\x15.unbraid.TailscaleDNS\"\x00\x12O\n" +
++	"\x19SetTaildropReceiveAllowed\x12\x18.unbraid.TaildropReceive\x1a\x16.google.protobuf.Empty\"\x00\x12@\n" +
++	"\rNetbirdStatus\x12\x16.google.protobuf.Empty\x1a\x15.unbraid.NetbirdState\"\x00\x12B\n" +
++	"\vNetbirdPing\x12\x1b.unbraid.NetbirdPingRequest\x1a\x14.unbraid.NetbirdPong\"\x00\x12B\n" +
++	"\x0eNetworkChanged\x12\x16.google.protobuf.Empty\x1a\x16.google.protobuf.Empty\"\x00\x12M\n" +
++	"\x15NextTailnetInboundArm\x12\x16.google.protobuf.Empty\x1a\x1a.unbraid.TailnetInboundArm\"\x00\x12N\n" +
++	"\x12OpenTailnetInbound\x12\x17.unbraid.TailnetInbound\x1a\x1d.unbraid.TailnetInboundOpened\"\x00\x12G\n" +
++	"\x13CloseTailnetInbound\x12\x16.google.protobuf.Empty\x1a\x16.google.protobuf.Empty\"\x002\xea\x02\n" +
++	"\rSignInService\x12C\n" +
++	"\x10Kyber1024KeyPair\x12\x16.google.protobuf.Empty\x1a\x15.unbraid.KyberKeyPair\"\x00\x12;\n" +
++	"\fKyber1024PSK\x12\x16.unbraid.KyberExchange\x1a\x11.unbraid.KyberPSK\"\x00\x12B\n" +
++	"\x11ProtonSignInProof\x12\x15.unbraid.ProtonSignIn\x1a\x14.unbraid.ProtonProof\"\x00\x12N\n" +
++	"\rNetbirdSignIn\x12\x1d.unbraid.NetbirdSignInRequest\x1a\x1a.unbraid.NetbirdSignInPage\"\x000\x01\x12C\n" +
++	"\x0eNetbirdSignOut\x12\x17.unbraid.NetbirdAccount\x1a\x16.google.protobuf.Empty\"\x00B6Z4github.com/sagernet/sing-box/experimental/boxdd;mainb\x06proto3"
++
++var (
++	file_experimental_boxdd_unbraid_service_proto_rawDescOnce sync.Once
++	file_experimental_boxdd_unbraid_service_proto_rawDescData []byte
++)
++
++func file_experimental_boxdd_unbraid_service_proto_rawDescGZIP() []byte {
++	file_experimental_boxdd_unbraid_service_proto_rawDescOnce.Do(func() {
++		file_experimental_boxdd_unbraid_service_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_experimental_boxdd_unbraid_service_proto_rawDesc), len(file_experimental_boxdd_unbraid_service_proto_rawDesc)))
++	})
++	return file_experimental_boxdd_unbraid_service_proto_rawDescData
++}
++
++var file_experimental_boxdd_unbraid_service_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
++var file_experimental_boxdd_unbraid_service_proto_goTypes = []any{
++	(*FakeIPCount)(nil),          // 0: unbraid.FakeIPCount
++	(*TailscaleDNSRequest)(nil),  // 1: unbraid.TailscaleDNSRequest
++	(*TailscaleDNS)(nil),         // 2: unbraid.TailscaleDNS
++	(*TaildropReceive)(nil),      // 3: unbraid.TaildropReceive
++	(*NetbirdState)(nil),         // 4: unbraid.NetbirdState
++	(*NetbirdPingRequest)(nil),   // 5: unbraid.NetbirdPingRequest
++	(*NetbirdPong)(nil),          // 6: unbraid.NetbirdPong
++	(*TailnetInboundArm)(nil),    // 7: unbraid.TailnetInboundArm
++	(*TailnetInbound)(nil),       // 8: unbraid.TailnetInbound
++	(*Programs)(nil),             // 9: unbraid.Programs
++	(*TailnetInboundOpened)(nil), // 10: unbraid.TailnetInboundOpened
++	(*KyberKeyPair)(nil),         // 11: unbraid.KyberKeyPair
++	(*KyberExchange)(nil),        // 12: unbraid.KyberExchange
++	(*KyberPSK)(nil),             // 13: unbraid.KyberPSK
++	(*ProtonSignIn)(nil),         // 14: unbraid.ProtonSignIn
++	(*ProtonProof)(nil),          // 15: unbraid.ProtonProof
++	(*NetbirdAccount)(nil),       // 16: unbraid.NetbirdAccount
++	(*NetbirdSignInRequest)(nil), // 17: unbraid.NetbirdSignInRequest
++	(*NetbirdSignInPage)(nil),    // 18: unbraid.NetbirdSignInPage
++	(*emptypb.Empty)(nil),        // 19: google.protobuf.Empty
++}
++var file_experimental_boxdd_unbraid_service_proto_depIdxs = []int32{
++	9,  // 0: unbraid.TailnetInbound.refused:type_name -> unbraid.Programs
++	9,  // 1: unbraid.TailnetInbound.allowed:type_name -> unbraid.Programs
++	16, // 2: unbraid.NetbirdSignInRequest.account:type_name -> unbraid.NetbirdAccount
++	19, // 3: unbraid.EngineService.FakeIPRemaining:input_type -> google.protobuf.Empty
++	1,  // 4: unbraid.EngineService.TailscaleDNSConfig:input_type -> unbraid.TailscaleDNSRequest
++	3,  // 5: unbraid.EngineService.SetTaildropReceiveAllowed:input_type -> unbraid.TaildropReceive
++	19, // 6: unbraid.EngineService.NetbirdStatus:input_type -> google.protobuf.Empty
++	5,  // 7: unbraid.EngineService.NetbirdPing:input_type -> unbraid.NetbirdPingRequest
++	19, // 8: unbraid.EngineService.NetworkChanged:input_type -> google.protobuf.Empty
++	19, // 9: unbraid.EngineService.NextTailnetInboundArm:input_type -> google.protobuf.Empty
++	8,  // 10: unbraid.EngineService.OpenTailnetInbound:input_type -> unbraid.TailnetInbound
++	19, // 11: unbraid.EngineService.CloseTailnetInbound:input_type -> google.protobuf.Empty
++	19, // 12: unbraid.SignInService.Kyber1024KeyPair:input_type -> google.protobuf.Empty
++	12, // 13: unbraid.SignInService.Kyber1024PSK:input_type -> unbraid.KyberExchange
++	14, // 14: unbraid.SignInService.ProtonSignInProof:input_type -> unbraid.ProtonSignIn
++	17, // 15: unbraid.SignInService.NetbirdSignIn:input_type -> unbraid.NetbirdSignInRequest
++	16, // 16: unbraid.SignInService.NetbirdSignOut:input_type -> unbraid.NetbirdAccount
++	0,  // 17: unbraid.EngineService.FakeIPRemaining:output_type -> unbraid.FakeIPCount
++	2,  // 18: unbraid.EngineService.TailscaleDNSConfig:output_type -> unbraid.TailscaleDNS
++	19, // 19: unbraid.EngineService.SetTaildropReceiveAllowed:output_type -> google.protobuf.Empty
++	4,  // 20: unbraid.EngineService.NetbirdStatus:output_type -> unbraid.NetbirdState
++	6,  // 21: unbraid.EngineService.NetbirdPing:output_type -> unbraid.NetbirdPong
++	19, // 22: unbraid.EngineService.NetworkChanged:output_type -> google.protobuf.Empty
++	7,  // 23: unbraid.EngineService.NextTailnetInboundArm:output_type -> unbraid.TailnetInboundArm
++	10, // 24: unbraid.EngineService.OpenTailnetInbound:output_type -> unbraid.TailnetInboundOpened
++	19, // 25: unbraid.EngineService.CloseTailnetInbound:output_type -> google.protobuf.Empty
++	11, // 26: unbraid.SignInService.Kyber1024KeyPair:output_type -> unbraid.KyberKeyPair
++	13, // 27: unbraid.SignInService.Kyber1024PSK:output_type -> unbraid.KyberPSK
++	15, // 28: unbraid.SignInService.ProtonSignInProof:output_type -> unbraid.ProtonProof
++	18, // 29: unbraid.SignInService.NetbirdSignIn:output_type -> unbraid.NetbirdSignInPage
++	19, // 30: unbraid.SignInService.NetbirdSignOut:output_type -> google.protobuf.Empty
++	17, // [17:31] is the sub-list for method output_type
++	3,  // [3:17] is the sub-list for method input_type
++	3,  // [3:3] is the sub-list for extension type_name
++	3,  // [3:3] is the sub-list for extension extendee
++	0,  // [0:3] is the sub-list for field type_name
++}
++
++func init() { file_experimental_boxdd_unbraid_service_proto_init() }
++func file_experimental_boxdd_unbraid_service_proto_init() {
++	if File_experimental_boxdd_unbraid_service_proto != nil {
++		return
++	}
++	type x struct{}
++	out := protoimpl.TypeBuilder{
++		File: protoimpl.DescBuilder{
++			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
++			RawDescriptor: unsafe.Slice(unsafe.StringData(file_experimental_boxdd_unbraid_service_proto_rawDesc), len(file_experimental_boxdd_unbraid_service_proto_rawDesc)),
++			NumEnums:      0,
++			NumMessages:   19,
++			NumExtensions: 0,
++			NumServices:   2,
++		},
++		GoTypes:           file_experimental_boxdd_unbraid_service_proto_goTypes,
++		DependencyIndexes: file_experimental_boxdd_unbraid_service_proto_depIdxs,
++		MessageInfos:      file_experimental_boxdd_unbraid_service_proto_msgTypes,
++	}.Build()
++	File_experimental_boxdd_unbraid_service_proto = out.File
++	file_experimental_boxdd_unbraid_service_proto_goTypes = nil
++	file_experimental_boxdd_unbraid_service_proto_depIdxs = nil
++}
+diff --git a/experimental/boxdd/unbraid_service.proto b/experimental/boxdd/unbraid_service.proto
+new file mode 100644
+index 0000000..568bc13
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service.proto
+@@ -0,0 +1,150 @@
++syntax = "proto3";
++
++// Unbraid: what its Android app calls in libbox and sing-box's own services don't offer, by libbox's names. The app
++// keeps a copy of this file in app/proto/boxdd, which its client is made from.
++package unbraid;
++option go_package = "github.com/sagernet/sing-box/experimental/boxdd;main";
++
++import "google/protobuf/empty.proto";
++
++// The running engine, served by the daemon to the user who owns it.
++service EngineService {
++  // Stand-in addresses left before lookups of new names fail.
++  rpc FakeIPRemaining(google.protobuf.Empty) returns (FakeIPCount) {}
++  // The DNS settings the tailnet's administrator set.
++  rpc TailscaleDNSConfig(TailscaleDNSRequest) returns (TailscaleDNS) {}
++  // Receiving files, on or off until the daemon ends, whatever starts or stops meanwhile. Off also ends running uploads.
++  rpc SetTaildropReceiveAllowed(TaildropReceive) returns (google.protobuf.Empty) {}
++  // The running NetBird endpoint.
++  rpc NetbirdStatus(google.protobuf.Empty) returns (NetbirdState) {}
++  // One echo request to a NetBird peer, until the call's deadline.
++  rpc NetbirdPing(NetbirdPingRequest) returns (NetbirdPong) {}
++  // Another network on the same interface, which the engine doesn't notice itself: names are looked up again and NetBird
++  // connects again, while established connections stay.
++  rpc NetworkChanged(google.protobuf.Empty) returns (google.protobuf.Empty) {}
++  // Devices of the tailnet reaching programs here: take an arm, look at everything that must allow it, then open with that
++  // arm. Closing makes every arm taken before worthless. Whether it is open is in the Tailscale status (inbound).
++  rpc NextTailnetInboundArm(google.protobuf.Empty) returns (TailnetInboundArm) {}
++  rpc OpenTailnetInbound(TailnetInbound) returns (TailnetInboundOpened) {}
++  rpc CloseTailnetInbound(google.protobuf.Empty) returns (google.protobuf.Empty) {}
++}
++
++// Signing in to a provider or to NetBird, served by the app's own worker: it comes before anybody owns the daemon, and an account's
++// password has no business in a system service.
++service SignInService {
++  rpc Kyber1024KeyPair(google.protobuf.Empty) returns (KyberKeyPair) {}
++  rpc Kyber1024PSK(KyberExchange) returns (KyberPSK) {}
++  rpc ProtonSignInProof(ProtonSignIn) returns (ProtonProof) {}
++  // Gives the page to open in the browser, then ends without an error once the server registered this computer under the
++  // key, or renewed its login. Ending the call cancels the sign-in.
++  rpc NetbirdSignIn(NetbirdSignInRequest) returns (stream NetbirdSignInPage) {}
++  // Removes this computer from its server; one the server doesn't know is no error.
++  rpc NetbirdSignOut(NetbirdAccount) returns (google.protobuf.Empty) {}
++}
++
++message FakeIPCount {
++  int32 remaining = 1; // -1 while the engine runs no stand-in addresses
++}
++
++message TailscaleDNSRequest {
++  string endpoint_tag = 1;
++}
++
++message TailscaleDNS {
++  string json = 1; // {"available":false} while there is nothing to read
++}
++
++message TaildropReceive {
++  bool allowed = 1;
++}
++
++message NetbirdState {
++  string json = 1; // {"state":"off",...} while there is none
++}
++
++message NetbirdPingRequest {
++  string address = 1;
++}
++
++message NetbirdPong {
++  double milliseconds = 1;
++}
++
++message TailnetInboundArm {
++  uint64 arm = 1;
++  uint64 instance = 2; // the running engine; 0 when it can't let devices in
++}
++
++message TailnetInbound {
++  uint64 arm = 1;
++  uint64 instance = 2;
++  // This computer's node, as the Tailscale status gave it: another one is never opened.
++  string stable_id = 3;
++  int64 user_id = 4;
++  repeated string addresses = 5;
++  // Programs no device may reach. The engine adds itself, and the programs of other people on this computer.
++  Programs refused = 6;
++  // Programs reached although others_refused; one that is in refused too isn't.
++  Programs allowed = 7;
++  bool others_refused = 8;
++  // Networks whose addresses belong to something else than the tailnet: no UDP is taken from them.
++  repeated string refused_udp_sources = 9;
++}
++
++// Programs as a config's rules know them.
++message Programs {
++  repeated string paths = 1;
++  repeated string folders = 2; // with the slash at the end
++  repeated string names = 3;
++}
++
++message TailnetInboundOpened {
++  bool open = 1; // false: the arm was closed, the engine is another one, or the node isn't the one named
++}
++
++// Round-3 Kyber-1024 (not ML-KEM), base64.
++message KyberKeyPair {
++  string public_key = 1;
++  string private_key = 2;
++}
++
++message KyberExchange {
++  string private_key = 1;
++  string ciphertext = 2;
++}
++
++message KyberPSK {
++  string psk = 1; // the WireGuard preshared key, base64
++}
++
++message ProtonSignIn {
++  int32 version = 1;
++  string username = 2;
++  bytes password = 3;
++  string salt = 4;
++  string modulus = 5; // signed by Proton, as its API gives it
++  string server_ephemeral = 6;
++}
++
++// Base64, as Proton's API takes and gives them.
++message ProtonProof {
++  string client_ephemeral = 1;
++  string client_proof = 2;
++  string expected_server_proof = 3;
++}
++
++message NetbirdAccount {
++  string management_url = 1; // https only
++  string private_key = 2; // the WireGuard key this computer is known by there
++}
++
++message NetbirdSignInRequest {
++  NetbirdAccount account = 1;
++  string hostname = 2;
++  bool new_key = 3; // made for this sign-in: when it is cancelled, the server forgets the key again
++}
++
++message NetbirdSignInPage {
++  string url = 1;
++  string code = 2; // to check or enter there; empty when there is none
++}
+diff --git a/experimental/boxdd/unbraid_service_grpc.pb.go b/experimental/boxdd/unbraid_service_grpc.pb.go
+new file mode 100644
+index 0000000..5a8e61d
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service_grpc.pb.go
+@@ -0,0 +1,712 @@
++package main
++
++import (
++	context "context"
++	grpc "google.golang.org/grpc"
++	codes "google.golang.org/grpc/codes"
++	status "google.golang.org/grpc/status"
++	emptypb "google.golang.org/protobuf/types/known/emptypb"
++)
++
++// This is a compile-time assertion to ensure that this generated file
++// is compatible with the grpc package it is being compiled against.
++// Requires gRPC-Go v1.64.0 or later.
++const _ = grpc.SupportPackageIsVersion9
++
++const (
++	EngineService_FakeIPRemaining_FullMethodName           = "/unbraid.EngineService/FakeIPRemaining"
++	EngineService_TailscaleDNSConfig_FullMethodName        = "/unbraid.EngineService/TailscaleDNSConfig"
++	EngineService_SetTaildropReceiveAllowed_FullMethodName = "/unbraid.EngineService/SetTaildropReceiveAllowed"
++	EngineService_NetbirdStatus_FullMethodName             = "/unbraid.EngineService/NetbirdStatus"
++	EngineService_NetbirdPing_FullMethodName               = "/unbraid.EngineService/NetbirdPing"
++	EngineService_NetworkChanged_FullMethodName            = "/unbraid.EngineService/NetworkChanged"
++	EngineService_NextTailnetInboundArm_FullMethodName     = "/unbraid.EngineService/NextTailnetInboundArm"
++	EngineService_OpenTailnetInbound_FullMethodName        = "/unbraid.EngineService/OpenTailnetInbound"
++	EngineService_CloseTailnetInbound_FullMethodName       = "/unbraid.EngineService/CloseTailnetInbound"
++)
++
++// EngineServiceClient is the client API for EngineService service.
++//
++// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
++//
++// The running engine, served by the daemon to the user who owns it.
++type EngineServiceClient interface {
++	// Stand-in addresses left before lookups of new names fail.
++	FakeIPRemaining(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*FakeIPCount, error)
++	// The DNS settings the tailnet's administrator set.
++	TailscaleDNSConfig(ctx context.Context, in *TailscaleDNSRequest, opts ...grpc.CallOption) (*TailscaleDNS, error)
++	// Receiving files, on or off until the daemon ends, whatever starts or stops meanwhile. Off also ends running uploads.
++	SetTaildropReceiveAllowed(ctx context.Context, in *TaildropReceive, opts ...grpc.CallOption) (*emptypb.Empty, error)
++	// The running NetBird endpoint.
++	NetbirdStatus(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*NetbirdState, error)
++	// One echo request to a NetBird peer, until the call's deadline.
++	NetbirdPing(ctx context.Context, in *NetbirdPingRequest, opts ...grpc.CallOption) (*NetbirdPong, error)
++	// Another network on the same interface, which the engine doesn't notice itself: names are looked up again and NetBird
++	// connects again, while established connections stay.
++	NetworkChanged(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
++	// Devices of the tailnet reaching programs here: take an arm, look at everything that must allow it, then open with that
++	// arm. Closing makes every arm taken before worthless. Whether it is open is in the Tailscale status (inbound).
++	NextTailnetInboundArm(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*TailnetInboundArm, error)
++	OpenTailnetInbound(ctx context.Context, in *TailnetInbound, opts ...grpc.CallOption) (*TailnetInboundOpened, error)
++	CloseTailnetInbound(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
++}
++
++type engineServiceClient struct {
++	cc grpc.ClientConnInterface
++}
++
++func NewEngineServiceClient(cc grpc.ClientConnInterface) EngineServiceClient {
++	return &engineServiceClient{cc}
++}
++
++func (c *engineServiceClient) FakeIPRemaining(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*FakeIPCount, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(FakeIPCount)
++	err := c.cc.Invoke(ctx, EngineService_FakeIPRemaining_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) TailscaleDNSConfig(ctx context.Context, in *TailscaleDNSRequest, opts ...grpc.CallOption) (*TailscaleDNS, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(TailscaleDNS)
++	err := c.cc.Invoke(ctx, EngineService_TailscaleDNSConfig_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) SetTaildropReceiveAllowed(ctx context.Context, in *TaildropReceive, opts ...grpc.CallOption) (*emptypb.Empty, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(emptypb.Empty)
++	err := c.cc.Invoke(ctx, EngineService_SetTaildropReceiveAllowed_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) NetbirdStatus(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*NetbirdState, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(NetbirdState)
++	err := c.cc.Invoke(ctx, EngineService_NetbirdStatus_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) NetbirdPing(ctx context.Context, in *NetbirdPingRequest, opts ...grpc.CallOption) (*NetbirdPong, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(NetbirdPong)
++	err := c.cc.Invoke(ctx, EngineService_NetbirdPing_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) NetworkChanged(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(emptypb.Empty)
++	err := c.cc.Invoke(ctx, EngineService_NetworkChanged_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) NextTailnetInboundArm(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*TailnetInboundArm, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(TailnetInboundArm)
++	err := c.cc.Invoke(ctx, EngineService_NextTailnetInboundArm_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) OpenTailnetInbound(ctx context.Context, in *TailnetInbound, opts ...grpc.CallOption) (*TailnetInboundOpened, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(TailnetInboundOpened)
++	err := c.cc.Invoke(ctx, EngineService_OpenTailnetInbound_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *engineServiceClient) CloseTailnetInbound(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(emptypb.Empty)
++	err := c.cc.Invoke(ctx, EngineService_CloseTailnetInbound_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// EngineServiceServer is the server API for EngineService service.
++// All implementations must embed UnimplementedEngineServiceServer
++// for forward compatibility.
++//
++// The running engine, served by the daemon to the user who owns it.
++type EngineServiceServer interface {
++	// Stand-in addresses left before lookups of new names fail.
++	FakeIPRemaining(context.Context, *emptypb.Empty) (*FakeIPCount, error)
++	// The DNS settings the tailnet's administrator set.
++	TailscaleDNSConfig(context.Context, *TailscaleDNSRequest) (*TailscaleDNS, error)
++	// Receiving files, on or off until the daemon ends, whatever starts or stops meanwhile. Off also ends running uploads.
++	SetTaildropReceiveAllowed(context.Context, *TaildropReceive) (*emptypb.Empty, error)
++	// The running NetBird endpoint.
++	NetbirdStatus(context.Context, *emptypb.Empty) (*NetbirdState, error)
++	// One echo request to a NetBird peer, until the call's deadline.
++	NetbirdPing(context.Context, *NetbirdPingRequest) (*NetbirdPong, error)
++	// Another network on the same interface, which the engine doesn't notice itself: names are looked up again and NetBird
++	// connects again, while established connections stay.
++	NetworkChanged(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
++	// Devices of the tailnet reaching programs here: take an arm, look at everything that must allow it, then open with that
++	// arm. Closing makes every arm taken before worthless. Whether it is open is in the Tailscale status (inbound).
++	NextTailnetInboundArm(context.Context, *emptypb.Empty) (*TailnetInboundArm, error)
++	OpenTailnetInbound(context.Context, *TailnetInbound) (*TailnetInboundOpened, error)
++	CloseTailnetInbound(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
++	mustEmbedUnimplementedEngineServiceServer()
++}
++
++// UnimplementedEngineServiceServer must be embedded to have
++// forward compatible implementations.
++//
++// NOTE: this should be embedded by value instead of pointer to avoid a nil
++// pointer dereference when methods are called.
++type UnimplementedEngineServiceServer struct{}
++
++func (UnimplementedEngineServiceServer) FakeIPRemaining(context.Context, *emptypb.Empty) (*FakeIPCount, error) {
++	return nil, status.Error(codes.Unimplemented, "method FakeIPRemaining not implemented")
++}
++func (UnimplementedEngineServiceServer) TailscaleDNSConfig(context.Context, *TailscaleDNSRequest) (*TailscaleDNS, error) {
++	return nil, status.Error(codes.Unimplemented, "method TailscaleDNSConfig not implemented")
++}
++func (UnimplementedEngineServiceServer) SetTaildropReceiveAllowed(context.Context, *TaildropReceive) (*emptypb.Empty, error) {
++	return nil, status.Error(codes.Unimplemented, "method SetTaildropReceiveAllowed not implemented")
++}
++func (UnimplementedEngineServiceServer) NetbirdStatus(context.Context, *emptypb.Empty) (*NetbirdState, error) {
++	return nil, status.Error(codes.Unimplemented, "method NetbirdStatus not implemented")
++}
++func (UnimplementedEngineServiceServer) NetbirdPing(context.Context, *NetbirdPingRequest) (*NetbirdPong, error) {
++	return nil, status.Error(codes.Unimplemented, "method NetbirdPing not implemented")
++}
++func (UnimplementedEngineServiceServer) NetworkChanged(context.Context, *emptypb.Empty) (*emptypb.Empty, error) {
++	return nil, status.Error(codes.Unimplemented, "method NetworkChanged not implemented")
++}
++func (UnimplementedEngineServiceServer) NextTailnetInboundArm(context.Context, *emptypb.Empty) (*TailnetInboundArm, error) {
++	return nil, status.Error(codes.Unimplemented, "method NextTailnetInboundArm not implemented")
++}
++func (UnimplementedEngineServiceServer) OpenTailnetInbound(context.Context, *TailnetInbound) (*TailnetInboundOpened, error) {
++	return nil, status.Error(codes.Unimplemented, "method OpenTailnetInbound not implemented")
++}
++func (UnimplementedEngineServiceServer) CloseTailnetInbound(context.Context, *emptypb.Empty) (*emptypb.Empty, error) {
++	return nil, status.Error(codes.Unimplemented, "method CloseTailnetInbound not implemented")
++}
++func (UnimplementedEngineServiceServer) mustEmbedUnimplementedEngineServiceServer() {}
++func (UnimplementedEngineServiceServer) testEmbeddedByValue()                       {}
++
++// UnsafeEngineServiceServer may be embedded to opt out of forward compatibility for this service.
++// Use of this interface is not recommended, as added methods to EngineServiceServer will
++// result in compilation errors.
++type UnsafeEngineServiceServer interface {
++	mustEmbedUnimplementedEngineServiceServer()
++}
++
++func RegisterEngineServiceServer(s grpc.ServiceRegistrar, srv EngineServiceServer) {
++	// If the following call panics, it indicates UnimplementedEngineServiceServer was
++	// embedded by pointer and is nil.  This will cause panics if an
++	// unimplemented method is ever invoked, so we test this at initialization
++	// time to prevent it from happening at runtime later due to I/O.
++	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
++		t.testEmbeddedByValue()
++	}
++	s.RegisterService(&EngineService_ServiceDesc, srv)
++}
++
++func _EngineService_FakeIPRemaining_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(emptypb.Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).FakeIPRemaining(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_FakeIPRemaining_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).FakeIPRemaining(ctx, req.(*emptypb.Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_TailscaleDNSConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(TailscaleDNSRequest)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).TailscaleDNSConfig(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_TailscaleDNSConfig_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).TailscaleDNSConfig(ctx, req.(*TailscaleDNSRequest))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_SetTaildropReceiveAllowed_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(TaildropReceive)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).SetTaildropReceiveAllowed(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_SetTaildropReceiveAllowed_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).SetTaildropReceiveAllowed(ctx, req.(*TaildropReceive))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_NetbirdStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(emptypb.Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).NetbirdStatus(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_NetbirdStatus_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).NetbirdStatus(ctx, req.(*emptypb.Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_NetbirdPing_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(NetbirdPingRequest)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).NetbirdPing(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_NetbirdPing_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).NetbirdPing(ctx, req.(*NetbirdPingRequest))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_NetworkChanged_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(emptypb.Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).NetworkChanged(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_NetworkChanged_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).NetworkChanged(ctx, req.(*emptypb.Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_NextTailnetInboundArm_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(emptypb.Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).NextTailnetInboundArm(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_NextTailnetInboundArm_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).NextTailnetInboundArm(ctx, req.(*emptypb.Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_OpenTailnetInbound_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(TailnetInbound)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).OpenTailnetInbound(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_OpenTailnetInbound_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).OpenTailnetInbound(ctx, req.(*TailnetInbound))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _EngineService_CloseTailnetInbound_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(emptypb.Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(EngineServiceServer).CloseTailnetInbound(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: EngineService_CloseTailnetInbound_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(EngineServiceServer).CloseTailnetInbound(ctx, req.(*emptypb.Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++// EngineService_ServiceDesc is the grpc.ServiceDesc for EngineService service.
++// It's only intended for direct use with grpc.RegisterService,
++// and not to be introspected or modified (even as a copy)
++var EngineService_ServiceDesc = grpc.ServiceDesc{
++	ServiceName: "unbraid.EngineService",
++	HandlerType: (*EngineServiceServer)(nil),
++	Methods: []grpc.MethodDesc{
++		{
++			MethodName: "FakeIPRemaining",
++			Handler:    _EngineService_FakeIPRemaining_Handler,
++		},
++		{
++			MethodName: "TailscaleDNSConfig",
++			Handler:    _EngineService_TailscaleDNSConfig_Handler,
++		},
++		{
++			MethodName: "SetTaildropReceiveAllowed",
++			Handler:    _EngineService_SetTaildropReceiveAllowed_Handler,
++		},
++		{
++			MethodName: "NetbirdStatus",
++			Handler:    _EngineService_NetbirdStatus_Handler,
++		},
++		{
++			MethodName: "NetbirdPing",
++			Handler:    _EngineService_NetbirdPing_Handler,
++		},
++		{
++			MethodName: "NetworkChanged",
++			Handler:    _EngineService_NetworkChanged_Handler,
++		},
++		{
++			MethodName: "NextTailnetInboundArm",
++			Handler:    _EngineService_NextTailnetInboundArm_Handler,
++		},
++		{
++			MethodName: "OpenTailnetInbound",
++			Handler:    _EngineService_OpenTailnetInbound_Handler,
++		},
++		{
++			MethodName: "CloseTailnetInbound",
++			Handler:    _EngineService_CloseTailnetInbound_Handler,
++		},
++	},
++	Streams:  []grpc.StreamDesc{},
++	Metadata: "experimental/boxdd/unbraid_service.proto",
++}
++
++const (
++	SignInService_Kyber1024KeyPair_FullMethodName  = "/unbraid.SignInService/Kyber1024KeyPair"
++	SignInService_Kyber1024PSK_FullMethodName      = "/unbraid.SignInService/Kyber1024PSK"
++	SignInService_ProtonSignInProof_FullMethodName = "/unbraid.SignInService/ProtonSignInProof"
++	SignInService_NetbirdSignIn_FullMethodName     = "/unbraid.SignInService/NetbirdSignIn"
++	SignInService_NetbirdSignOut_FullMethodName    = "/unbraid.SignInService/NetbirdSignOut"
++)
++
++// SignInServiceClient is the client API for SignInService service.
++//
++// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
++//
++// Signing in to a provider or to NetBird, served by the app's own worker: it comes before anybody owns the daemon, and an account's
++// password has no business in a system service.
++type SignInServiceClient interface {
++	Kyber1024KeyPair(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*KyberKeyPair, error)
++	Kyber1024PSK(ctx context.Context, in *KyberExchange, opts ...grpc.CallOption) (*KyberPSK, error)
++	ProtonSignInProof(ctx context.Context, in *ProtonSignIn, opts ...grpc.CallOption) (*ProtonProof, error)
++	// Gives the page to open in the browser, then ends without an error once the server registered this computer under the
++	// key, or renewed its login. Ending the call cancels the sign-in.
++	NetbirdSignIn(ctx context.Context, in *NetbirdSignInRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[NetbirdSignInPage], error)
++	// Removes this computer from its server; one the server doesn't know is no error.
++	NetbirdSignOut(ctx context.Context, in *NetbirdAccount, opts ...grpc.CallOption) (*emptypb.Empty, error)
++}
++
++type signInServiceClient struct {
++	cc grpc.ClientConnInterface
++}
++
++func NewSignInServiceClient(cc grpc.ClientConnInterface) SignInServiceClient {
++	return &signInServiceClient{cc}
++}
++
++func (c *signInServiceClient) Kyber1024KeyPair(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*KyberKeyPair, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(KyberKeyPair)
++	err := c.cc.Invoke(ctx, SignInService_Kyber1024KeyPair_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *signInServiceClient) Kyber1024PSK(ctx context.Context, in *KyberExchange, opts ...grpc.CallOption) (*KyberPSK, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(KyberPSK)
++	err := c.cc.Invoke(ctx, SignInService_Kyber1024PSK_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *signInServiceClient) ProtonSignInProof(ctx context.Context, in *ProtonSignIn, opts ...grpc.CallOption) (*ProtonProof, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(ProtonProof)
++	err := c.cc.Invoke(ctx, SignInService_ProtonSignInProof_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++func (c *signInServiceClient) NetbirdSignIn(ctx context.Context, in *NetbirdSignInRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[NetbirdSignInPage], error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	stream, err := c.cc.NewStream(ctx, &SignInService_ServiceDesc.Streams[0], SignInService_NetbirdSignIn_FullMethodName, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	x := &grpc.GenericClientStream[NetbirdSignInRequest, NetbirdSignInPage]{ClientStream: stream}
++	if err := x.ClientStream.SendMsg(in); err != nil {
++		return nil, err
++	}
++	if err := x.ClientStream.CloseSend(); err != nil {
++		return nil, err
++	}
++	return x, nil
++}
++
++// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
++type SignInService_NetbirdSignInClient = grpc.ServerStreamingClient[NetbirdSignInPage]
++
++func (c *signInServiceClient) NetbirdSignOut(ctx context.Context, in *NetbirdAccount, opts ...grpc.CallOption) (*emptypb.Empty, error) {
++	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
++	out := new(emptypb.Empty)
++	err := c.cc.Invoke(ctx, SignInService_NetbirdSignOut_FullMethodName, in, out, cOpts...)
++	if err != nil {
++		return nil, err
++	}
++	return out, nil
++}
++
++// SignInServiceServer is the server API for SignInService service.
++// All implementations must embed UnimplementedSignInServiceServer
++// for forward compatibility.
++//
++// Signing in to a provider or to NetBird, served by the app's own worker: it comes before anybody owns the daemon, and an account's
++// password has no business in a system service.
++type SignInServiceServer interface {
++	Kyber1024KeyPair(context.Context, *emptypb.Empty) (*KyberKeyPair, error)
++	Kyber1024PSK(context.Context, *KyberExchange) (*KyberPSK, error)
++	ProtonSignInProof(context.Context, *ProtonSignIn) (*ProtonProof, error)
++	// Gives the page to open in the browser, then ends without an error once the server registered this computer under the
++	// key, or renewed its login. Ending the call cancels the sign-in.
++	NetbirdSignIn(*NetbirdSignInRequest, grpc.ServerStreamingServer[NetbirdSignInPage]) error
++	// Removes this computer from its server; one the server doesn't know is no error.
++	NetbirdSignOut(context.Context, *NetbirdAccount) (*emptypb.Empty, error)
++	mustEmbedUnimplementedSignInServiceServer()
++}
++
++// UnimplementedSignInServiceServer must be embedded to have
++// forward compatible implementations.
++//
++// NOTE: this should be embedded by value instead of pointer to avoid a nil
++// pointer dereference when methods are called.
++type UnimplementedSignInServiceServer struct{}
++
++func (UnimplementedSignInServiceServer) Kyber1024KeyPair(context.Context, *emptypb.Empty) (*KyberKeyPair, error) {
++	return nil, status.Error(codes.Unimplemented, "method Kyber1024KeyPair not implemented")
++}
++func (UnimplementedSignInServiceServer) Kyber1024PSK(context.Context, *KyberExchange) (*KyberPSK, error) {
++	return nil, status.Error(codes.Unimplemented, "method Kyber1024PSK not implemented")
++}
++func (UnimplementedSignInServiceServer) ProtonSignInProof(context.Context, *ProtonSignIn) (*ProtonProof, error) {
++	return nil, status.Error(codes.Unimplemented, "method ProtonSignInProof not implemented")
++}
++func (UnimplementedSignInServiceServer) NetbirdSignIn(*NetbirdSignInRequest, grpc.ServerStreamingServer[NetbirdSignInPage]) error {
++	return status.Error(codes.Unimplemented, "method NetbirdSignIn not implemented")
++}
++func (UnimplementedSignInServiceServer) NetbirdSignOut(context.Context, *NetbirdAccount) (*emptypb.Empty, error) {
++	return nil, status.Error(codes.Unimplemented, "method NetbirdSignOut not implemented")
++}
++func (UnimplementedSignInServiceServer) mustEmbedUnimplementedSignInServiceServer() {}
++func (UnimplementedSignInServiceServer) testEmbeddedByValue()                       {}
++
++// UnsafeSignInServiceServer may be embedded to opt out of forward compatibility for this service.
++// Use of this interface is not recommended, as added methods to SignInServiceServer will
++// result in compilation errors.
++type UnsafeSignInServiceServer interface {
++	mustEmbedUnimplementedSignInServiceServer()
++}
++
++func RegisterSignInServiceServer(s grpc.ServiceRegistrar, srv SignInServiceServer) {
++	// If the following call panics, it indicates UnimplementedSignInServiceServer was
++	// embedded by pointer and is nil.  This will cause panics if an
++	// unimplemented method is ever invoked, so we test this at initialization
++	// time to prevent it from happening at runtime later due to I/O.
++	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
++		t.testEmbeddedByValue()
++	}
++	s.RegisterService(&SignInService_ServiceDesc, srv)
++}
++
++func _SignInService_Kyber1024KeyPair_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(emptypb.Empty)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(SignInServiceServer).Kyber1024KeyPair(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: SignInService_Kyber1024KeyPair_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(SignInServiceServer).Kyber1024KeyPair(ctx, req.(*emptypb.Empty))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _SignInService_Kyber1024PSK_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(KyberExchange)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(SignInServiceServer).Kyber1024PSK(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: SignInService_Kyber1024PSK_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(SignInServiceServer).Kyber1024PSK(ctx, req.(*KyberExchange))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _SignInService_ProtonSignInProof_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(ProtonSignIn)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(SignInServiceServer).ProtonSignInProof(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: SignInService_ProtonSignInProof_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(SignInServiceServer).ProtonSignInProof(ctx, req.(*ProtonSignIn))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++func _SignInService_NetbirdSignIn_Handler(srv interface{}, stream grpc.ServerStream) error {
++	m := new(NetbirdSignInRequest)
++	if err := stream.RecvMsg(m); err != nil {
++		return err
++	}
++	return srv.(SignInServiceServer).NetbirdSignIn(m, &grpc.GenericServerStream[NetbirdSignInRequest, NetbirdSignInPage]{ServerStream: stream})
++}
++
++// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
++type SignInService_NetbirdSignInServer = grpc.ServerStreamingServer[NetbirdSignInPage]
++
++func _SignInService_NetbirdSignOut_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
++	in := new(NetbirdAccount)
++	if err := dec(in); err != nil {
++		return nil, err
++	}
++	if interceptor == nil {
++		return srv.(SignInServiceServer).NetbirdSignOut(ctx, in)
++	}
++	info := &grpc.UnaryServerInfo{
++		Server:     srv,
++		FullMethod: SignInService_NetbirdSignOut_FullMethodName,
++	}
++	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
++		return srv.(SignInServiceServer).NetbirdSignOut(ctx, req.(*NetbirdAccount))
++	}
++	return interceptor(ctx, in, info, handler)
++}
++
++// SignInService_ServiceDesc is the grpc.ServiceDesc for SignInService service.
++// It's only intended for direct use with grpc.RegisterService,
++// and not to be introspected or modified (even as a copy)
++var SignInService_ServiceDesc = grpc.ServiceDesc{
++	ServiceName: "unbraid.SignInService",
++	HandlerType: (*SignInServiceServer)(nil),
++	Methods: []grpc.MethodDesc{
++		{
++			MethodName: "Kyber1024KeyPair",
++			Handler:    _SignInService_Kyber1024KeyPair_Handler,
++		},
++		{
++			MethodName: "Kyber1024PSK",
++			Handler:    _SignInService_Kyber1024PSK_Handler,
++		},
++		{
++			MethodName: "ProtonSignInProof",
++			Handler:    _SignInService_ProtonSignInProof_Handler,
++		},
++		{
++			MethodName: "NetbirdSignOut",
++			Handler:    _SignInService_NetbirdSignOut_Handler,
++		},
++	},
++	Streams: []grpc.StreamDesc{
++		{
++			StreamName:    "NetbirdSignIn",
++			Handler:       _SignInService_NetbirdSignIn_Handler,
++			ServerStreams: true,
++		},
++	},
++	Metadata: "experimental/boxdd/unbraid_service.proto",
++}
+diff --git a/experimental/boxdd/unbraid_service_test.go b/experimental/boxdd/unbraid_service_test.go
+new file mode 100644
+index 0000000..b624029
+--- /dev/null
++++ b/experimental/boxdd/unbraid_service_test.go
+@@ -0,0 +1,358 @@
++//go:build linux
++
++package main
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"net"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++
++	srp "github.com/ProtonMail/go-srp"
++	"github.com/cloudflare/circl/kem/kyber/kyber1024"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/proto"
++	"google.golang.org/protobuf/types/known/emptypb"
++)
++
++// A path for a socket: t.TempDir's, with the test's name in it, can be longer than a socket's path may be.
++func unbraidSocket(t *testing.T) string {
++	t.Helper()
++	directory, err := os.MkdirTemp("", "unbraid")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(directory) })
++	return filepath.Join(directory, "s")
++}
++
++// server on a socket of its own, as the app reaches it.
++func unbraidConnect(t *testing.T, server *grpc.Server) *grpc.ClientConn {
++	t.Helper()
++	socket := unbraidSocket(t)
++	listener, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	go server.Serve(listener)
++	t.Cleanup(server.Stop)
++	client, err := grpc.NewClient("unix:"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { client.Close() })
++	return client
++}
++
++// call makes one call on server.
++func unbraidServe(t *testing.T, server *grpc.Server) (call func(method string, request, response proto.Message) error) {
++	t.Helper()
++	client := unbraidConnect(t, server)
++	return func(method string, request, response proto.Message) error {
++		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++		defer cancel()
++		return client.Invoke(ctx, method, request, response)
++	}
++}
++
++func owner(t *testing.T) string {
++	t.Helper()
++	owner, err := loadOwner()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return owner
++}
++
++func own(t *testing.T, uid int) {
++	t.Helper()
++	err := saveOwner(strconv.Itoa(uid), 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++// Over the real socket, where the daemon reads the caller's user from the kernel: every call of the running engine is
++// refused to anyone but its owner, and does nothing then.
++func TestUnbraidEngineCallsAreTheOwners(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	t.Cleanup(func() { adapter.SetTaildropReceiveAllowed(false) })
++	call := unbraidServe(t, s.daemon.server)
++	calls := func() map[string]error {
++		return map[string]error{
++			"left":    call("/unbraid.EngineService/FakeIPRemaining", &emptypb.Empty{}, &FakeIPCount{}),
++			"dns":     call("/unbraid.EngineService/TailscaleDNSConfig", &TailscaleDNSRequest{EndpointTag: "ts"}, &TailscaleDNS{}),
++			"receive": call("/unbraid.EngineService/SetTaildropReceiveAllowed", &TaildropReceive{}, &emptypb.Empty{}),
++			"netbird": call("/unbraid.EngineService/NetbirdStatus", &emptypb.Empty{}, &NetbirdState{}),
++			"network": call("/unbraid.EngineService/NetworkChanged", &emptypb.Empty{}, &emptypb.Empty{}),
++			"arm":     call("/unbraid.EngineService/NextTailnetInboundArm", &emptypb.Empty{}, &TailnetInboundArm{}),
++			"open":    call("/unbraid.EngineService/OpenTailnetInbound", &TailnetInbound{}, &TailnetInboundOpened{}),
++			"close":   call("/unbraid.EngineService/CloseTailnetInbound", &emptypb.Empty{}, &emptypb.Empty{}),
++		}
++	}
++	refused := func(why string) {
++		t.Helper()
++		arm := adapter.NextTailnetInboundArm()
++		adapter.SetTaildropReceiveAllowed(true)
++		for name, err := range calls() {
++			if status.Code(err) != codes.PermissionDenied {
++				t.Errorf("%s, %s: %v", name, why, err)
++			}
++		}
++		if !adapter.TaildropReceiveAllowed() {
++			t.Errorf("%s: a refused call turned receiving off", why)
++		}
++		if adapter.TailnetInboundClosed(arm) {
++			t.Errorf("%s: a refused call closed incoming connections", why)
++		}
++		// The owner's fails too, without NetBird, but not for who asks.
++		err := call("/unbraid.EngineService/NetbirdPing", &NetbirdPingRequest{Address: "100.90.0.1"}, &NetbirdPong{})
++		if status.Code(err) != codes.PermissionDenied {
++			t.Errorf("ping, %s: %v", why, err)
++		}
++	}
++	refused("nobody owns the engine")
++	own(t, os.Geteuid()+1)
++	refused("another user owns the engine")
++	own(t, os.Geteuid())
++	for name, err := range calls() {
++		if err != nil {
++			t.Errorf("%s, asked by the owner: %v", name, err)
++		}
++	}
++	if adapter.TaildropReceiveAllowed() {
++		t.Error("the owner's call left receiving on")
++	}
++	err := call("/unbraid.EngineService/SetTaildropReceiveAllowed", &TaildropReceive{Allowed: true}, &emptypb.Empty{})
++	if err != nil || !adapter.TaildropReceiveAllowed() {
++		t.Errorf("on again: %v", err)
++	}
++}
++
++func TestUnbraidFakeIPRemaining(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	call := unbraidServe(t, s.daemon.server)
++	own(t, os.Geteuid())
++	left := func() int32 {
++		t.Helper()
++		response := &FakeIPCount{}
++		err := call("/unbraid.EngineService/FakeIPRemaining", &emptypb.Empty{}, response)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return response.Remaining
++	}
++	if got := left(); got != -1 {
++		t.Fatalf("%d left with no engine running, want -1", got)
++	}
++	_, err := s.StartService(asUser(strconv.Itoa(os.Geteuid())), &StartServiceRequest{ConfigContent: `{"log":{"level":"error"},
++		"dns":{"servers":[{"type":"local","tag":"local"},{"type":"fakeip","tag":"fake","inet4_range":"198.18.0.0/28"}]}}`})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer s.daemon.startedService.CloseService()
++	// 16, less the network's address, the starting point and the broadcast address.
++	if got := left(); got != 13 {
++		t.Fatalf("%d left, want 13", got)
++	}
++}
++
++func TestUnbraidTailscaleDNSConfigWithoutATailnet(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	call := unbraidServe(t, s.daemon.server)
++	own(t, os.Geteuid())
++	response := &TailscaleDNS{}
++	err := call("/unbraid.EngineService/TailscaleDNSConfig", &TailscaleDNSRequest{EndpointTag: "ts"}, response)
++	if err != nil || response.Json != `{"available":false}` {
++		t.Fatalf("%q, %v", response.Json, err)
++	}
++}
++
++// Every call of the owner's saves the owner again: one made every 15 seconds must not write to the disk each time.
++func TestUnbraidSameOwnerIsNotSavedAgain(t *testing.T) {
++	unbraidDaemon(t, nil)
++	saved := func(uid int) os.FileInfo {
++		t.Helper()
++		own(t, uid)
++		info, err := os.Stat(filepath.Join(workingDirectory, ownerFileName))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return info
++	}
++	first := saved(1001)
++	if !os.SameFile(first, saved(1001)) {
++		t.Error("the same owner was written again")
++	}
++	if os.SameFile(first, saved(1002)) {
++		t.Error("a new owner was not written")
++	}
++	if owner, err := loadOwner(); err != nil || owner != "1002" {
++		t.Errorf("owner %q, %v", owner, err)
++	}
++}
++
++func unbraidSignIn(t *testing.T) func(method string, request, response proto.Message) error {
++	t.Helper()
++	server := grpc.NewServer()
++	RegisterSignInServiceServer(server, &signInService{})
++	return unbraidServe(t, server)
++}
++
++// The provider's side of the exchange: it encapsulates a secret for the public key, and both ends get the same key.
++func TestUnbraidKyberRoundTrip(t *testing.T) {
++	call := unbraidSignIn(t)
++	pair := &KyberKeyPair{}
++	err := call("/unbraid.SignInService/Kyber1024KeyPair", &emptypb.Empty{}, pair)
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw, err := base64.StdEncoding.DecodeString(pair.PublicKey)
++	if err != nil || len(raw) != kyber1024.PublicKeySize {
++		t.Fatalf("a public key of %d bytes, %v", len(raw), err)
++	}
++	var public kyber1024.PublicKey
++	public.Unpack(raw)
++	ciphertext, secret := make([]byte, kyber1024.CiphertextSize), make([]byte, kyber1024.SharedKeySize)
++	public.EncapsulateTo(ciphertext, secret, nil)
++	want := sha256.Sum256(secret)
++	response := &KyberPSK{}
++	exchange := &KyberExchange{PrivateKey: pair.PrivateKey, Ciphertext: base64.StdEncoding.EncodeToString(ciphertext)}
++	err = call("/unbraid.SignInService/Kyber1024PSK", exchange, response)
++	if err != nil || response.Psk != base64.StdEncoding.EncodeToString(want[:]) {
++		t.Fatalf("got %q, want %x: %v", response.Psk, want, err)
++	}
++	for name, bad := range map[string]*KyberExchange{
++		"no private key":     {Ciphertext: exchange.Ciphertext},
++		"a cut-off reply":    {PrivateKey: exchange.PrivateKey, Ciphertext: exchange.Ciphertext[:100]},
++		"the keys swapped":   {PrivateKey: pair.PublicKey, Ciphertext: exchange.Ciphertext},
++		"a reply not base64": {PrivateKey: exchange.PrivateKey, Ciphertext: "no ciphertext"},
++	} {
++		err = call("/unbraid.SignInService/Kyber1024PSK", bad, response)
++		if status.Code(err) != codes.InvalidArgument {
++			t.Errorf("%s: %v", name, err)
++		}
++	}
++}
++
++// A modulus Proton signed, from go-srp's own tests.
++const testSignedModulus = `-----BEGIN PGP SIGNED MESSAGE-----
++Hash: SHA256
++
++W2z5HBi8RvsfYzZTS7qBaUxxPhsfHJFZpu3Kd6s1JafNrCCH9rfvPLrfuqocxWPgWDH2R8neK7PkNvjxto9TStuY5z7jAzWRvFWN9cQhAKkdWgy0JY6ywVn22+HFpF4cYesHrqFIKUPDMSSIlWjBVmEJZ/MusD44ZT29xcPrOqeZvwtCffKtGAIjLYPZIEbZKnDM1Dm3q2K/xS5h+xdhjnndhsrkwm9U9oyA2wxzSXFL+pdfj2fOdRwuR5nW0J2NFrq3kJjkRmpO/Genq1UW+TEknIWAb6VzJJJA244K/H8cnSx2+nSNZO3bbo6Ys228ruV9A8m6DhxmS+bihN3ttQ==
++-----BEGIN PGP SIGNATURE-----
++Version: ProtonMail
++Comment: https://protonmail.com
++
++wl4EARYIABAFAlwB1j0JEDUFhcTpUY8mAAD8CgEAnsFnF4cF0uSHKkXa1GIa
++GO86yMV4zDZEZcDSJo0fgr8A/AlupGN9EdHlsrZLmTA1vhIx+rOgxdEff28N
++kvNM7qIK
++=q6vu
++-----END PGP SIGNATURE-----`
++
++// Proton's side of a sign-in, played by go-srp's server: it accepts the proof, and its own is the one to expect.
++func TestUnbraidProtonSignInProof(t *testing.T) {
++	call := unbraidSignIn(t)
++	salt := []byte("0123456789")
++	account, err := srp.NewAuthForVerifier([]byte("a password"), testSignedModulus, salt)
++	if err != nil {
++		t.Fatal(err)
++	}
++	verifier, err := account.GenerateVerifier(2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server, err := srp.NewServerFromSigned(testSignedModulus, verifier, 2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	challenge, err := server.GenerateChallenge()
++	if err != nil {
++		t.Fatal(err)
++	}
++	signIn := func(change func(*ProtonSignIn)) (*ProtonProof, error) {
++		request := &ProtonSignIn{
++			Version: 4, Username: "someone", Password: []byte("a password"), Salt: base64.StdEncoding.EncodeToString(salt),
++			Modulus: testSignedModulus, ServerEphemeral: base64.StdEncoding.EncodeToString(challenge),
++		}
++		change(request)
++		response := &ProtonProof{}
++		return response, call("/unbraid.SignInService/ProtonSignInProof", request, response)
++	}
++	verify := func(proof *ProtonProof) (string, error) {
++		ephemeral, err := base64.StdEncoding.DecodeString(proof.ClientEphemeral)
++		if err != nil {
++			return "", err
++		}
++		clientProof, err := base64.StdEncoding.DecodeString(proof.ClientProof)
++		if err != nil {
++			return "", err
++		}
++		serverProof, err := server.VerifyProofs(ephemeral, clientProof)
++		return base64.StdEncoding.EncodeToString(serverProof), err
++	}
++	proof, err := signIn(func(*ProtonSignIn) {})
++	if err != nil {
++		t.Fatal(err)
++	}
++	serverProof, err := verify(proof)
++	if err != nil || serverProof != proof.ExpectedServerProof {
++		t.Fatalf("the server's proof isn't the expected one: %v", err)
++	}
++	proof, err = signIn(func(r *ProtonSignIn) { r.Password = []byte("another password") })
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, err = verify(proof)
++	if err == nil {
++		t.Fatal("the server accepted another password's proof")
++	}
++	for name, change := range map[string]func(*ProtonSignIn){
++		"an unsigned modulus": func(r *ProtonSignIn) { r.Modulus = "unsigned modulus" },
++		"a changed modulus":   func(r *ProtonSignIn) { r.Modulus = strings.Replace(r.Modulus, "W2z5", "W2z6", 1) },
++		"an old version":      func(r *ProtonSignIn) { r.Version = 2 },
++	} {
++		_, err = signIn(change)
++		if status.Code(err) != codes.InvalidArgument {
++			t.Errorf("%s: %v", name, err)
++		}
++	}
++}
++
++// What keeps other users off the worker, which has no owner to ask for: its socket.
++func TestUnbraidWorkerSocketIsPrivate(t *testing.T) {
++	socket := unbraidSocket(t)
++	listener, err := listenWorkerEndpoint(socket, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	info, err := os.Stat(socket)
++	if err != nil || info.Mode().Perm() != 0o600 {
++		t.Fatalf("%v, %v", info.Mode(), err)
++	}
++}
++
++// The daemon runs as root and never sees an account's password.
++func TestUnbraidDaemonHasNoSignInCalls(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	call := unbraidServe(t, s.daemon.server)
++	own(t, os.Geteuid())
++	for method, request := range map[string]proto.Message{"ProtonSignInProof": &ProtonSignIn{}, "NetbirdSignOut": &NetbirdAccount{}} {
++		err := call("/unbraid.SignInService/"+method, request, &emptypb.Empty{})
++		if status.Code(err) != codes.Unimplemented {
++			t.Errorf("%s: %v", method, err)
++		}
++	}
++}
 diff --git a/experimental/boxdd/unbraid_test.go b/experimental/boxdd/unbraid_test.go
 new file mode 100644
-index 0000000..431ad08
+index 0000000..b172e49
 --- /dev/null
 +++ b/experimental/boxdd/unbraid_test.go
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,257 @@
 +//go:build linux
 +
 +package main
@@ -506,5 +4355,58 @@ index 0000000..431ad08
 +		if (err == nil) != allowed || handled == allowed {
 +			t.Errorf("%s: handled %v, %v", address, handled, err)
 +		}
++	}
++}
++
++// Signing out of Tailscale while the other routes stay up: the node goes, unless the service still runs it.
++func TestUnbraidNodeGoesBesideAServiceWithoutIt(t *testing.T) {
++	s, _ := unbraidDaemon(t, nil)
++	owner := asUser("1001")
++	start := func(endpoints string) {
++		t.Helper()
++		config := `{"log":{"level":"error"},"endpoints":[` + endpoints + `],"outbounds":[{"type":"direct","tag":"direct"}]}`
++		_, err := s.StartService(owner, &StartServiceRequest{ConfigContent: config})
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	defer s.daemon.startedService.CloseService()
++	start(`{"type":"tailscale","tag":"ts","state_directory":"tailscale","control_url":"http://127.0.0.1:9"}`)
++	directory := userWorkingDirectory("1001")
++	left := []string{filepath.Join(directory, "tailscale", "left"), filepath.Join(directory, "Taildrop", "left")}
++	for _, file := range left {
++		err := os.MkdirAll(filepath.Dir(file), 0o700)
++		if err == nil {
++			err = os.WriteFile(file, nil, 0o600)
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	_, err := s.DestroyWorkingDirectory(owner, nil)
++	if status.Code(err) != codes.FailedPrecondition {
++		t.Fatalf("with Tailscale running: %v", err)
++	}
++	start("")
++	_, err = s.DestroyWorkingDirectory(asUser("1002"), nil)
++	if status.Code(err) != codes.PermissionDenied {
++		t.Fatalf("another user: %v", err)
++	}
++	for _, file := range left {
++		if _, err = os.Stat(file); err != nil {
++			t.Fatal(err)
++		}
++	}
++	_, err = s.DestroyWorkingDirectory(owner, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, file := range left {
++		if _, err = os.Stat(filepath.Dir(file)); !os.IsNotExist(err) {
++			t.Errorf("%s is still there: %v", filepath.Dir(file), err)
++		}
++	}
++	if s.daemon.startedService.Instance() == nil {
++		t.Error("the service stopped")
 +	}
 +}

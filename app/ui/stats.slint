@@ -1,4 +1,4 @@
-// The Stats page: a hub of tiles, each opening its section (Usage, Live, App flows, Journal, Tunnels and one tunnel),
+// The Stats page: a hub of tiles, each opening its section (Usage, Live, Flows, Journal, Routes and one route),
 // and the speed tests' History. Route colours mark exits and nothing else; every chart says what it shows.
 
 import { Ink, Type, Headline, Overline, Code, Small, Title, Body, Sub, Caption } from "theme.slint";
@@ -7,8 +7,9 @@ import { Motion, Rise, Squish } from "motion.slint";
 import { Metrics, Tappable, IconTap, Screen, CodeChip, SectionLabel, GroupRow, RowKind, RowText, AppIcon, Secondary } from "components.slint";
 import { PageHeader, PillButton, PillKind } from "shell.slint";
 import { CaptionRow, Prompt } from "inputs.slint";
-import { ChartPart, ChartSeries, DaySpan, MonthMark, Charts, Meter, StackedBars, LiveArea, Spark, Heatmap, Timeline, Dial, WeekMarks } from "charts.slint";
+import { ChartPart, ChartSeries, DaySpan, MonthMark, Charts, Meter, StackedBars, LiveArea, Spark, Heatmap, Timeline, Interval, Dial, WeekMarks } from "charts.slint";
 import { BottomSheet } from "limit_sheet.slint";
+import { Notice } from "routes.slint";
 
 export { ChartPart, ChartSeries, DaySpan, MonthMark }
 
@@ -73,6 +74,7 @@ export struct HubView {
     spark: [float],
     week: [NumPart],
     week-hours: [float],
+    week-summary: string,
     today: int,
     tested: bool,
     best: string,
@@ -83,6 +85,8 @@ export struct HubView {
     columns: [[ChartPart]],
     summary: string,
     apps: [AppBar],
+    // A website is among [apps].
+    sites: bool,
     exits: [ExitBar],
 }
 
@@ -98,13 +102,15 @@ export struct UsageView {
     providers: [Share],
 }
 
-// An exit in Live: its download now.
+// An exit in Live: its download over the last minute.
 export struct LiveRow {
     code: string,
     hue: int,
     name: string,
     via: string,
-    now: NumPart,
+    // The last minute, and its words: "Now 0 kbps · peak 4.0 Mbps 20 s ago".
+    spark: [float],
+    line: string,
 }
 
 export struct LiveView {
@@ -132,7 +138,8 @@ export struct Segment {
     alpha: float,
 }
 
-// One exit of App flows as a lane: its data and share, its apps, a bar as long as its data split by its biggest apps.
+// One exit of Flows as a lane: its data and share, its apps and websites, a bar as long as its data split by the
+// biggest of them.
 export struct Lane {
     id: string,
     code: string,
@@ -148,7 +155,7 @@ export struct Lane {
     selected: bool,
 }
 
-// A filter pill over App flows' list: an exit ("" for All), its words and whether it's on.
+// A filter pill over Flows' list: an exit ("" for All), its words and whether it's on.
 export struct Pill {
     id: string,
     code: string,
@@ -157,9 +164,10 @@ export struct Pill {
     on: bool,
 }
 
-// An app in App flows' list.
+// An app in Flows' list, or a website with a route of its own ([site]).
 export struct FlowRow {
     pkg: string,
+    site: bool,
     letter: string,
     name: string,
     code: string,
@@ -170,11 +178,15 @@ export struct FlowRow {
 
 export struct FlowsView {
     sub: string,
+    // Websites with a route of their own are among the apps.
+    sites: bool,
     empty: bool,
     share: [Part],
     lanes: [Lane],
     pills: [Pill],
     rows: [FlowRow],
+    // The exit chosen has no data in the period; "" when it has.
+    none: string,
     // "Show all 14" or "Show fewer"; "" when the list is short.
     more: string,
 }
@@ -189,6 +201,7 @@ export struct JournalView {
     week: [NumPart],
     sub: string,
     heat: [float],
+    heat-summary: string,
     months: [MonthMark],
     // The day shown: its index in [heat], its epoch day, its date in words.
     index: int,
@@ -197,11 +210,13 @@ export struct JournalView {
     has-prev: bool,
     has-next: bool,
     spans: [DaySpan],
+    // Where 00, 06, 12, 18 and 24 o'clock stand on the day's track, as fractions.
+    ticks: [float],
     summary: string,
     facts: [Fact],
 }
 
-// An exit in Tunnels and its fastest test ("↓1080 ↑940").
+// An exit in Routes and its fastest test ("↓1080 ↑940").
 export struct TunnelRow {
     id: string,
     code: string,
@@ -227,6 +242,19 @@ export struct ServerRow {
     frac: float,
 }
 
+// How a tunnel's main server did, as its provider measured it: the offer to ask ([ask], the button; [offer], what it
+// does), a [note] (beside the button when no answer came), or the answer: its [label], the samples and both in words.
+// Each is empty while it isn't shown.
+export struct QualityView {
+    ask: string,
+    offer: string,
+    note: string,
+    label: string,
+    delay: [float],
+    loss: [float],
+    line: string,
+}
+
 export struct TunnelView {
     // The exit's stats id; "" unless a tunnel is open.
     id: string,
@@ -237,6 +265,7 @@ export struct TunnelView {
     best: string,
     sub: string,
     servers: [ServerRow],
+    quality: QualityView,
 }
 
 // An exit of a combined run, under its History row.
@@ -247,6 +276,7 @@ export struct Member {
     down: string,
     up: string,
     ping: string,
+    label: string,
 }
 
 // A test in History: alone, or a combined run ([all]) with its exits.
@@ -259,6 +289,8 @@ export struct HistoryRow {
     up: string,
     ping: string,
     line: string,
+    // All of it in words, but its exits'.
+    label: string,
     members: [Member],
 }
 
@@ -305,7 +337,8 @@ export struct Gauge {
     status: string,
 }
 
-// The GO button: its word, size, colour and spoken name; [working] shows the loading indicator, [bloom] a success.
+// The GO button: its word, size, colour and spoken name; [working] shows the loading indicator, [bloom] a success. It
+// does nothing unless [enabled].
 export struct GoButton {
     text: string,
     size: int,
@@ -313,6 +346,7 @@ export struct GoButton {
     label: string,
     working: bool,
     bloom: bool,
+    enabled: bool,
 }
 
 // Where a test runs: the M-Lab server's place, then its machine and what the test goes through.
@@ -336,6 +370,8 @@ export struct LegResult {
     hue: int,
     name: string,
     line: string,
+    // "42% of shared download"; "" for one that measured none.
+    share: string,
     failed: bool,
     down: string,
     up: string,
@@ -384,6 +420,8 @@ export struct Together {
     picks: [LegPick],
     nodes: [Choice],
     go: GoButton,
+    // The last GO started nothing: why; "" otherwise.
+    start-error: string,
     note: string,
     start: [string],
     deciding: bool,
@@ -397,6 +435,8 @@ export struct Together {
 export struct SpeedView {
     overline: string,
     empty: bool,
+    // Why there is no test to start; "" when there is one.
+    why: string,
     all-chip: bool,
     all-on: bool,
     all-hues: [int],
@@ -426,14 +466,19 @@ export struct SpeedView {
 export global StatsPage {
     // Statistics are recorded; off, the page offers them, unless the saved ones are opened.
     in property <bool> recording;
+    // The question whether to record websites too; "" when it isn't to be asked.
+    in property <string> ask-sites;
     in property <OffView> off;
-    // The first read is in: the sections have something to show.
+    // The first read is in: the sections have something to show, if only that the file can't be read ([unread]).
     in property <bool> loaded;
+    in property <bool> unread;
     // Day, Week or Month: 0, 1 or 2.
     in property <int> period: 1;
     // The section open: "" for the hub, or "usage", "live", "flows", "journal", "tunnels", "tunnel:<id>", "speed",
     // "history".
     in property <string> section;
+    // The exit whose page Flows, the speed test or History was opened from; "" for none.
+    in property <string> from;
     // Where Back and Esc go from it.
     in property <string> back;
     // The period's days, as the sections' overline says them.
@@ -463,36 +508,56 @@ export global StatsPage {
     // Opens [section]: "" for the hub.
     callback go(section: string);
     callback pick-period(period: int);
-    // App flows' list: for exit [id] only ("" for all), then all of it or its first twelve.
+    // Flows' list: for exit [id] only ("" for all), then all of it or its first twelve.
     callback filter-flows(id: string);
     callback toggle-all-flows();
+    // Asks the open tunnel's provider how its server did (TunnelView.quality).
+    callback ask-quality();
     // The Journal's day, as an epoch day.
     callback pick-day(day: int);
     // The consent sheet's Turn on.
     callback turn-on();
-    // The speed test: an exit's chip (a route's id, a node's, or "all"), a test of [exit], M-Lab's terms agreed.
+    // The answer to [ask-sites].
+    callback sites-answered(on: bool);
+    // The speed test: an exit's chip (a route's id, a node's, or "all"), a test of [exit], M-Lab's terms agreed (true
+    // once that is saved).
     callback choose(id: string);
     callback start-test(exit: string, anywhere: bool);
-    callback agree-mlab();
-    // All exits together: GO for the ticked ones (SpeedView.together.start), a route ticked or not, an exit without a
+    callback agree-mlab() -> bool;
+    // All exits together: GO for the ticked ones (SpeedView.together.start), a tap on a route's tick, an exit without a
     // server at home via the nearest one or left out, then Start (with together.nearest).
     callback start-all();
-    callback tick(id: string, on: bool);
+    callback tick(id: string);
     callback decide(exit: string, via: bool);
     callback go-together();
     callback cancel-test();
     // M-Lab's privacy policy, in the browser.
     callback privacy();
 
+    // What stands where there is no data: [text], unless there may be some that can't be read.
+    public pure function missing(text: string) -> string {
+        return root.unread ? "Couldn't read the statistics." : text;
+    }
+
     // An exit's colour from a hue: a route's (0 and up), or -1 text, -2 Direct, -3 faint, -4 neutral (text at 75 %),
-    // -5 the accent.
+    // -5 the accent, -6 none.
     public pure function ink(hue: int) -> color {
         return hue >= 0 ? Ink.route(hue) : hue == -1 ? Ink.text : hue == -2 ? Ink.direct : hue == -4 ? Ink.text.with-alpha(0.75)
-            : hue == -5 ? Ink.accent : Ink.faint;
+            : hue == -5 ? Ink.accent : hue == -6 ? transparent : Ink.faint;
     }
 }
 
 // ---- shared pieces ---------------------------------------------------------------------------------------------------
+
+// The corners of row [i] of [n] in a segmented group.
+component Segmented inherits Rectangle {
+    in property <int> i;
+    in property <int> n: 1;
+    border-top-left-radius: self.n == 1 || self.i == 0 ? 22px : 6px;
+    border-top-right-radius: self.border-top-left-radius;
+    border-bottom-left-radius: self.n == 1 || self.i == self.n - 1 ? 22px : 6px;
+    border-bottom-right-radius: self.border-bottom-left-radius;
+}
 
 // Shares as one thin bar with rounded ends, each part as long as its value, in its exit's colour.
 component Ends inherits HorizontalLayout {
@@ -759,6 +824,24 @@ component Section inherits Rectangle {
     }
 }
 
+// A sheet's line: its icon, then what it says. A component, because Slint counts a wrapped text as one line when its row
+// is written straight into a `for`, and the sheet's buttons would end up under the window's edge.
+component SheetLine inherits HorizontalLayout {
+    in property <string> icon;
+    in property <string> text;
+    spacing: 16px;
+    Icon {
+        icon: root.icon;
+        tint: Ink.dim;
+    }
+    Sub {
+        horizontal-stretch: 1;
+        text: root.text;
+        color: Ink.text;
+        wrap: word-wrap;
+    }
+}
+
 // A sheet's two buttons: the outlined way out, and the accent action (greyed while not [enabled]).
 component SheetButtons inherits HorizontalLayout {
     in property <string> no;
@@ -988,6 +1071,18 @@ component Hub inherits Rectangle {
                     }
                 }
             }
+            if StatsPage.ask-sites != "": Notice {
+                icon: Icons.stats;
+                tint: Ink.accent;
+                text: StatsPage.ask-sites;
+                action: "Turn on";
+                acted => {
+                    StatsPage.sites-answered(true);
+                }
+                dismissed => {
+                    StatsPage.sites-answered(false);
+                }
+            }
             // Tiles in a row share the tallest one's height.
             tiles := HorizontalLayout {
                 spacing: 12px;
@@ -1010,7 +1105,7 @@ component Hub inherits Rectangle {
                             font-size: 12px;
                             overflow: elide;
                         }
-                        // Who carried it, by provider: neutral meters (exits and their colours are App flows' subject).
+                        // Who carried it, by provider: neutral meters (exits and their colours are Flows' subject).
                         for share in StatsPage.hub.providers: ProviderMeter {
                             share: share;
                         }
@@ -1065,6 +1160,7 @@ component Hub inherits Rectangle {
                             hours: StatsPage.hub.week-hours;
                             labels: StatsPage.weekdays;
                             today: StatsPage.hub.today;
+                            summary: StatsPage.hub.week-summary;
                         }
                     }
                 }
@@ -1073,13 +1169,14 @@ component Hub inherits Rectangle {
                     index: 3;
                     play: StatsPage.reveal;
                     Tile {
-                        title: "Tunnels";
+                        title: "Routes";
                         icon: Icons.tunnel;
                         clicked => {
                             StatsPage.go("tunnels");
                         }
                         if !StatsPage.hub.tested: Sub {
-                            text: "No speed tests yet";
+                            text: StatsPage.missing("No single-route tests this period");
+                            wrap: word-wrap;
                         }
                         if StatsPage.hub.tested: Num {
                             parts: [{ value: StatsPage.hub.best, unit: "Mbps" }];
@@ -1113,12 +1210,12 @@ component Hub inherits Rectangle {
             }
             // When, and through which exit: the period's data per hour or day, each bar in its exits' colours.
             Card {
-                title: "Data · by exit";
+                title: "Data · by route";
                 more => {
                     StatsPage.go("flows");
                 }
                 if StatsPage.empty: Sub {
-                    text: "No data in this period yet.";
+                    text: StatsPage.missing("No data in this period yet.");
                 }
                 if !StatsPage.empty: HorizontalLayout {
                     spacing: 14px;
@@ -1155,12 +1252,12 @@ component Hub inherits Rectangle {
                 cross-axis-alignment: start;
                 Card {
                     width: (cards.width - 14px) * 1.2 / 2.2;
-                    title: "Apps · by data";
+                    title: StatsPage.hub.sites ? "Apps and websites · by data" : "Apps · by data";
                     more => {
                         StatsPage.go("flows");
                     }
                     if StatsPage.hub.apps.length == 0: Sub {
-                        text: "No data in this period yet.";
+                        text: StatsPage.missing("No data in this period yet.");
                     }
                     for app in StatsPage.hub.apps: HorizontalLayout {
                         height: 34px;
@@ -1193,12 +1290,12 @@ component Hub inherits Rectangle {
                 }
                 Card {
                     horizontal-stretch: 1;
-                    title: "Exits";
+                    title: "Routes";
                     more => {
                         StatsPage.go("tunnels");
                     }
                     if StatsPage.hub.exits.length == 0: Sub {
-                        text: "No data in this period yet.";
+                        text: StatsPage.missing("No data in this period yet.");
                     }
                     for exit in StatsPage.hub.exits: HorizontalLayout {
                         height: 34px;
@@ -1244,7 +1341,7 @@ component UsageSection inherits Section {
         parts: [StatsPage.usage.value];
         sub: StatsPage.usage.sub;
         trailing: StatsPage.usage.trailing;
-        // How much, when: neutral bars (which exit is App flows' subject, in the exits' colours).
+        // How much, when: neutral bars (which exit is Flows' subject, in the exits' colours).
         StackedBars {
             columns: StatsPage.usage.columns;
             labels: StatsPage.labels;
@@ -1258,7 +1355,7 @@ component UsageSection inherits Section {
         text: StatsPage.usage.label;
     }
     if StatsPage.usage.providers.length == 0: Empty {
-        text: "No data in this period yet.";
+        text: StatsPage.missing("No data in this period yet.");
     }
     for share[i] in StatsPage.usage.providers: GroupRow {
         i: i;
@@ -1280,19 +1377,19 @@ component UsageSection inherits Section {
         }
     }
     CaptionRow {
-        text: "Data that passes through unbraid. Apps you set to Direct skip it and aren't counted, unless connections without VPN are blocked or they pass through for the Protection filter. Apps that follow a Direct default route are counted. By exit and app: App flows.";
+        text: "Data that passes through unbraid. Apps you set to Direct skip it and aren't counted, unless connections without VPN are blocked or they pass through for the Protection filter. Apps that follow a Direct default route are counted. By route and app: Flows.";
     }
     Links {
         LinkButton {
             icon: Icons.flows;
-            text: "App flows";
+            text: "Flows";
             clicked => {
                 StatsPage.go("flows");
             }
         }
         LinkButton {
             icon: Icons.tunnel;
-            text: "Tunnels";
+            text: "Routes";
             clicked => {
                 StatsPage.go("tunnels");
             }
@@ -1317,7 +1414,7 @@ component LiveSection inherits Section {
             summary: StatsPage.live.summary;
         }
         HorizontalLayout {
-            padding-right: 48px;
+            padding-right: 24px;
             Code {
                 horizontal-stretch: 1;
                 text: "−60 s";
@@ -1338,23 +1435,53 @@ component LiveSection inherits Section {
         }
     }
     if StatsPage.live.empty == "": SectionLabel {
-        text: "Per exit · now";
+        text: "Per route · last minute";
     }
-    for row[i] in StatsPage.live.rows: GroupRow {
-        i: i;
-        n: StatsPage.live.rows.length;
-        label: row.name;
-        Chip {
-            code: row.code;
-            hue: row.hue;
-        }
-        RowText {
-            title: row.name;
-            sub: row.via;
-        }
-        Num {
-            parts: [row.now];
-            size: 18px;
+    for row[i] in StatsPage.live.rows: HorizontalLayout {
+        padding-left: Metrics.gutter;
+        padding-right: Metrics.gutter;
+        padding-top: 1px;
+        padding-bottom: 1px;
+        Segmented {
+            i: i;
+            n: StatsPage.live.rows.length;
+            background: Ink.surface;
+            accessible-role: text;
+            accessible-label: row.name + ", " + row.via + ". " + row.line;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    cross-axis-alignment: center;
+                    Chip {
+                        code: row.code;
+                        hue: row.hue;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Body {
+                            text: row.name;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                        Caption {
+                            text: row.via;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                    }
+                }
+                Spark {
+                    values: row.spark;
+                    color: StatsPage.ink(row.hue);
+                }
+                Sub {
+                    text: row.line;
+                    color: Ink.text;
+                    accessible-role: none;
+                }
+            }
         }
     }
     if StatsPage.live.empty == "": HorizontalLayout {
@@ -1372,7 +1499,7 @@ component LiveSection inherits Section {
                     tint: Ink.accent;
                 }
                 Body {
-                    text: "  Test an exit's speed";
+                    text: "  Test a route's speed";
                     vertical-alignment: center;
                     accessible-role: none;
                 }
@@ -1380,7 +1507,7 @@ component LiveSection inherits Section {
             Tappable {
                 border-radius: 24px;
                 accessible-role: button;
-                accessible-label: "Test an exit's speed";
+                accessible-label: "Test a route's speed";
                 accessible-action-default => {
                     StatsPage.go("speed");
                 }
@@ -1392,7 +1519,7 @@ component LiveSection inherits Section {
     }
 }
 
-// One exit of App flows as a lane: tap to filter the list to it (again for all).
+// One exit of Flows as a lane: tap to filter the list to it (again for all).
 component LaneCard {
     in property <Lane> lane;
     in property <int> i;
@@ -1577,14 +1704,14 @@ component FilterPill inherits Rectangle {
 
 component FlowsSection inherits Section {
     overline: StatsPage.range;
-    title: "App flows";
+    title: "Flows";
     sub: StatsPage.flows.sub;
     picker: true;
     if StatsPage.flows.empty: Empty {
-        text: "No data in this period yet.";
+        text: StatsPage.missing("No data in this period yet.");
     }
     if !StatsPage.flows.empty: SectionLabel {
-        text: "Exits · data and their apps";
+        text: StatsPage.flows.sites ? "Routes · data, their apps and websites" : "Routes · data and their apps";
     }
     // The exits' shares of all data, as one thin bar.
     if !StatsPage.flows.empty: HorizontalLayout {
@@ -1605,7 +1732,7 @@ component FlowsSection inherits Section {
     }
     // The list: every app by data, filtered by exit; long lists open on request.
     if !StatsPage.flows.empty: SectionLabel {
-        text: "Apps · by data";
+        text: StatsPage.flows.sites ? "Apps and websites · by data" : "Apps · by data";
     }
     if !StatsPage.flows.empty: pills := Flickable {
         height: 36px + 10px;
@@ -1624,14 +1751,27 @@ component FlowsSection inherits Section {
             }
         }
     }
+    if StatsPage.flows.none != "": Empty {
+        text: StatsPage.flows.none;
+    }
     for app[i] in StatsPage.flows.rows: GroupRow {
         i: i;
         n: StatsPage.flows.rows.length;
         label: app.name;
-        AppIcon {
+        if !app.site: AppIcon {
             icon: StatsPage.icon(app.pkg);
             letter: app.letter;
             size: 32px;
+        }
+        if app.site: Rectangle {
+            width: 32px;
+            height: 32px;
+            border-radius: 10px;
+            background: Ink.surface-top;
+            Icon {
+                icon: Icons.link;
+                size: 18px;
+            }
         }
         RowText {
             title: app.name;
@@ -1674,6 +1814,9 @@ component FlowsSection inherits Section {
 component JournalSection inherits Section {
     overline: "Last 13 weeks";
     title: "Journal";
+    if StatsPage.unread: Empty {
+        text: StatsPage.missing("");
+    }
     Hero {
         over: "This week";
         parts: StatsPage.journal.week;
@@ -1683,7 +1826,7 @@ component JournalSection inherits Section {
             selected: StatsPage.journal.index;
             weekdays: StatsPage.weekdays;
             months: StatsPage.journal.months;
-            summary: "Hours connected per day, last 13 weeks";
+            summary: StatsPage.journal.heat-summary;
         }
     }
     HorizontalLayout {
@@ -1699,10 +1842,9 @@ component JournalSection inherits Section {
                 IconTap {
                     icon: Icons.chevron-left;
                     label: "Previous day";
+                    enabled: StatsPage.journal.has-prev;
                     clicked => {
-                        if StatsPage.journal.has-prev {
-                            StatsPage.pick-day(StatsPage.journal.day - 1);
-                        }
+                        StatsPage.pick-day(StatsPage.journal.day - 1);
                     }
                 }
                 Body {
@@ -1714,11 +1856,9 @@ component JournalSection inherits Section {
                 IconTap {
                     icon: Icons.chevron;
                     label: "Next day";
-                    tint: StatsPage.journal.has-next ? Ink.text : Ink.faint;
+                    enabled: StatsPage.journal.has-next;
                     clicked => {
-                        if StatsPage.journal.has-next {
-                            StatsPage.pick-day(StatsPage.journal.day + 1);
-                        }
+                        StatsPage.pick-day(StatsPage.journal.day + 1);
                     }
                 }
             }
@@ -1737,9 +1877,11 @@ component JournalSection inherits Section {
                     spans: StatsPage.journal.spans;
                     summary: StatsPage.journal.summary;
                 }
-                HorizontalLayout {
-                    alignment: space-between;
-                    for hour in ["00", "06", "12", "18", "24"]: Code {
+                // Each hour under its place on the track, also on a day of 23 or 25 hours.
+                Rectangle {
+                    height: 16px;
+                    for hour[k] in ["00", "06", "12", "18", "24"]: Code {
+                        x: clamp(parent.width * StatsPage.journal.ticks[k] - self.width / 2, 0px, parent.width - self.width);
                         text: hour;
                         color: Ink.dim;
                     }
@@ -1747,14 +1889,20 @@ component JournalSection inherits Section {
                 HorizontalLayout {
                     spacing: 16px;
                     alignment: start;
-                    for key in [{ ink: Ink.good, text: "Connected" }, { ink: Ink.accent, text: "Paused" }, { ink: Ink.surface-top, text: "Off" }]: HorizontalLayout {
+                    for key in [{ on: true, paused: false, text: "Connected" }, { on: true, paused: true, text: "Paused" }, { on: false, paused: false, text: "Off" }]: HorizontalLayout {
                         spacing: 6px;
                         cross-axis-alignment: center;
+                        // Drawn as on the track.
                         Rectangle {
-                            width: 10px;
-                            height: 10px;
-                            border-radius: 5px;
-                            background: key.ink;
+                            width: 20px;
+                            height: 20px;
+                            border-radius: 6px;
+                            background: Ink.surface-top;
+                            if key.on: Interval {
+                                width: parent.width;
+                                height: parent.height;
+                                span: { from: 0, to: 1, paused: key.paused };
+                            }
                         }
                         Caption {
                             text: key.text;
@@ -1796,7 +1944,7 @@ component JournalSection inherits Section {
 
 component TunnelsSection inherits Section {
     overline: StatsPage.range;
-    title: "Tunnels";
+    title: "Routes";
     picker: true;
     if StatsPage.tunnels.tested: Hero {
         over: "Fastest speed test";
@@ -1804,10 +1952,10 @@ component TunnelsSection inherits Section {
         sub: StatsPage.tunnels.sub;
     }
     if !StatsPage.tunnels.tested: Empty {
-        text: "No speed tests yet. Run one to see what each exit can do.";
+        text: StatsPage.missing("No single-route tests this period. Tests of all routes together are in History.");
     }
     SectionLabel {
-        text: "Per exit · Mbps";
+        text: "Per route · Mbps";
     }
     for row[i] in StatsPage.tunnels.rows: GroupRow {
         i: i;
@@ -1854,7 +2002,7 @@ component TunnelsSection inherits Section {
         }
     }
     CaptionRow {
-        text: "Each exit's fastest speed test in this period. Download (↓) and upload (↑) are measured apart.";
+        text: "Each route's fastest speed test in this period. Download (↓) and upload (↑) are measured apart.";
     }
     Links {
         LinkButton {
@@ -1877,10 +2025,10 @@ component TunnelSection inherits Section {
         sub: StatsPage.tunnel.sub;
     }
     if !StatsPage.tunnel.tested: Empty {
-        text: "No speed test of this exit in this period yet.";
+        text: StatsPage.missing("No test of this route alone in this period.");
     }
     SectionLabel {
-        text: "Servers · share of this exit's data";
+        text: "Servers · share of this route's data";
     }
     for server[i] in StatsPage.tunnel.servers: GroupRow {
         i: i;
@@ -1902,20 +2050,69 @@ component TunnelSection inherits Section {
             }
         }
     }
+    if StatsPage.tunnel.quality.offer != "": CaptionRow {
+        text: StatsPage.tunnel.quality.offer;
+    }
+    if StatsPage.tunnel.quality.note != "": CaptionRow {
+        text: StatsPage.tunnel.quality.note;
+    }
+    if StatsPage.tunnel.quality.ask != "": Links {
+        LinkButton {
+            icon: Icons.stats;
+            text: StatsPage.tunnel.quality.ask;
+            clicked => {
+                StatsPage.ask-quality();
+            }
+        }
+    }
+    if StatsPage.tunnel.quality.label != "": SectionLabel {
+        text: StatsPage.tunnel.quality.label;
+    }
+    if StatsPage.tunnel.quality.label != "": HorizontalLayout {
+        padding-left: Metrics.gutter;
+        padding-right: Metrics.gutter;
+        Rectangle {
+            border-radius: 22px;
+            background: Ink.surface;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+                Caption {
+                    text: "Delay · ms";
+                }
+                Spark {
+                    values: StatsPage.tunnel.quality.delay;
+                    color: StatsPage.ink(StatsPage.tunnel.hue);
+                }
+                Caption {
+                    text: "Packet loss · %";
+                }
+                Spark {
+                    values: StatsPage.tunnel.quality.loss;
+                    color: Ink.bad;
+                }
+                Sub {
+                    text: StatsPage.tunnel.quality.line;
+                    color: Ink.text;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
     Links {
         padding-top: 16px;
         LinkButton {
             icon: Icons.flows;
-            text: "Apps on this exit";
+            text: "Apps on this route";
             clicked => {
-                StatsPage.go("flows");
+                StatsPage.go("flows:" + StatsPage.tunnel.id);
             }
         }
         LinkButton {
             icon: Icons.speed;
             text: "Speed test";
             clicked => {
-                StatsPage.go("speed");
+                StatsPage.go("speed:" + StatsPage.tunnel.id);
             }
         }
     }
@@ -1964,7 +2161,7 @@ component HistorySection inherits Section {
         sub: StatsPage.history.sub;
     }
     if !StatsPage.history.tested: Empty {
-        text: "No speed tests yet.";
+        text: StatsPage.missing("No speed tests yet.");
     }
     // Column heads over the three numbers, aligned with the rows' first line.
     if StatsPage.history.rows.length > 0: HorizontalLayout {
@@ -2006,7 +2203,7 @@ component HistorySection inherits Section {
             border-bottom-left-radius: self.bottom-r;
             border-bottom-right-radius: self.bottom-r;
             accessible-role: text;
-            accessible-label: test.when + ", " + test.down + " Mbps down, " + test.up + " Mbps up, " + test.line;
+            accessible-label: test.label;
             VerticalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
@@ -2041,6 +2238,8 @@ component HistorySection inherits Section {
                     accessible-role: none;
                 }
                 for member in test.members: HorizontalLayout {
+                    accessible-role: text;
+                    accessible-label: member.label;
                     spacing: 10px;
                     cross-axis-alignment: center;
                     Chip {
@@ -2229,7 +2428,7 @@ component Gauging {
                 tint: root.together > 0 ? Ink.text : root.ink;
             }
             Caption {
-                text: root.together > 0 ? " \{root.m >= 1000 ? "Gbps" : "Mbps"} · \{root.together} exits together" : " Mbps · \{root.gauge.upload ? "upload" : "download"}";
+                text: root.together > 0 ? " \{root.m >= 1000 ? "Gbps" : "Mbps"} · \{root.together} routes together" : " Mbps · \{root.gauge.upload ? "upload" : "download"}";
                 font-size: 12px;
                 accessible-role: none;
             }
@@ -2402,11 +2601,11 @@ component GoCookie {
         width: root.side;
         height: root.side;
         border-radius: root.side / 2;
-        enabled: !root.go.working;
+        enabled: root.go.enabled;
         ring: Ink.text;
         accessible-role: button;
         accessible-label: root.go.label;
-        accessible-enabled: !root.go.working;
+        accessible-enabled: root.go.enabled;
         accessible-description: root.go.working ? "Working" : "";
         accessible-action-default => {
             root.clicked();
@@ -2466,14 +2665,16 @@ component Radio inherits Rectangle {
     }
 }
 
-// The corners of row [i] of [n] in a segmented group.
-component Segmented inherits Rectangle {
-    in property <int> i;
-    in property <int> n: 1;
-    border-top-left-radius: self.n == 1 || self.i == 0 ? 22px : 6px;
-    border-top-right-radius: self.border-top-left-radius;
-    border-bottom-left-radius: self.n == 1 || self.i == self.n - 1 ? 22px : 6px;
-    border-bottom-right-radius: self.border-bottom-left-radius;
+// The way from the speed test to its History.
+component HistoryLink inherits HorizontalLayout {
+    alignment: center;
+    LinkButton {
+        icon: Icons.history;
+        text: "History";
+        clicked => {
+            StatsPage.go(StatsPage.from == "" ? "history" : "history:" + StatsPage.from);
+        }
+    }
 }
 
 // Every routed exit at once: tick them, GO finds a test server for each, then all download and upload together.
@@ -2562,16 +2763,9 @@ component TogetherPart inherits VerticalLayout {
         padding-top: 8px;
         padding-bottom: 8px;
         spacing: 8px;
-        HorizontalLayout {
-            Caption {
-                horizontal-stretch: 1;
-                text: "Each exit's share of the download";
-                font-size: 12px;
-            }
-            Caption {
-                text: root.all.window;
-                font-size: 12px;
-            }
+        Caption {
+            text: root.all.window;
+            font-size: 12px;
         }
         Ends {
             parts: root.all.share;
@@ -2585,7 +2779,7 @@ component TogetherPart inherits VerticalLayout {
         padding-bottom: 8px;
         Overline {
             horizontal-stretch: 1;
-            text: "EACH EXIT";
+            text: "EACH ROUTE";
             vertical-alignment: center;
         }
         for head[k] in ["", "", "ms"]: HorizontalLayout {
@@ -2613,7 +2807,7 @@ component TogetherPart inherits VerticalLayout {
             border-width: leg.failed ? 1px : 0;
             border-color: Ink.bad.with-alpha(0.4);
             accessible-role: text;
-            accessible-label: leg.name + ", " + leg.line + (leg.failed ? "" : ", " + leg.down + " Mbps down, " + leg.up + " up, ping " + leg.ping);
+            accessible-label: leg.name + (leg.share == "" ? "" : ", " + leg.share) + ", " + leg.line + (leg.failed ? "" : ", " + leg.down + " Mbps down, " + leg.up + " up, ping " + leg.ping);
             HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
@@ -2630,6 +2824,12 @@ component TogetherPart inherits VerticalLayout {
                     Body {
                         text: leg.name;
                         overflow: elide;
+                        accessible-role: none;
+                    }
+                    if leg.share != "": Caption {
+                        text: leg.share;
+                        font-size: 12px;
+                        color: Ink.text;
                         accessible-role: none;
                     }
                     Caption {
@@ -2719,10 +2919,10 @@ component TogetherPart inherits VerticalLayout {
                 accessible-checkable: true;
                 accessible-checked: pick.on;
                 accessible-action-default => {
-                    StatsPage.tick(pick.id, !pick.on);
+                    StatsPage.tick(pick.id);
                 }
                 clicked => {
-                    StatsPage.tick(pick.id, !pick.on);
+                    StatsPage.tick(pick.id);
                 }
             }
         }
@@ -2756,14 +2956,16 @@ component TogetherPart inherits VerticalLayout {
             }
         }
     }
+    if root.all.start-error != "": Note {
+        text: root.all.start-error;
+        ink: Ink.bad;
+    }
     HorizontalLayout {
         alignment: center;
         GoCookie {
             go: root.all.go;
             clicked => {
-                if root.all.finished || root.all.start.length >= 2 {
-                    root.begin();
-                }
+                root.begin();
             }
         }
     }
@@ -2780,20 +2982,13 @@ component TogetherPart inherits VerticalLayout {
             }
         }
     }
-    if root.all.finished: HorizontalLayout {
-        alignment: center;
-        LinkButton {
-            icon: Icons.history;
-            text: "History";
-            clicked => {
-                StatsPage.go("history");
-            }
-        }
-    }
+    if !root.all.working && !root.all.measuring: HistoryLink { }
 }
 
 // M-Lab's terms, agreed once before the first test (measurementlab.net/aup: informed consent, published results).
 component MlabConsent inherits BottomSheet {
+    // The choice couldn't be saved: said over the buttons.
+    in property <bool> unsaved;
     callback accept();
     label: "Speed tests use M-Lab";
     VerticalLayout {
@@ -2807,21 +3002,12 @@ component MlabConsent inherits BottomSheet {
             font-weight: 500;
         }
         for line in [
-            { icon: Icons.speed, text: "Measurement Lab (M-Lab) is an open platform run by researchers. A test asks for one of its servers in the exit's country; for your own servers and Tailscale nodes M-Lab picks a nearby one. Ten seconds each way." },
-            { icon: Icons.history, text: "M-Lab publishes every test's results openly and keeps them, with the public IP address of the exit you test: a VPN server's, or your home's for a home or Tailscale exit." },
+            { icon: Icons.speed, text: "Measurement Lab (M-Lab) is an open platform run by researchers. A test asks for one of its servers in the route's country; for your own servers and Tailscale or NetBird nodes M-Lab picks a nearby one. Ten seconds each way." },
+            { icon: Icons.history, text: "M-Lab publishes every test's results openly and keeps them, with the public IP address it sees for each route. This can differ from the server or node address saved on your computer." },
             { icon: Icons.block, text: StatsPage.speed.terms },
-        ]: HorizontalLayout {
-            spacing: 16px;
-            Icon {
-                icon: line.icon;
-                tint: Ink.dim;
-            }
-            Sub {
-                horizontal-stretch: 1;
-                text: line.text;
-                color: Ink.text;
-                wrap: word-wrap;
-            }
+        ]: SheetLine {
+            icon: line.icon;
+            text: line.text;
         }
         HorizontalLayout {
             alignment: start;
@@ -2833,6 +3019,11 @@ component MlabConsent inherits BottomSheet {
                 }
             }
         }
+        if root.unsaved: Sub {
+            text: "Couldn't save your choice. Try again.";
+            color: Ink.bad;
+            wrap: word-wrap;
+        }
         HorizontalLayout {
             padding-top: 8px;
             SheetButtons {
@@ -2843,6 +3034,83 @@ component MlabConsent inherits BottomSheet {
                 }
                 yes-clicked => {
                     root.accept();
+                }
+            }
+        }
+    }
+}
+
+// What one exit needs decided. A component for the reason SheetLine is one.
+component DecisionPart inherits VerticalLayout {
+    in property <Decision> d;
+    spacing: 14px;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Chip {
+            code: root.d.code;
+            hue: root.d.hue;
+        }
+        Title {
+            horizontal-stretch: 1;
+            text: root.d.title;
+            font-size: 22px;
+            font-weight: 500;
+            wrap: word-wrap;
+        }
+    }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Sub {
+            text: root.d.text;
+            color: Ink.text;
+            wrap: word-wrap;
+        }
+    }
+    if root.d.choice: VerticalLayout {
+        spacing: 2px;
+        for option[k] in [{ via: true, title: root.d.via, sub: "Runs with the others, at the same time" }, { via: false, title: root.d.out, sub: "The others run together" }]: Segmented {
+            property <bool> on: root.d.via-on == option.via;
+            i: k;
+            n: 2;
+            background: Ink.surface-high;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 12px;
+                cross-axis-alignment: center;
+                Radio {
+                    on: root.d.via-on == option.via;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Body {
+                        text: option.title;
+                        accessible-role: none;
+                    }
+                    Caption {
+                        text: option.sub;
+                        font-size: 12px;
+                        accessible-role: none;
+                    }
+                }
+            }
+            Tappable {
+                border-radius: 6px;
+                accessible-role: radio-button;
+                accessible-label: option.title;
+                accessible-checkable: true;
+                accessible-checked: root.d.via-on == option.via;
+                accessible-action-default => {
+                    StatsPage.decide(root.d.exit, option.via);
+                }
+                clicked => {
+                    StatsPage.decide(root.d.exit, option.via);
                 }
             }
         }
@@ -2863,79 +3131,8 @@ component BeforeTogether inherits BottomSheet {
         padding-right: 16px;
         padding-bottom: 24px;
         spacing: 14px;
-        for d in root.all.decisions: VerticalLayout {
-            spacing: 14px;
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 10px;
-                cross-axis-alignment: center;
-                Chip {
-                    code: d.code;
-                    hue: d.hue;
-                }
-                Title {
-                    horizontal-stretch: 1;
-                    text: d.title;
-                    font-size: 22px;
-                    font-weight: 500;
-                    wrap: word-wrap;
-                }
-            }
-            HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                Sub {
-                    text: d.text;
-                    color: Ink.text;
-                    wrap: word-wrap;
-                }
-            }
-            if d.choice: VerticalLayout {
-                spacing: 2px;
-                for option[k] in [{ via: true, title: d.via, sub: "Runs with the others, at the same time" }, { via: false, title: d.out, sub: "The others run together" }]: Segmented {
-                    property <bool> on: d.via-on == option.via;
-                    i: k;
-                    n: 2;
-                    background: Ink.surface-high;
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        spacing: 12px;
-                        cross-axis-alignment: center;
-                        Radio {
-                            on: d.via-on == option.via;
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            Body {
-                                text: option.title;
-                                accessible-role: none;
-                            }
-                            Caption {
-                                text: option.sub;
-                                font-size: 12px;
-                                accessible-role: none;
-                            }
-                        }
-                    }
-                    Tappable {
-                        border-radius: 6px;
-                        accessible-role: radio-button;
-                        accessible-label: option.title;
-                        accessible-checkable: true;
-                        accessible-checked: d.via-on == option.via;
-                        accessible-action-default => {
-                            StatsPage.decide(d.exit, option.via);
-                        }
-                        clicked => {
-                            StatsPage.decide(d.exit, option.via);
-                        }
-                    }
-                }
-            }
+        for d in root.all.decisions: DecisionPart {
+            d: d;
         }
         HorizontalLayout {
             padding-left: 8px;
@@ -2964,10 +3161,13 @@ component SpeedSection inherits Rectangle {
     // M-Lab's sheet is open, for one exit's test or for all together; the node prompt is open.
     private property <bool> asking;
     private property <bool> asking-all;
+    private property <bool> unsaved;
     private property <bool> confirming;
     private property <SpeedView> view: StatsPage.speed;
     private property <color> ink: StatsPage.ink(self.view.hue);
     private property <bool> idle: !self.view.measuring && self.view.preparing == "";
+    // One exit's test is on the page: not all of them together, nor why there is none.
+    private property <bool> one: self.view.why == "" && !self.view.all-on;
 
     function test-now() {
         StatsPage.start-test(root.view.exit, false);
@@ -2984,9 +3184,6 @@ component SpeedSection inherits Rectangle {
     Section {
         overline: root.view.overline;
         title: "Speed test";
-        if root.view.empty: Empty {
-            text: "Connect to test an exit's speed.";
-        }
         if !root.view.empty: chips := Flickable {
             height: 40px;
             content-width: chip-row.preferred-width;
@@ -3029,8 +3226,11 @@ component SpeedSection inherits Rectangle {
                 }
             }
         }
+        if root.view.why != "": Empty {
+            text: root.view.why;
+        }
         // Ping, then the two speeds, as Ookla orders them; the card being measured is outlined in the exit's colour.
-        if !root.view.empty && !root.view.all-on: HorizontalLayout {
+        if root.one: HorizontalLayout {
             padding-left: Metrics.gutter;
             padding-right: Metrics.gutter;
             padding-top: 12px;
@@ -3042,7 +3242,7 @@ component SpeedSection inherits Rectangle {
                 ink: root.ink;
             }
         }
-        if !root.view.empty && !root.view.all-on && root.view.measuring: VerticalLayout {
+        if root.one && root.view.measuring: VerticalLayout {
             padding-top: 8px;
             Gauging {
                 gauge: root.view.gauge;
@@ -3053,7 +3253,7 @@ component SpeedSection inherits Rectangle {
                 ink: root.ink;
             }
         }
-        if !root.view.empty && !root.view.all-on && !root.view.measuring && root.view.error != "": HorizontalLayout {
+        if root.one && !root.view.measuring && root.view.error != "": HorizontalLayout {
             padding-left: 24px;
             padding-right: 24px;
             padding-top: 8px;
@@ -3064,7 +3264,7 @@ component SpeedSection inherits Rectangle {
                 wrap: word-wrap;
             }
         }
-        if !root.view.empty && !root.view.all-on && !root.view.measuring && root.view.missing != "": VerticalLayout {
+        if root.one && !root.view.measuring && root.view.missing != "": VerticalLayout {
             padding-left: 24px;
             padding-right: 24px;
             padding-top: 8px;
@@ -3088,7 +3288,7 @@ component SpeedSection inherits Rectangle {
             }
         }
         // GO stays while a server is found (round, with a loader); the dial takes over while measuring.
-        if !root.view.empty && !root.view.all-on && !root.view.measuring: HorizontalLayout {
+        if root.one && !root.view.measuring: HorizontalLayout {
             alignment: center;
             padding-top: 8px;
             GoCookie {
@@ -3102,7 +3302,7 @@ component SpeedSection inherits Rectangle {
                 }
             }
         }
-        if !root.view.empty && !root.view.all-on && root.view.preparing != "": HorizontalLayout {
+        if root.one && root.view.preparing != "": HorizontalLayout {
             padding-left: 24px;
             padding-right: 24px;
             padding-top: 16px;
@@ -3120,22 +3320,14 @@ component SpeedSection inherits Rectangle {
                 }
             }
         }
-        if !root.view.empty && !root.view.all-on && root.view.server-shown: ServerBox {
+        if root.one && root.view.server-shown: ServerBox {
             server: root.view.server;
         }
-        if !root.view.empty && !root.view.all-on && root.idle: Note {
+        if root.one && root.idle: Note {
             text: root.view.note;
         }
-        if !root.view.empty && !root.view.all-on && root.idle: HorizontalLayout {
-            alignment: center;
-            LinkButton {
-                icon: Icons.history;
-                text: "History";
-                clicked => {
-                    StatsPage.go("history");
-                }
-            }
-        }
+        // Past tests are there without a route to test too.
+        if root.view.why != "" || (root.one && root.idle): HistoryLink { }
     }
     // What opens over the page covers the whole window, the sidebar too.
     if root.asking || root.asking-all: MlabConsent {
@@ -3143,19 +3335,23 @@ component SpeedSection inherits Rectangle {
         y: -root.absolute-position.y;
         width: root.absolute-position.x + root.width;
         height: root.absolute-position.y + root.height;
+        unsaved: root.unsaved;
         close => {
             root.asking = false;
             root.asking-all = false;
+            root.unsaved = false;
         }
         accept => {
-            StatsPage.agree-mlab();
-            if root.asking-all {
-                StatsPage.start-all();
-            } else {
-                root.test-exit();
+            root.unsaved = !StatsPage.agree-mlab();
+            if !root.unsaved {
+                if root.asking-all {
+                    StatsPage.start-all();
+                } else {
+                    root.test-exit();
+                }
+                root.asking = false;
+                root.asking-all = false;
             }
-            root.asking = false;
-            root.asking-all = false;
         }
     }
     if root.view.all-on && root.view.together.deciding: BeforeTogether {
@@ -3230,7 +3426,7 @@ component OffPage inherits Screen {
             color: Ink.dim;
             wrap: word-wrap;
         }
-        for line in [{ icon: Icons.phone, text: "Kept only on this computer" }, { icon: Icons.block, text: "No browsing destinations" }, { icon: Icons.delete-forever, text: "Delete it any time in Settings" }]: HorizontalLayout {
+        for line in [{ icon: Icons.phone, text: "Kept only on this computer" }, { icon: Icons.block, text: "No browsing history" }, { icon: Icons.delete-forever, text: "Delete it any time in Settings" }]: HorizontalLayout {
             spacing: 12px;
             cross-axis-alignment: center;
             Icon {
@@ -3310,22 +3506,12 @@ export component StatsConsent inherits BottomSheet {
         }
         for line in [
             { icon: Icons.phone, text: "Statistics stay on this computer. They are never uploaded." },
-            { icon: Icons.clock, text: "Kept as hourly sums for a week and daily sums for about a year, with your last 100 speed tests." },
-            { icon: Icons.block, text: "Only apps, exits, bytes, times, speeds and speed-test exit IPs. No browsing destinations, ever." },
+            { icon: Icons.clock, text: "Kept as hourly sums for today and the 8 days before, and as daily sums and time connected for 400 days (about 13 months). Your last 100 speed tests are kept, none older than 400 days. Apps are kept by their app ID or program path, with the name they show." },
+            { icon: Icons.block, text: "Only apps, the websites you gave a route of their own, routes, bytes, times and speeds. Speed tests also save the server or node address when it's known; M-Lab sees the public IP address. Nothing else of where you browse, ever." },
             { icon: Icons.delete-forever, text: "Turn off or delete everything in Settings at any time." },
-        ]: HorizontalLayout {
-            spacing: 16px;
-            Icon {
-                icon: line.icon;
-                size: 24px;
-                tint: Ink.dim;
-            }
-            Sub {
-                horizontal-stretch: 1;
-                text: line.text;
-                color: Ink.text;
-                wrap: word-wrap;
-            }
+        ]: SheetLine {
+            icon: line.icon;
+            text: line.text;
         }
         HorizontalLayout {
             padding-top: 8px;

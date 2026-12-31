@@ -23,6 +23,7 @@ fn main() {
         let until = chrono::Local::now() + chrono::Duration::minutes(12);
         let state = State {
             phase,
+            direct_only: false,
             route: "Netherlands".into(),
             summary: match phase {
                 Phase::On => "NL default  ·  US 1".into(),

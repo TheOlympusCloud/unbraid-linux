@@ -11,7 +11,7 @@
 //! Surfshark assigns the address per key, so pasting the whole .conf is the safe route; the preshared key is not used.
 
 use super::key_provider::{self, Account, KeyProvider};
-use super::{Field, Provider, unless_io};
+use super::{Field, Limit, Provider, unless_io};
 use crate::catalog::{self, Entry};
 use crate::compiler;
 use crate::error::{Error, Result};
@@ -72,7 +72,7 @@ pub(crate) static SNAPSHOT: LazyLock<RwLock<Snapshot>> =
     LazyLock::new(|| RwLock::new(Snapshot::file("servers-surfshark.json")));
 
 pub(crate) static LIVE: LazyLock<RwLock<Source<String>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(|| http::get(API, &[], None, None))));
+    LazyLock::new(|| RwLock::new(Arc::new(|| http::get(API, &[]))));
 
 fn snapshot() -> Option<String> {
     SNAPSHOT.read().unwrap_or_else(PoisonError::into_inner).read()
@@ -175,6 +175,11 @@ impl Provider for Surfshark {
         true
     }
 
+    /// No plan has a connection limit; a number the user set still warns.
+    fn limit(&self, _account: &str) -> Limit {
+        Limit { unit: "connection".into(), per_tunnel: true, value: None, no_fixed_cap: true }
+    }
+
     fn facts(&self, account: &str) -> Option<String> {
         key_provider::facts(self, account)
     }
@@ -188,7 +193,9 @@ impl Provider for Surfshark {
     }
 
     fn countries(&self, account: &str) -> Result<Vec<Country>> {
-        key_provider::countries(self, account)
+        // Only places whose servers have an address; a pinned server still connects to its saved one.
+        let all = self.entries(&key_provider::account(account)?)?;
+        Ok(catalog::countries(&self.usable(&all, &Location::of(self.id()))?))
     }
 
     fn connect(&self, loc: &Location, account: &str) -> Result<Link> {

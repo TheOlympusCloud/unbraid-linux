@@ -25,6 +25,7 @@ slint::slint! {
 
     // The page as the window holds it: the sidebar on Apps, the page, and a disclosure over both.
     export component AppsWindow inherits Window {
+        in property <string> version;
         // 0: none, 1: the VPN disclosure, 2: the installed apps'.
         in property <int> sheet;
         // The window is at least Metrics.wide: the sidebar names its pages.
@@ -40,7 +41,7 @@ slint::slint! {
                 wide: root.wide;
                 current: 1;
                 profiles: [{ name: "Work" }, { name: "Home" }];
-                version: "2.8.2";
+                version: root.version;
             }
             screen := AppsScreen { }
         }
@@ -83,6 +84,7 @@ fn setup() -> Setup {
             Profile::with_apps("Work", "nl", &[("firefox-private", "it")]),
             Profile::with_apps("Home", "nl", &[("firefox", "us")]),
         ],
+        added: vec!["lab".into()],
         ..Setup::default()
     };
     for (k, v) in [
@@ -149,10 +151,10 @@ fn today() -> HashMap<String, i64> {
     .collect()
 }
 
-/// Each app's stand-in program, as the screenshots' test made them: Private Browsing and Browser run Firefox's, Writer
-/// LibreOffice's; Steam's launcher script and Tool's interpreter name none.
+/// Each app's program: Private Browsing and Browser run Firefox's, Writer LibreOffice's; Steam's launcher script and
+/// Tool's interpreter name none.
 fn program(key: &str) -> Option<String> {
-    let of = |p: &str| Some(format!("/tmp/unbraid-ui-test/opt/{p}/{p}"));
+    let of = |p: &str| Some(format!("/opt/{p}/{p}"));
     match key {
         "steam" | "org.example.Tool" => None,
         "firefox-private" | "alacarte-made-1" => of("firefox"),
@@ -196,6 +198,7 @@ fn show(page: &AppsPage, v: &AppsView) {
         label: text(&c.label),
         hue: c.hue,
         direct: c.direct,
+        block: c.block,
         on: c.on,
     })));
     page.set_system(v.system);
@@ -209,12 +212,17 @@ fn show(page: &AppsPage, v: &AppsView) {
         kind: text(&r.kind),
         unset: text(&r.unset),
         code: text(&r.code),
+        via: r.via,
         hue: r.hue,
         filled: r.filled,
         direct: r.direct,
+        block: r.block,
         note: text(&r.note),
         today: text(&r.today),
     })));
+    page.set_empty(text(&v.empty));
+    page.set_empty_action(text(&v.empty_action));
+    page.set_empty_system(v.empty_system);
     page.set_selected(text(&v.selected));
     page.set_selected_index(v.selected_index);
     let d = &v.detail;
@@ -236,10 +244,14 @@ fn show(page: &AppsPage, v: &AppsView) {
             sub: text(&c.sub),
             menu: text(&c.menu),
             code: text(&c.code),
+            via: c.via,
             hue: c.hue,
             direct: c.direct,
+            block: c.block,
             on: c.on,
         })),
+        can_add: d.can_add,
+        note: text(&d.note),
         also: model(d.also.iter().map(|a| AlsoRow {
             key: text(&a.key),
             label: text(&a.label),
@@ -250,7 +262,6 @@ fn show(page: &AppsPage, v: &AppsView) {
         lookups: d.lookups,
         lookups_sub: text(&d.lookups_sub),
         lookups_on: d.lookups_on,
-        own: d.own,
         today: text(&d.today),
     });
 }
@@ -264,6 +275,7 @@ fn refresh(w: &AppsWindow, s: &mut State) {
 /// change its table, the others are noted (and a route chosen is set, as the view model does).
 fn window(apps: Vec<AppInfo>, table: Table) -> (AppsWindow, Rc<RefCell<State>>) {
     let w = AppsWindow::new().expect("create the window");
+    w.set_version(env!("CARGO_PKG_VERSION").into());
     let state = Rc::new(RefCell::new(State {
         apps,
         setup: setup(),
@@ -299,7 +311,6 @@ fn window(apps: Vec<AppInfo>, table: Table) -> (AppsWindow, Rc<RefCell<State>>) 
     page.on_add_program(on0(|s| s.asked.push("add a program".into())));
     page.on_back(on0(|s| s.asked.push("back".into())));
     page.on_use_profile(on0(|s| s.asked.push("use profile".into())));
-    page.on_use_default(on(|s, key| s.asked.push(format!("use default {key}"))));
     page.on_new_route(on(|s, key| s.asked.push(format!("new route app:{key}"))));
     page.on_copy_path(on(|s, path| s.asked.push(format!("copy {path}"))));
     page.on_filter_lookups(on(|s, key| s.asked.push(format!("lookups {key}"))));
@@ -316,7 +327,7 @@ fn window(apps: Vec<AppInfo>, table: Table) -> (AppsWindow, Rc<RefCell<State>>) 
         move |by| {
             let mut s = state.borrow_mut();
             let rows = s.view.rows.clone();
-            s.table.step(&rows, by);
+            s.table.step(&rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), by);
             refresh(&weak.unwrap(), &mut s);
         }
     });
@@ -325,7 +336,7 @@ fn window(apps: Vec<AppInfo>, table: Table) -> (AppsWindow, Rc<RefCell<State>>) 
         move |key, route| {
             let mut s = state.borrow_mut();
             s.asked.push(format!("assign {key} {route}"));
-            if route == s.setup.default_route {
+            if route.is_empty() {
                 s.setup.apps.shift_remove(key.as_str());
             } else {
                 s.setup.apps.insert(key.into(), route.into());
@@ -427,24 +438,44 @@ fn a_right_click_offers_the_routes() {
     click(&w, 598.0, 747.0, PointerEventButton::Right);
     assert_eq!(Some("spotify"), state.borrow().table.selected.as_deref());
     let pixels = render(&w, 1280, 800, &shots_dir().join("apps-menu.png"));
-    assert_eq!([0x23, 0x2A, 0x2E], at(&pixels, 1280, 700, 340), "the menu opens above the row, as tall as its rows");
+    assert_eq!([0x23, 0x2A, 0x2E], at(&pixels, 1280, 700, 302), "the menu opens above the row, as tall as its rows");
     assert_eq!([0x23, 0x2A, 0x2E], at(&pixels, 1280, 700, 690));
-    assert_eq!([0x0F, 0x12, 0x14], at(&pixels, 1280, 700, 326), "and no taller");
-    // United States: the second route, under the label.
+    assert_eq!([0x0F, 0x12, 0x14], at(&pixels, 1280, 700, 288), "and no taller");
+    // United States: under the label, Follow default and the default's own route.
     click(&w, 700.0, 421.0, PointerEventButton::Left);
     assert_eq!(vec!["assign spotify us"], state.borrow().asked);
     let spotify = state.borrow().view.rows.iter().find(|r| r.key == "spotify").cloned().unwrap();
     assert_eq!(("US", true), (spotify.code.as_str(), spotify.filled));
-    // Again, Italy; then the default route, from the menu's own row.
+    // Again, Italy; then Follow default, the first row.
     click(&w, 598.0, 747.0, PointerEventButton::Right);
     click(&w, 700.0, 459.0, PointerEventButton::Left);
     assert_eq!(Some("it"), state.borrow().setup.apps.get("spotify").map(String::as_str));
     click(&w, 598.0, 747.0, PointerEventButton::Right);
-    click(&w, 700.0, 582.0, PointerEventButton::Left);
-    assert_eq!("use default spotify", state.borrow().asked.last().unwrap());
+    click(&w, 700.0, 345.0, PointerEventButton::Left);
+    assert_eq!("assign spotify ", state.borrow().asked.last().unwrap());
+    assert!(state.borrow().setup.follows("spotify"));
     click(&w, 598.0, 747.0, PointerEventButton::Right);
     click(&w, 700.0, 667.0, PointerEventButton::Left);
-    assert_eq!("copy /tmp/unbraid-ui-test/opt/spotify/spotify", state.borrow().asked.last().unwrap());
+    assert_eq!("copy /opt/spotify/spotify", state.borrow().asked.last().unwrap());
+}
+
+/// Block is among an app's routes, last; on it, the row and the panel say what it does and what it doesn't.
+#[test]
+fn an_app_can_be_blocked() {
+    headless();
+    let (w, state) = window(installed(15), Table { selected: Some("spotify".into()), ..Table::default() });
+    shoot(&w, 1280, 800, Duration::ZERO);
+    click(&w, 598.0, 747.0, PointerEventButton::Right);
+    // The menu's Block.
+    click(&w, 700.0, 574.0, PointerEventButton::Left);
+    assert_eq!(vec!["assign spotify block"], state.borrow().asked);
+    pointer(&w, 600.0, 252.0);
+    render(&w, 1280, 800, &shots_dir().join("apps-block.png"));
+    let page = AppsPage::get(&w);
+    assert!(page.get_rows().iter().any(|r| r.block && r.key == "spotify"));
+    assert!(page.get_detail().note.contains("names it asks the system for may still be looked up"));
+    Ink::get(&w).set_light(true);
+    render(&w, 1280, 800, &shots_dir().join("apps-block-light.png"));
 }
 
 /// The keys: Ctrl+F's search narrows the table and Down goes on into it; the arrows walk it; a head sorts it.
@@ -520,7 +551,7 @@ fn the_disclosures_ask_first() {
         state.borrow_mut().disclosed = false;
         refresh(&w, &mut state.borrow_mut());
         render(&w, 1280, 800, &dir.join("apps-not-disclosed.png"));
-        click(&w, 300.0, 175.0, PointerEventButton::Left);
+        click(&w, 300.0, 219.0, PointerEventButton::Left);
         assert_eq!(vec!["show apps"], state.borrow().asked, "Show my apps");
         w.set_sheet(2);
         let pixels = render(&w, 1280, 800, &dir.join("apps-disclosure.png"));

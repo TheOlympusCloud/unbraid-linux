@@ -2,7 +2,7 @@
 
 use crate::store::Store;
 use crate::vpn::{self, Phase};
-use crate::{catalog, keyring, providers, snapshot, stats};
+use crate::{auto_switch, catalog, keyring, networks, providers, snapshot, socks5, stats, updates};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Handle;
@@ -33,7 +33,7 @@ pub fn runtime() -> &'static Handle {
 pub fn init(rt: &Handle, dir: &Path) {
     let _ = RUNTIME.set(rt.clone());
     let key_dir = dir.to_path_buf();
-    let store = set_store(Store::new(dir, Box::new(move || keyring::key(&key_dir))));
+    let store = set_store(Store::new(dir, Box::new(move |ask| keyring::key(&key_dir, ask))));
     let s = store.clone();
     catalog::set_published(move |name, published| s.catalog_date(name, published));
     let s = store.clone();
@@ -41,13 +41,25 @@ pub fn init(rt: &Handle, dir: &Path) {
     snapshot::set_dir(Some(dir.to_path_buf()));
     let _inside = rt.enter();
     vpn::profiles::watch(store.clone());
+    networks::start();
+    auto_switch::watch(vpn::live(), store.clone());
+    vpn::home_pause::watch(store.clone());
+    socks5::watch(store);
+    updates::watch(store.clone());
+    providers::proton_directory::watch(store.clone());
     // Statistics follow the connection while they're on: sessions from the phase, traffic from the running engine.
     stats::init(dir);
     let (mut state, mut setup) = (vpn::live().state.subscribe(), store.setup());
     tokio::spawn(async move {
-        let mut last = None;
+        let (mut last, mut sites) = (None, false);
         loop {
-            let now = (state.borrow_and_update().phase, setup.borrow_and_update().prefs.stats);
+            let prefs = setup.borrow_and_update().prefs.clone();
+            // Told before recording starts.
+            let yes = prefs.stats_sites == Some(true);
+            if std::mem::replace(&mut sites, yes) != yes {
+                stats::record_sites(yes);
+            }
+            let now = (state.borrow_and_update().phase, prefs.stats);
             if last != Some(now) {
                 last = Some(now);
                 let (phase, on) = now;

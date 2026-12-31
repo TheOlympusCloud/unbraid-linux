@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package daemon;
 option go_package = "github.com/sagernet/sing-box/daemon";
-// Unbraid: Java classes for the app; the file is otherwise sing-box v1.14.4's.
+// Unbraid: Java classes for the app, and inbound and selfUserID from the patches; the file is otherwise sing-box v1.14.7's.
 option java_package = "app.unbraid.engine.daemon";
 option java_multiple_files = true;
 
@@ -298,6 +298,8 @@ message TailscaleEndpointStatus {
   int32 receivingFileCount = 13;
   int32 unreadFileCount = 14;
   repeated string certDomains = 15;
+  int32 inbound = 16;
+  int64 selfUserID = 17;
 }
 
 message TailscaleUserGroup {

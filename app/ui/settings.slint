@@ -1,9 +1,9 @@
 // Settings: its subjects on the left, the page of the one picked beside them, and the dialogs and sheets its rows open.
 // Every row comes from the page's groups: its words, what ends it and what its click does.
 
-import { Ink, Type, Overline, Small, Title, Body, Sub, Caption } from "theme.slint";
+import { Ink, Type, Overline, Small, Code, Title, Body, Sub, Caption } from "theme.slint";
 import { Icons, Icon } from "icons.slint";
-import { Metrics, Tappable, IconTap, SectionLabel, GroupRow, RowKind, RowText, Toggle, RouteMark, Keys, Secondary, Primary } from "components.slint";
+import { Metrics, Tappable, IconTap, SectionLabel, GroupRow, RowKind, RowText, Toggle, RouteMark, Keys, Secondary, Primary, ListView, SearchField } from "components.slint";
 import { Chevron, CaptionRow, Prompt, DialogField } from "inputs.slint";
 import { PageHeader, Desk } from "shell.slint";
 import { BottomSheet } from "limit_sheet.slint";
@@ -11,24 +11,25 @@ import { ImporterPage } from "importer.slint";
 
 // What a row, or a dialog's button, does when clicked; the row's [arg] says what it acts on.
 export enum SettingsAct {
-    none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, home-config, opt, filter, filter-routes,
-    filter-direct, outside, through, stats, login, connect, minimised, close-to-tray, remember-window, theme, tour,
-    add-provider, import-file, shadowsocks, fortinet, save-filter, sign-out-tailscale, ts-server, send-files, cancel-send, subnets,
-    delete-stats, limit, sign-out, rename-server, remove-server
+    none, open, pick, url, dialog, advanced, tailscale, ts-login, suffix, lan, direct-ping, home-config, remove-home, choose-default, opt, filter, filter-routes,
+    filter-direct, outside, through, stats, stats-sites, login, connect, minimised, close-to-tray, remember-window, theme, tour,
+    add-provider, import-file, shadowsocks, fortinet, socks5, proxy-udp, proxy-forget, save-filter, sign-out-tailscale, ts-server, ts-key, send-files, cancel-send, end-let-out, receive, incoming, copy, device, subnets, pause-wifi, trust-wifi, distrust-wifi,
+    delete-stats, limit, port, sign-out, proton-sign-in, proton-sign-out, rename-server, remove-server, save-names, remove-names, tailnet-rules, updates, report, refill, back-up, restore,
+    netbird, nb-login, nb-open, nb-cancel, nb-suffix, nb-server, nb-key, nb-host, sign-out-netbird, netbird-rules
 }
 
 // What ends a row.
 export enum SettingsEnd { none, chevron, dot, toggle, radio, external, delete, mark, keys, remove, expand }
 
 // A row's leading icon, in its squircle.
-export enum SettingsGlyph { none, vpn-key, hub, home, tunnel, shield, layers, stats, bolt, info, file, phone, dns, lan, router, power, routes, sliders }
+export enum SettingsGlyph { none, vpn-key, hub, home, tunnel, shield, layers, stats, bolt, info, file, phone, dns, lan, router, power, routes, sliders, wifi, lock }
 
 // A provider's status, as its dot's colour.
 export enum SettingsTone { good, warn, bad, idle }
 
 // One row. [checked]: a switch's state or the choice picked; [cta] the accent's title, [danger] the bad ink's; [value] a
-// route mark's code, key caps, the Remove button's text or a choice's value; [hue] a route mark's colour; [wordmark]:
-// the title follows the logo.
+// route mark's code, key caps, the Remove button's dialog or a choice's value; [via] and [hue] a route mark's second
+// slash and colour; [wordmark]: the title follows the logo.
 export struct SettingsRow {
     act: SettingsAct,
     arg: string,
@@ -41,11 +42,13 @@ export struct SettingsRow {
     danger: bool,
     tone: SettingsTone,
     value: string,
+    via: bool,
     hue: int,
     wordmark: bool,
 }
 
-// Rows under a section's name ("" for a gap), then the page's main action ([button]), an error and a caption.
+// Rows under a section's name ("" for a gap), then the page's main action ([button]), an error and a caption; [code] a sign-in
+// code on a card over the rows.
 // [advanced]: the collapsible Advanced settings, its first row the head, which says [open-sub] while open.
 export struct SettingsGroup {
     label: string,
@@ -55,6 +58,7 @@ export struct SettingsGroup {
     button: string,
     error: string,
     caption: string,
+    code: string,
 }
 
 // A subject on the left: its page, its name and icon, and the name of the group it starts ("" none).
@@ -70,17 +74,28 @@ export struct SettingsLicence {
     text: string,
 }
 
-// A dialog's text field.
+// A dialog's text field; [hint] the line under it in a dialog of several.
 export struct SettingsInput {
     label: string,
     placeholder: string,
     value: string,
     secret: bool,
+    hint: string,
+}
+
+// What's wrong with the local names typed and with their server's address ("" nothing), what to know before saving, and
+// whether they can be saved.
+export struct SettingsTyped {
+    names: string,
+    server: string,
+    note: string,
+    ready: bool,
 }
 
 // A dialog, by [key]: a prompt, or a bottom sheet ([sheet]) of rows. [confirm] is its confirm (a sheet's primary)
 // button and [other] a second one, their titles the text ("" none). Under the fields, [hint] while what's typed is
-// valid, [error] while it isn't. [stays]: a sheet that stays open after its buttons.
+// valid, [error] while it isn't. [stays]: a sheet that stays open after its buttons. A prompt of two fields is the one
+// for local names: the names, their server's address, and [rows] the tunnels to choose from, [confirm]'s value first.
 export struct SettingsDialog {
     key: string,
     sheet: bool,
@@ -95,8 +110,32 @@ export struct SettingsDialog {
     stays: bool,
 }
 
+export struct SettingsAddress {
+    label: string,
+    value: string,
+}
+
+// The sheet of tailnet device [id] ("" none open): what it is, its addresses, then the buttons to send files to it and to
+// ping it, their titles the text ("" none), whether they can be used now and whether they stop what runs, with how the
+// last send and ping went.
+export struct SettingsDevice {
+    id: string,
+    name: string,
+    about: string,
+    addresses: [SettingsAddress],
+    send: string,
+    sends: bool,
+    cancels: bool,
+    sending: string,
+    ping: string,
+    pings: bool,
+    stops: bool,
+    replies: [string],
+    note: string,
+}
+
 export global SettingsPage {
-    // "Version 2.8.2".
+    // "Version 3.9.3".
     in property <string> version;
     in property <[SettingsSubject]> subjects;
     // The subject picked on the left, and the page shown: its key, the line above its title, its title, and Back.
@@ -112,6 +151,9 @@ export global SettingsPage {
     in property <[SettingsGroup]> groups;
     in property <[SettingsLicence]> licences;
     in property <[SettingsDialog]> dialogs;
+    // The Devices page: what's typed in its search, and the sheet of the device open (dialog "device").
+    in-out property <string> device-query;
+    in property <SettingsDevice> device;
     // The dialog open, by key ("" none); [fresh]: just opened, its fields not yet filled.
     in-out property <string> dialog;
     in-out property <bool> fresh;
@@ -125,13 +167,17 @@ export global SettingsPage {
     callback open-url(url: string);
     callback dismiss-notice();
     callback set-tailscale(on: bool);
-    callback ts-login(url: string);
+    // Signs in to Tailscale with the browser.
+    callback ts-login();
     // The tailnet's DNS may answer every lookup under [suffix], or not.
     callback allow-suffix(suffix: string, on: bool);
     callback set-lan(on: bool);
     // The home tunnel: its config file, from the desktop's file chooser; Remove.
     callback pick-home-config();
     callback remove-home-wg();
+    callback set-direct-ping(on: bool);
+    // Another default route: for saved profile [name], or the setup in use with "".
+    callback choose-default(name: string);
     callback set-opt(provider: string, key: string, value: string);
     // unbraid's filter: [id] one of the public filters, "" none; NextDNS and the user's own from their dialogs.
     callback set-filter(id: string);
@@ -141,6 +187,7 @@ export global SettingsPage {
     callback set-filter-direct-apps(on: bool);
     // Recording off; on asks first, in the Stats screen's consent sheet.
     callback set-stats(on: bool);
+    callback set-stats-sites(on: bool);
     callback stats-consent();
     callback delete-stats();
     callback set-login(on: bool);
@@ -151,6 +198,13 @@ export global SettingsPage {
     // "System", "Dark" or "Light".
     callback set-theme(theme: string);
     callback tour();
+    callback set-updates(on: bool);
+    callback copy-report();
+    // Saves a backup; picks one to restore.
+    callback back-up();
+    callback restore();
+    // Saved server [id], restored without its keys, gets its config again: its file or its prompt opens.
+    callback refill-server(id: string);
     // Add connection opened: the importer's last error goes.
     callback adding();
     callback add-provider();
@@ -158,17 +212,58 @@ export global SettingsPage {
     callback import-file(kind: string, prefix: string);
     callback import-shadowsocks();
     callback import-fortinet();
+    // A proxy on this computer: the prompt for a new one ("") or saved server [id]; whether UDP goes through it; its
+    // program no longer kept on Direct.
+    callback import-socks5(id: string);
+    callback set-proxy-udp(id: string, on: bool);
+    callback forget-proxy-program(id: string);
     callback sign-out-tailscale();
-    callback set-tailscale-server(url: string, key: string);
+    callback set-tailscale-server(url: string);
+    callback set-tailscale-key(key: string);
     // Opens the file chooser for files to send to tailnet device [id]; stops the send that runs.
     callback send-files(id: string);
     callback cancel-send();
+    callback end-let-out();
+    // Files the tailnet's devices send are taken, or not.
+    callback set-receiving(on: bool);
+    callback set-incoming(on: bool);
+    // The Devices page: its search; a device's sheet, opened and closed; pinging the device open, and stopping that.
+    callback search-devices(text: string);
+    callback open-device(id: string);
+    callback close-device();
+    callback ping-device();
+    callback stop-ping();
+    callback copy(text: string) -> bool;
     callback set-subnets(text: string);
+    // The home tunnel pauses on trusted Wi-Fi; trusts the Wi-Fi called [name], or stops.
+    callback set-pause-on-wifi(on: bool);
+    callback trust-wifi(name: string);
+    callback distrust-wifi(name: string);
     // The user's own limit for [provider], as typed ("" for the provider's).
     callback set-limit(provider: string, text: string);
     callback sign-out(provider: string);
+    // [provider]'s account signs in to Proton for Proton's own server list, or ends that.
+    callback proton-sign-in(provider: string);
+    callback proton-sign-out(provider: string);
     callback rename-server(id: string, name: string);
     callback remove-server(id: string);
+    // Local names: what's typed for the rule for [editing] ("" a new one), checked and saved, saying why it can't be.
+    pure callback check-names(editing: string, names: string, server: string, via: string) -> SettingsTyped;
+    callback save-names(editing: string, names: string, server: string, via: string) -> string;
+    callback remove-names(names: string);
+    callback set-tailnet-rules(on: bool);
+    // NetBird: reaching its network, signing in with the browser, that sign-in's page again, or giving it up; whether its
+    // server may answer every lookup under [suffix]; its server, a setup key and this computer's name there, as typed.
+    callback set-netbird(on: bool);
+    callback nb-login();
+    callback nb-open();
+    callback nb-cancel();
+    callback allow-nb-suffix(suffix: string, on: bool);
+    callback set-netbird-server(url: string);
+    callback set-netbird-key(key: string);
+    callback set-nb-host(name: string);
+    callback sign-out-netbird();
+    callback set-netbird-rules(on: bool);
 
     public pure function glyph(g: SettingsGlyph) -> string {
         return g == SettingsGlyph.vpn-key ? Icons.vpn-key : g == SettingsGlyph.hub ? Icons.hub : g == SettingsGlyph.home ? Icons.home
@@ -176,11 +271,12 @@ export global SettingsPage {
             : g == SettingsGlyph.stats ? Icons.stats : g == SettingsGlyph.bolt ? Icons.bolt : g == SettingsGlyph.info ? Icons.info
             : g == SettingsGlyph.file ? Icons.file : g == SettingsGlyph.phone ? Icons.phone : g == SettingsGlyph.dns ? Icons.dns
             : g == SettingsGlyph.lan ? Icons.lan : g == SettingsGlyph.router ? Icons.router : g == SettingsGlyph.power ? Icons.power
-            : g == SettingsGlyph.routes ? Icons.routes : g == SettingsGlyph.sliders ? Icons.sliders : "";
+            : g == SettingsGlyph.routes ? Icons.routes : g == SettingsGlyph.sliders ? Icons.sliders
+            : g == SettingsGlyph.wifi ? Icons.wifi : g == SettingsGlyph.lock ? Icons.lock : "";
     }
 
-    // What a click on [r] does; [a] and [b] are what's typed in its dialog's fields.
-    public function run(r: SettingsRow, a: string, b: string) {
+    // What a click on [r] does; [a] is what's typed in its dialog's field.
+    public function run(r: SettingsRow, a: string) {
         if r.act == SettingsAct.open {
             self.open(r.arg);
         } else if r.act == SettingsAct.pick {
@@ -193,13 +289,19 @@ export global SettingsPage {
         } else if r.act == SettingsAct.tailscale {
             self.set-tailscale(!r.checked);
         } else if r.act == SettingsAct.ts-login {
-            self.ts-login(r.arg);
+            self.ts-login();
         } else if r.act == SettingsAct.suffix {
             self.allow-suffix(r.arg, !r.checked);
         } else if r.act == SettingsAct.lan {
             self.set-lan(!r.checked);
+        } else if r.act == SettingsAct.direct-ping {
+            self.set-direct-ping(!r.checked);
         } else if r.act == SettingsAct.home-config {
             self.pick-home-config();
+        } else if r.act == SettingsAct.remove-home {
+            self.remove-home-wg();
+        } else if r.act == SettingsAct.choose-default {
+            self.choose-default(r.arg);
         } else if r.act == SettingsAct.opt {
             self.set-opt(self.provider, r.arg, r.end == SettingsEnd.toggle ? (r.checked ? "off" : "on") : r.value);
         } else if r.act == SettingsAct.filter {
@@ -218,6 +320,8 @@ export global SettingsPage {
             } else {
                 self.stats-consent();
             }
+        } else if r.act == SettingsAct.stats-sites {
+            self.set-stats-sites(!r.checked);
         } else if r.act == SettingsAct.login {
             self.set-login(!r.checked);
         } else if r.act == SettingsAct.connect {
@@ -240,28 +344,93 @@ export global SettingsPage {
             self.import-shadowsocks();
         } else if r.act == SettingsAct.fortinet {
             self.import-fortinet();
+        } else if r.act == SettingsAct.socks5 {
+            self.import-socks5(r.arg);
+        } else if r.act == SettingsAct.proxy-udp {
+            self.set-proxy-udp(r.arg, !r.checked);
+        } else if r.act == SettingsAct.proxy-forget {
+            self.forget-proxy-program(r.arg);
         } else if r.act == SettingsAct.save-filter {
             self.save-filter(r.arg, a);
         } else if r.act == SettingsAct.sign-out-tailscale {
             self.sign-out-tailscale();
         } else if r.act == SettingsAct.ts-server {
-            self.set-tailscale-server(a, b);
+            self.set-tailscale-server(a);
+        } else if r.act == SettingsAct.ts-key {
+            self.set-tailscale-key(a);
         } else if r.act == SettingsAct.send-files {
             self.send-files(r.arg);
         } else if r.act == SettingsAct.cancel-send {
             self.cancel-send();
+        } else if r.act == SettingsAct.end-let-out {
+            self.end-let-out();
+        } else if r.act == SettingsAct.receive {
+            self.set-receiving(!r.checked);
+        } else if r.act == SettingsAct.incoming {
+            self.set-incoming(!r.checked);
+        } else if r.act == SettingsAct.copy {
+            self.copy(r.arg);
+        } else if r.act == SettingsAct.device {
+            self.open-device(r.arg);
+            self.dialog = "device";
         } else if r.act == SettingsAct.subnets {
             self.set-subnets(a);
+        } else if r.act == SettingsAct.pause-wifi {
+            self.set-pause-on-wifi(!r.checked);
+        } else if r.act == SettingsAct.trust-wifi {
+            self.trust-wifi(r.arg != "" ? r.arg : a);
+        } else if r.act == SettingsAct.distrust-wifi {
+            self.distrust-wifi(r.arg);
         } else if r.act == SettingsAct.delete-stats {
             self.delete-stats();
         } else if r.act == SettingsAct.limit {
             self.set-limit(r.arg, a);
+        } else if r.act == SettingsAct.port {
+            self.set-opt(r.arg, "port", a);
         } else if r.act == SettingsAct.sign-out {
             self.sign-out(r.arg);
+        } else if r.act == SettingsAct.proton-sign-in {
+            self.proton-sign-in(r.arg);
+        } else if r.act == SettingsAct.proton-sign-out {
+            self.proton-sign-out(r.arg);
         } else if r.act == SettingsAct.rename-server {
             self.rename-server(r.arg, a);
         } else if r.act == SettingsAct.remove-server {
             self.remove-server(r.arg);
+        } else if r.act == SettingsAct.remove-names {
+            self.remove-names(r.arg);
+        } else if r.act == SettingsAct.tailnet-rules {
+            self.set-tailnet-rules(!r.checked);
+        } else if r.act == SettingsAct.updates {
+            self.set-updates(!r.checked);
+        } else if r.act == SettingsAct.report {
+            self.copy-report();
+        } else if r.act == SettingsAct.refill {
+            self.refill-server(r.arg);
+        } else if r.act == SettingsAct.back-up {
+            self.back-up();
+        } else if r.act == SettingsAct.netbird {
+            self.set-netbird(!r.checked);
+        } else if r.act == SettingsAct.nb-login {
+            self.nb-login();
+        } else if r.act == SettingsAct.nb-open {
+            self.nb-open();
+        } else if r.act == SettingsAct.nb-cancel {
+            self.nb-cancel();
+        } else if r.act == SettingsAct.nb-suffix {
+            self.allow-nb-suffix(r.arg, !r.checked);
+        } else if r.act == SettingsAct.nb-server {
+            self.set-netbird-server(a);
+        } else if r.act == SettingsAct.nb-key {
+            self.set-netbird-key(a);
+        } else if r.act == SettingsAct.nb-host {
+            self.set-nb-host(a);
+        } else if r.act == SettingsAct.sign-out-netbird {
+            self.sign-out-netbird();
+        } else if r.act == SettingsAct.netbird-rules {
+            self.set-netbird-rules(!r.checked);
+        } else if r.act == SettingsAct.restore {
+            self.restore();
         }
     }
 }
@@ -272,7 +441,7 @@ global Arrows {
 }
 
 // A radio mark for one of a choice; the row itself is the target.
-component RadioMark inherits Rectangle {
+export component RadioMark inherits Rectangle {
     in property <bool> on;
     width: 24px;
     height: 24px;
@@ -426,6 +595,7 @@ component Item inherits GroupRow {
     }
     if root.item.end == SettingsEnd.mark: RouteMark {
         code: root.item.value;
+        hops: root.item.via ? 2 : 1;
         color: Ink.route(root.item.hue);
         accessible-role: none;
     }
@@ -433,7 +603,7 @@ component Item inherits GroupRow {
         keys: root.item.value;
     }
     if root.item.end == SettingsEnd.remove: Secondary {
-        text: root.item.value;
+        text: "Remove";
         color: Ink.bad;
         clicked => {
             root.remove();
@@ -447,8 +617,9 @@ component Item inherits GroupRow {
 }
 
 // The tonal button for a page's main action (Add connection).
-component Tonal inherits Rectangle {
+export component Tonal inherits Rectangle {
     in property <string> text;
+    in property <string> icon: Icons.add;
     in property <bool> force-hover;
     callback clicked();
     height: 56px;
@@ -459,7 +630,7 @@ component Tonal inherits Rectangle {
         alignment: center;
         cross-axis-alignment: center;
         Icon {
-            icon: Icons.add;
+            icon: root.icon;
             size: 22px;
             tint: Ink.accent;
         }
@@ -497,6 +668,28 @@ component Group inherits VerticalLayout {
     if root.group.label == "" && root.group.rows.length > 0: Rectangle {
         height: 16px;
     }
+    if root.group.code != "": HorizontalLayout {
+        padding-left: Metrics.gutter;
+        padding-right: Metrics.gutter;
+        padding-top: 16px;
+        Rectangle {
+            border-radius: 24px;
+            background: Ink.surface;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+                Overline {
+                    text: "SIGN-IN CODE";
+                }
+                Code {
+                    text: root.group.code;
+                    color: Ink.text;
+                    font-size: 32px;
+                    letter-spacing: 2px;
+                }
+            }
+        }
+    }
     for r[i] in root.group.rows: VerticalLayout {
         if i == 0 || !root.shut: Item {
             item: r;
@@ -508,7 +701,7 @@ component Group inherits VerticalLayout {
                 root.run(r);
             }
             remove => {
-                SettingsPage.remove-home-wg();
+                root.run({ act: SettingsAct.dialog, arg: r.value });
             }
         }
     }
@@ -546,15 +739,6 @@ component Group inherits VerticalLayout {
     }
 }
 
-// A list that lays out only the rows in view, for the licences' long texts (the compiler does that for a "ListView").
-component ListView inherits Flickable {
-    out property <length> visible-height: self.height;
-    out property <length> visible-width: self.width;
-    content-width: self.width;
-    mouse-drag-pan-enabled: false;
-    @children
-}
-
 // The screen: the subjects, then the page shown. Put SettingsDialogs at the window's end, so they cover everything.
 export component SettingsScreen inherits Rectangle {
     // Where the tour's Settings stops point: three subjects, in the window.
@@ -573,7 +757,7 @@ export component SettingsScreen inherits Rectangle {
             if r.act == SettingsAct.open || r.act == SettingsAct.pick {
                 root.advanced = "";
             }
-            SettingsPage.run(r, "", "");
+            SettingsPage.run(r, "");
         }
     }
 
@@ -710,6 +894,17 @@ export component SettingsScreen inherits Rectangle {
                                 }
                             }
                         }
+                        if (SettingsPage.page == "devices" || SettingsPage.page == "nbdevices") && (SettingsPage.device-query != "" || SettingsPage.groups.length > 1
+                            || SettingsPage.groups[0].rows.length > 0): VerticalLayout {
+                            padding-top: 8px;
+                            SearchField {
+                                placeholder: "Search name or address";
+                                value <=> SettingsPage.device-query;
+                                changed(text) => {
+                                    SettingsPage.search-devices(text);
+                                }
+                            }
+                        }
                         for g in SettingsPage.groups: Group {
                             group: g;
                             open: root.advanced == SettingsPage.page;
@@ -764,22 +959,145 @@ export component SettingsScreen inherits Rectangle {
     }
 }
 
+// One of the tailnet's devices: what it is, its addresses to copy, sending files to it and pinging it.
+component DeviceSheet inherits BottomSheet {
+    private property <string> copied;
+    label: SettingsPage.device.name;
+    VerticalLayout {
+        padding-bottom: 24px;
+        spacing: 12px;
+        VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            spacing: 4px;
+            Title {
+                text: SettingsPage.device.name;
+                wrap: word-wrap;
+            }
+            Caption {
+                text: SettingsPage.device.about;
+                wrap: word-wrap;
+            }
+        }
+        for a in SettingsPage.device.addresses: HorizontalLayout {
+            padding-left: Metrics.gutter;
+            padding-right: Metrics.gutter;
+            Rectangle {
+                min-height: 60px;
+                border-radius: 22px;
+                background: Ink.surface-top;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 8px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 12px;
+                    cross-axis-alignment: center;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Caption {
+                            text: a.label;
+                        }
+                        // A MagicDNS name is long: it wraps rather than being cut.
+                        Code {
+                            text: a.value;
+                            wrap: char-wrap;
+                        }
+                    }
+                    IconTap {
+                        icon: root.copied == a.value ? Icons.check : Icons.copy;
+                        label: (root.copied == a.value ? "Copied " : "Copy ") + a.label;
+                        tint: Ink.dim;
+                        clicked => {
+                            if SettingsPage.copy(a.value) {
+                                root.copied = a.value;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if SettingsPage.device.send != "" || SettingsPage.device.ping != "": HorizontalLayout {
+            padding-left: Metrics.gutter;
+            padding-right: Metrics.gutter;
+            spacing: 12px;
+            if SettingsPage.device.ping != "": Primary {
+                horizontal-stretch: 1;
+                text: SettingsPage.device.ping;
+                enabled: SettingsPage.device.pings;
+                clicked => {
+                    if SettingsPage.device.stops {
+                        SettingsPage.stop-ping();
+                    } else {
+                        SettingsPage.ping-device();
+                    }
+                }
+            }
+            if SettingsPage.device.send != "": Secondary {
+                text: SettingsPage.device.send;
+                enabled: SettingsPage.device.sends;
+                color: !SettingsPage.device.sends ? Ink.faint : SettingsPage.device.cancels ? Ink.bad : Ink.accent;
+                clicked => {
+                    if SettingsPage.device.cancels {
+                        SettingsPage.cancel-send();
+                    } else {
+                        SettingsPage.send-files(SettingsPage.device.id);
+                    }
+                }
+            }
+        }
+        if SettingsPage.device.sending != "": HorizontalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            Caption {
+                text: SettingsPage.device.sending;
+                wrap: word-wrap;
+            }
+        }
+        if SettingsPage.device.replies.length > 0 || SettingsPage.device.note != "": VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            spacing: 4px;
+            for r in SettingsPage.device.replies: Code {
+                text: r;
+                wrap: word-wrap;
+            }
+            if SettingsPage.device.note != "": Caption {
+                text: SettingsPage.device.note;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
 // The dialog or sheet open, over the whole window: make it the window's last child.
 export component SettingsDialogs inherits Rectangle {
-    // What's typed in the open dialog's fields.
+    // What's typed in the open dialog's field; for local names also their server, the tunnel picked and why saving failed.
     private property <string> a;
-    private property <string> b;
+    private property <string> server;
+    private property <string> via;
+    private property <string> failed;
 
     // A button or row of dialog [d]: it closes, unless it opens another or the sheet stays.
     function act(d: SettingsDialog, r: SettingsRow) {
         if r.act != SettingsAct.dialog && !d.stays {
             SettingsPage.dialog = "";
         }
-        SettingsPage.run(r, root.a, root.b);
+        SettingsPage.run(r, root.a);
+        if SettingsPage.dialog == "" {
+            root.a = ""; // it can be a secret
+        }
     }
 
+    if SettingsPage.dialog == "device" && SettingsPage.device.id != "": DeviceSheet {
+        close => {
+            SettingsPage.dialog = "";
+            SettingsPage.close-device();
+        }
+    }
     for d in SettingsPage.dialogs: Rectangle {
-        if d.key == SettingsPage.dialog && !d.sheet: Prompt {
+        if d.key == SettingsPage.dialog && !d.sheet && d.inputs.length < 2: Prompt {
             title: d.title;
             confirm: d.confirm.title;
             danger: d.confirm.danger;
@@ -787,7 +1105,6 @@ export component SettingsDialogs inherits Rectangle {
             init => {
                 if SettingsPage.fresh {
                     root.a = d.inputs.length > 0 ? d.inputs[0].value : "";
-                    root.b = d.inputs.length > 1 ? d.inputs[1].value : "";
                     SettingsPage.fresh = false;
                 }
             }
@@ -796,6 +1113,7 @@ export component SettingsDialogs inherits Rectangle {
             }
             dismissed => {
                 SettingsPage.dialog = "";
+                root.a = "";
             }
             if d.text != "": Sub {
                 text: d.text;
@@ -810,18 +1128,124 @@ export component SettingsDialogs inherits Rectangle {
                     root.a = SettingsPage.clean(d.key, text);
                 }
             }
-            if d.inputs.length > 1: DialogField {
-                label: d.inputs[1].label;
-                placeholder: d.inputs[1].placeholder;
-                secret: d.inputs[1].secret;
-                value <=> root.b;
-            }
             if d.hint != "" && SettingsPage.valid(d.key, root.a): Caption {
                 text: d.hint;
                 wrap: word-wrap;
             }
             if d.error != "" && !SettingsPage.valid(d.key, root.a): Caption {
                 text: d.error;
+                color: root.a != "" ? Ink.bad : Ink.dim;
+                wrap: word-wrap;
+            }
+            if d.other.title != "": HorizontalLayout {
+                alignment: start;
+                Secondary {
+                    text: d.other.title;
+                    color: d.other.danger ? Ink.bad : Ink.accent;
+                    clicked => {
+                        root.act(d, d.other);
+                    }
+                }
+            }
+        }
+        if d.key == SettingsPage.dialog && d.inputs.length == 2: form := Prompt {
+            private property <SettingsTyped> typed: SettingsPage.check-names(d.confirm.arg, root.a, root.server, root.via);
+            title: d.title;
+            confirm: d.confirm.title;
+            enabled: self.typed.ready;
+            init => {
+                if SettingsPage.fresh {
+                    root.a = d.inputs[0].value;
+                    root.server = d.inputs[1].value;
+                    root.via = d.confirm.value;
+                    root.failed = "";
+                    SettingsPage.fresh = false;
+                }
+            }
+            confirmed => {
+                root.failed = SettingsPage.save-names(d.confirm.arg, root.a, root.server, root.via);
+                if root.failed == "" {
+                    SettingsPage.dialog = "";
+                }
+            }
+            dismissed => {
+                SettingsPage.dialog = "";
+            }
+            Sub {
+                text: d.text;
+                wrap: word-wrap;
+            }
+            DialogField {
+                preferred-width: 512px; // a prompt's widest, so it keeps its width as the lines below change
+                label: d.inputs[0].label;
+                placeholder: d.inputs[0].placeholder;
+                value <=> root.a;
+                changed(text) => {
+                    root.a = SettingsPage.clean("names", text);
+                    root.failed = "";
+                }
+            }
+            Caption {
+                text: form.typed.names != "" ? form.typed.names : d.inputs[0].hint;
+                color: form.typed.names != "" ? Ink.bad : Ink.dim;
+                wrap: word-wrap;
+            }
+            DialogField {
+                label: d.inputs[1].label;
+                placeholder: d.inputs[1].placeholder;
+                value <=> root.server;
+                changed(text) => {
+                    root.server = SettingsPage.clean("address", text);
+                    root.failed = "";
+                }
+            }
+            Caption {
+                text: form.typed.server != "" ? form.typed.server : d.inputs[1].hint;
+                color: form.typed.server != "" ? Ink.bad : Ink.dim;
+                wrap: word-wrap;
+            }
+            Overline {
+                text: "THROUGH";
+            }
+            VerticalLayout {
+                for r in d.rows: Tappable {
+                    private property <bool> on: r.value == root.via;
+                    height: 44px;
+                    border-radius: 14px;
+                    accessible-role: radio-button;
+                    accessible-label: r.title;
+                    accessible-checkable: true;
+                    accessible-checked: self.on;
+                    accessible-action-default => {
+                        self.clicked();
+                    }
+                    clicked => {
+                        root.via = r.value;
+                        root.failed = "";
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 12px;
+                        cross-axis-alignment: center;
+                        RadioMark {
+                            on: r.value == root.via;
+                        }
+                        Body {
+                            horizontal-stretch: 1;
+                            text: r.title;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+            if form.typed.note != "": Caption {
+                text: form.typed.note;
+                color: Ink.accent;
+                wrap: word-wrap;
+            }
+            if root.failed != "": Caption {
+                text: root.failed;
                 color: Ink.bad;
                 wrap: word-wrap;
             }

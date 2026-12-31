@@ -15,7 +15,7 @@
                 "tag": "local"
             },
             {
-                "type": "udp",
+                "type": "tcp",
                 "tag": "dns-r-ss",
                 "server": "9.9.9.9",
                 "detour": "r-ss"
@@ -159,6 +159,7 @@
             "tag": "r-ss",
             "server": "203.0.113.5",
             "server_port": 8388,
+            "network": "tcp",
             "method": "chacha20-ietf-poly1305",
             "password": "sspw",
             "plugin": "v2ray-plugin",
@@ -358,6 +359,34 @@
                 "outbound": "r-nl"
             },
             {
+                "action": "reject",
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [
+                            {
+                                "user_id": [
+                                    1000
+                                ]
+                            },
+                            {
+                                "process_path_regex": [
+                                    "."
+                                ],
+                                "invert": true
+                            }
+                        ]
+                    },
+                    {
+                        "network": "icmp",
+                        "invert": true
+                    }
+                ]
+            },
+            {
                 "action": "resolve",
                 "server": "dns-r-ss"
             },
@@ -371,6 +400,11 @@
                     "255.255.255.255/32"
                 ],
                 "outbound": "direct"
+            },
+            {
+                "action": "reject",
+                "network": "udp",
+                "no_drop": true
             }
         ],
         "final": "r-ss",

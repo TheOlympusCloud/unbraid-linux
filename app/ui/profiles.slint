@@ -5,9 +5,10 @@
 import { Ink, Type, Overline, Code, Title, Body, Sub, Caption } from "theme.slint";
 import { Icons, Icon } from "icons.slint";
 import { Motion } from "motion.slint";
-import { Metrics, Tappable, IconTap, RouteMark, Screen, Primary, Secondary } from "components.slint";
-import { Prompt, CaptionRow } from "inputs.slint";
+import { Metrics, Tappable, IconTap, RouteMark, Screen, Primary, Secondary, SectionLabel, GroupRow, RowKind, RowText } from "components.slint";
+import { Prompt, CaptionRow, Chevron, DialogField } from "inputs.slint";
 import { BottomSheet, CardTap } from "limit_sheet.slint";
+import { ClickMenu, MenuItem } from "shell.slint";
 
 // A saved profile on the Profiles page.
 export struct ProfileRow {
@@ -15,6 +16,7 @@ export struct ProfileRow {
     in-use: bool,
     summary: string,
     code: string,
+    via: bool,
     hue: int,
     // Its default route is Direct, or not set yet.
     direct: bool,
@@ -36,7 +38,37 @@ export struct ProfileSheetView {
     keeps-default: string,
     keeps-exceptions: [string],
     save: string,
+    // Asked before deleting it: which routes go with it.
+    delete-text: string,
 }
+
+// A network under "Switch by itself", and the profile the app switches to on it ("" none).
+export struct NetRow {
+    // Its rule's key.
+    key: string,
+    title: string,
+    sub: string,
+    profile: string,
+    // A Wi-Fi by its name, which can be removed.
+    named: bool,
+    // Its picker's title.
+    ask: string,
+}
+
+// A Wi-Fi's name as typed: its rule's key ("" while it can't be one), and what is wrong.
+export struct TypedWifi {
+    key: string,
+    error: string,
+}
+
+// Asked before a Wi-Fi moves from one profile to another; an empty title asks nothing.
+export struct Moves {
+    title: string,
+    text: string,
+}
+
+// The dialog open over "Switch by itself": what it does, a name to type, a profile to pick, or a Wi-Fi to move.
+export enum NetStep { none, about, type, pick, move }
 
 // A profile shown but not in use; an empty name shows no bar.
 export struct UseBarView {
@@ -49,7 +81,7 @@ export struct UseBarView {
 
 export global ProfilesPage {
     in property <[ProfileRow]> profiles;
-    // "2 of 20 · drag to reorder".
+    // "2 of 20 · drag or click to reorder".
     in property <string> sub;
     // As many profiles as there can be, and the note that says so.
     in property <bool> at-limit;
@@ -71,6 +103,38 @@ export global ProfilesPage {
     callback forget-profile(name: string);
     // Moves profile [name] [by] places (negative: up).
     callback move-profile(name: string, by: int);
+
+    // "Switch by itself": the networks, and why nothing switches here ("" when it does).
+    in property <[NetRow]> nets;
+    in property <string> nets-missing;
+    // The rule key of the Wi-Fi the computer is on, "" when it can't be added; its name, or why.
+    in property <string> add-wifi;
+    in property <string> add-wifi-sub;
+    // The profiles a network can take.
+    in property <[string]> choices;
+    in-out property <NetStep> step;
+    // The network whose profile is picked: its rule's key, the picker's title and the profile it has; [adding]: it is
+    // being added, so taking it from another profile is asked first.
+    in-out property <string> net;
+    in-out property <string> net-ask;
+    in-out property <string> net-has;
+    in-out property <bool> adding;
+    // Why the last choice couldn't be saved.
+    in-out property <string> net-error;
+    // Sets the profile of the network with this rule key, "" for none; returns what is wrong, "" when saved.
+    callback set-rule(key: string, profile: string) -> string;
+    pure callback typed-wifi(name: string) -> TypedWifi;
+    pure callback moves(key: string, profile: string) -> Moves;
+
+    // Opens the picker for a network.
+    public function pick(key: string, ask: string, has: string, adding: bool) {
+        self.net-error = "";
+        self.net = key;
+        self.net-ask = ask;
+        self.net-has = has;
+        self.adding = adding;
+        self.step = NetStep.pick;
+    }
 
     // A new profile, or the note at the limit.
     public function add-profile(empty: bool) {
@@ -288,6 +352,8 @@ component ProfileItem {
     // The profile being dragged, and the rows it has moved: the row keeps the press while the list reorders under it.
     private property <string> holding;
     private property <int> moved;
+    // The press has moved it: letting go isn't a click.
+    private property <bool> was-dragged;
     min-height: max(64px + 2px, body.min-height);
     preferred-height: max(64px + 2px, body.preferred-height);
     Rectangle {
@@ -306,13 +372,19 @@ component ProfileItem {
         padding-right: Metrics.gutter + 4px;
         padding-top: 1px + 8px;
         padding-bottom: 1px + 8px;
-        // The handle: dragging past half a row moves the profile one place; arrow keys and screen readers move it too.
+        // The handle: dragging past half a row moves the profile one place; arrow keys and screen readers move it too, and
+        // a click opens a menu that does.
         handle := Rectangle {
             width: 44px;
             height: 48px;
             accessible-role: button;
             accessible-label: "Move " + root.profile.name;
-            accessible-description: "Drag, or press Up or Down";
+            accessible-description: "Drag, press Up or Down, or click for a menu";
+            accessible-action-default => {
+                if root.n > 1 {
+                    menu.show();
+                }
+            }
             accessible-action-increment => {
                 root.dragged(root.profile.name, 1);
             }
@@ -329,7 +401,13 @@ component ProfileItem {
                     if event.kind == PointerEventKind.down {
                         root.holding = root.profile.name;
                         root.moved = 0;
+                        root.was-dragged = false;
                         keys.focus();
+                    }
+                }
+                clicked => {
+                    if !root.was-dragged && root.n > 1 {
+                        menu.show();
                     }
                 }
                 moved => {
@@ -337,6 +415,7 @@ component ProfileItem {
                     if Math.round((self.mouse-y - self.pressed-y) / root.height) != root.moved {
                         root.dragged(root.holding, Math.round((self.mouse-y - self.pressed-y) / root.height) - root.moved);
                         root.moved = Math.round((self.mouse-y - self.pressed-y) / root.height);
+                        root.was-dragged = true;
                     }
                 }
             }
@@ -352,7 +431,27 @@ component ProfileItem {
                         root.dragged(root.profile.name, 1);
                         return accept;
                     }
+                    if (event.text == Key.Return || event.text == " ") && root.n > 1 {
+                        menu.show();
+                        return accept;
+                    }
                     return reject;
+                }
+            }
+            menu := ClickMenu {
+                x: 8px;
+                y: 40px;
+                if root.i > 0: MenuItem {
+                    text: "Move up";
+                    clicked => {
+                        root.dragged(root.profile.name, -1);
+                    }
+                }
+                if root.i < root.n - 1: MenuItem {
+                    text: "Move down";
+                    clicked => {
+                        root.dragged(root.profile.name, 1);
+                    }
                 }
             }
             if keys.has-focus: Rectangle {
@@ -365,6 +464,7 @@ component ProfileItem {
             alignment: center;
             RouteMark {
                 code: root.profile.code;
+                hops: root.profile.via ? 2 : 1;
                 color: root.profile.direct ? Ink.direct : Ink.route(root.profile.hue);
                 direct: root.profile.direct;
                 accessible-role: none;
@@ -428,7 +528,267 @@ component ProfileItem {
     }
 }
 
-// Manage profiles: rename or delete behind the pencil, drag the handle to reorder. Esc or Back returns to Routes.
+// One network under "Switch by itself": a click picks its profile; a Wi-Fi by its name can be removed.
+component NetItem inherits GroupRow {
+    in property <NetRow> net;
+    callback remove();
+    kind: RowKind.button;
+    label: self.net.title + ": " + (self.net.profile != "" ? self.net.profile : "Don't switch");
+    sub: self.net.sub;
+    Rectangle {
+        width: 40px;
+        height: 40px;
+        border-radius: 14px;
+        background: Ink.surface-top;
+        Icon {
+            icon: root.net.named ? Icons.wifi-lock : root.net.key == "wifi" ? Icons.wifi : Icons.lan;
+            size: 22px;
+            tint: Ink.text;
+        }
+    }
+    RowText {
+        title: root.net.title;
+        sub: root.net.sub;
+    }
+    Label {
+        text: root.net.profile != "" ? root.net.profile : "Don't switch";
+        color: root.net.profile != "" ? Ink.text : Ink.dim;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.net.named: IconTap {
+        icon: Icons.close;
+        label: "Remove " + root.net.title;
+        tint: Ink.dim;
+        clicked => {
+            root.remove();
+        }
+    }
+    if !root.net.named: Chevron { }
+}
+
+// Which profile each network takes, by itself.
+component SwitchByItself inherits VerticalLayout {
+    SectionLabel {
+        text: "Switch by itself";
+        tall: true;
+        IconTap {
+            icon: Icons.info;
+            label: "About switching by itself";
+            tint: Ink.dim;
+            clicked => {
+                ProfilesPage.step = NetStep.about;
+            }
+        }
+    }
+    if ProfilesPage.nets-missing != "": VerticalLayout {
+        padding-bottom: 12px;
+        CaptionRow {
+            text: ProfilesPage.nets-missing;
+            color: Ink.bad;
+        }
+    }
+    for net[i] in ProfilesPage.nets: NetItem {
+        net: net;
+        i: i;
+        n: ProfilesPage.nets.length;
+        clicked => {
+            ProfilesPage.pick(net.key, net.ask, net.profile, false);
+        }
+        remove => {
+            ProfilesPage.net-error = ProfilesPage.set-rule(net.key, "");
+        }
+    }
+    Rectangle {
+        height: 12px;
+    }
+    GroupRow {
+        n: 2;
+        i: 0;
+        kind: RowKind.button;
+        enabled: ProfilesPage.add-wifi != "";
+        title: "Add the Wi-Fi I'm on now";
+        title-color: ProfilesPage.add-wifi != "" ? Ink.accent : Ink.faint;
+        sub: ProfilesPage.add-wifi-sub;
+        clicked => {
+            ProfilesPage.pick(ProfilesPage.add-wifi, "On " + ProfilesPage.add-wifi-sub + ", switch to", "", true);
+        }
+    }
+    GroupRow {
+        n: 2;
+        i: 1;
+        kind: RowKind.button;
+        title: "Type a Wi-Fi name";
+        clicked => {
+            ProfilesPage.net-error = "";
+            ProfilesPage.step = NetStep.type;
+        }
+        Chevron { }
+    }
+    if ProfilesPage.net-error != "": CaptionRow {
+        text: ProfilesPage.net-error;
+        color: Ink.bad;
+    }
+    CaptionRow {
+        text: "Switches by itself a few seconds after the network changes, never while a dialog is open.";
+    }
+}
+
+// A choice in the picker of a network's profile.
+component Pick inherits GroupRow {
+    kind: RowKind.choice;
+    if root.checked: Icon {
+        icon: Icons.check;
+        size: 20px;
+        tint: Ink.accent;
+    }
+}
+
+// The dialog of "Switch by itself" that is open, over the whole window: make it the window's last child.
+export component NetDialogs inherits Rectangle {
+    private property <string> typed;
+    // The profile that would take over a Wi-Fi another one has, and the question.
+    private property <string> to;
+    private property <Moves> moves;
+    // A kind of network can go without a profile; a Wi-Fi by its name is removed on the page instead.
+    private property <bool> offers-none: ProfilesPage.net == "wifi" || ProfilesPage.net == "ethernet";
+
+    function save(profile: string) {
+        ProfilesPage.net-error = ProfilesPage.set-rule(ProfilesPage.net, profile);
+        ProfilesPage.step = NetStep.none;
+    }
+
+    function choose(profile: string) {
+        if ProfilesPage.adding && ProfilesPage.moves(ProfilesPage.net, profile).title != "" {
+            root.moves = ProfilesPage.moves(ProfilesPage.net, profile);
+            root.to = profile;
+            ProfilesPage.step = NetStep.move;
+        } else {
+            root.save(profile);
+        }
+    }
+
+    if ProfilesPage.step == NetStep.about: BottomSheet {
+        label: "Switch by itself";
+        close => {
+            ProfilesPage.step = NetStep.none;
+        }
+        VerticalLayout {
+            padding-left: 24px;
+            padding-right: 24px;
+            padding-bottom: 24px;
+            spacing: 10px;
+            Title {
+                text: "Switch by itself";
+            }
+            Sub {
+                text: "Switches while unbraid is connected, a few seconds after the computer moves to another network, and not while a dialog is open. Every app reconnects for a moment.";
+                wrap: word-wrap;
+            }
+            Sub {
+                text: "A Wi-Fi with its own profile wins over any other Wi-Fi. The name must match exactly, and the Wi-Fi must be protected by WPA2 or newer: anyone can copy the name of an open one.";
+                wrap: word-wrap;
+            }
+            Sub {
+                text: "A profile you pick by hand stays while the computer stays on that network, also if you turn unbraid off and on. It ends when the computer joins another network or rejoins this one, when you change the profile for this network, or when unbraid restarts.";
+                wrap: word-wrap;
+            }
+        }
+    }
+    if ProfilesPage.step == NetStep.type: naming := Prompt {
+        private property <TypedWifi> name: ProfilesPage.typed-wifi(root.typed);
+        title: "Type a Wi-Fi name";
+        confirm: "Next";
+        enabled: self.name.key != "";
+        init => {
+            root.typed = "";
+        }
+        confirmed => {
+            ProfilesPage.pick(self.name.key, "On " + root.typed + ", switch to", "", true);
+        }
+        dismissed => {
+            ProfilesPage.step = NetStep.none;
+        }
+        DialogField {
+            preferred-width: 512px;
+            label: "Wi-Fi name";
+            value <=> root.typed;
+        }
+        Caption {
+            text: naming.name.error != "" ? naming.name.error : "Exactly as the network shows it, capitals included.";
+            color: naming.name.error != "" ? Ink.bad : Ink.dim;
+            wrap: word-wrap;
+        }
+        Caption {
+            text: "It applies only where that Wi-Fi is protected by WPA2 or newer.";
+            wrap: word-wrap;
+        }
+    }
+    if ProfilesPage.step == NetStep.pick: BottomSheet {
+        label: ProfilesPage.net-ask;
+        close => {
+            ProfilesPage.step = NetStep.none;
+        }
+        VerticalLayout {
+            padding-bottom: 24px;
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-bottom: 16px;
+                Title {
+                    text: ProfilesPage.net-ask;
+                    wrap: word-wrap;
+                }
+            }
+            if ProfilesPage.choices.length == 0: CaptionRow {
+                text: "No profile is ready to switch to yet.";
+            }
+            // Twenty profiles are taller than a small window.
+            picks := Flickable {
+                height: min(column.preferred-height, root.height * 0.6);
+                mouse-drag-pan-enabled: false;
+                content-height: column.preferred-height;
+                column := VerticalLayout {
+                    width: picks.width;
+                    if root.offers-none: Pick {
+                        i: 0;
+                        n: ProfilesPage.choices.length + 1;
+                        title: "Don't switch";
+                        checked: ProfilesPage.net-has == "";
+                        clicked => {
+                            root.save("");
+                        }
+                    }
+                    for profile[i] in ProfilesPage.choices: Pick {
+                        i: i + (root.offers-none ? 1 : 0);
+                        n: ProfilesPage.choices.length + (root.offers-none ? 1 : 0);
+                        title: profile;
+                        checked: ProfilesPage.net-has == profile;
+                        clicked => {
+                            root.choose(profile);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ProfilesPage.step == NetStep.move: Prompt {
+        title: root.moves.title;
+        confirm: "Move to " + root.to;
+        confirmed => {
+            root.save(root.to);
+        }
+        dismissed => {
+            ProfilesPage.step = NetStep.none;
+        }
+        Sub {
+            text: root.moves.text;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// Manage profiles: rename or delete behind the pencil, drag or click the handle to reorder. Esc or Back returns to Routes.
 export component ProfilesScreen inherits FocusScope {
     // Held past half a second, Add profile adds an empty one.
     private property <bool> held;
@@ -474,6 +834,7 @@ export component ProfilesScreen inherits FocusScope {
                 CaptionRow {
                     text: "The tray's menu switches between them. Removing a route moves its apps to each profile's default route.";
                 }
+                if ProfilesPage.nets.length > 0: SwitchByItself { }
             }
         }
         // At the limit the button greys and the reason sits beside it.
@@ -849,7 +1210,7 @@ export component ProfileSheet inherits Rectangle {
             root.deleting = false;
         }
         Sub {
-            text: "Your routes stay as they are now.";
+            text: ProfilesPage.sheet.delete-text;
             color: Ink.text;
             wrap: word-wrap;
         }

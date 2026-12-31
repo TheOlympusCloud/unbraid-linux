@@ -55,6 +55,12 @@ export global Charts {
             + (j > 10 ? max(series[10].values[i], 0) : 0) + (j > 11 ? max(series[11].values[i], 0) : 0);
     }
 
+    // How strongly a day with [hours] connected is drawn, in steps so neighbouring levels are told apart; 0 for a day
+    // with (almost) none, which is an outlined empty cell instead.
+    public pure function heat-alpha(hours: float) -> float {
+        return hours < 0.05 ? 0 : hours < 1 ? 0.35 : hours < 3 ? 0.55 : hours < 6 ? 0.75 : 1;
+    }
+
     // Ookla-style non-linear position (0…1) of [mbps] on a dial of nine ticks: ticks evenly spaced, values interpolated
     // between them.
     public pure function dial-fraction(m: float, t: [float]) -> float {
@@ -329,7 +335,9 @@ export component LiveArea {
     in property <string> unit;
     in property <string> summary;
     private property <int> n: self.series.length > 0 ? self.series[0].values.length : 0;
-    private property <length> plot-width: self.width - 48px;
+    private property <length> plot-width: self.width - 24px;
+    // Over the plot, for the scale's label.
+    private property <length> head: 20px;
     private property <float> drawn;
     // Drawn in once; all at once with the desktop's animations off, even if they go off mid-draw.
     private property <float> reveal: Motion.reduced ? 1 : self.drawn;
@@ -344,9 +352,9 @@ export component LiveArea {
         return Math.round(root.plot-width * i / max(root.n - 1, 1) / 1px) * 1px;
     }
     pure function py(v: float) -> length {
-        return root.height - root.height * clamp(v / max(root.cap, 0.000001), 0, 1);
+        return root.height - (root.height - root.head) * clamp(v / max(root.cap, 0.000001), 0, 1);
     }
-    height: 120px;
+    height: 140px;
     accessible-role: image;
     accessible-label: root.summary;
     // It sweeps in from the left once, like every chart; new samples then update in place.
@@ -364,6 +372,17 @@ export component LiveArea {
                 b0: root.py(Charts.stack-below(root.series, j, i));
                 b1: root.py(Charts.stack-below(root.series, j, i + 1));
                 ink: s.color.with-alpha(0.85);
+            }
+        }
+        // A thin line in the card's colour keeps one area from the next.
+        for s[j] in root.series: Rectangle {
+            for i in (j > 0 ? max(root.n - 1, 0) : 0): Segment {
+                x0: root.px(i);
+                y0: root.py(Charts.stack-below(root.series, j, i));
+                x1: root.px(i + 1);
+                y1: root.py(Charts.stack-below(root.series, j, i + 1));
+                ink: Ink.surface-top;
+                thickness: 1px;
             }
         }
         for i in max(root.n - 1, 0): Segment {
@@ -502,13 +521,28 @@ export component Heatmap {
         width: root.cell;
         height: root.cell;
         border-radius: root.cell * 0.28;
-        background: h < 0.05 ? Ink.line : Ink.good.with-alpha(0.22 + 0.78 * clamp(h / 12, 0, 1));
-        border-width: i == root.selected ? 2px : 0;
-        border-color: Ink.text;
+        background: Ink.good.with-alpha(Charts.heat-alpha(h));
+        border-width: i == root.selected ? 2px : Charts.heat-alpha(h) == 0 ? 1.5px : 0;
+        border-color: i == root.selected ? Ink.text : Ink.line;
     }
 }
 
-// A day as a 24 h track: protected in green, paused in the accent.
+// A stretch on a day's track: connected along its top, a pause lower and thinner, so shape tells them apart too.
+export component Interval {
+    in property <DaySpan> span;
+    // How much of it is drawn.
+    in property <float> p: 1;
+    Rectangle {
+        x: root.width * root.span.from;
+        y: root.height * (root.span.paused ? 0.7 : 0);
+        width: max(root.width * (root.span.to - root.span.from) * root.p, 2px);
+        height: root.height * (root.span.paused ? 0.3 : 0.6);
+        border-radius: min(self.height / 2, 6px);
+        background: root.span.paused ? Ink.accent : Ink.good;
+    }
+}
+
+// A day's track: connected in green, paused in the accent, off where neither is.
 export component Timeline inherits Rectangle {
     in property <[DaySpan]> spans;
     in property <string> summary;
@@ -527,13 +561,11 @@ export component Timeline inherits Rectangle {
     background: Ink.surface-top;
     accessible-role: image;
     accessible-label: root.summary;
-    for span in root.spans: Rectangle {
-        x: parent.width * span.from;
-        y: 0;
-        width: max(parent.width * (span.to - span.from) * root.p, 2px);
-        height: parent.height;
-        border-radius: 6px;
-        background: span.paused ? Ink.accent : Ink.good;
+    for span in root.spans: Interval {
+        width: root.width;
+        height: root.height;
+        span: span;
+        p: root.p;
     }
 }
 
@@ -615,6 +647,7 @@ export component WeekMarks inherits HorizontalLayout {
     in property <[float]> hours;
     in property <[string]> labels;
     in property <int> today;
+    in property <string> summary;
     private property <float> drawn;
     // Drawn in once; all at once with the desktop's animations off, even if they go off mid-draw.
     private property <float> reveal: Motion.reduced ? 1 : self.drawn;
@@ -626,6 +659,8 @@ export component WeekMarks inherits HorizontalLayout {
         easing: spring(0.2);
     }
     spacing: 1px;
+    accessible-role: image;
+    accessible-label: root.summary;
     for h[i] in root.hours: VerticalLayout {
         horizontal-stretch: 1;
         spacing: 4px;

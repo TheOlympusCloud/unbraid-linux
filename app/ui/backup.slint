@@ -1,0 +1,202 @@
+// Backing up the settings and restoring them: one dialog that asks a new backup's passphrase or a file's, says what a
+// restore changes, and how it went. It scrolls where the window is too low for it.
+
+import { Ink, Title, Body, Sub, Caption } from "theme.slint";
+import { Modal, Tappable, Toggle, Primary, Secondary } from "components.slint";
+import { DialogField } from "inputs.slint";
+
+// A line: small print or a sentence, in the bad ink when something is lost or open to others.
+export struct BackupLine {
+    text: string,
+    small: bool,
+    bad: bool,
+}
+
+export struct BackupChoice {
+    key: string,
+    title: string,
+    sub: string,
+    on: bool,
+    enabled: bool,
+}
+
+export global BackupPage {
+    in property <bool> open;
+    // Another number, another step: its fields start empty.
+    in property <int> number;
+    in property <string> title;
+    in property <[BackupLine]> lines;
+    in property <[BackupChoice]> choices;
+    // How many passphrase fields: 0, 1, or 2 for a new one typed twice.
+    in property <int> fields;
+    in property <[BackupLine]> under;
+    // The button; "" when there is only Close.
+    in property <string> confirm;
+    in property <bool> ready;
+    in property <bool> busy;
+    // The fields can change: not while what was typed is in use.
+    in property <bool> editable;
+    callback typed(pass: string, again: string);
+    callback set(key: string, on: bool);
+    callback confirmed();
+    callback close();
+}
+
+component Line inherits VerticalLayout {
+    in property <BackupLine> line;
+    if root.line.small: Caption {
+        text: root.line.text;
+        color: root.line.bad ? Ink.bad : Ink.dim;
+        wrap: word-wrap;
+    }
+    if !root.line.small: Sub {
+        text: root.line.text;
+        color: root.line.bad ? Ink.bad : Ink.text;
+        wrap: word-wrap;
+    }
+}
+
+// A choice, switched anywhere on its row. Vertical at the root, as Notice is: a repeated Rectangle measures a wrapped
+// text as one line, and the dialog ends above its buttons.
+component Choice inherits VerticalLayout {
+    in property <BackupChoice> choice;
+    Rectangle {
+        border-radius: 16px;
+        background: Ink.surface-high;
+        Tappable {
+            border-radius: 16px;
+            enabled: root.choice.enabled;
+            accessible-role: switch;
+            accessible-label: root.choice.title;
+            accessible-description: root.choice.sub;
+            accessible-enabled: root.choice.enabled;
+            accessible-checkable: true;
+            accessible-checked: root.choice.on;
+            accessible-action-default => {
+                self.clicked();
+            }
+            clicked => {
+                BackupPage.set(root.choice.key, !root.choice.on);
+            }
+        }
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 12px;
+            cross-axis-alignment: center;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Body {
+                    text: root.choice.title;
+                    color: root.choice.enabled ? Ink.text : Ink.dim;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
+                Caption {
+                    text: root.choice.sub;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
+            }
+            Toggle {
+                on: root.choice.on;
+                enabled: root.choice.enabled;
+                passive: true;
+            }
+        }
+    }
+}
+
+export component BackupDialog inherits Modal {
+    private property <string> pass;
+    private property <string> again;
+    private property <int> number: BackupPage.number;
+    label: BackupPage.title;
+    changed number => {
+        root.pass = "";
+        root.again = "";
+        scroll.content-y = 0;
+    }
+    close => {
+        BackupPage.close();
+    }
+    Rectangle {
+        width: min(560px, root.width - 48px);
+        height: min(content.preferred-height, root.height - 48px);
+        border-radius: 28px;
+        background: Ink.surface;
+        clip: true;
+        scroll := Flickable {
+            content-width: self.width;
+            content-height: content.preferred-height;
+            content := VerticalLayout {
+                width: scroll.width;
+                padding: 24px;
+                spacing: 12px;
+                Title {
+                    text: BackupPage.title;
+                    wrap: word-wrap;
+                }
+                for l in BackupPage.lines: Line {
+                    line: l;
+                }
+                for c in BackupPage.choices: Choice {
+                    choice: c;
+                }
+                if BackupPage.fields > 0: DialogField {
+                    label: "Passphrase";
+                    secret: true;
+                    enabled: BackupPage.editable;
+                    value <=> root.pass;
+                    changed => {
+                        BackupPage.typed(root.pass, root.again);
+                    }
+                    accepted => {
+                        if BackupPage.fields == 1 && BackupPage.ready {
+                            BackupPage.confirmed();
+                        }
+                    }
+                }
+                if BackupPage.fields > 1: DialogField {
+                    label: "Passphrase again";
+                    secret: true;
+                    enabled: BackupPage.editable;
+                    value <=> root.again;
+                    changed => {
+                        BackupPage.typed(root.pass, root.again);
+                    }
+                    accepted => {
+                        if BackupPage.ready {
+                            BackupPage.confirmed();
+                        }
+                    }
+                }
+                for l in BackupPage.under: Line {
+                    line: l;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Secondary {
+                        text: BackupPage.confirm == "" ? "Close" : "Cancel";
+                        color: BackupPage.busy ? Ink.faint : Ink.dim;
+                        enabled: !BackupPage.busy;
+                        clicked => {
+                            BackupPage.close();
+                        }
+                    }
+                    if BackupPage.confirm != "": Primary {
+                        min-width: 120px;
+                        text: BackupPage.confirm;
+                        enabled: BackupPage.ready;
+                        busy: BackupPage.busy;
+                        clicked => {
+                            BackupPage.confirmed();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

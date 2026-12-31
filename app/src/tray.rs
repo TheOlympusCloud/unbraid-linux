@@ -3,7 +3,7 @@
 //! without the AppIndicator extension: there [`Tray::shown`] stays false, and the window closes as without a tray
 //! ([`crate::desktop_settings`]). A click only becomes an [`Action`] for the window, which does it as its own buttons do.
 
-use crate::model::{Route, Setup};
+use crate::model::Setup;
 use crate::vpn::{Phase, VpnState};
 use ksni::menu::{RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{MenuItem, TrayMethods};
@@ -32,7 +32,9 @@ pub enum Action {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub phase: Phase,
-    /// The default route's name ("Direct" without one).
+    /// Connected, but nothing goes through a VPN ([`Setup::direct_only`]).
+    pub direct_only: bool,
+    /// The default route's name ([`Setup::default_name`]).
     pub route: String,
     /// The connection's one line ([`crate::vpn::Live::summary`]), for the tooltip.
     pub summary: String,
@@ -43,11 +45,13 @@ pub struct State {
     pub profile: Option<String>,
 }
 
-/// What the tray shows of the connection `vpn`, its `summary` and the live `setup`.
-pub fn state(vpn: &VpnState, summary: &str, setup: &Setup) -> State {
+/// What the tray shows of the connection `vpn`, its `summary` and the live `setup`. `home_paused`: the home tunnel pauses
+/// on a trusted Wi-Fi now.
+pub fn state(vpn: &VpnState, summary: &str, setup: &Setup, home_paused: bool) -> State {
     State {
         phase: vpn.phase,
-        route: setup.route(Some(&setup.default_route)).map_or_else(|| "Direct".into(), Route::name),
+        direct_only: setup.direct_only(vpn.ts_down(), home_paused),
+        route: setup.default_name(),
         summary: summary.into(),
         paused_until: vpn.paused_until,
         profiles: setup.profiles.iter().map(|p| p.name.clone()).collect(),
@@ -103,12 +107,14 @@ pub fn menu(s: &State, now: i64) -> Vec<Item> {
 /// The menu's first line: how the connection stands, and while paused, the time left.
 pub fn status_line(s: &State, now: i64) -> String {
     match s.phase {
-        Phase::On => format!("Protected · {}", s.route),
+        Phase::On => format!("{} · {}", if s.direct_only { "Connected" } else { "Protected" }, s.route),
         Phase::Paused if s.paused_until <= 0 => "Paused".into(),
         // Past its end a pause is about to reconnect (also just after the computer wakes up).
         Phase::Paused if s.paused_until <= now => "Resuming…".into(),
         // Whole minutes, rounded up: a pause of 15 minutes starts at 15 and ends at 1.
         Phase::Paused => format!("Paused · {} min left", (s.paused_until - now + 59_999) / 60_000),
+        // After a loss: where apps are meanwhile.
+        Phase::Connecting if !s.summary.is_empty() => format!("{} · connecting…", s.summary),
         Phase::Connecting => "Connecting…".into(),
         Phase::Off => "Not connected".into(),
     }
@@ -266,7 +272,7 @@ impl Tray {
                     }
                     Err(e) => {
                         failed.store(false, Ordering::Relaxed);
-                        crate::log::w("Unbraid", &format!("tray: {e}"));
+                        crate::log::w("Unbraid", &format!("tray: {}", crate::redact::log(&e)));
                     }
                 }
             });
@@ -315,9 +321,9 @@ async fn follow(handle: ksni::Handle<Sni>, mut rx: watch::Receiver<State>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::model::{Location, Profile};
+    use crate::model::{Location, Profile, Route};
 
     fn texts(m: &[Item]) -> Vec<String> {
         m.iter()
@@ -374,7 +380,8 @@ mod tests {
             ],
             texts(&menu(&paused, NOW))
         );
-        let connecting = State { phase: Phase::Connecting, profiles: vec![], profile: None, ..on() };
+        let connecting =
+            State { phase: Phase::Connecting, summary: String::new(), profiles: vec![], profile: None, ..on() };
         assert_eq!(
             vec!["(Connecting…)", "—", "Disconnect", "—", "Open dashboard", "Quit"],
             texts(&menu(&connecting, NOW))
@@ -429,6 +436,9 @@ mod tests {
         assert_eq!("Resuming…", status_line(&paused(0), NOW));
         assert_eq!("Resuming…", status_line(&paused(-30_000), NOW));
         assert_eq!("Paused", status_line(&State { phase: Phase::Paused, paused_until: 0, ..on() }, NOW));
+        // A lost connection that is tried again says where apps are meanwhile.
+        let lost = State { phase: Phase::Connecting, summary: "Apps are offline".into(), ..on() };
+        assert_eq!("Apps are offline · connecting…", status_line(&lost, NOW));
         // The tooltip shows the connection's own line, as the command line's status does.
         assert_eq!("unbraid · NL default  ·  US 1", tooltip(&on()));
         assert_eq!("unbraid", tooltip(&State::default()));
@@ -443,10 +453,11 @@ mod tests {
             ..Setup::default()
         };
         let vpn = VpnState { phase: Phase::Paused, paused_until: NOW, ..VpnState::default() };
-        let s = state(&vpn, "Paused until 14:30", &setup);
+        let s = state(&vpn, "Paused until 14:30", &setup, false);
         assert_eq!(
             State {
                 phase: Phase::Paused,
+                direct_only: false,
                 route: Setup::default().routes[0].name(),
                 summary: "Paused until 14:30".into(),
                 paused_until: NOW,
@@ -460,7 +471,11 @@ mod tests {
             routes: vec![Route::new("nl", Location::country("nord", 153, "NL", "Netherlands"))],
             ..Setup::default()
         };
-        assert_eq!("Direct", state(&VpnState::default(), "", &direct).route);
+        assert_eq!("Direct", state(&VpnState::default(), "", &direct, false).route);
+        let on = VpnState { phase: Phase::On, ..VpnState::default() };
+        assert_eq!("Connected · Direct", status_line(&state(&on, "", &direct, false), NOW));
+        let gone = Setup { default_route: "gone".into(), ..direct };
+        assert_eq!("No default route", state(&VpnState::default(), "", &gone, false).route);
     }
 
     /// Connected shows the logo in its colour; connecting and disconnected without it; paused adds the pause badge.
@@ -495,14 +510,19 @@ mod tests {
     /// the item registers with it, and a host's clicks (dbusmenu's Event, the icon's Activate) arrive as their actions.
     #[test]
     fn private_bus_round_trip() {
-        // ksni joins the bus DBUS_SESSION_BUS_ADDRESS names: the test runs again in a process with a bus of its own.
-        if std::env::var_os("UNBRAID_TRAY_BUS").is_none() {
+        on_own_bus("tray::tests::private_bus_round_trip", round_trip());
+    }
+
+    /// Runs `f`, the body of the test `name`, on a session bus of its own: the test runs again in a process with one, as
+    /// ksni joins the bus DBUS_SESSION_BUS_ADDRESS names.
+    pub(crate) fn on_own_bus(name: &str, f: impl Future<Output = ()>) {
+        if std::env::var_os("UNBRAID_TEST_BUS").is_none() {
             let exe = std::env::current_exe().unwrap();
             let Ok(out) = std::process::Command::new("dbus-run-session")
                 .arg("--")
                 .arg(exe)
-                .args(["--exact", "tray::tests::private_bus_round_trip"])
-                .env("UNBRAID_TRAY_BUS", "1")
+                .args(["--exact", name])
+                .env("UNBRAID_TEST_BUS", "1")
                 .output()
             else {
                 eprintln!("skipped: no dbus-run-session");
@@ -516,7 +536,7 @@ mod tests {
             );
             return;
         }
-        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(round_trip());
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(f);
     }
 
     /// Each entry's id and label in a dbusmenu layout, `(ia{sv}av)`, children included.

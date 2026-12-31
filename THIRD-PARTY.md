@@ -9,11 +9,14 @@ regenerates that file after an engine build.
 
 | Component | Used for | Licence |
 |---|---|---|
-| [sing-box](https://github.com/SagerNet/sing-box) 1.14.4, its Linux daemon, with the patches in `engine/patches/` | The VPN engine | GPL-3.0-or-later |
-| [wireguard-go](https://github.com/sagernet/wireguard-go) (SagerNet fork) | WireGuard inside the engine | MIT, Copyright WireGuard LLC |
-| [Tailscale](https://github.com/tailscale/tailscale) | The built-in Tailscale client | BSD-3-Clause |
+| [sing-box](https://github.com/SagerNet/sing-box) 1.14.7, its Linux daemon, with the patches in `engine/patches/` | The VPN engine | GPL-3.0-or-later |
+| [wireguard-go](https://github.com/sagernet/wireguard-go) (SagerNet fork), with the patches in `engine/patches/upstream/` | WireGuard inside the engine | MIT, Copyright WireGuard LLC |
+| [Tailscale](https://github.com/tailscale/tailscale) (SagerNet fork), with the patches in `engine/patches/upstream/` | The built-in Tailscale client | BSD-3-Clause |
+| [NetBird](https://github.com/netbirdio/netbird) 0.86.0, its client, and its [wireguard-go](https://github.com/netbirdio/wireguard-go) fork, with the patches in `engine/patches/` | The built-in NetBird client | BSD-3-Clause; none of its AGPL-3.0 folders (its servers) is in the engine. wireguard-go MIT |
 | [sing-openconnect](https://github.com/sagernet/sing-openconnect) and [Pion DTLS](https://github.com/pion/dtls) | The FortiGate SSL VPN client | GPL-3.0-or-later; Pion MIT |
-| [gVisor](https://github.com/google/gvisor) | The engine's network stack | Apache-2.0 |
+| [sing-tun](https://github.com/SagerNet/sing-tun), with the patches in `engine/patches/upstream/` | The engine's network interface | GPL-3.0-or-later |
+| [gVisor](https://github.com/google/gvisor) (SagerNet fork), with the patches in `engine/patches/upstream/` | The engine's network stack | Apache-2.0 |
+| [go-srp](https://github.com/ProtonMail/go-srp) | The sign-in proof for Proton accounts, inside the engine | MIT, Copyright Proton Technologies AG |
 | Go standard library and runtime | Part of the engine | BSD-3-Clause |
 | Go modules linked into the engine | Protocols, crypto and networking in sing-box | Each module's own licence, listed with its full text in `notices.txt` |
 | [uTLS](https://github.com/metacubex/utls) | TLS fingerprints | BSD-3-Clause, with parts under LGPL-3.0 (with a static-linking exception) and MIT |
@@ -29,6 +32,8 @@ regenerates that file after an engine build.
 | [tokio](https://tokio.rs), [tonic](https://github.com/hyperium/tonic), [prost](https://github.com/tokio-rs/prost) | The app's line to its engine | MIT; prost Apache-2.0 |
 | [rustls](https://github.com/rustls/rustls) with [ring](https://github.com/briansmith/ring), and [reqwest](https://github.com/seanmonstar/reqwest) | TLS, always checking the certificate's name, and the providers' APIs | Apache-2.0, ISC and MIT |
 | [rusqlite](https://github.com/rusqlite/rusqlite), with SQLite | Local statistics | MIT; SQLite is in the public domain |
+| [RustCrypto](https://github.com/RustCrypto)'s aes-gcm, scrypt, hmac and sha2 | Sealing the setup, and backup files | Apache-2.0 or MIT |
+| [icu_normalizer](https://github.com/unicode-org/icu4x) | Reading a backup's passphrase the same however its accents were typed | Unicode-3.0 |
 | [rqrr](https://github.com/WanzenBug/rqrr) | Reads QR codes from a picture at sign-in | MIT or Apache-2.0, and ISC |
 | [ksni](https://github.com/iovxw/ksni) and [zbus](https://github.com/dbus2/zbus) | The tray icon, and the desktop's portals and notifications | Unlicense; MIT |
 | [resvg](https://github.com/linebender/resvg) | Drawing SVG icons | Apache-2.0 or MIT |
@@ -37,6 +42,7 @@ regenerates that file after an engine build.
 | [Big Shoulders Display](https://github.com/xotypeco/big_shoulders) | Font | SIL Open Font License 1.1 |
 | [Onest](https://github.com/googlefonts/onest) | Font | SIL Open Font License 1.1 |
 | [Martian Mono](https://github.com/evilmartians/mono) | Font | SIL Open Font License 1.1 |
+| [Public Suffix List](https://publicsuffix.org), the rules of two labels or more of its ICANN section (`app/assets/shared_suffixes.txt`, as the Android app makes it) | Refusing a website name that many websites share, such as co.uk | MPL-2.0; the extract keeps the list's notice |
 | [gluetun](https://github.com/qdm12/gluetun) | ExpressVPN OpenVPN profile and provider notes | MIT |
 | [PIA manual-connections](https://github.com/pia-foss/manual-connections) | Sign-in and region steps for Private Internet Access | MIT |
 | PIA certificate authority (`pia_ca_rsa_4096.crt`) | Pinning TLS to PIA's WireGuard servers | MIT, from PIA manual-connections |

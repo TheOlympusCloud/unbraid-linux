@@ -1,0 +1,61 @@
+// The saved settings couldn't be opened: why, and the two ways on. In front of everything, in a card in the middle.
+
+import { Ink, Title, Sub, Caption } from "theme.slint";
+import { Primary, Secondary } from "components.slint";
+
+export global RecoveryPage {
+    in property <string> title;
+    in property <string> why;
+    // A newer unbraid's settings: trying again can't open them.
+    in property <bool> newer;
+    in property <bool> busy;
+    // What the last try ended on, "" for none.
+    in property <string> failed;
+    // What Start fresh removes, and whether it is being asked.
+    in property <string> removed;
+    in-out property <bool> asking;
+    callback try-again();
+    callback start-fresh();
+}
+
+export component RecoveryScreen inherits Rectangle {
+    background: Ink.ground;
+    VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        spacing: 16px;
+        Title {
+            text: RecoveryPage.title;
+            wrap: word-wrap;
+        }
+        Sub {
+            text: RecoveryPage.why;
+            wrap: word-wrap;
+        }
+        if !RecoveryPage.newer: Primary {
+            text: "Try again";
+            busy: RecoveryPage.busy;
+            enabled: !RecoveryPage.busy;
+            clicked => {
+                RecoveryPage.try-again();
+            }
+        }
+        if RecoveryPage.failed != "": Caption {
+            text: RecoveryPage.failed;
+            color: Ink.bad;
+            wrap: word-wrap;
+            accessible-live-region: polite;
+        }
+        HorizontalLayout {
+            alignment: center;
+            Secondary {
+                text: "Start fresh";
+                color: RecoveryPage.busy ? Ink.faint : Ink.bad;
+                enabled: !RecoveryPage.busy;
+                clicked => {
+                    RecoveryPage.asking = true;
+                }
+            }
+        }
+    }
+}

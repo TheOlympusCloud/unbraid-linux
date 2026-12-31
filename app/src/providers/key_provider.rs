@@ -5,16 +5,17 @@
 //!
 //! Each key provider implements [`Provider`] with the functions here, and [`KeyProvider`] for what differs.
 
+use super::proton_auth::Session;
 use super::{Provider, encode, is_io, unless_io};
 use crate::catalog::{self, Entry};
 use crate::error::{Error, Result};
-use crate::http;
 use crate::manual::{invalid, require};
 use crate::model::{Country, Link, Location, Server, WgPeer};
-use crate::wg_conf;
+use crate::{addr, http, wg_conf};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -46,6 +47,31 @@ pub struct Account {
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own_device: bool,
+    /// When the key was made (ms since 1970); 0 = not known.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub key_at: i64,
+    /// When a new key was asked for (ms), until it is saved: the provider may already have dropped the old one. 0 = none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub renewing: i64,
+    /// The provider listed another key for that renewal, even if its config wasn't ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renewal_key_seen: bool,
+    /// Proton's: the address of the server in the pasted .conf, and the name the file gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_name: Option<String>,
+    /// Proton's: whether the third-party server list may be used; none in an account saved before that was asked, which
+    /// goes on using it as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton_catalogue: Option<bool>,
+    /// The sign-in to Proton itself, for its own server list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton_session: Option<Session>,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 impl Account {
@@ -64,6 +90,13 @@ impl Account {
             device_key: None,
             device_id: None,
             own_device: false,
+            key_at: 0,
+            renewing: 0,
+            renewal_key_seen: false,
+            config_ip: None,
+            config_name: None,
+            proton_catalogue: None,
+            proton_session: None,
         }
     }
 }
@@ -91,6 +124,16 @@ pub trait KeyProvider: Provider {
     /// Every port its servers take, best first; the account's own port is always tried first.
     fn ports(&self) -> Vec<i32> {
         vec![]
+    }
+    /// Ports its servers take on one entry address only, with that entry's number ([`Link::Wg`]); where a server's entry
+    /// isn't known, another port is used.
+    fn port_entry(&self) -> BTreeMap<i32, i32> {
+        BTreeMap::new()
+    }
+    /// One host name serves many servers (AirVPN's, one per country): a pinned server is found by host and name only,
+    /// never by an address another may have now.
+    fn shared_hosts(&self) -> bool {
+        false
     }
     /// A server's entry addresses for a tunnel's `entries`; none unless the provider has an entry setting.
     fn addresses(&self, _e: &Entry) -> Vec<String> {
@@ -130,21 +173,26 @@ pub fn facts<P: KeyProvider + ?Sized>(p: &P, blob: &str) -> Option<String> {
 
 pub fn trusts<P: KeyProvider + ?Sized>(p: &P, link: &Link, blob: &str) -> bool {
     match link {
-        Link::Wg { server, peer, .. } => {
-            account(blob).is_ok_and(|a| peer.public_key == p.peer_key(server, &a) && p.trusts_key(&peer.public_key, &a))
-        }
+        Link::Wg { server, peer, .. } => account(blob).is_ok_and(|a| {
+            peer.private_key == a.private_key
+                && peer.public_key == p.peer_key(server, &a)
+                && p.trusts_key(&peer.public_key, &a)
+        }),
         _ => true,
     }
 }
 
 pub fn sign_in<P: KeyProvider + ?Sized>(p: &P, input: &IndexMap<String, String>) -> Result<String> {
-    let text = input.get("key").map_or("", |k| k.trim());
-    let a = if text.contains('[') {
-        from_conf(p, text)?
+    encode(&read(p, input.get("key").map_or("", |k| k.trim()))?)
+}
+
+/// The account in a pasted .conf, or of a pasted key.
+pub(crate) fn read<P: KeyProvider + ?Sized>(p: &P, text: &str) -> Result<Account> {
+    if text.contains('[') {
+        from_conf(p, text)
     } else {
-        from_key(p, &text.chars().filter(|c| !c.is_whitespace()).collect::<String>())?
-    };
-    encode(&a)
+        from_key(p, &text.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+    }
 }
 
 fn from_key<P: KeyProvider + ?Sized>(p: &P, key: &str) -> Result<Account> {
@@ -204,9 +252,9 @@ pub fn servers<P: KeyProvider + ?Sized>(p: &P, loc: &Location, blob: &str, limit
     p.usable(&p.entries(&account(blob)?)?, loc)?.iter().take(limit).map(|e| catalog::server(e, None)).collect()
 }
 
-/// The current address and key of a pinned server, found by host name and name (AirVPN shares one host name per
-/// country), else by IP. The pinned values stand in only when the list can't be read; a server the list no longer has
-/// is an error rather than a stale endpoint.
+/// The current address and key of a pinned server, found by host name and name, else by IP (never by IP where servers
+/// share host names, [`KeyProvider::shared_hosts`]). The pinned values stand in only when the list can't be read; a server
+/// the list no longer has is an error rather than a stale endpoint.
 fn refreshed<P: KeyProvider + ?Sized>(
     p: &P,
     pinned: &Server,
@@ -224,8 +272,11 @@ fn refreshed<P: KeyProvider + ?Sized>(
     };
     let named: Vec<Entry> =
         all.iter().filter(|e| e.hostname == pinned.host && name(e) == pinned.name).cloned().collect();
-    let found: Vec<Entry> =
-        if named.is_empty() { all.into_iter().filter(|e| e.ips.contains(&pinned.ip)).collect() } else { named };
+    let found: Vec<Entry> = if named.is_empty() && !p.shared_hosts() {
+        all.into_iter().filter(|e| e.ips.contains(&pinned.ip)).collect()
+    } else {
+        named
+    };
     let Some(first) = found.first() else { return Err(Error::NoLongerOffered(pinned.name.clone())) };
     let live = unless_io(p.usable(&found, &Location::of(&loc.provider)))?
         .and_then(|u| u.into_iter().find(|e| e.hostname == first.hostname));
@@ -252,9 +303,15 @@ pub(crate) fn link<P: KeyProvider + ?Sized>(
         Some(pinned) => refreshed(p, pinned, loc, a, entries)?,
         None => match p.usable(&entries()?, loc)?.into_iter().next() {
             Some(e) => (catalog::server(&e, None)?, Some(e)),
-            None => return Err(Error::Io(format!("No {} server for {}", p.name(), loc.label()))),
+            None => return Err(Error::Fail(format!("No {} server for {}", p.name(), loc.label()))),
         },
     };
+    tunnel(p, sv, e.as_ref(), a)
+}
+
+/// The tunnel to server `sv`; `e`: its row in the list, when it was found there.
+pub(crate) fn tunnel<P: KeyProvider + ?Sized>(p: &P, sv: Server, e: Option<&Entry>, a: &Account) -> Result<Link> {
+    addr::usable(&sv)?;
     let ports = p.ports();
     let ports = if ports.is_empty() {
         vec![]
@@ -274,7 +331,8 @@ pub(crate) fn link<P: KeyProvider + ?Sized>(
             vec!["0.0.0.0/0".into()],
         )
     };
-    Ok(Link::Wg { entries: e.map(|e| p.addresses(&e)).unwrap_or_default(), server: sv, peer, ports })
+    let entries = e.map(|e| p.addresses(e)).unwrap_or_default();
+    Ok(Link::Wg { server: sv, peer, ports, entries, port_entry: p.port_entry(), ways: Default::default() })
 }
 
 #[cfg(test)]
@@ -338,6 +396,11 @@ mod tests {
             account(&p.sign_in(&input(&[("key", key)])).unwrap()).unwrap()
         }
 
+        /// The account Proton's `p` saved for `key` before its lists were asked about ([`Account::proton_catalogue`]).
+        fn saved(p: &dyn KeyProvider, key: &str) -> Account {
+            read(p, key).unwrap()
+        }
+
         fn assert_rejected(p: &dyn KeyProvider, key: &str) {
             match p.sign_in(&input(&[("key", key)])) {
                 Err(Error::Invalid(m)) => assert!(!m.contains(PRIV), "{m}"),
@@ -383,7 +446,7 @@ mod tests {
                 PROTON_FREE.facts(&a)
             );
             assert!(!a.contains("Bouncing") && !a.contains("Secret"));
-            assert_eq!(Some(String::new()), PROTON_FREE.facts(&PROTON_FREE.sign_in(&input(&[("key", PRIV)])).unwrap())); // a bare key: not known
+            assert_eq!(Some(String::new()), PROTON_FREE.facts(&encode(&saved(&PROTON_FREE, PRIV)).unwrap())); // a bare key: not known
             assert_eq!(None, Surfshark.facts(&a));
         }
 
@@ -405,7 +468,7 @@ mod tests {
 
         #[test]
         fn proton_bare_key_connects_to_a_country_and_a_city() {
-            let a = signed(&PROTON, PRIV);
+            let a = saved(&PROTON, PRIV);
             let entries = PROTON.filtered(catalogue("protonvpn"));
             let l = link(
                 &PROTON,
@@ -452,7 +515,7 @@ mod tests {
             assert_eq!("proton", PROTON.id());
             assert!(PROTON_FREE.help().contains("free-vpn/server"));
 
-            let a = signed(&PROTON_FREE, PRIV);
+            let a = saved(&PROTON_FREE, PRIV);
             let l = link(&PROTON_FREE, &by_code("proton-free", "AT"), &a, || Ok(free.clone())).unwrap();
             assert_eq!("Austria", place_of(&free, &l.server().ip));
             match link(&PROTON_FREE, &by_country("proton-free", "Germany"), &a, || Ok(free.clone())) {
@@ -479,7 +542,7 @@ mod tests {
 
         #[test]
         fn proton_pinned_server_needs_no_list() {
-            let a = signed(&PROTON, PRIV);
+            let a = saved(&PROTON, PRIV);
             let sv =
                 link(&PROTON, &by_country("proton", "Germany"), &a, || Ok(PROTON.filtered(catalogue("protonvpn"))))
                     .unwrap()
@@ -702,7 +765,7 @@ mod tests {
         }
 
         #[test]
-        fn airvpn_live_list_uses_healthy_ipv4_entries() {
+        fn airvpn_live_list_uses_working_ipv4_entries() {
             let nodes = nodes();
             assert!(!nodes.is_empty());
             assert!(nodes.iter().all(|e| e.vpn == "wireguard"
@@ -715,9 +778,55 @@ mod tests {
             assert!(cs.iter().all(|c| iso(&c.code)));
             assert!(nodes.iter().filter_map(|e| e.city.as_ref()).all(|c| !c.contains(',')));
             let body = r#"{"servers":[{"public_name":"A","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.4","health":"warning"},
-                {"public_name":"B","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.5","health":"ok"}]}"#;
-            let healthy = airvpn::parse(body, SERVER_KEY).unwrap();
-            assert_eq!(vec![vec!["1.2.3.5".to_string()]], healthy.into_iter().map(|e| e.ips).collect::<Vec<_>>());
+                {"public_name":"B","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.5","health":"ok","warning":null},
+                {"public_name":"C","country_name":"Austria","country_code":"at","location":"Vienna","continent":"Europe","ip_v4_in1":"1.2.3.6","health":"error"}]}"#;
+            // A warning without a reason still counts as one; a server in error refuses connections and is left out.
+            let working = airvpn::parse(body, SERVER_KEY).unwrap();
+            assert_eq!(
+                vec![("1.2.3.4", Some("Warning")), ("1.2.3.5", None)],
+                working.iter().map(|e| (e.ips[0].as_str(), e.warning.as_deref())).collect::<Vec<_>>()
+            );
+            // The server list shows the reason and marks it.
+            let notes: Vec<_> = working.iter().map(|e| catalog::server(e, None).unwrap().note).collect();
+            assert_eq!(
+                vec![("Warning", true), ("", false)],
+                notes.iter().map(|n| (n.text.as_str(), n.problem)).collect::<Vec<_>>()
+            );
+        }
+
+        /// AirVPN servers with a warning stay, picked after healthy ones; a pinned one still connects.
+        #[test]
+        fn airvpn_warning_servers_stay() {
+            let a = signed(&AirVpn, &air_conf());
+            let mut status: serde_json::Value = serde_json::from_str(&fixture("providers/airvpn_status.json")).unwrap();
+            let mut dutch: Vec<&mut serde_json::Value> = status["servers"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .filter(|s| s["country_name"] == "Netherlands")
+                .collect();
+            assert!(dutch.len() >= 3);
+            dutch[0]["health"] = serde_json::json!("warning");
+            dutch[0]["warning"] = serde_json::json!("Low packet loss");
+            dutch[0]["currentload"] = serde_json::json!(0);
+            dutch[1]["health"] = serde_json::json!("error");
+            let (warned, failed) = (dutch[0]["public_name"].clone(), dutch[1]["public_name"].clone());
+            let warned = warned.as_str().unwrap();
+            let entries = airvpn::parse(&status.to_string(), a.public_key.as_deref().unwrap()).unwrap();
+            assert!(entries.iter().all(|e| e.server_name.as_deref() != failed.as_str()));
+            for e in &entries {
+                let own = e.server_name.as_deref() == Some(warned);
+                assert_eq!(own.then_some("Low packet loss"), e.warning.as_deref());
+            }
+            // Least loaded, but it has a warning: an automatic pick takes a healthy one first.
+            let nl = by_country("airvpn", "Netherlands");
+            for _ in 0..5 {
+                assert_ne!(warned, link(&AirVpn, &nl, &a, || Ok(entries.clone())).unwrap().server().name);
+            }
+            let only: Vec<Entry> = entries.iter().filter(|e| e.warning.is_some()).cloned().collect();
+            let pinned = link(&AirVpn, &nl, &a, || Ok(only.clone())).unwrap().server().clone();
+            let l = link(&AirVpn, &pinned_to("airvpn", pinned), &a, || Ok(entries.clone())).unwrap();
+            assert_eq!(warned, l.server().name);
         }
 
         #[test]
@@ -779,7 +888,7 @@ mod tests {
             let clusters = clusters();
             surfshark_at(&clusters, "203.0.113.7");
             let pe = PROTON.filtered(catalogue("protonvpn"));
-            let (pa, sa, aa) = (signed(&PROTON, PRIV), signed(&Surfshark, PRIV), signed(&AirVpn, &air_conf()));
+            let (pa, sa, aa) = (saved(&PROTON, PRIV), signed(&Surfshark, PRIV), signed(&AirVpn, &air_conf()));
             let ae =
                 airvpn::parse(&fixture("providers/airvpn_status.json"), aa.public_key.as_deref().unwrap()).unwrap();
             let links = [
@@ -802,6 +911,7 @@ mod tests {
     /// Server keys come only from the provider (or the user's .conf), never from gluetun's catalogue.
     mod key_sources {
         use super::*;
+        use crate::providers::mullvad::wg_keys;
         use crate::providers::plans;
 
         const PRIV: &str = "dW5icmFpZC10ZXN0LXByaXZhdGUta2V5LTAwMDAwMDE=";
@@ -822,6 +932,32 @@ mod tests {
             format!(
                 "[Interface]\nPrivateKey = {PRIV}\nAddress = {address}\n\n[Peer]\nPublicKey = {ACCOUNT_KEY}\nPresharedKey = {PSK}\nAllowedIPs = 0.0.0.0/0\nEndpoint = at.vpn.airdns.org:{port}"
             )
+        }
+
+        /// A place none of whose servers has an address can't be used, so it isn't listed.
+        #[test]
+        fn surfshark_lists_only_places_with_server_addresses() {
+            let _held = offline();
+            let row = |country: &str, city: &str, host: &str| {
+                format!(
+                    r#"{{"country":"{country}","location":"{city}","connectionName":"{host}.prod.surfshark.com","pubKey":"{ACCOUNT_KEY}"}}"#
+                )
+            };
+            let body = format!(
+                "[{},{},{}]",
+                row("Germany", "East", "de-a"),
+                row("Germany", "West", "de-b"),
+                row("Cyprus", "South", "cy-a")
+            );
+            let rows = surfshark::parse(&body).unwrap();
+            *surfshark::LIVE.write().unwrap() = Arc::new(move || Ok(body.clone()));
+            surfshark_at(&rows[..1], "203.0.113.7");
+            let account = signed(&Surfshark, PRIV);
+            let listed = Surfshark.countries(&account).unwrap();
+            assert_eq!(["Germany"], listed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()[..]);
+            assert_eq!(["East"], listed[0].cities.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()[..]);
+            let why = Surfshark.connect(&by_country("surfshark", "Cyprus"), &account).unwrap_err();
+            assert!(matches!(&why, Error::Fail(m) if m == "No Surfshark server for Cyprus"), "{why:?}");
         }
 
         #[test]
@@ -885,10 +1021,10 @@ mod tests {
             let _held = offline();
             let blob = signed(&Surfshark, PRIV);
             *surfshark::LIVE.write().unwrap() = Arc::new(|| Ok(fixture("providers/surfshark_clusters.json")));
+            surfshark_at(&clusters(), "203.0.113.7");
             let fresh = Surfshark.countries(&blob).unwrap();
             assert_eq!(Some(live_body()), surfshark::SNAPSHOT.read().unwrap().read());
             *surfshark::LIVE.write().unwrap() = Arc::new(|| Err(Error::Io("down".into())));
-            surfshark::set_catalogue(|| Err(Error::State("the catalogue must not be read for keys".into())));
             assert_eq!(fresh, Surfshark.countries(&blob).unwrap());
         }
 
@@ -907,6 +1043,7 @@ mod tests {
             let _held = offline();
             *surfshark::SNAPSHOT.write().unwrap() = Snapshot::memory(Some(&live_body()));
             *surfshark::LIVE.write().unwrap() = Arc::new(|| Ok("[]".into()));
+            surfshark_at(&clusters(), "203.0.113.7");
             assert!(!Surfshark.countries(&signed(&Surfshark, PRIV)).unwrap().is_empty());
             assert_eq!(Some(live_body()), surfshark::SNAPSHOT.read().unwrap().read());
         }
@@ -930,13 +1067,23 @@ mod tests {
 
         // ---- AirVPN API sign-in
 
+        #[derive(Default)]
         struct Dev {
             id: String,
             name: String,
             status: String,
             key: String,
+            /// The private key the generator hands out; `key` is its public key, as AirVPN lists it.
+            private: String,
             ip: String,
             ready_at: usize,
+        }
+
+        impl Dev {
+            fn new_key(&mut self) {
+                let made = wg_keys::generate();
+                (self.private, self.key) = (made.private, made.public);
+            }
         }
 
         /// An AirVPN account as its API behaves: devices by id; an added one starts as "New device" and turns ready after
@@ -951,9 +1098,23 @@ mod tests {
             ready_after: usize,
             generated: Option<String>,
             lists: usize,
+            sessions: usize,
+            renews: usize,
+            refuse_renew: bool,
+            /// A generator that still hands out a device's key from before its renewal.
+            stale: Option<String>,
         }
 
         impl Air {
+            fn last(&mut self) -> &mut Dev {
+                self.devices.last_mut().unwrap()
+            }
+
+            /// The services asked, in order.
+            fn asked(&self) -> Vec<&str> {
+                self.calls.iter().map(|(s, _)| s.as_str()).collect()
+            }
+
             fn names(&self) -> Vec<String> {
                 self.devices.iter().map(|d| d.name.clone()).collect()
             }
@@ -968,11 +1129,11 @@ mod tests {
                     "devices" => match q.get("action").map(String::as_str) {
                         None => {
                             self.lists += 1;
-                            let lists = self.lists;
+                            let (lists, renews) = (self.lists, self.renews);
                             for (i, d) in self.devices.iter_mut().enumerate().filter(|(_, d)| d.status == "create" && lists >= d.ready_at) {
                                 d.status = "ready".into();
-                                d.key = format!("k-{}", d.id);
-                                d.ip = format!("10.171.9.{i}");
+                                d.new_key();
+                                d.ip = format!("10.171.9.{}", i + 10 * renews);
                             }
                             let text = |s: &str| if s.is_empty() { "null".to_string() } else { format!("\"{s}\"") };
                             let list: Vec<String> = self
@@ -987,11 +1148,22 @@ mod tests {
                                 return Ok(r#"{"error":"Too many devices"}"#.into());
                             }
                             let id = format!("new{}", self.devices.len());
-                            self.devices.push(Dev { id: id.clone(), name: "New device".into(), status: "create".into(), key: String::new(), ip: String::new(), ready_at: self.lists + self.ready_after });
+                            self.devices.push(Dev { id: id.clone(), name: "New device".into(), status: "create".into(), ready_at: self.lists + self.ready_after, ..Dev::default() });
                             if self.lose_add {
                                 return Err(Error::Io("reply lost".into()));
                             }
                             Ok(format!(r#"{{"action":"add","id":"{id}","result":"ok"}}"#))
+                        }
+                        // As AirVPN: queued, the old key gone at once, a new key and address once ready.
+                        Some("renew") => {
+                            if self.refuse_renew {
+                                return Ok(r#"{"error":"Not allowed"}"#.into());
+                            }
+                            self.renews += 1;
+                            let ready_at = self.lists + 2;
+                            let d = self.devices.iter_mut().find(|d| Some(&d.id) == q.get("id")).unwrap();
+                            (d.status, d.key, d.ready_at) = ("create".into(), String::new(), ready_at);
+                            Ok(r#"{"action":"renew","result":"ok"}"#.into())
                         }
                         Some("modify") => {
                             self.devices.iter_mut().find(|d| Some(&d.id) == q.get("id")).unwrap().name = q["name"].clone();
@@ -1010,12 +1182,16 @@ mod tests {
                         other => panic!("action {other:?}"),
                     },
                     "generator" => Ok(self.generated.clone().unwrap_or_else(|| {
-                        let ip = &self.devices.iter().find(|d| Some(&d.name) == q.get("device")).unwrap_or(&self.devices[0]).ip;
+                        let d = self.devices.iter().find(|d| Some(&d.name) == q.get("device")).unwrap_or(&self.devices[0]);
+                        let (ip, private) = (&d.ip, self.stale.as_ref().unwrap_or(&d.private));
                         format!(
-                            "[Interface]\nAddress = {ip}/32\nPrivateKey = {PRIV}\nMTU = 1320\nDNS = 10.128.0.1\n\n[Peer]\nPublicKey = {ACCOUNT_KEY}\nPresharedKey = {PSK}\nEndpoint = 198.51.100.9:1637\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 15"
+                            "[Interface]\nAddress = {ip}/32\nPrivateKey = {private}\nMTU = 1320\nDNS = 10.128.0.1\n\n[Peer]\nPublicKey = {ACCOUNT_KEY}\nPresharedKey = {PSK}\nEndpoint = 198.51.100.9:1637\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 15"
                         )
                     })),
-                    "userinfo" => Ok(r#"{"user":{"login":"x","premium":true,"expiration_unix":1795348998},"result":"ok"}"#.into()),
+                    "userinfo" => Ok(format!(
+                        r#"{{"user":{{"login":"x","premium":true,"expiration_unix":1795348998}},"sessions":[{}],"result":"ok"}}"#,
+                        vec!["{}"; self.sessions].join(",")
+                    )),
                     other => panic!("service {other}"),
                 }
             }
@@ -1026,13 +1202,16 @@ mod tests {
             let devices = names
                 .iter()
                 .enumerate()
-                .map(|(i, n)| Dev {
-                    id: format!("id{i}"),
-                    name: n.to_string(),
-                    status: "ready".into(),
-                    key: format!("k{i}"),
-                    ip: format!("10.171.0.{}", i + 1),
-                    ready_at: 0,
+                .map(|(i, n)| {
+                    let mut d = Dev {
+                        id: format!("id{i}"),
+                        name: n.to_string(),
+                        status: "ready".into(),
+                        ip: format!("10.171.0.{}", i + 1),
+                        ..Dev::default()
+                    };
+                    d.new_key();
+                    d
                 })
                 .collect();
             let air = Arc::new(Mutex::new(Air { devices, ready_after: 2, ..Air::default() }));
@@ -1122,7 +1301,7 @@ mod tests {
             let air = fake_air(&["Default"]);
             air.lock().unwrap().lose_add = true;
             match air_sign_in(None) {
-                Err(Error::Fail(m)) => assert!(m.contains("Client Area"), "{m}"),
+                Err(Error::DeviceLeft(m)) => assert!(m.contains("Client Area"), "{m}"),
                 other => panic!("{other:?}"),
             }
             assert_eq!(vec!["Default", "New device"], air.lock().unwrap().names());
@@ -1150,7 +1329,7 @@ mod tests {
                 if q.contains(&("action", "delete")) { Ok(r#"{"error":"Try later"}"#.into()) } else { real(s, k, q) }
             });
             match air_sign_in(None) {
-                Err(Error::Fail(m)) => assert!(m.contains("unbraid") && m.contains("Client Area"), "{m}"),
+                Err(Error::DeviceLeft(m)) => assert!(m.contains("unbraid") && m.contains("Client Area"), "{m}"),
                 other => panic!("{other:?}"),
             }
             assert_eq!(vec!["Default", "unbraid"], stuck.lock().unwrap().names());
@@ -1175,7 +1354,7 @@ mod tests {
             let a = account(&blob).unwrap();
             assert_eq!(vec!["10.171.0.2/32"], a.address);
             assert_eq!(
-                (Some("Phone"), Some("k1"), Some("id1"), false),
+                (Some("Phone"), Some(air.lock().unwrap().devices[1].key.as_str()), Some("id1"), false),
                 (a.device.as_deref(), a.device_key.as_deref(), a.device_id.as_deref(), a.own_device)
             );
             // Answering the question never tries to add a device again.
@@ -1246,6 +1425,793 @@ mod tests {
             assert_eq!(None, AirVpn.plan(&pasted));
         }
 
+        /// The page counts every app's open AirVPN connections, from the account's sessions; unknown when AirVPN can't be
+        /// asked.
+        #[test]
+        fn airvpn_counts_every_apps_connections() {
+            let _held = offline();
+            let air = fake_air(&["Default"]);
+            let blob = air_sign_in(None).unwrap();
+            assert_eq!(Some(0), AirVpn.in_use(&blob));
+            air.lock().unwrap().sessions = 3;
+            assert_eq!(Some(3), AirVpn.in_use(&blob));
+            let api = |answer: fn() -> Result<String>| {
+                *airvpn::API_CALL.write().unwrap() = Arc::new(move |_, _, _| answer());
+            };
+            // AirVPN answers a refused key as HTTP 200 with an error: not known, never 0 in use; no plan line either.
+            api(|| {
+                Ok(r#"{"error":"Not authorized","user":{"login":"x","premium":true,"expiration_unix":1795348998},"sessions":[]}"#.into())
+            });
+            assert_eq!((None, None), (AirVpn.in_use(&blob), AirVpn.plan(&blob)));
+            api(|| Ok(r#"{"user":{"login":"x"},"result":"ok"}"#.into()));
+            assert_eq!(None, AirVpn.in_use(&blob));
+            api(|| Err(Error::Io("offline".into())));
+            assert_eq!(None, AirVpn.in_use(&blob));
+            // The device's own line needs no request, nor does a pasted config (it has no API key).
+            api(|| panic!("asked"));
+            assert_eq!(
+                "Its own device, unbraid, removed when you sign out. See all your devices in the AirVPN Client Area",
+                AirVpn.device(&blob).unwrap().line
+            );
+            assert_eq!(None, AirVpn.in_use(&signed(&AirVpn, &conf("10.164.20.6/32", 1637))));
+        }
+
+        /// An AirVPN generator's OpenVPN profile, reaching `remote`.
+        fn air_ovpn(remote: &str, tcp: bool) -> String {
+            let (proto, exit, wrap) = if tcp {
+                ("tcp", "", "<tls-crypt>")
+            } else {
+                ("udp", "explicit-exit-notify 5", "key-direction 1\n<tls-auth>")
+            };
+            let end = if tcp { "</tls-crypt>" } else { "</tls-auth>" };
+            let cert = "-----BEGIN CERTIFICATE-----\nMIIBhTCCASugAwIBAgIUQ1Q7fFb2Y9bqMUZkO9X0m2lC1c0wCgYIKoZIzj0EAwIw\n-----END CERTIFICATE-----";
+            format!(
+                "client\ndev tun\nremote {remote}\nproto {proto}\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nauth-nocache\nverb 3\n{exit}\nkeepalive 10 60\nreneg-sec 3600\npush-peer-info\nsetenv UV_IPV6 yes\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM:AES-256-CBC:AES-192-GCM:AES-192-CBC:AES-128-GCM:AES-128-CBC:CHACHA20-POLY1305\ndata-ciphers-fallback AES-256-CBC\nauth SHA512\n<ca>\n{cert}\n</ca>\n<cert>\n{cert}\n</cert>\n<key>\n-----BEGIN TEST KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAA\n-----END TEST KEY-----\n</key>\n{wrap}\n-----BEGIN OpenVPN Static key V1-----\n00000000000000000000000000000000\n-----END OpenVPN Static key V1-----\n{end}"
+            )
+        }
+
+        /// Where a server's profile says to connect: its entry, unless a test says otherwise.
+        type Remote = Arc<dyn Fn(&Entry, bool) -> String + Send + Sync>;
+
+        /// The fake AirVPN also makes OpenVPN profiles, for `remote`. The generator's last query for one is kept.
+        fn makes_profiles(remote: Remote) -> Arc<Mutex<IndexMap<String, String>>> {
+            let status = airvpn::parse(&fixture("providers/airvpn_status.json"), "").unwrap();
+            let (asked, real) = (Arc::new(Mutex::new(IndexMap::new())), airvpn::API_CALL.read().unwrap().clone());
+            let last = asked.clone();
+            *airvpn::API_CALL.write().unwrap() = Arc::new(move |service, key, query| {
+                let q: IndexMap<String, String> = query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                if service != "generator" || !q["protocols"].starts_with("openvpn") {
+                    return real(service, key, query);
+                }
+                let tcp = q["protocols"].contains("tcp");
+                let server = status.iter().find(|e| e.server_name.as_ref() == q.get("servers")).unwrap();
+                *last.lock().unwrap() = q;
+                Ok(air_ovpn(&remote(server, tcp), tcp))
+            });
+            asked
+        }
+
+        fn over(protocol: &str) -> Location {
+            Location { protocol: Some(protocol.into()), ..by_country("airvpn", "Netherlands") }
+        }
+
+        #[track_caller]
+        fn refused(text: &str, r: Result<Link>) -> Error {
+            let e = r.err().unwrap_or_else(|| panic!("connected, expected: {text}"));
+            assert!(e.to_string().contains(text), "{e}");
+            e
+        }
+
+        /// An OpenVPN route takes the server WireGuard would, with a profile the generator makes for this device; checked
+        /// to reach that server only.
+        #[test]
+        fn airvpn_open_vpn_routes_use_a_profile_made_for_the_device() {
+            let _held = offline();
+            let air = fake_air(&["Default"]);
+            let blob = air_sign_in(None).unwrap();
+            let real = airvpn::API_CALL.read().unwrap().clone();
+            let own: Remote = Arc::new(|e, tcp| format!("{} 443", e.ips[usize::from(tcp)]));
+            let asked = makes_profiles(own.clone());
+            let get = |k: &str| asked.lock().unwrap()[k].clone();
+            let profile = |l: Link| match l {
+                Link::Ovpn { server, profile } => (server, profile.config),
+                other => panic!("{other:?}"),
+            };
+            let (server, config) = profile(AirVpn.connect(&over("openvpn_tcp"), &blob).unwrap());
+            assert_eq!(
+                ["openvpn_3_tcp_443", &server.name, "unbraid"].map(String::from),
+                [get("protocols"), get("servers"), get("device")]
+            );
+            assert!(config.contains("<tls-crypt>") && server.country == "NL", "{server:?}");
+            let (_, config) = profile(AirVpn.connect(&over("openvpn_udp"), &blob).unwrap());
+            assert!(config.contains("<tls-auth>") && get("protocols") == "openvpn_1_udp_443");
+            // A device renamed on the website: the profile is asked for under its new name, found by its id.
+            air.lock().unwrap().last().name = "Renamed".into();
+            AirVpn.connect(&over("openvpn_udp"), &blob).unwrap();
+            assert_eq!("Renamed", get("device"));
+            // WireGuard stays as it was: no OpenVPN profile asked for.
+            asked.lock().unwrap().clear();
+            assert!(matches!(AirVpn.connect(&by_country("airvpn", "Netherlands"), &blob), Ok(Link::Wg { .. })));
+            // Automatic, asked directly, is WireGuard too: what it goes over to is settled per route.
+            assert!(matches!(AirVpn.connect(&over("auto"), &blob), Ok(Link::Wg { .. })));
+            assert!(asked.lock().unwrap().is_empty());
+
+            // A profile that would dial anything else is refused: another address, the other entry, another port or
+            // transport, a second remote.
+            type Says = fn(&Entry) -> String;
+            let wrong: [(&str, Says); 9] = [
+                ("openvpn_tcp", |_| "203.0.113.99 443".into()),
+                ("openvpn_tcp", |e| format!("{} 443", e.ips[0])),
+                ("openvpn_udp", |e| format!("{} 443", e.ips[1])),
+                ("openvpn_tcp", |e| format!("{} 443\nremote 203.0.113.99 443", e.ips[1])),
+                ("openvpn_tcp", |e| format!("{} 443\n--remote 203.0.113.99 443", e.ips[1])),
+                ("openvpn_tcp", |e| format!("{} 1194", e.ips[1])),
+                // No port given: OpenVPN would use 1194.
+                ("openvpn_tcp", |e| e.ips[1].clone()),
+                ("openvpn_tcp", |e| format!("{} 443 udp", e.ips[1])),
+                ("openvpn_udp", |e| format!("{} 443 tcp", e.ips[0])),
+            ];
+            for (protocol, remote) in wrong {
+                *airvpn::API_CALL.write().unwrap() = real.clone();
+                makes_profiles(Arc::new(move |e, _| remote(e)));
+                refused("doesn't match", AirVpn.connect(&over(protocol), &blob));
+            }
+            *airvpn::API_CALL.write().unwrap() = real.clone();
+            makes_profiles(Arc::new(|e, _| {
+                format!("{} 443\n<connection>\nremote 203.0.113.99 443\n</connection>", e.ips[1])
+            }));
+            refused("<connection> blocks aren't supported", AirVpn.connect(&over("openvpn_tcp"), &blob));
+
+            *airvpn::API_CALL.write().unwrap() = real.clone();
+            let devices = real.clone();
+            *airvpn::API_CALL.write().unwrap() =
+                Arc::new(
+                    move |s, k, q| {
+                        if s == "generator" { Ok(r#"{"error":"Server unknown"}"#.into()) } else { devices(s, k, q) }
+                    },
+                );
+            refused("couldn't answer", AirVpn.connect(&over("openvpn_tcp"), &blob));
+            assert!(matches!(
+                refused("doesn't offer", AirVpn.connect(&over("openvpn_xyz"), &blob)),
+                Error::Unsupported(_)
+            ));
+            // The device is gone: sign in again, no profile asked for. Its key only being renewed is no such thing.
+            *airvpn::API_CALL.write().unwrap() = real;
+            air.lock().unwrap().last().key = String::new();
+            let renewing = Account { renewing: 1, ..account(&blob).unwrap() };
+            assert!(matches!(
+                refused("still making", AirVpn.connect(&over("openvpn_udp"), &encode(&renewing).unwrap())),
+                Error::Fail(_)
+            ));
+            assert!(matches!(
+                refused("Sign in to AirVPN again", AirVpn.connect(&over("openvpn_udp"), &blob)),
+                Error::Auth { .. }
+            ));
+            // A pasted config has no API key: it says so, final (no cached tunnel stands in), and asks AirVPN nothing.
+            *airvpn::API_CALL.write().unwrap() = Arc::new(|_, _, _| panic!("asked"));
+            let pasted = signed(&AirVpn, &conf("10.164.20.6/32", 1637));
+            assert!(matches!(refused("API key", AirVpn.connect(&over("openvpn_udp"), &pasted)), Error::Unsupported(_)));
+        }
+
+        /// Only the status list can say a pinned server is gone: an older catalogue without it can't.
+        #[test]
+        fn airvpn_only_the_live_list_can_confirm_a_pin_was_removed() {
+            let _held = offline();
+            let blob = signed(&AirVpn, &conf("10.164.20.6/32", 1637));
+            let status = |name: &str| {
+                format!(
+                    r#"{{"servers":[{{"public_name":"{name}","country_name":"Finland","country_code":"fi","location":"Helsinki","ip_v4_in1":"203.0.113.2","health":"ok"}}]}}"#
+                )
+            };
+            let live = |name: &'static str| *airvpn::STATUS.write().unwrap() = Arc::new(move || Ok(status(name)));
+            let down = || *airvpn::STATUS.write().unwrap() = Arc::new(|| Err(Error::Io("offline".into())));
+            let older = |rows: Vec<Entry>| *airvpn::CATALOGUE.write().unwrap() = Arc::new(move || Ok(rows.clone()));
+            let row = airvpn::parse(&status("New"), EVIL_KEY).unwrap().remove(0);
+            let pin = Server {
+                name: "New".into(),
+                host: row.hostname.clone(),
+                ip: "203.0.113.1".into(),
+                ..Server::default()
+            };
+            let loc = Location { country: Some("Finland".into()), pinned: Some(pin.clone()), ..Location::of("airvpn") };
+            let bare = Location { pinned: Some(Server { ip: String::new(), ..pin }), ..loc.clone() };
+            let ip = |l: &Location| AirVpn.connect(l, &blob).map(|l| l.server().ip.clone());
+            down();
+            older(vec![Entry { server_name: Some("Older".into()), ..row.clone() }]);
+            assert_eq!("203.0.113.1", ip(&loc).unwrap());
+            assert!(is_io(&ip(&bare).unwrap_err()));
+            older(vec![row]);
+            assert_eq!("203.0.113.2", ip(&bare).unwrap());
+            assert_eq!("203.0.113.1", ip(&loc).unwrap());
+            live("New");
+            assert_eq!("203.0.113.2", ip(&loc).unwrap());
+            live("Older");
+            assert!(matches!(ip(&loc), Err(Error::NoLongerOffered(_))));
+        }
+
+        /// OpenVPN TCP checks the server's alternative entry: with only the catalogue (no entries), it says so instead of
+        /// guessing.
+        #[test]
+        fn airvpn_open_vpn_tcp_needs_the_status_list() {
+            let _held = offline();
+            fake_air(&["Default"]);
+            let blob = air_sign_in(None).unwrap();
+            *airvpn::STATUS.write().unwrap() = Arc::new(|| Err(Error::Io("offline".into())));
+            let listed = catalogue("airvpn");
+            *airvpn::CATALOGUE.write().unwrap() = Arc::new(move || Ok(listed.clone()));
+            refused("can't be read right now", AirVpn.connect(&over("openvpn_tcp"), &blob));
+        }
+
+        /// AirVPN's own week of delay and loss for a server, for Stats: gaps stay gaps; errors and odd names give nothing.
+        #[test]
+        fn airvpn_server_quality() {
+            let _held = offline();
+            let body = r#"{"name":"Chara","panels":{"ploss":{"unit":"percent","series":{"ploss":[[1,0],[2,0.4],[3,null]]}},
+                "rtt":{"unit":"ms","series":{"rtt":[[1,2.131],[2,4.0],[3,null],[4,1.8],[5,-1],[6]]}}},"result":"ok"}"#;
+            let q = airvpn::parse_quality(body).unwrap();
+            assert_eq!(
+                vec![false, false, true, false, true, true],
+                q.delay.iter().map(|v| v.is_nan()).collect::<Vec<_>>()
+            );
+            assert_eq!("Delay 2.6 ms on average (1.8 to 4), packet loss 0.2% (at most 0.4%)", q.line());
+            for none in [r#"{"error":"Unknown server"}"#, r#"{"panels":{}}"#, "<html>", "[]"] {
+                assert!(airvpn::parse_quality(none).is_none(), "{none}");
+            }
+
+            let asked = Arc::new(Mutex::new(vec![]));
+            let log = asked.clone();
+            *airvpn::HISTORY.write().unwrap() = Arc::new(move |name| {
+                log.lock().unwrap().push(name.to_string());
+                if name == "Chara" { Ok(body.into()) } else { Err(Error::Io("offline".into())) }
+            });
+            for odd in ["../x", "Chara&x=1", "", "C", "9Chara", "Chará", &"a".repeat(32)] {
+                assert!(AirVpn.quality(odd).is_none(), "{odd}");
+            }
+            assert!(AirVpn.quality("Chara").is_some() && AirVpn.quality("Chara").is_some());
+            assert!(AirVpn.quality("Aladfar").is_none() && AirVpn.quality("Aladfar").is_none());
+            // An answer is kept a while; no answer is asked for again.
+            assert_eq!(vec!["Chara", "Aladfar", "Aladfar"], *asked.lock().unwrap());
+        }
+
+        /// New keys for unbraid's own AirVPN device.
+        mod renewal {
+            use super::*;
+            use crate::model::{Route, Setup};
+            use crate::store::{Store, same_account};
+            use crate::wg_conf::valid_wg_key;
+
+            const DAY: i64 = 86_400_000;
+            const HOUR: i64 = 3_600_000;
+
+            fn read(blob: &str) -> Account {
+                account(blob).unwrap()
+            }
+
+            fn blob(a: &Account) -> String {
+                encode(a).unwrap()
+            }
+
+            /// A new sign-in's account, and when its key is 8 days old.
+            fn signed_in() -> (Account, i64) {
+                let a = read(&air_sign_in(None).unwrap());
+                let due = a.key_at + 8 * DAY;
+                (a, due)
+            }
+
+            fn rotate(a: &Account, days: Option<i64>, now: i64, finish_only: bool) -> (Result<bool>, Vec<Account>) {
+                let mut saved = vec![];
+                let r = AirVpn.rotate(&blob(a), days, now, finish_only, &mut |b| {
+                    saved.push(read(b));
+                    true
+                });
+                (r, saved)
+            }
+
+            #[track_caller]
+            fn fails(text: &str, r: Result<bool>) {
+                match r {
+                    Err(e) => assert!(e.to_string().contains(text), "{e}"),
+                    Ok(done) => panic!("{done}, expected: {text}"),
+                }
+            }
+
+            fn on_pause(f: impl Fn(u64) + Send + Sync + 'static) {
+                *airvpn::PAUSE.write().unwrap() = Arc::new(f);
+            }
+
+            fn seen(a: &Account) -> Account {
+                Account { renewal_key_seen: true, ..a.clone() }
+            }
+
+            /// A config with `address`, `private` and otherwise the account's own details.
+            fn made(address: &str, private: &str) -> String {
+                conf(address, 1637).replace(PRIV, private)
+            }
+
+            /// A replacement key and address, listed since `pending` was asked for.
+            fn replaced(air: &Mutex<Air>) -> (String, String) {
+                let mut air = air.lock().unwrap();
+                let d = air.last();
+                d.new_key();
+                d.ip = "10.171.20.5".into();
+                (d.key.clone(), d.private.clone())
+            }
+
+            /// Right after a renewal the generator may still serve the old key: not saved as new, the renewal stays open.
+            #[test]
+            fn airvpn_renewal_refuses_the_old_key() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (a, due) = signed_in();
+                air.lock().unwrap().stale = Some(a.private_key.clone());
+                let (r, saved) = rotate(&a, Some(7), due, false);
+                fails("older key", r);
+                let staged = Account { renewing: due, ..a.clone() };
+                assert_eq!(vec![staged.clone(), seen(&staged)], saved);
+                air.lock().unwrap().stale = None;
+                let (r, saved) = rotate(&seen(&staged), Some(7), due, true);
+                assert!(r.unwrap());
+                assert_eq!(1, saved.len());
+                let mut air = air.lock().unwrap();
+                assert_eq!((0, Some(air.last().key.clone())), (saved[0].renewing, saved[0].device_key.clone()));
+                assert!(!saved[0].renewal_key_seen && saved[0].private_key != a.private_key);
+                assert_eq!(1, air.renews);
+            }
+
+            /// Only unbraid's own device is renewed, when due; asked for once, finished where it stopped, dropped when
+            /// refused or lost.
+            #[test]
+            fn airvpn_renews_its_own_device_key() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (a, due) = signed_in();
+                let renews = || air.lock().unwrap().renews;
+                let offers =
+                    |a: &Account| AirVpn.options(&blob(a)).iter().any(|o| o.key == crate::providers::ROTATE_OPT);
+                assert!(a.key_at > 0 && offers(&a));
+                // Not due, never, and health rounds only finish.
+                for (days, now, finish) in
+                    [(Some(7), a.key_at + DAY, false), (None, a.key_at + 400 * DAY, false), (Some(7), due, true)]
+                {
+                    let (r, saved) = rotate(&a, days, now, finish);
+                    assert!(!r.unwrap() && saved.is_empty() && renews() == 0);
+                }
+                let (r, saved) = rotate(&a, Some(7), due, false);
+                assert!(r.unwrap());
+                assert_eq!((1, 3), (renews(), saved.len()));
+                let staged = Account { renewing: due, ..a.clone() };
+                assert_eq!([&staged, &seen(&staged)], [&saved[0], &saved[1]]);
+                assert!(!AirVpn.revoked(&blob(&saved[0])), "mid-renewal: not taken for a device renewed elsewhere");
+                let b = saved[2].clone();
+                let (key, ip) = {
+                    let mut air = air.lock().unwrap();
+                    (air.last().key.clone(), air.last().ip.clone())
+                };
+                assert_eq!(
+                    (Some(&key), &vec![format!("{ip}/32")], 0, due),
+                    (b.device_key.as_ref(), &b.address, b.renewing, b.key_at)
+                );
+                assert!(b.device_key != a.device_key && !b.renewal_key_seen && !AirVpn.revoked(&blob(&b)));
+
+                // Cut short after asking (AirVPN still lists the old key for a while): looked for, never asked again.
+                let asked = Account { renewing: due, ..b.clone() };
+                assert!(!AirVpn.revoked(&blob(&asked)));
+                let (r, saved) = rotate(&asked, None, due + 60_000, true);
+                fails("still making", r);
+                assert!(saved.is_empty() && renews() == 1);
+                // Still the old key an hour on: the request was lost, the old key stays.
+                let (r, saved) = rotate(&asked, None, due + 2 * HOUR, true);
+                assert!(!r.unwrap());
+                assert_eq!(vec![b.clone()], saved);
+                // The new key already there: fetched without asking again.
+                let (r, saved) = rotate(&staged, None, due, true);
+                assert!(r.unwrap() && renews() == 1);
+                assert_eq!((2, &seen(&staged), Some(&key)), (saved.len(), &saved[0], saved[1].device_key.as_ref()));
+                // Refused: kept until the list settles it; the old key still listed, the renewal is dropped an hour on.
+                air.lock().unwrap().refuse_renew = true;
+                let (r, saved) = rotate(&b, Some(7), b.key_at + 8 * DAY, false);
+                fails("didn't renew", r);
+                assert_eq!(vec![Account { renewing: b.key_at + 8 * DAY, ..b.clone() }], saved);
+                let (r, saved) = rotate(&saved[0], Some(7), b.key_at + 9 * DAY, true);
+                assert!(!r.unwrap());
+                assert_eq!(vec![b.clone()], saved);
+                // Renewed on the website: left alone, as the user is told to sign in again.
+                let (r, saved) = rotate(&a, Some(7), due, false);
+                assert!(!r.unwrap() && saved.is_empty() && AirVpn.revoked(&blob(&a)));
+                // Deleted on the website meanwhile: signed out, renewal or not.
+                air.lock().unwrap().last().status = "deleted".into();
+                assert!(AirVpn.revoked(&blob(&asked)));
+                air.lock().unwrap().devices.pop();
+                assert!(AirVpn.revoked(&blob(&asked)));
+                fails("device is gone", rotate(&asked, None, due, true).0);
+                // One of the user's own devices is never renewed.
+                let theirs = Account { own_device: false, ..a.clone() };
+                assert!(!rotate(&theirs, Some(1), a.key_at + 400 * DAY, false).0.unwrap());
+                assert!(!offers(&theirs));
+            }
+
+            #[test]
+            fn airvpn_renewal_retries_its_own_stale_generator_reply_within_the_same_start() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (outgoing, due) = signed_in();
+                let fresh_psk = wg_keys::generate().private;
+                {
+                    let mut air = air.lock().unwrap();
+                    air.calls.clear();
+                    air.stale = Some(outgoing.private_key.clone());
+                }
+                let waited = Arc::new(Mutex::new(vec![]));
+                let (behind, psk, waits) = (air.clone(), fresh_psk.clone(), waited.clone());
+                on_pause(move |ms| {
+                    let mut air = behind.lock().unwrap();
+                    if air.asked().iter().filter(|s| **s == "generator").count() == 1 {
+                        waits.lock().unwrap().push(ms);
+                        if air.stale.take().is_some() {
+                            let d = air.last();
+                            let conf = made(&format!("{}/32", d.ip), &d.private).replace(PSK, &psk);
+                            air.generated = Some(conf);
+                        }
+                    }
+                });
+                let (r, saved) = rotate(&outgoing, Some(7), due, false);
+                assert!(r.unwrap());
+                let mut air = air.lock().unwrap();
+                assert_eq!((1, 2), (air.renews, air.asked().iter().filter(|s| **s == "generator").count()));
+                assert_eq!(vec![2_000], *waited.lock().unwrap());
+                let staged = Account { renewing: due, ..outgoing.clone() };
+                assert_eq!((3, &staged, &seen(&staged)), (saved.len(), &saved[0], &saved[1]));
+                let (d, new) = (air.last(), &saved[2]);
+                assert!(outgoing.private_key != d.private && outgoing.address != new.address);
+                assert_eq!(
+                    (&d.private, Some(&fresh_psk), Some(&d.key)),
+                    (&new.private_key, new.preshared_key.as_ref(), new.device_key.as_ref())
+                );
+                assert_eq!((vec![format!("{}/32", d.ip)], 0, due), (new.address.clone(), new.renewing, new.key_at));
+            }
+
+            #[test]
+            fn airvpn_renewal_retries_a_complete_outgoing_config_without_saving_it() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (outgoing, due) = signed_in();
+                let pending = Account { renewing: due, ..outgoing.clone() };
+                let (key, _) = replaced(&air);
+                {
+                    let mut air = air.lock().unwrap();
+                    air.generated = Some(made(&outgoing.address[0], &outgoing.private_key));
+                    air.calls.clear();
+                }
+                let behind = air.clone();
+                on_pause(move |ms| {
+                    assert_eq!(2_000, ms);
+                    behind.lock().unwrap().generated = None;
+                });
+                let (r, saved) = rotate(&pending, Some(7), due, false);
+                assert!(r.unwrap());
+                let air = air.lock().unwrap();
+                assert_eq!((vec!["devices", "generator", "devices", "generator"], 0), (air.asked(), air.renews));
+                assert_eq!((2, &seen(&pending)), (saved.len(), &saved[0]));
+                assert_eq!(
+                    (Some(key), vec!["10.171.20.5/32".to_string()]),
+                    (saved[1].device_key.clone(), saved[1].address.clone())
+                );
+                assert_eq!((0, false), (saved[1].renewing, saved[1].renewal_key_seen));
+            }
+
+            /// Once in a health round, twice at a start; at its last look not once more.
+            #[test]
+            fn airvpn_generator_lag_is_bounded_in_starts_and_health_checks() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (outgoing, due) = signed_in();
+                let pending = Account { renewing: due, ..outgoing.clone() };
+                replaced(&air);
+                air.lock().unwrap().stale = Some(outgoing.private_key.clone());
+                let pauses = Arc::new(Mutex::new(0));
+                let counted = pauses.clone();
+                on_pause(move |_| *counted.lock().unwrap() += 1);
+                for (finish_only, looks) in [(true, 1), (false, 2)] {
+                    air.lock().unwrap().calls.clear();
+                    *pauses.lock().unwrap() = 0;
+                    let (r, saved) = rotate(&pending, Some(7), due, finish_only);
+                    fails("older key", r);
+                    assert_eq!(vec![seen(&pending)], saved);
+                    assert_eq!(["devices", "generator"].repeat(looks), air.lock().unwrap().asked());
+                    assert_eq!((looks - 1, 0), (*pauses.lock().unwrap(), air.lock().unwrap().renews));
+                }
+                {
+                    let mut air = air.lock().unwrap();
+                    let ready_at = air.lists + 11;
+                    (air.last().status, air.last().ready_at) = ("create".into(), ready_at);
+                    air.calls.clear();
+                }
+                *pauses.lock().unwrap() = 0;
+                let (r, saved) = rotate(&pending, Some(7), due, false);
+                fails("older key", r);
+                assert_eq!(vec![seen(&pending)], saved);
+                let mut asked = vec!["devices"; 11];
+                asked.push("generator");
+                assert_eq!((asked, 10), (air.lock().unwrap().asked(), *pauses.lock().unwrap()));
+            }
+
+            #[test]
+            fn airvpn_generator_lag_prevents_expiring_pending_on_a_regressed_list() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (outgoing, due) = signed_in();
+                replaced(&air);
+                {
+                    let mut air = air.lock().unwrap();
+                    air.stale = Some(outgoing.private_key.clone());
+                    air.calls.clear();
+                }
+                let (behind, old) = (air.clone(), outgoing.clone());
+                on_pause(move |_| {
+                    let mut air = behind.lock().unwrap();
+                    air.last().key = old.device_key.clone().unwrap();
+                    air.last().ip = old.address[0].replace("/32", "");
+                });
+                let pending = Account { renewing: due, ..outgoing.clone() };
+                let (r, saved) = rotate(&pending, Some(7), due + 2 * HOUR, false);
+                fails("older key", r);
+                assert_eq!(vec![seen(&pending)], saved);
+                assert_eq!(vec!["devices", "generator", "devices"], air.lock().unwrap().asked());
+                assert_eq!(0, air.lock().unwrap().renews);
+            }
+
+            #[test]
+            fn airvpn_renewal_does_not_retry_unrelated_generator_failures() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (outgoing, due) = signed_in();
+                let shared = "2001:db8::1/128";
+                let mut pending = Account { renewing: due, ..outgoing.clone() };
+                pending.address.push(shared.into());
+                let (key, private) = replaced(&air);
+                let first = air.lock().unwrap().devices[0].private.clone();
+                on_pause(|_| panic!("only the outgoing key's own config is waited out"));
+                let (old, old_at) = (&outgoing.private_key, &outgoing.address[0]);
+                for (reply, error) in [
+                    (made("10.171.20.5/32", &first), "older key"),
+                    (made(&format!("10.171.20.99/32, {shared}"), old), "another device"),
+                    (made(old_at, old).replace(ACCOUNT_KEY, &key), "another device"),
+                    (made(old_at, old).replace(PSK, &key), "another device"),
+                    (made(old_at, &private), "another device"),
+                    (made("10.171.20.5/32", old).replace(PSK, "bad"), "Invalid PresharedKey"),
+                    (r#"{"error":"Not authorized"}"#.into(), "API key"),
+                ] {
+                    {
+                        let mut air = air.lock().unwrap();
+                        air.generated = Some(reply);
+                        air.calls.clear();
+                    }
+                    let (r, saved) = rotate(&pending, Some(7), due, false);
+                    fails(error, r);
+                    assert_eq!(vec![seen(&pending)], saved);
+                    assert_eq!(vec!["devices", "generator"], air.lock().unwrap().asked());
+                }
+                assert_eq!(0, air.lock().unwrap().renews);
+            }
+
+            /// A renewal waits for the new address; a new sign-in can do without one listed.
+            #[test]
+            fn airvpn_renewal_needs_a_usable_listed_ipv4_even_with_the_new_key() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (outgoing, due) = signed_in();
+                let pending = Account { renewing: due, ..outgoing.clone() };
+                let (_, private) = replaced(&air);
+                air.lock().unwrap().generated = Some(made(&outgoing.address[0], &private));
+                for ip in ["", "10.171.999.1", "0.0.0.0"] {
+                    air.lock().unwrap().last().ip = ip.into();
+                    let (r, saved) = rotate(&pending, None, due, true);
+                    fails("hasn't listed the new IPv4 address", r);
+                    assert_eq!(vec![seen(&pending)], saved);
+                }
+
+                let air = fake_air(&["Default"]);
+                {
+                    let mut air = air.lock().unwrap();
+                    air.refuse_add = true;
+                    air.last().ip = String::new();
+                    air.generated = Some(made("10.171.9.1/32", &air.devices[0].private));
+                }
+                let a = read(&air_sign_in(None).unwrap());
+                assert_eq!(
+                    (Some(air.lock().unwrap().last().key.clone()), vec!["10.171.9.1/32".to_string()]),
+                    (a.device_key, a.address)
+                );
+            }
+
+            /// Neither a device still being made, nor a key that isn't one (or the same one spelled otherwise), is a new
+            /// key; nor is it the old one, which would drop the renewal.
+            #[test]
+            fn airvpn_ignores_keys_that_are_no_new_key() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (outgoing, due) = signed_in();
+                let pending = Account { renewing: due, ..outgoing.clone() };
+                let old = outgoing.device_key.clone().unwrap();
+                let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                // An unused bit of its last letter set.
+                let last = letters.find(&old[42..43]).unwrap() | 1;
+                let alias = format!("{}{}=", &old[..42], &letters[last..=last]);
+                assert!(alias != old && valid_wg_key(&alias));
+                let (new, _) = replaced(&air);
+                for (status, key) in [
+                    ("create", new.as_str()),
+                    ("ready", "bad-key"),
+                    ("ready", ""),
+                    ("ready", &alias),
+                    ("ready", EVIL_KEY),
+                ] {
+                    {
+                        let mut air = air.lock().unwrap();
+                        let d = air.last();
+                        (d.status, d.key, d.ready_at) = (status.into(), key.into(), usize::MAX);
+                        air.calls.clear();
+                    }
+                    let (r, saved) = rotate(&pending, None, due + 2 * HOUR, true);
+                    fails("still making the new key", r);
+                    assert!(saved.is_empty(), "{status} {key}");
+                    assert_eq!(vec!["devices"], air.lock().unwrap().asked());
+                }
+                air.lock().unwrap().last().key = old;
+                let (r, saved) = rotate(&pending, None, due + 2 * HOUR, true);
+                assert!(!r.unwrap());
+                assert_eq!(vec![outgoing], saved);
+            }
+
+            fn store(dir: &std::path::Path) -> Arc<Store> {
+                Store::new(dir, Box::new(|_| Ok([7; 32])))
+            }
+
+            fn kept(s: &Store) -> Account {
+                read(&s.current_accounts()["airvpn"])
+            }
+
+            /// A health round, on what is saved.
+            fn round(s: &Store, now: i64) -> Result<bool> {
+                let mut held = s.current_accounts()["airvpn"].clone();
+                AirVpn.rotate(&held.clone(), None, now, true, &mut |b| {
+                    let ok = s.replace_account("airvpn", &held, b);
+                    held = b.into();
+                    ok
+                })
+            }
+
+            #[test]
+            fn airvpn_observed_key_survives_reopened_health_rounds_past_lost_until_promotion() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (outgoing, due) = signed_in();
+                let pending = Account { renewing: due, ..outgoing.clone() };
+                let dir = tempfile::tempdir().unwrap();
+                assert!(store(dir.path()).account("airvpn", Some(&blob(&pending))));
+                let (key, private) = replaced(&air);
+                air.lock().unwrap().stale = Some(outgoing.private_key.clone());
+                fails("older key", round(&store(dir.path()), due));
+                assert_eq!(seen(&pending), kept(&store(dir.path())));
+
+                // The list shows the old key again: past the hour, but a new one was seen.
+                let list = |key: &str, ip: &str| {
+                    let mut air = air.lock().unwrap();
+                    (air.last().key, air.last().ip) = (key.into(), ip.into());
+                };
+                list(outgoing.device_key.as_ref().unwrap(), &outgoing.address[0].replace("/32", ""));
+                fails("still making the new key", round(&store(dir.path()), due + 2 * HOUR));
+                assert_eq!(seen(&pending), kept(&store(dir.path())));
+
+                list(&key, "10.171.20.5");
+                air.lock().unwrap().stale = None;
+                assert!(round(&store(dir.path()), due + 2 * HOUR).unwrap());
+                let new = kept(&store(dir.path()));
+                assert_eq!(
+                    (private, Some(key), vec!["10.171.20.5/32".to_string()]),
+                    (new.private_key, new.device_key, new.address)
+                );
+                assert_eq!((due + 2 * HOUR, 0, false), (new.key_at, new.renewing, new.renewal_key_seen));
+                assert_eq!(0, air.lock().unwrap().renews);
+            }
+
+            /// Signed out while a renewal runs: nothing more is asked, and the account isn't brought back.
+            #[test]
+            fn airvpn_renewal_stops_when_any_account_save_finds_another() {
+                let _held = offline();
+                for lose_at in 1..=3 {
+                    let air = fake_air(&["Default"]);
+                    let (outgoing, due) = signed_in();
+                    let dir = tempfile::tempdir().unwrap();
+                    let s = store(dir.path());
+                    let mut expect = blob(&outgoing);
+                    assert!(s.account("airvpn", Some(&expect)));
+                    air.lock().unwrap().calls.clear();
+                    let (mut saves, mut at_loss) = (0, 0);
+                    let r = AirVpn.rotate(&blob(&outgoing), Some(7), due, false, &mut |b| {
+                        saves += 1;
+                        if saves == lose_at {
+                            s.account("airvpn", None);
+                            at_loss = air.lock().unwrap().calls.len();
+                        }
+                        let ok = s.replace_account("airvpn", &expect, b);
+                        expect = b.into();
+                        ok
+                    });
+                    assert!(!r.unwrap());
+                    assert!(s.current_accounts().is_empty() && store(dir.path()).current_accounts().is_empty());
+                    let air = air.lock().unwrap();
+                    assert_eq!((lose_at, at_loss), (saves, air.calls.len()));
+                    assert_eq!(
+                        (usize::from(lose_at > 1), usize::from(lose_at == 3)),
+                        (air.renews, air.asked().iter().filter(|s| **s == "generator").count())
+                    );
+                }
+            }
+
+            /// Only providers a route uses, as their page says; finished in a health round; never beside a sign-in.
+            #[test]
+            fn due_keys_are_replaced_for_the_providers_in_use() {
+                let _held = offline();
+                let air = fake_air(&["Default"]);
+                let (a, due) = signed_in();
+                let dir = tempfile::tempdir().unwrap();
+                let s = store(dir.path());
+                assert!(s.account("airvpn", Some(&blob(&a))));
+                let renews = || air.lock().unwrap().renews;
+                let setup = |provider: &str, rotate: &str| {
+                    let r = Route::new("a", by_country(provider, "Netherlands"));
+                    let opts = IndexMap::from([(
+                        "airvpn".to_string(),
+                        IndexMap::from([("rotate".to_string(), rotate.to_string())]),
+                    )]);
+                    Setup { default_route: r.id.clone(), routes: vec![r], opts, ..Setup::default() }
+                };
+                for idle in [
+                    setup("mullvad", "7"),
+                    setup("airvpn", "off"),
+                    setup("airvpn", "0"),
+                    Setup { opts: Default::default(), ..setup("airvpn", "7") },
+                ] {
+                    crate::rotation::run(&s, &idle, due, false);
+                }
+                {
+                    let turn = crate::rotation::turn("airvpn");
+                    let _signing_in = turn.lock().unwrap();
+                    crate::rotation::run(&s, &setup("airvpn", "7"), due, false);
+                }
+                crate::rotation::run(&s, &setup("airvpn", "7"), due, true);
+                assert_eq!((0, a.clone()), (renews(), kept(&s)));
+
+                // A sign-in that panicked is no sign-in under way.
+                let turn = crate::rotation::turn("airvpn");
+                let crashed = std::thread::spawn({
+                    let turn = turn.clone();
+                    move || {
+                        let _signing_in = turn.lock();
+                        panic!("on purpose");
+                    }
+                });
+                assert!(crashed.join().is_err() && turn.is_poisoned());
+                // AirVPN takes longer than the start waits: a health round finishes it.
+                air.lock().unwrap().stale = Some(a.private_key.clone());
+                crate::rotation::run(&s, &setup("airvpn", "7"), due, false);
+                turn.clear_poison();
+                assert_eq!((1, due), (renews(), kept(&s).renewing));
+                assert!(
+                    same_account("airvpn", Some(&blob(&a)), s.current_accounts().get("airvpn")),
+                    "still its tunnels"
+                );
+                air.lock().unwrap().stale = None;
+                crate::rotation::run(&s, &setup("airvpn", "7"), due, true);
+                let new = kept(&s);
+                assert!(renews() == 1 && new.renewing == 0 && new.private_key != a.private_key);
+                assert!(!same_account("airvpn", Some(&blob(&a)), s.current_accounts().get("airvpn")));
+                let at = crate::providers::SIGNED_IN_AT.lock().unwrap().remove("airvpn");
+                assert!(at.is_some_and(|t| crate::clock::elapsed_realtime() - t < 60_000));
+            }
+        }
+
         #[test]
         fn airvpn_plan_comes_from_the_account() {
             let _held = offline();
@@ -1257,7 +2223,8 @@ mod tests {
             assert_eq!("No active plan", plans::line(None, now));
         }
 
-        /// Both ports, the account's first; both entries from AirVPN's list, none from the catalogue's.
+        /// Every port, the account's first; both entries from AirVPN's list, none from the catalogue's; 51820 on the
+        /// second entry only.
         #[test]
         fn airvpn_tunnels_carry_ports_and_entries() {
             let _held = offline();
@@ -1269,8 +2236,8 @@ mod tests {
                 || Ok(entries.clone()),
             )
             .unwrap();
-            let Link::Wg { server, ports, entries: at, .. } = &l else { panic!("not WireGuard") };
-            assert_eq!(&vec![1637, 47107], ports);
+            let Link::Wg { server, ports, entries: at, port_entry, .. } = &l else { panic!("not WireGuard") };
+            assert_eq!((&vec![1637, 47107, 51820], &BTreeMap::from([(51820, 2)])), (ports, port_entry));
             let e = entries.iter().find(|e| e.ipv4() == Some(server.ip.as_str())).unwrap();
             assert_eq!(&e.ips, at);
             assert!(at.len() == 2 && at[0] == server.ip && at[1] != server.ip);
@@ -1282,13 +2249,14 @@ mod tests {
             )
             .unwrap();
             let Link::Wg { ports, .. } = &other else { panic!("not WireGuard") };
-            assert_eq!(&vec![47107, 1637], ports);
+            assert_eq!(&vec![47107, 1637, 51820], ports);
             *airvpn::CATALOGUE.write().unwrap() =
                 Arc::new(|| catalog::parse(&fixture("catalog/catalog_airvpn.json"), "wireguard"));
             let unlisted =
                 AirVpn.connect(&Location::of("airvpn"), &signed(&AirVpn, &conf("10.164.20.6/32", 1637))).unwrap();
-            let Link::Wg { entries: none, .. } = &unlisted else { panic!("not WireGuard") };
+            let Link::Wg { ports, entries: none, port_entry, .. } = &unlisted else { panic!("not WireGuard") };
             assert!(none.is_empty());
+            assert_eq!((&vec![1637, 47107, 51820], &BTreeMap::from([(51820, 2)])), (ports, port_entry));
         }
 
         #[test]
@@ -1312,12 +2280,14 @@ mod tests {
             assert!(!Surfshark.trusts(&good, &blob));
             *surfshark::SNAPSHOT.write().unwrap() = Snapshot::memory(Some(&live_body()));
             assert!(Surfshark.trusts(&good, &blob));
-            let Link::Wg { server, peer: p, ports, entries } = good else { panic!("not WireGuard") };
+            let Link::Wg { server, peer: p, ports, entries, port_entry, ways } = good else { panic!("not WireGuard") };
             let swapped = Link::Wg {
                 server: Server { public_key: EVIL_KEY.into(), ..server },
                 peer: WgPeer { public_key: EVIL_KEY.into(), ..p },
                 ports,
                 entries,
+                port_entry,
+                ways,
             };
             assert!(!Surfshark.trusts(&swapped, &blob));
         }
@@ -1330,14 +2300,20 @@ mod tests {
             let l =
                 link(&AirVpn, &by_country("airvpn", &place), &account(&blob).unwrap(), || Ok(entries.clone())).unwrap();
             assert!(AirVpn.trusts(&l, &blob));
-            let Link::Wg { server, peer: p, ports, entries: at } = l else { panic!("not WireGuard") };
+            let kept = l.clone();
+            let Link::Wg { server, peer: p, ports, entries: at, port_entry, ways } = l else { panic!("not WireGuard") };
             let old = Link::Wg {
                 server: Server { public_key: EVIL_KEY.into(), ..server.clone() },
                 peer: WgPeer { public_key: EVIL_KEY.into(), ..p },
                 ports,
                 entries: at,
+                port_entry,
+                ways,
             };
             assert!(!AirVpn.trusts(&old, &blob));
+            // Nor one with an earlier key of the account's own.
+            let renewed = Account { private_key: PSK.into(), ..account(&blob).unwrap() };
+            assert!(!AirVpn.trusts(&kept, &encode(&renewed).unwrap()));
             // A pinned server whose saved key is the catalogue's still connects with the account key.
             let pinned = Location {
                 pinned: Some(Server { public_key: EVIL_KEY.into(), ..server }),

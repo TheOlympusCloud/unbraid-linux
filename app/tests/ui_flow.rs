@@ -1,7 +1,8 @@
 //! The screens as a person first meets them, in the app's own window, headless and clicked through: the welcome,
 //! sign-in, then Routes, Apps, Stats, Settings and the location picker of a set-up app; the smallest window; the
-//! tray's profile switch. Each step leaves a shot in `target/screenshots/flow-*.png`, to set beside the approved ones
-//! (the earlier app's `UiFlowTest` took them). The data folder is a temporary one, and there is no engine.
+//! tray's profile switch; settings that can't be opened. Each step leaves a shot in `target/screenshots/flow-*.png`, to
+//! set beside the approved ones (the earlier app's `UiFlowTest` took them). The data folder is a temporary one, and
+//! there is no engine.
 
 mod common;
 
@@ -16,9 +17,13 @@ use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, Model, SharedString};
 use unbraid::desktop_settings::{self as ds, Theme};
 use unbraid::limits::LIMIT_OPT;
-use unbraid::model::{City, Country, DIRECT, Location, Profile, Route, Setup, VERSION, WgPeer};
-use unbraid::window::{self, AppWindow, AppsPage, Ink, PickerPage, SettingsPage, SignInPage, StatsPage, Win};
-use unbraid::{app, paths, stats, tray, ui};
+use unbraid::model::{BLOCK, City, Country, DIRECT, Location, Profile, Route, Setup, VERSION, WgPeer};
+use unbraid::store::Trouble;
+use unbraid::window::{
+    self, AppWindow, AppsPage, BackupPage, ImporterPage, Ink, PickerPage, RecoveryPage, SettingsPage, SignInPage,
+    StatsPage, WebsitesPage, Win,
+};
+use unbraid::{app, backup, paths, stats, tray, ui};
 
 const KEY: &str = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=";
 /// The welcome's Get started, on its last page at 1280 × 800.
@@ -134,7 +139,7 @@ fn executable(p: &Path) {
 
 /// The flows share one app, as the approved ones did, in their order: each waits for the ones before it that this run
 /// started (one left out by a filter never starts, and isn't waited for).
-static TURNS: Mutex<([bool; 4], [bool; 4])> = Mutex::new(([false; 4], [false; 4]));
+static TURNS: Mutex<([bool; 9], [bool; 9])> = Mutex::new(([false; 9], [false; 9]));
 static TURNED: Condvar = Condvar::new();
 
 struct Turn(usize);
@@ -237,13 +242,22 @@ fn a_welcome_and_sign_in() {
     win.w.set_intro_on(true);
     win.hide();
     assert!(!win.w.get_intro_on(), "hiding the window ends the introduction");
+    assert!(!*win.ui.shown.borrow());
     win.show();
+    assert!(*win.ui.shown.borrow(), "the model knows the window is open");
     click(&win.w, 873.0, 738.0); // Next
     shot(&win, "2-welcome-routes", 1280, 800);
     click(&win.w, 873.0, 736.0); // Next
+    shot(&win, "2-welcome-updates", 1280, 800);
+    click(&win.w, 600.0, 462.0); // Don't check: the app is a real one here, and would ask GitHub
+    shoot(&win.w, 1280, 800, Duration::from_millis(500));
+    click(&win.w, 873.0, 736.0); // Next
     shot(&win, "3-welcome-start", 1280, 800);
+    assert!(!app::store().updates.state().asked, "an answer counts only once the welcome is done");
     click(&win.w, START.0, START.1); // Get started, with nothing to tick
     wait_until(&win, "sign-in", |w| w.w.get_stage() == 1);
+    let updates = app::store().updates.state();
+    assert_eq!((true, false), (updates.asked, updates.enabled), "no checking for updates, as chosen");
     let page = SignInPage::get(&win.w);
     assert!(
         [page.get_overline(), page.get_title(), page.get_sub()].iter().any(|t| t.contains("Choose your VPN")),
@@ -274,7 +288,7 @@ fn week_of_traffic(s: &Setup) {
         let r = route(id);
         db.execute(
             "INSERT OR REPLACE INTO exit VALUES(?,?,?,?,?)",
-            rusqlite::params![stats::id_of(r), r.code(), r.name(), r.hue, r.source()],
+            rusqlite::params![stats::id_in(&r.id, s), r.code(), r.name(), r.hue, r.source()],
         )
         .unwrap();
     }
@@ -294,7 +308,7 @@ fn week_of_traffic(s: &Setup) {
             ("discord", "it", 2e6, 9e6),
             ("signal-desktop", "nl", 1e6, 3e6),
         ] {
-            let exit = stats::id_of(route(exit));
+            let exit = stats::id_in(exit, s);
             let (up, down) = ((up * w) as i64, (down * w) as i64);
             let e = hourly.entry((stats::hour_of(at), exit.clone())).or_default();
             (e.0, e.1) = (e.0 + up, e.1 + down);
@@ -469,6 +483,11 @@ fn b_screens_of_a_set_up_app() {
     wait_until(&win, "the hub", |w| {
         StatsPage::get(&w.w).get_loaded() && StatsPage::get(&w.w).get_hub().apps.row_count() > 0
     });
+    // Its statistics are from before they held websites: it asks, and the answer is kept.
+    assert!(!StatsPage::get(w).get_ask_sites().is_empty());
+    StatsPage::get(w).invoke_sites_answered(false);
+    wait_until(&win, "the question gone", |w| StatsPage::get(&w.w).get_ask_sites().is_empty());
+    assert_eq!((true, Some(false)), (app::store().current().prefs.stats, app::store().current().prefs.stats_sites));
     shot(&win, "7-stats", 1280, 800);
     // A tile opens its section, at a reading width; Back returns to the overview.
     StatsPage::get(w).invoke_go("usage".into());
@@ -599,7 +618,7 @@ fn d_tray_profile_switch() {
     assert!(ui.use_profile_outside("Travel"));
     assert_eq!(Some("Travel"), ui.viewing.borrow().as_deref());
     ui.view(None);
-    ui.use_profile("Solo"); // NordVPN: the Netherlands only, within 1
+    ui.use_profile("Solo", None); // NordVPN: the Netherlands only, within 1
     assert_eq!(Some("Solo"), app::store().current().profile.as_deref());
     assert!(ui.use_profile_outside("Home"));
     assert!(ui.limit_ask.borrow().is_some()); // and the United States: over 1
@@ -627,6 +646,9 @@ fn d_tray_profile_switch() {
     unbraid::window::TourPage::get(&win.w).invoke_next();
     unbraid::window::TourPage::get(&win.w).invoke_next();
     unbraid::window::TourPage::get(&win.w).invoke_next();
+    assert_eq!(1, win.w.get_tab(), "Websites is on Apps");
+    shot(&win, "tour-websites", 1280, 800);
+    unbraid::window::TourPage::get(&win.w).invoke_next();
     unbraid::window::TourPage::get(&win.w).invoke_next();
     assert_eq!(3, win.w.get_tab(), "Connections is in Settings");
     shot(&win, "tour-connections", 1280, 800);
@@ -649,4 +671,406 @@ fn d_tray_profile_switch() {
     SettingsPage::get(&win.w).invoke_stats_consent();
     win.w.invoke_stats_consent_answered(true);
     assert!(app::store().current().prefs.stats);
+}
+
+/// The websites, beside the apps: one added by its address, a list read, blocked and undone, one on a route that is gone.
+#[test]
+fn e_websites_beside_the_apps() {
+    let _turn = turn(4);
+    let win = open();
+    let w = &win.w;
+    let page = WebsitesPage::get(w);
+    let on = |name: &str| app::store().current().sites.get(name).cloned();
+    edit(|s| {
+        s.sites = [
+            ("bank.example", DIRECT),
+            ("ads.example", BLOCK),
+            ("xn--bcher-kva.example", "us"),
+            ("nas.local", "it"),
+            ("video.example", "it"),
+        ]
+        .map(|(n, r)| (n.to_string(), r.to_string()))
+        .into_iter()
+        .collect();
+    });
+    w.invoke_page_clicked(1);
+    AppsPage::get(w).invoke_show_list(true);
+    page.invoke_select("nas.local".into());
+    assert_eq!(5, page.get_rows().row_count());
+    assert_eq!("5 websites · 1 not applied", page.get_counts().as_str());
+    assert!(page.get_detail().why.starts_with("Not applied now: your network answers this name"));
+    shot(&win, "12-websites", 1280, 800);
+    // Ctrl+F: the websites' own search, which finds a name as people read it; Down goes on into the list.
+    ctrl(w, "f");
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    for c in "büch".chars() {
+        press(w, c);
+    }
+    assert_eq!(1, page.get_rows().row_count());
+    press(w, Key::DownArrow);
+    assert_eq!("xn--bcher-kva.example", page.get_selected().as_str());
+    page.invoke_search("".into());
+
+    // Add: a pasted link is read as its website; what can't be one says why, and Enter does nothing then.
+    page.invoke_open("add".into());
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    for c in "co.uk".chars() {
+        press(w, c);
+    }
+    assert!(page.get_add().bad && !page.get_add().ready, "{}", page.get_add().hint);
+    press(w, Key::Return);
+    assert_eq!("add", page.get_dialog().as_str());
+    for _ in 0..5 {
+        press(w, Key::Backspace);
+    }
+    for c in "https://www.shop.example/sale".chars() {
+        press(w, c);
+    }
+    assert_eq!("Covers shop.example and every name under it", page.get_add().hint.as_str());
+    page.invoke_pick("direct".into());
+    shot(&win, "12-websites-add", 1280, 800);
+    shot(&win, "12-websites-add-smallest", 880, 600);
+    press(w, Key::Return);
+    assert_eq!("", page.get_dialog().as_str());
+    assert_eq!(Some(DIRECT.to_string()), on("shop.example"));
+    assert_eq!("shop.example", page.get_selected().as_str(), "it shows what was added");
+    page.invoke_open("add".into());
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    press(w, Key::Escape);
+    assert_eq!("", page.get_dialog().as_str(), "Esc closes it");
+    // The window's keys have the focus back.
+    ctrl(w, "1");
+    assert_eq!(0, w.get_tab());
+    ctrl(w, "2");
+    page.invoke_assign("shop.example".into(), "us".into());
+    assert_eq!(Some("us".to_string()), on("shop.example"));
+    page.invoke_remove("shop.example".into());
+    assert_eq!(None, on("shop.example"));
+
+    // Import: what the list adds, and what it skips and why; blocked at once, undone at once.
+    page.invoke_open("import".into());
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    let list = "# ads\n0.0.0.0 track.example www.track.example\npixel.example\nbank.example\n||x.example^\n1.2.3.4\nco.uk\nlocalhost";
+    page.invoke_listed(list.into());
+    assert!(!page.get_import().ready, "not before it is read");
+    wait_until(&win, "the list", |w| WebsitesPage::get(&w.w).get_import().ready);
+    assert_eq!("2 websites will be blocked · 1 already listed · 4 skipped", page.get_import().counts.as_str());
+    assert_eq!(("Block 2 websites", 3), (page.get_import().confirm.as_str(), page.get_import().skipped.row_count()));
+    shot(&win, "12-websites-import", 1280, 800);
+    shot(&win, "12-websites-import-smallest", 880, 600);
+    page.invoke_block_listed();
+    assert_eq!(("", "2 websites blocked"), (page.get_dialog().as_str(), page.get_undo().as_str()));
+    assert_eq!(Some(BLOCK.to_string()), on("track.example"));
+    shot(&win, "12-websites-undo", 1280, 800);
+    page.invoke_undo_import();
+    assert_eq!((None, None), (on("track.example"), on("pixel.example")));
+    assert_eq!(Some(DIRECT.to_string()), on("bank.example"));
+    wait_until(&win, "Undo to go", |w| WebsitesPage::get(&w.w).get_undo().is_empty());
+
+    // A website whose route is gone is blocked: its row, the panel and Routes say so, and Routes removes it.
+    edit(|s| {
+        s.sites.insert("video.example".into(), "gone".into());
+    });
+    page.invoke_select("video.example".into());
+    assert!(page.get_rows().iter().any(|r| r.name == "video.example" && r.bad));
+    shot(&win, "12-websites-missing", 1280, 800);
+    SettingsPage::get(w).invoke_set_theme("Light".into());
+    wait_until(&win, "light", |w| Ink::get(&w.w).get_light());
+    shot(&win, "12-websites-light", 1280, 800);
+    shot(&win, "12-websites-smallest-light", 880, 600);
+    w.invoke_page_clicked(0);
+    shot(&win, "12-routes-websites-light", 1280, 800);
+    SettingsPage::get(w).invoke_set_theme("Dark".into());
+    wait_until(&win, "dark", |w| !Ink::get(&w.w).get_light());
+    let routes = unbraid::window::RoutesPage::get(w);
+    shot(&win, "12-routes-websites", 1280, 800);
+    assert!(routes.get_missing_sites().starts_with("1 website is on a route that no longer exists"));
+    routes.invoke_remove_missing_sites();
+    assert_eq!(None, on("video.example"));
+    wait_until(&win, "the notice to go", |w| unbraid::window::RoutesPage::get(&w.w).get_missing_sites().is_empty());
+    // Routes' way to the apps shows the apps, not the websites left there.
+    routes.invoke_assign_in_apps();
+    assert!(w.get_tab() == 1 && !AppsPage::get(w).get_websites());
+}
+
+/// As many websites as a profile holds can be pasted, blocked, searched and scrolled. How long each took is printed
+/// (`--nocapture`).
+#[test]
+fn f_five_thousand_websites() {
+    let _turn = turn(5);
+    let win = open();
+    let w = &win.w;
+    let page = WebsitesPage::get(w);
+    edit(|s| s.sites.clear());
+    w.invoke_page_clicked(1);
+    AppsPage::get(w).invoke_show_list(true);
+    let timed = |what: &str, f: &mut dyn FnMut()| {
+        let since = Instant::now();
+        f();
+        println!("5,000 websites, {what}: {:?}", since.elapsed());
+    };
+    // As long as such a list gets: hosts lines with comments, just under the cap.
+    let mut list: String =
+        (0..5000).map(|n| format!("0.0.0.0 site-{n:04}.tracker.example # {}\n", "x".repeat(58))).collect();
+    list.truncate(unbraid::site_import::CAP);
+    page.invoke_open("import".into());
+    shoot(w, 1280, 800, Duration::from_millis(500));
+    timed("pasted", &mut || {
+        page.invoke_listed(list.as_str().into());
+        shoot(w, 1280, 800, Duration::from_millis(50));
+    });
+    wait_until(&win, "the list", |w| WebsitesPage::get(&w.w).get_import().ready);
+    // Too long to edit there: counted instead, and Clear starts over.
+    assert_eq!(("", "5,000 lines, too many to edit here"), (page.get_text().as_str(), page.get_import().long.as_str()));
+    shot(&win, "13-websites-import-many", 1280, 800);
+    timed("blocked", &mut || page.invoke_block_listed());
+    assert_eq!(5000, app::store().current().sites.len());
+    timed("first drawn", &mut || drop(shoot(w, 1280, 800, Duration::from_millis(50))));
+    shot(&win, "13-websites-many", 1280, 800);
+    timed("shown again", &mut || win.refresh());
+    timed("searched", &mut || {
+        page.invoke_search("site-49".into());
+        shoot(w, 1280, 800, Duration::from_millis(50));
+    });
+    assert_eq!(100, page.get_rows().row_count());
+    page.invoke_search("".into());
+    timed("walked", &mut || {
+        page.invoke_step(1);
+        shoot(w, 1280, 800, Duration::from_millis(50));
+    });
+    for _ in 0..10 {
+        timed("scrolled", &mut || {
+            let position = LogicalPosition::new(600.0, 500.0);
+            w.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -2000.0 });
+            shoot(w, 1280, 800, Duration::from_millis(20));
+        });
+    }
+    shot(&win, "13-websites-many-scrolled", 1280, 800);
+    edit(|s| s.sites.clear());
+}
+
+/// A proxy on this computer, here this test's own: Settings says which program runs it before it is saved, and has a page
+/// for it. While its program isn't named the picker won't have it as the default, and says why; its route leads back to
+/// its page.
+#[test]
+fn g_a_proxy_on_this_computer() {
+    let _turn = turn(6);
+    let win = open();
+    let w = &win.w;
+    let (page, prompt, picker) = (SettingsPage::get(w), ImporterPage::get(w), PickerPage::get(w));
+    let routes = unbraid::window::RoutesPage::get(w);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let typed = |port: &str| {
+        let none = SharedString::default;
+        prompt.invoke_edited("Tunnel".into(), none(), none(), port.into(), none(), none());
+    };
+    let saved = || app::store().current().servers.into_iter().find(|v| v.socks5.is_some());
+    let proxy = || saved().unwrap().socks5.unwrap();
+
+    w.invoke_page_clicked(3);
+    page.invoke_import_socks5("".into());
+    wait_until(&win, "the prompt", |_| prompt.get_prompt().kind == "socks5");
+    shot(&win, "15-proxy-prompt", 1280, 800);
+    typed(&port);
+    prompt.invoke_import();
+    wait_until(&win, "what runs it", |_| prompt.get_prompt().warning.contains("unbraid will keep it on Direct"));
+    assert!(saved().is_none(), "said before it is saved");
+    prompt.invoke_import();
+    wait_until(&win, "the proxy", |_| saved().is_some() && prompt.get_prompt().kind.is_empty());
+    let (id, program): (SharedString, _) = (saved().unwrap().id.into(), proxy().program.expect("its program"));
+    assert_eq!(Some(DIRECT), app::store().current().apps.get(&program).map(String::as_str));
+    let its_page = |w: &Win| SettingsPage::get(&w.w).get_title() == "Tunnel";
+    // Its program goes nowhere else, whatever is chosen for it.
+    let before = app::store().current().routes;
+    win.open_picker(&format!("app:{program}"));
+    let refused = |win: &Win| {
+        wait_until(win, "why not", |_| picker.get_rows().iter().any(|r| r.title.contains("so it stays on Direct")));
+        assert!(w.get_picker() && app::store().current().routes == before);
+    };
+    picker.invoke_toggle_all();
+    let germany = picker.get_rows().iter().find(|r| r.title == "Germany").expect("Germany listed").key;
+    picker.invoke_choose(germany);
+    refused(&win);
+    shot(&win, "15-proxy-program", 1280, 800);
+    let lab = app::store().current().servers.iter().find(|v| v.wg.is_some()).unwrap().id.clone();
+    picker.invoke_tab(true);
+    picker.invoke_use_server(lab.into());
+    refused(&win);
+    win.close_picker();
+    w.invoke_page_clicked(3);
+    page.invoke_open(format!("proxy:{id}").into());
+    wait_until(&win, "its page", its_page);
+    shot(&win, "15-proxy", 1280, 800);
+    page.invoke_set_proxy_udp(id.clone(), true);
+    assert!(proxy().allow_udp);
+    page.invoke_forget_proxy_program(id.clone());
+    assert_eq!((None, false), (proxy().program, proxy().allow_udp));
+
+    let default = app::store().current().default_route;
+    win.open_picker("default");
+    picker.invoke_tab(true);
+    picker.invoke_use_server(id.clone());
+    assert!(w.get_picker() && app::store().current().default_route == default);
+    wait_until(&win, "why not", |_| picker.get_rows().iter().any(|r| r.title.contains("Name the program")));
+    shot(&win, "15-proxy-refused", 1280, 800);
+    win.open_picker("");
+    picker.invoke_use_server(id.clone());
+    let route = app::store().current().routes.last().unwrap().id.clone();
+    w.invoke_page_clicked(0);
+    wait_until(&win, "its route", |_| routes.get_exceptions().iter().any(|c| c.id == route.as_str()));
+    shot(&win, "15-proxy-route", 1280, 800);
+    routes.invoke_proxy_settings(route.clone().into());
+    assert_eq!(3, w.get_tab());
+    wait_until(&win, "its page", its_page);
+
+    // Changed in the same prompt, filled in: its program is seen again, and then it can be the default.
+    page.invoke_import_socks5(id.clone());
+    wait_until(&win, "the prompt again", |_| prompt.get_prompt().link == port.as_str());
+    typed(&port);
+    prompt.invoke_import();
+    prompt.invoke_import();
+    assert_eq!(Some(program), proxy().program);
+    win.open_picker("default");
+    picker.invoke_use_server(id.clone());
+    assert_eq!(route, app::store().current().default_route);
+    win.ui.notice.send_replace(None);
+    page.invoke_forget_proxy_program(id);
+    assert!(proxy().program.is_some());
+    assert!(win.ui.notice.borrow().as_ref().is_some_and(|n| n.contains("has to stay on Direct")));
+    win.ui.notice.send_replace(None);
+    win.ui.set_default(&default);
+}
+
+/// A backup from Settings and back: the dialog asks a passphrase twice, a file its own, and Restore waits for the review.
+/// In the smallest window its button is still in reach.
+#[test]
+fn h_backup_and_restore() {
+    let _turn = turn(7);
+    let win = open();
+    let w = &win.w;
+    let (page, dialog) = (SettingsPage::get(w), BackupPage::get(w));
+    w.invoke_page_clicked(3);
+    page.invoke_pick("backup".into());
+    wait_until(&win, "the page", |_| page.get_title() == "Backup and restore");
+    shot(&win, "16-backup-page", 1280, 800);
+    click(w, 900.0, 140.0);
+    wait_until(&win, "the dialog", |_| dialog.get_open() && dialog.get_fields() == 2);
+    // The focus is in the dialog: typed, it lands in the first field.
+    dialog.invoke_typed("12345678".into(), "1234567".into());
+    wait_until(&win, "what is wrong", |_| dialog.get_under().iter().any(|l| l.text.contains("different") && l.bad));
+    assert!(!dialog.get_ready());
+    shot(&win, "16-backup", 1280, 800);
+    shot(&win, "16-backup-smallest", 880, 600);
+    SettingsPage::get(w).invoke_set_theme("Light".into());
+    shot(&win, "16-backup-light", 1280, 800);
+    SettingsPage::get(w).invoke_set_theme("Dark".into());
+    // Typed for real: the fields take text only while it counts, so none shows a passphrase the backup isn't locked with.
+    let pass = "correct horse battery staple";
+    let field = |y| {
+        click(w, 640.0, y);
+        pass.chars().for_each(|c| press(w, c));
+    };
+    dialog.invoke_typed("".into(), "".into());
+    shoot(w, 1280, 800, Duration::from_millis(300));
+    field(464.0);
+    shoot(w, 1280, 800, Duration::from_millis(300));
+    field(520.0);
+    assert!(dialog.get_ready() && dialog.get_editable());
+    dialog.set_editable(false);
+    press(w, 'x');
+    dialog.set_editable(true);
+    press(w, Key::End);
+    press(w, 'x');
+    press(w, Key::Backspace);
+    assert!(dialog.get_ready(), "the field took text while it was off");
+    press(w, Key::Escape);
+    wait_until(&win, "it closed", |_| !dialog.get_open());
+
+    let before = app::store().current();
+    let file = folders().join("a.unbraid");
+    backup::write(&file, &backup::make(&before, false, pass).unwrap()).unwrap();
+    edit(|s| {
+        s.sites.insert("later.example".into(), BLOCK.into());
+    });
+    runtime().block_on(win.ui.open_backup(file));
+    wait_until(&win, "its passphrase", |_| dialog.get_open() && dialog.get_fields() == 1);
+    shot(&win, "17-restore-open", 1280, 800);
+    dialog.invoke_typed(pass.into(), "".into());
+    dialog.invoke_confirmed();
+    assert!(!dialog.get_editable(), "from the click on");
+    wait_until(&win, "the review", |_| dialog.get_confirm() == "Restore" && dialog.get_ready());
+    assert!(app::store().current().sites.contains_key("later.example"), "nothing changed yet");
+    // The dialog is as tall as what it holds: its padding shows under the button, whose fill is the accent.
+    let pixels = shot(&win, "17-restore", 1280, 800);
+    let column: Vec<_> = pixels.iter().skip(840).step_by(1280).collect();
+    let button = column.iter().rposition(|p| p.r > 200 && p.b < 150).expect("the button");
+    let under = column[button + 3..].iter().take_while(|p| **p == column[button + 3]).count();
+    assert!((15..30).contains(&under), "{under} px under the button");
+    shot(&win, "17-restore-smallest", 880, 600);
+    dialog.invoke_set("keep".into(), false);
+    wait_until(&win, "another review", |_| dialog.get_ready() && !dialog.get_choices().iter().any(|c| c.on));
+    dialog.invoke_confirmed();
+    wait_until(&win, "it is done", |_| dialog.get_title() == "Done");
+    shot(&win, "17-restore-done", 1280, 800);
+    let now = app::store().current();
+    assert!(!now.sites.contains_key("later.example"));
+    assert_eq!(before.profiles.len(), now.profiles.len());
+    // The server saved without its key: its row says so, and its sheet leads to its config.
+    let lab = now.servers.iter().find(|v| v.wg.is_some()).unwrap();
+    assert!(lab.keyless);
+    dialog.invoke_close();
+    page.invoke_pick("providers".into());
+    page.set_dialog(format!("config:{}", lab.id).into());
+    wait_until(&win, "its sheet", |_| {
+        page.get_dialogs().iter().any(|d| d.key == format!("config:{}", lab.id).as_str())
+    });
+    shot(&win, "18-server-config", 1280, 800);
+    page.set_dialog("".into());
+    app::store().update(|_| before.clone());
+}
+
+/// Settings that can't be opened: their page stands in front of everything until they open, or are reset.
+#[test]
+fn i_settings_that_cant_be_opened() {
+    let _turn = turn(8);
+    let win = open();
+    let page = RecoveryPage::get(&win.w);
+    let store = app::store();
+    let shown = |t: Trouble| {
+        store.unreadable.send_replace(Some(t));
+        win.refresh();
+        assert_eq!(-1, win.w.get_stage());
+    };
+    shown(Trouble::Newer);
+    assert!(page.get_newer() && page.get_why().contains("newer unbraid"));
+    shot(&win, "recovery-newer", 1280, 800);
+    shown(Trouble::Key);
+    SettingsPage::get(&win.w).invoke_set_theme("Light".into());
+    shot(&win, "recovery-key-light", 1280, 800);
+    SettingsPage::get(&win.w).invoke_set_theme("Dark".into());
+    // The files are fine: trying again opens the app on them.
+    page.invoke_try_again();
+    assert!(page.get_busy());
+    wait_until(&win, "the pages", |w| w.w.get_stage() == 2);
+
+    let setup = paths::data().unwrap().join("setup.bin");
+    let copy = setup.with_extension("bin.v1");
+    std::fs::write(&setup, "garbage, and long enough").unwrap();
+    std::fs::write(&copy, "from before the update").unwrap();
+    shown(Trouble::File("setup.bin"));
+    assert!(page.get_why().contains("setup.bin.v1"));
+    page.invoke_try_again();
+    wait_until(&win, "what failed", |_| page.get_failed() == ui::recovery::STILL);
+    assert!(!page.get_busy() && win.w.get_stage() == -1);
+    shot(&win, "recovery-damaged", 1280, 800);
+    shot(&win, "recovery-smallest", 880, 600);
+    // Start fresh asks first; Esc is no.
+    page.set_asking(true);
+    shot(&win, "recovery-start-fresh", 1280, 800);
+    press(&win.w, Key::Escape);
+    assert!(!page.get_asking() && setup.exists());
+    page.invoke_start_fresh();
+    wait_until(&win, "sign-in", |w| w.w.get_stage() == 1);
+    assert!(!setup.exists() && !copy.exists() && store.current_accounts().is_empty());
 }

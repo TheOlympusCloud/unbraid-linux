@@ -1,6 +1,6 @@
 //! Renders the location picker headless as the window shows it, a dialog over a page beside the sidebar, and signing
 //! in as a card in the middle of the window, with the data of the approved screenshots: the picker as it opens and
-//! with a country's cities beside the list (both themes, the smallest window), Route options and My servers; then the
+//! with a country's cities beside the list (both themes, the smallest window), Route options and Own servers; then the
 //! provider list, a provider's form and a provider's question. Shots go to `target/screenshots/picker-*.png` and
 //! `sign-in-*.png`. The tests play the window: each callback changes its state, and the page is shown again.
 
@@ -15,8 +15,9 @@ use indexmap::{IndexMap, IndexSet};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Global, LogicalPosition, Model, ModelRc, Rgb8Pixel, SharedString, VecModel};
 use unbraid::model::{City, Country, Location, OwnServer, Route, Server, Setup, WgPeer};
+use unbraid::nb_status::{NbExitNode, NbStatus};
 use unbraid::ui::{picker as logic, sign_in as signin};
-use unbraid::vpn::TsNode;
+use unbraid::vpn::{TsNode, VpnState};
 
 slint::slint! {
     import { Sidebar } from "../ui/shell.slint";
@@ -27,13 +28,14 @@ slint::slint! {
 
     // The window as the picker opens over a page: the sidebar, a plain page, and the dialog over both.
     export component Shot inherits Window {
+        in property <string> version;
         in property <bool> wide: true;
         background: Ink.ground;
         HorizontalLayout {
             Sidebar {
                 wide: root.wide;
                 current: 3;
-                version: "2.8.2";
+                version: root.version;
                 profiles: [{ name: "Work" }, { name: "Home" }];
             }
             Rectangle { }
@@ -44,7 +46,7 @@ slint::slint! {
 
 mod card {
     slint::slint! {
-        import { SignInScreen, SignInPage } from "../ui/sign_in.slint";
+        import { SignInScreen, SignInPage, SignInDialogs } from "../ui/sign_in.slint";
         import { Ink } from "../ui/theme.slint";
         export { SignInPage, Ink }
         export { ProviderRow, OtherRow, Other, FormField, FormView } from "../ui/sign_in.slint";
@@ -72,6 +74,7 @@ mod card {
                     }
                 }
             }
+            SignInDialogs { }
         }
     }
 }
@@ -182,8 +185,8 @@ struct Picker {
     picks: logic::Picks,
     accounts: IndexMap<String, String>,
     catalogs: IndexMap<String, Vec<Country>>,
-    nodes: Vec<TsNode>,
-    servers: Option<Vec<Server>>,
+    vpn: VpnState,
+    servers: Option<Result<Vec<Server>, String>>,
     view: logic::PickerView,
     /// What the page asked of the rest of the app, in order.
     asked: Vec<String>,
@@ -201,7 +204,7 @@ impl Picker {
             target: target.into(),
             accounts,
             catalogs: IndexMap::from([("nord".to_string(), nord_countries())]),
-            nodes: vec![],
+            vpn: VpnState::default(),
             servers: None,
             view: logic::PickerView::default(),
             asked: vec![],
@@ -224,6 +227,7 @@ fn row(r: &logic::PickRow) -> PickRow {
             logic::PickKind::Typed => PickKind::Typed,
             logic::PickKind::Server => PickKind::Server,
             logic::PickKind::Settings => PickKind::Settings,
+            logic::PickKind::Source => PickKind::Source,
         },
         key: text(&r.key),
         title: text(&r.title),
@@ -244,6 +248,7 @@ fn row(r: &logic::PickRow) -> PickRow {
         i: r.i,
         n: r.n,
         small: r.small,
+        netbird: r.netbird,
     }
 }
 
@@ -270,9 +275,12 @@ fn show(shot: &Shot, p: &mut Picker) {
         accounts: &p.accounts,
         catalogs: &p.catalogs,
         catalogs_read: true,
-        nodes: &p.nodes,
+        fetches: &IndexMap::new(),
+        vpn: &p.vpn,
+        nb_saved: None,
+        draft: None,
         allowed: None,
-        servers: p.servers.as_deref(),
+        servers: p.servers.as_ref(),
     });
     let page = PickerPage::get(shot);
     page.set_overline(text(&v.overline));
@@ -286,10 +294,13 @@ fn show(shot: &Shot, p: &mut Picker) {
     page.set_providers(choices(&v.providers));
     page.set_protocol(text(&v.protocol));
     page.set_protocols(choices(&v.protocols));
+    page.set_via(text(&v.via));
+    page.set_vias(choices(&v.vias));
     page.set_query(text(&v.query));
     page.set_placeholder(text(&v.placeholder));
     sync(&p.rows, v.rows.iter().map(row).collect());
     page.set_rows(ModelRc::from(p.rows.clone()));
+    page.set_pending(text(&v.pending));
     page.set_options(text(&v.options));
     page.set_country(text(&v.country));
     sync(&p.panel, v.panel.iter().map(row).collect());
@@ -327,9 +338,15 @@ fn wire(shot: &Shot, state: &Rc<RefCell<Picker>>) {
     on!(on_search, |p, t| p.picks.query = t.to_string());
     on!(on_choose_provider, |p, id| p.picks.provider(&id));
     on!(on_choose_protocol, |p, k| {
-        let to = p.picks.set_protocol(&p.setup, &p.target, Some(k.as_str()).filter(|k| !k.is_empty()));
-        p.asked.push(format!("protocol {k} {}", to.is_some()));
+        let provider = p.view.provider_id.clone();
+        p.picks.protocol(&provider, &k)
     });
+    on!(on_choose_via, |p, key| {
+        let (via, one) = logic::via_picked(&key);
+        let r = p.setup.routes.iter_mut().find(|r| r.id == p.target).unwrap();
+        (r.via, r.via_native) = (via.map(str::to_string), one);
+    });
+    on!(on_choose_list, |p, list| p.picks.list(Some(&list)));
     on!(on_toggle_all, |p| p.picks.all_open = !p.picks.all_open);
     on!(on_open_country, |p, key| {
         let l = p.view.places[key.as_str()].clone();
@@ -345,7 +362,7 @@ fn wire(shot: &Shot, state: &Rc<RefCell<Picker>>) {
     on!(on_ts_exit, |p, ip, name| p.asked.push(format!("ts-exit {ip} {name}")));
     on!(on_use_server, |p, id| p.asked.push(format!("use-server {id}")));
     on!(on_retry, |p, id| p.asked.push(format!("retry {id}")));
-    on!(on_protection, |p, on| p.asked.push(format!("protection {on}")));
+    on!(on_protection, |p, on| p.picks.blocking = Some(on));
     on!(on_close, |p| p.asked.push("close".into()));
     on!(on_direct, |p| p.asked.push("direct".into()));
     on!(on_settings, |p| p.asked.push("settings".into()));
@@ -355,6 +372,7 @@ fn wire(shot: &Shot, state: &Rc<RefCell<Picker>>) {
 /// A new window with the picker open on `p`, in a theme, the sidebar wide or folded.
 fn open(p: Picker, light: bool, wide: bool) -> (Shot, Rc<RefCell<Picker>>) {
     let shot = Shot::new().expect("create the window");
+    shot.set_version(env!("CARGO_PKG_VERSION").into());
     Ink::get(&shot).set_light(light);
     shot.set_wide(wide);
     let state = Rc::new(RefCell::new(p));
@@ -487,10 +505,7 @@ fn the_fields_menus() {
     assert_eq!([0x23, 0x2a, 0x2e], at(&px, 1280, 480, 350), "the menu's surface under the field");
     // OpenVPN TCP, the third: a new route only remembers it.
     click(window, 520.0, 341.0 + 2.5 * 48.0);
-    assert_eq!(
-        ("OpenVPN TCP".to_string(), vec!["protocol openvpn_tcp false".to_string()]),
-        (state.borrow().view.protocol.clone(), state.borrow().asked.clone())
-    );
+    assert_eq!(("OpenVPN TCP", ""), (&*state.borrow().view.protocol, &*state.borrow().view.pending));
     shoot(&shot, 1280, 800, Duration::from_secs(1));
     click(window, 280.0, 305.0);
     shoot(&shot, 1280, 800, Duration::from_secs(1));
@@ -498,22 +513,92 @@ fn the_fields_menus() {
     assert_eq!(Some("add-provider"), state.borrow().asked.last().map(String::as_str));
 }
 
-/// My servers, for a route through a saved server: the tailnet's devices, online first, and the servers saved in
+/// A protocol chosen for a route waits for a location: said over Route options, also while searching.
+#[test]
+fn a_protocol_waits_for_a_location() {
+    headless();
+    let mut p = Picker::new("nl");
+    p.picks.protocol("nord", "openvpn_tcp");
+    let (shot, state) = open(p, false, true);
+    let note = "OpenVPN TCP: click a location to use it. Close keeps the route as it is.";
+    assert_eq!(note, state.borrow().view.pending);
+    let px = render(&shot, 1280, 800, &shots_dir().join("picker-pending.png"));
+    assert!(inked(&px, 1280, (150, 660, 740, 694), ACCENT) > 40, "the note, over Route options");
+    let window = shot.window();
+    // Under the route's Via field.
+    click(window, 440.0, 433.0);
+    typed(window, "ham");
+    assert_eq!((note, ""), (&*state.borrow().view.pending, &*state.borrow().view.options));
+}
+
+/// A route's Via field, under its provider and protocol: the menu heads the routes it can go through first, and a choice
+/// is made at once, with the picker still open.
+#[test]
+fn a_route_goes_through_another_first() {
+    headless();
+    let (shot, state) = open(Picker::new("us"), false, true);
+    let window = shot.window();
+    shoot(&shot, 1280, 800, Duration::from_secs(1));
+    click(window, 440.0, 369.0);
+    let px = render(&shot, 1280, 800, &shots_dir().join("picker-via.png"));
+    assert_eq!([0x23, 0x2a, 0x2e], at(&px, 1280, 300, 535), "the menu's surface under the field");
+    click(window, 240.0, 510.0);
+    {
+        let p = state.borrow();
+        assert_eq!((Some("nl"), "Netherlands · Nord"), (p.setup.routes[1].via.as_deref(), p.view.via.as_str()));
+        assert!(p.asked.is_empty(), "the location waits for a click of its own: {:?}", p.asked);
+    }
+    shoot(&shot, 1280, 800, Duration::from_secs(1));
+    click(window, 440.0, 369.0);
+    shoot(&shot, 1280, 800, Duration::from_secs(1));
+    click(window, 240.0, 430.0);
+    assert_eq!(None, state.borrow().setup.routes[1].via, "straight to its server again");
+}
+
+/// With more routes than the smallest window has room for, the Via menu scrolls to the last one.
+#[test]
+fn a_long_via_menu_scrolls() {
+    headless();
+    let mut p = Picker::new("us");
+    let land = |i| Route::new(&format!("r{i}"), Location::country("nord", 300 + i, "XX", &format!("Land {i}")));
+    p.setup.routes.extend((0..22).map(land));
+    let (shot, state) = open(p, false, false);
+    let window = shot.window();
+    shoot(&shot, 880, 600, Duration::from_secs(1));
+    click(window, 240.0, 353.0);
+    let px = render(&shot, 880, 600, &shots_dir().join("picker-via-long.png"));
+    let menu = |y| [0x23, 0x2a, 0x2e] == at(&px, 880, 60, y);
+    assert_eq!((false, true, true), (menu(40), menu(56), menu(596)), "as tall as the dialog");
+    let (position, delta_x) = (LogicalPosition::new(240.0, 300.0), 0.0);
+    window.dispatch_event(WindowEvent::PointerScrolled { position, delta_x, delta_y: -2000.0 });
+    shoot(&shot, 880, 600, Duration::from_secs(1));
+    click(window, 240.0, 568.0);
+    assert_eq!(Some("r21"), state.borrow().setup.routes[1].via.as_deref());
+}
+
+/// Own servers, for a route through a saved server: the tailnet's devices, online first, and the servers saved in
 /// Settings, the route's own checked; a device picks it as the route's exit.
 #[test]
 fn my_servers() {
     headless();
     let mut p = Picker::new("lab");
     p.setup.home.tailscale = true;
-    p.setup.servers =
-        vec![OwnServer { id: "s1".into(), wg: p.setup.routes[3].wg.clone(), ovpn: None, ss: None, forti: None }];
+    p.setup.servers = vec![OwnServer {
+        id: "s1".into(),
+        wg: p.setup.routes[3].wg.clone(),
+        ovpn: None,
+        ss: None,
+        forti: None,
+        socks5: None,
+        keyless: false,
+    }];
     p.setup.routes[3].own = Some("s1".into());
-    p.nodes = vec![
-        TsNode { name: "nas".into(), ip: "100.101.1.2".into(), online: false, id: String::new() },
-        TsNode { name: "pi".into(), ip: "100.101.1.3".into(), online: true, id: String::new() },
+    p.vpn.ts_exit_nodes = vec![
+        TsNode { name: "nas".into(), ip: "100.101.1.2".into(), online: false, ..TsNode::default() },
+        TsNode { name: "pi".into(), ip: "100.101.1.3".into(), online: true, ..TsNode::default() },
     ];
     let (shot, state) = open(p, false, true);
-    assert!(state.borrow().view.mine, "a route through a saved server opens on My servers");
+    assert!(state.borrow().view.mine, "a route through a saved server opens on Own servers");
     let px = render(&shot, 1280, 800, &shots_dir().join("picker-mine.png"));
     assert!(
         near(at(&px, 1280, 600, 232), [0x2b, 0x3f, 0x35]),
@@ -527,17 +612,90 @@ fn my_servers() {
     );
 }
 
+/// NetBird's exit nodes beside Tailscale's, in both themes; a click takes one. Refused, the row leads to its sign-in.
+#[test]
+fn netbirds_exit_nodes() {
+    headless();
+    let node =
+        |id: &str, name: &str, online| NbExitNode { id: id.into(), name: name.into(), online, ..Default::default() };
+    for (light, refused, file) in [
+        (false, false, "picker-netbird.png"),
+        (true, false, "picker-netbird-light.png"),
+        (false, true, "picker-netbird-refused.png"),
+    ] {
+        let mut p = Picker::new("nl");
+        p.setup.home.netbird = true;
+        p.setup.home.nb_management_url = Some("https://netbird.example.com".into());
+        p.setup.home.nb_private_key = Some(KEY.into());
+        p.setup.home.nb_refused = refused;
+        p.vpn.nb = (!refused).then(|| NbStatus {
+            state: "running".into(),
+            exit_nodes: vec![node("home", "nas.netbird.cloud", true), node("office", "office.netbird.cloud", false)],
+            ..Default::default()
+        });
+        p.picks.mine = true;
+        let (shot, state) = open(p, light, true);
+        let asked = Rc::new(RefCell::new(Vec::<String>::new()));
+        let (a, b) = (asked.clone(), asked.clone());
+        PickerPage::get(&shot).on_nb_exit(move |id, name| a.borrow_mut().push(format!("{id} {name}")));
+        PickerPage::get(&shot).on_netbird(move || b.borrow_mut().push("sign in".into()));
+        render(&shot, 1280, 800, &shots_dir().join(file));
+        let rows: Vec<PickRow> = state.borrow().rows.iter().collect();
+        let at = rows.iter().position(|r| r.netbird).expect("a NetBird row");
+        // Labels are 40 high here and rows 64: the row is found by pressing down the list until one answers.
+        for y in (240..760).step_by(16) {
+            if asked.borrow().is_empty() {
+                click(shot.window(), 600.0, y as f32);
+            }
+        }
+        let want = if refused { "sign in" } else { "home nas" };
+        assert_eq!(Some(want), asked.borrow().first().map(String::as_str), "{file}: {}", rows[at].title);
+    }
+}
+
+/// An account of Proton's with a config that names its country, and gluetun's list on; `signed_in` to Proton too.
+fn proton_account(signed_in: bool) -> String {
+    use unbraid::providers::{get, proton};
+    let conf = format!(
+        "[Interface]\nPrivateKey = {KEY}\nAddress = 10.2.0.2/32\n\n[Peer]\n# DE#1\nPublicKey = {KEY}\nAllowedIPs = 0.0.0.0/0\nEndpoint = 203.0.113.9:51820"
+    );
+    let form = [("key".to_string(), conf), (proton::SWITCH.to_string(), "on".to_string())];
+    let account = get("proton").unwrap().sign_in(&IndexMap::from(form)).expect("the config alone signs in");
+    let session = r#"{"uid":"picker","token":"","refresh":"","scope":"vpn"}"#;
+    let session = signed_in.then(|| serde_json::from_str(session).expect("a session"));
+    proton::with_session(&account, session).unwrap()
+}
+
+/// Signed in to Proton, the picker's first row goes from one of its server lists to the other.
+#[test]
+fn protons_two_lists() {
+    headless();
+    let mut p = Picker::new("");
+    p.accounts = IndexMap::from([("proton".to_string(), proton_account(true))]);
+    p.catalogs = IndexMap::from([("proton".to_string(), nord_countries())]);
+    p.picks = logic::Picks::open(&p.setup, "", &p.accounts);
+    let (shot, state) = open(p, false, true);
+    let first = || state.borrow().view.rows[0].title.clone();
+    render(&shot, 1280, 800, &shots_dir().join("picker-proton.png"));
+    assert_eq!("Proton's server list", first());
+    click(shot.window(), 440.0, 429.0);
+    render(&shot, 1280, 800, &shots_dir().join("picker-proton-gluetun.png"));
+    assert_eq!("Gluetun's server list", first());
+}
+
 /// What the window keeps for the sign-in, and the view model's forms.
 #[derive(Default)]
 struct SignIn {
     adding: bool,
     accounts: IndexMap<String, String>,
     step: Option<String>,
+    list: bool,
     form: IndexMap<String, String>,
     signing: IndexSet<String>,
     errors: IndexMap<String, String>,
     links: IndexMap<String, String>,
     challenges: IndexMap<String, unbraid::error::Challenge>,
+    full: IndexMap<String, unbraid::error::SlotsFull>,
     asked: Vec<String>,
     fields: Rc<VecModel<FormField>>,
 }
@@ -550,11 +708,13 @@ impl SignIn {
             notice: None,
             import_error: None,
             step: self.step.as_deref(),
+            list: self.list,
             form: &self.form,
             signing: &self.signing,
             errors: &self.errors,
             links: &self.links,
             challenges: &self.challenges,
+            full: &self.full,
         }
     }
 }
@@ -583,7 +743,10 @@ fn show_sign_in(c: &Card, s: &SignIn) {
         signin::Other::File => Other::File,
         signin::Other::Shadowsocks => Other::Shadowsocks,
         signin::Other::Fortinet => Other::Fortinet,
+        signin::Other::Socks5 => Other::Socks5,
         signin::Other::Tailscale => Other::Tailscale,
+        signin::Other::Netbird => Other::Netbird,
+        signin::Other::Restore => Other::Restore,
     };
     page.set_others(ModelRc::new(VecModel::from(
         v.others
@@ -605,6 +768,9 @@ fn show_sign_in(c: &Card, s: &SignIn) {
             qr: x.qr,
             file: x.file,
             file_note: text(&x.file_note),
+            switch: x.switch,
+            on: x.on,
+            note: text(&x.note),
             last: x.last,
             asked: x.asked,
         })
@@ -619,6 +785,8 @@ fn show_sign_in(c: &Card, s: &SignIn) {
         question: f.question,
         link: text(&f.link),
         link_label: text(&f.link_label),
+        offer: text(&f.offer),
+        confirm: text(&f.confirm),
         help: text(&f.help),
         ready: f.ready,
         busy: f.busy,
@@ -657,10 +825,12 @@ fn sign_in_card(s: SignIn, light: bool) -> (Card, Rc<RefCell<SignIn>>) {
     on!(on_submit, |s, id| s
         .asked
         .push(format!("submit {id} {:?}", signin::submit(&s.inputs()).map(|a| a.into_values().collect::<Vec<_>>()))));
+    on!(on_sign_out_others, |s, id| s.asked.push(format!("sign-out-others {id}")));
     on!(on_close, |s| s.asked.push("close".into()));
     on!(on_import_file, |s| s.asked.push("import-file".into()));
     on!(on_shadowsocks, |s| s.asked.push("shadowsocks".into()));
     on!(on_tailscale_only, |s| s.asked.push("tailscale-only".into()));
+    on!(on_netbird_only, |s| s.asked.push("netbird-only".into()));
     on!(on_scan_qr, |s, id, key| s.asked.push(format!("scan-qr {id} {key}")));
     on!(on_choose_file, |s, id, key| s.asked.push(format!("choose-file {id} {key}")));
     on!(on_open_link, |s, url| s.asked.push(format!("open-link {url}")));
@@ -688,6 +858,22 @@ fn sign_in_as_approved() {
         assert_eq!(GROUND, at(&px, w, left - 10, 300), "{file}: the window around it");
         assert_eq!(SURFACE, at(&px, w, w / 2, 190), "{file}: NordVPN's row");
         assert!(inked(&px, w, (left + 24, 70, left + 200, 120), ACCENT) > 50, "{file}: the wordmark's slash");
+    }
+}
+
+/// Under every way in, where to get an account: a page in the browser, and who may earn from it.
+#[test]
+fn need_a_vpn_account() {
+    headless();
+    for (light, file, w, h) in [(false, "sign-in-end.png", 1280, 800), (true, "sign-in-end-small-light.png", 880, 600)]
+    {
+        let (c, state) = sign_in_card(SignIn::default(), light);
+        shoot(&c, w, h, Duration::from_secs(1));
+        let position = LogicalPosition::new(w as f32 / 2.0, 400.0);
+        c.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -5000.0 });
+        render(&c, w, h, &shots_dir().join(file));
+        click(c.window(), w as f32 / 2.0 - 200.0, h as f32 - 125.0);
+        assert_eq!(["open-link https://unbraid.app/providers/#need-a-vpn"], state.borrow().asked[..], "{file}");
     }
 }
 
@@ -723,6 +909,43 @@ fn a_providers_form() {
     assert_eq!(SURFACE, at(&px, 1280, 640, 190), "the list again");
 }
 
+/// Proton's form: only the config is needed; Enter goes on to the optional account and sends from its password; the
+/// third-party list is a switch, off until it is turned on.
+#[test]
+fn protons_form() {
+    headless();
+    let (c, state) = sign_in_card(SignIn { step: Some("proton".into()), ..SignIn::default() }, false);
+    let window = c.window();
+    let typed_in = |key: &str| state.borrow().form.get(&format!("proton:{key}")).cloned().unwrap_or_default();
+    render(&c, 1280, 800, &shots_dir().join("sign-in-proton.png"));
+    click(window, 640.0, 261.0);
+    typed(window, "key");
+    for field in ["username", "password"] {
+        press(window, Key::Return);
+        shoot(&c, 1280, 800, Duration::from_secs(1));
+        typed(window, field);
+        assert_eq!(field, typed_in(field));
+    }
+    let switch = (888.0, 578.0);
+    click(window, switch.0, switch.1);
+    render(&c, 1280, 800, &shots_dir().join("sign-in-proton-filled.png"));
+    assert_eq!("on", typed_in("third-party-list"));
+    click(window, switch.0, switch.1);
+    assert_eq!("off", typed_in("third-party-list"));
+    assert!(state.borrow().asked.is_empty(), "nothing is sent yet");
+}
+
+/// The form that adds Proton's own list to an account: its username and password, and what becomes of them.
+#[test]
+fn protons_list_form() {
+    headless();
+    let accounts = IndexMap::from([("proton".to_string(), proton_account(false))]);
+    let s = SignIn { adding: true, step: Some("proton".into()), list: true, accounts, ..SignIn::default() };
+    let (c, state) = sign_in_card(s, true);
+    render(&c, 880, 600, &shots_dir().join("sign-in-proton-list.png"));
+    assert_eq!(2, state.borrow().fields.row_count());
+}
+
 /// A provider's question with its picture (IVPN's captcha): one more field under it, the question in the text's ink.
 #[test]
 fn a_providers_question() {
@@ -753,4 +976,47 @@ fn a_providers_question() {
     let px = render(&c, 1280, 800, &shots_dir().join("sign-in-question.png"));
     assert_eq!(2, state.borrow().fields.row_count(), "the account and the question");
     assert!(inked(&px, 1280, (356, 300, 924, 520), [0xff, 0xff, 0xff]) > 2000, "the picture on white");
+}
+
+/// Every device slot is taken: the form offers to sign out the others, and asks first; Cancel leaves it at that.
+#[test]
+fn sign_in_offers_to_sign_out_the_others() {
+    headless();
+    let mut s = SignIn { step: Some("ivpn".into()), ..SignIn::default() };
+    s.form.insert("ivpn:account".into(), "i-AB12-CD34-EF56".into());
+    s.errors.insert("ivpn".into(), "All 5 IVPN devices are in use.".into());
+    s.links.insert("ivpn".into(), "https://www.ivpn.net/account".into());
+    let offer = unbraid::error::SlotsFull {
+        message: "All 5 IVPN devices are in use.".into(),
+        url: "https://www.ivpn.net/account".into(),
+        confirm: "IVPN signs out every other device on this account. Then this computer signs in.".into(),
+        retry: IndexMap::new(),
+    };
+    s.full.insert("ivpn".into(), offer);
+    let (c, state) = sign_in_card(s, false);
+    let page = SignInPage::get(&c);
+    render(&c, 1280, 800, &shots_dir().join("sign-in-full.png"));
+    // The offer's button, and the question's two.
+    let (offer, cancel, agree) = ((640.0, 478.0), (669.0, 448.0), (810.0, 448.0));
+    let press = |(x, y): (f32, f32)| {
+        click(c.window(), x, y);
+        shoot(&c, 1280, 800, Duration::from_secs(1));
+    };
+    press(offer);
+    assert!(page.get_asking());
+    render(&c, 1280, 800, &shots_dir().join("sign-in-full-asked.png"));
+    press(cancel);
+    assert!(!page.get_asking() && state.borrow().asked.is_empty(), "nothing without the answer");
+    press(offer);
+    press(agree);
+    assert_eq!(["sign-out-others ivpn"], state.borrow().asked[..]);
+    assert!(!page.get_asking());
+    // An offer that goes takes its question with it: the next one starts unasked.
+    press(offer);
+    let gone = state.borrow_mut().full.shift_remove("ivpn").unwrap();
+    show_sign_in(&c, &state.borrow());
+    render(&c, 1280, 800, &shots_dir().join("sign-in-full-gone.png"));
+    state.borrow_mut().full.insert("ivpn".into(), gone);
+    show_sign_in(&c, &state.borrow());
+    assert!(!page.get_asking());
 }

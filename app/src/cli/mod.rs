@@ -3,11 +3,53 @@
 //! secrets from stdin or a file (never from the command line, where other users' `ps` can see them), starts unbraid in
 //! the background when none runs, and prints the answer as text or JSON with an exit code scripts can test.
 
+mod app;
+mod backup;
+pub mod connection;
+mod consent;
+mod dns;
+mod favorite;
+mod home;
+mod locations;
+mod netbird;
+mod place;
+mod profile;
+mod provider;
+mod recovery;
+mod report;
+mod route;
 pub mod serve;
+mod server;
+mod settings;
+mod sign_out_all;
+mod speed_test;
+mod stats;
+mod tailscale;
+mod website;
+
+pub use app::AppCmd;
+pub use backup::{BackupArgs, RestoreArgs};
+pub use consent::{APPS_DISCLOSURE, ConsentCmd, VPN_DISCLOSURE};
+pub use dns::{DnsCmd, NamesCmd, Tunnel};
+pub use favorite::FavoriteCmd;
+pub use home::HomeCmd;
+pub use locations::LocationsArgs;
+pub use netbird::NetbirdCmd;
+pub use place::Place;
+pub use profile::{ProfileArgs, ProfileCmd};
+pub use provider::ProviderCmd;
+pub use recovery::RecoveryCmd;
+pub use route::{Protection, RouteCmd};
+pub use server::ServerCmd;
+pub use settings::{SettingsCmd, Theme};
+pub use speed_test::SpeedTestArgs;
+pub use stats::StatsCmd;
+pub use tailscale::TailscaleCmd;
+pub use website::WebsiteCmd;
 
 use crate::instance::{self, Args as Start};
 use crate::ui::importer;
-use crate::{APP, providers};
+use crate::{APP, providers, site_import};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,14 +77,15 @@ Exit codes:
   2  the command line is wrong
   3  unbraid isn't running and wasn't started (--no-start), or couldn't start
   4  it needs your answer first: a provider's connection limit (--over-limit), a sign-in question, a weak cipher
-     (--accept-weak), a consent (unbraid consent) or a confirmation (--yes)
-  5  no such route, app, profile, provider, server, place or device";
+     or server (--accept-weak), a server that isn't as the backup kept it (--accept-changes), a consent (unbraid
+     consent), a confirmation (--yes) or settings it can't open (unbraid recovery)
+  5  no such route, app, website, profile, provider, server, place or device";
 
 #[derive(Parser, Debug)]
 #[command(
     name = "unbraid",
     version = crate::VERSION_NAME,
-    about = "Every app its own VPN exit. Without a command, opens the window (or brings it to the front).",
+    about = "Every app its own route. Without a command, opens the window (or brings it to the front).",
     after_help = AFTER_HELP,
     max_term_width = 100
 )]
@@ -62,7 +105,7 @@ pub struct Cli {
     /// Don't start unbraid when it isn't running: exit with code 3 instead
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub no_start: bool,
-    /// Show or change this saved profile rather than the one in use (route and app commands)
+    /// Show or change this saved profile rather than the one in use (route, app and website commands)
     #[arg(long, global = true, value_name = "NAME", help_heading = GLOBAL)]
     pub profile: Option<String>,
     /// When a change would take a provider over its connection limit: apply it anyway, or put both routes on the
@@ -91,14 +134,6 @@ impl Switch {
     pub fn on(self) -> bool {
         self == Switch::On
     }
-}
-
-#[derive(ValueEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum Theme {
-    System,
-    Dark,
-    Light,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +206,9 @@ pub enum Cmd {
     /// Apps and the route each takes
     #[command(subcommand)]
     App(AppCmd),
+    /// Websites with a route of their own, whichever app opens them
+    #[command(subcommand)]
+    Website(WebsiteCmd),
     /// A provider's countries, cities and servers to route through
     Locations(LocationsArgs),
     /// Favourite places, listed first in the window's picker
@@ -179,19 +217,22 @@ pub enum Cmd {
     /// VPN providers: sign in and out, and each provider's settings
     #[command(subcommand)]
     Provider(ProviderCmd),
-    /// Your own servers: WireGuard, OpenVPN, Shadowsocks and FortiGate SSL VPN
+    /// Your own servers: WireGuard, OpenVPN, Shadowsocks, FortiGate SSL VPN and SOCKS5 proxies
     #[command(subcommand)]
     Server(ServerCmd),
-    /// Tailscale: your tailnet, its exit nodes, home subnets and sending files
+    /// Tailscale: your tailnet, its devices and exit nodes, home subnets, and sending and receiving files
     #[command(subcommand)]
     Tailscale(TailscaleCmd),
+    /// NetBird: signing in to your NetBird network, its devices, and the names its server may answer (experimental)
+    #[command(subcommand)]
+    Netbird(NetbirdCmd),
     /// Your home network through your router's own WireGuard
     #[command(subcommand)]
     Home(HomeCmd),
-    /// Protection: unbraid's DNS filter and where it applies
+    /// Protection: unbraid's DNS filter, where it applies, and local names
     #[command(subcommand)]
     Dns(DnsCmd),
-    /// The local network, starting at login, the tray, the window and the theme
+    /// The local network, starting at login, the tray, the window, the theme and checking for updates
     #[command(subcommand)]
     Settings(SettingsCmd),
     /// Statistics, recorded only on this computer
@@ -202,200 +243,32 @@ pub enum Cmd {
     /// What unbraid asks you to agree to before it starts, and reads your apps
     #[command(subcommand)]
     Consent(ConsentCmd),
-    /// Sign out of every provider and Tailscale, and forget your own servers' routes: back to the first run
+    /// Print a report to paste into a bug report: no keys, accounts, addresses or app names
+    Report,
+    /// Sign out of every provider, Tailscale and NetBird, and forget your own servers' routes: back to the first run
     SignOutAll {
         /// Yes, sign out of everything
         #[arg(long)]
         yes: bool,
     },
+    /// Save your setup to a new file locked with a passphrase, read from stdin (its first line)
+    ///
+    /// It holds your routes, app and website choices, favourites, profiles, own servers and settings. Provider sign-ins
+    /// and your Tailscale and NetBird sign-ins are never in it.
+    Backup(BackupArgs),
+    /// Replace your setup with the one in a backup file; its passphrase is read from stdin (its first line)
+    ///
+    /// Without --yes it says what would change. Apps that aren't installed here keep their route for 30 days.
+    Restore(RestoreArgs),
+    /// When unbraid can't open your saved settings: try again, or start fresh
+    #[command(subcommand)]
+    Recovery(RecoveryCmd),
     /// Print a shell's completion script
     #[serde(skip)]
     Completions { shell: Shell },
     /// Print the manual page (roff), or write one page per command into DIR (unbraid.1, unbraid-route-add.1, ...)
     #[serde(skip)]
     Man { dir: Option<PathBuf> },
-}
-
-#[derive(Args, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[command(args_conflicts_with_subcommands = true)]
-pub struct ProfileArgs {
-    /// Open Routes on this saved profile in the window; Use there switches to it
-    pub name: Option<String>,
-    #[command(subcommand)]
-    pub cmd: Option<ProfileCmd>,
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProfileCmd {
-    /// The saved profiles, the one in use marked
-    List,
-    /// Switch to a profile: its routes connect
-    Use { name: String },
-    /// Save a new profile: a copy of the setup in use, or empty
-    New {
-        name: String,
-        /// Start with no routes or exceptions (give it a default route before using it)
-        #[arg(long)]
-        empty: bool,
-    },
-    /// Rename a profile
-    Rename { name: String, new_name: String },
-    /// Forget a profile (its routes stay for the others)
-    Remove { name: String },
-    /// Move a profile up (negative) or down the list
-    Move {
-        name: String,
-        #[arg(allow_negative_numbers = true)]
-        by: i32,
-    },
-}
-
-/// Where a route exits: a provider's place, one of your own servers, or a Tailscale exit node.
-#[derive(Args, Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
-pub struct Place {
-    /// A provider (unbraid provider list): its fastest server, or the place the options below name
-    #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["own", "tailscale_exit"])]
-    pub provider: Option<String>,
-    /// The provider's country, by code or name (unbraid locations PROVIDER)
-    #[arg(long, requires = "provider")]
-    pub country: Option<String>,
-    /// A city in that country
-    #[arg(long, requires = "country")]
-    pub city: Option<String>,
-    /// One server there, by name (unbraid locations PROVIDER --country C --servers)
-    #[arg(long, requires = "country")]
-    pub server: Option<String>,
-    /// NordVPN's server type: p2p, dedicated-ip, double-vpn or onion
-    #[arg(long, requires = "provider")]
-    pub group: Option<String>,
-    /// NordVPN's protocol: nordlynx (the default), openvpn-udp or openvpn-tcp
-    #[arg(long, requires = "provider")]
-    pub protocol: Option<String>,
-    /// One of your own servers, by id or name (unbraid server list)
-    #[arg(long, value_name = "SERVER", conflicts_with = "tailscale_exit")]
-    pub own: Option<String>,
-    /// A Tailscale exit node, by name or tailnet address (unbraid tailscale exit-nodes)
-    #[arg(long, value_name = "NODE")]
-    pub tailscale_exit: Option<String>,
-}
-
-impl Place {
-    pub fn given(&self) -> bool {
-        self.provider.is_some() || self.own.is_some() || self.tailscale_exit.is_some()
-    }
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum RouteCmd {
-    /// The routes, the default marked, with their apps and domains and networks
-    List,
-    /// Add a route (or reuse the one already exiting there)
-    Add {
-        #[command(flatten)]
-        place: Place,
-        /// Make it the default route
-        #[arg(long)]
-        default: bool,
-    },
-    /// Point a route at another place
-    Set {
-        /// The route: its id, its name, or "default"
-        route: String,
-        #[command(flatten)]
-        place: Place,
-    },
-    /// Make a route the default, the one every app without an exception takes; "direct" for none
-    Default { route: String },
-    /// Rename a route on one of your own servers
-    Rename { route: String, name: String },
-    /// Show or set the domains and networks a route carries for every app
-    Destinations {
-        route: String,
-        /// Domains (with the names under them) and IPv4 networks of /8 or narrower, commas or spaces between them
-        #[arg(long, conflicts_with = "clear")]
-        set: Option<String>,
-        /// Carry none
-        #[arg(long)]
-        clear: bool,
-        /// Look the domains up with this VPN's own DNS, even while unbraid's filter is on VPN routes
-        #[arg(long)]
-        vpn_dns: Option<Switch>,
-    },
-    /// unbraid's DNS filter on this route: on, off, or as its provider's page says
-    Protection { route: String, setting: Protection },
-    /// Remove a route: its apps follow the default
-    Remove { route: String },
-    /// Take a route out of the profile given with --profile (it stays for the others)
-    Drop { route: String },
-}
-
-#[derive(ValueEnum, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum Protection {
-    On,
-    Off,
-    Provider,
-}
-
-// Parsed once per run: a variant's size doesn't matter.
-#[allow(clippy::large_enum_variant)]
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum AppCmd {
-    /// The installed apps and the route each takes (after unbraid consent apps)
-    List {
-        /// System apps too
-        #[arg(long)]
-        all: bool,
-    },
-    /// Give an app a route ("default" to follow the default, "direct" to skip the VPN), or a new route at a place
-    Set {
-        /// The app: its key (unbraid app list) or name
-        app: String,
-        /// The route: its id or name, "default" or "direct"
-        #[arg(required_unless_present_any = ["provider", "own", "tailscale_exit"])]
-        route: Option<String>,
-        #[command(flatten)]
-        place: Place,
-    },
-    /// Add a program without a desktop entry (a command-line tool, a game) by its file
-    AddProgram { file: PathBuf },
-    /// For an app set to Direct: whether its lookups go through unbraid's DNS filter
-    Filter { app: String, switch: Switch },
-}
-
-#[derive(Args, Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct LocationsArgs {
-    /// The provider (unbraid provider list)
-    pub provider: String,
-    /// Only this country, with its cities
-    #[arg(long)]
-    pub country: Option<String>,
-    /// The country's servers too, least loaded first (asks the provider)
-    #[arg(long, requires = "country")]
-    pub servers: bool,
-    /// NordVPN: only countries with this server type (p2p, dedicated-ip, double-vpn, onion)
-    #[arg(long)]
-    pub group: Option<String>,
-    /// Read the provider's list again first
-    #[arg(long)]
-    pub refresh: bool,
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum FavoriteCmd {
-    List,
-    Add {
-        #[command(flatten)]
-        place: Place,
-    },
-    Remove {
-        #[command(flatten)]
-        place: Place,
-    },
 }
 
 /// A secret, from stdin or a file.
@@ -411,256 +284,6 @@ pub struct Secret {
     pub password_file: Option<PathBuf>,
     #[arg(skip)]
     pub password: Option<String>,
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProviderCmd {
-    /// Every provider, the ones signed in marked, and what each sign-in asks for
-    List,
-    /// A provider's sign-in fields, settings, device slot, plan and connection limit
-    Show { provider: String },
-    /// Sign in. Fields that aren't secret: --field KEY=VALUE; secret ones from --stdin KEY or --field-file KEY=FILE
-    SignIn {
-        provider: String,
-        /// A field that isn't secret, as KEY=VALUE (unbraid provider show PROVIDER lists the keys)
-        #[arg(long = "field", value_name = "KEY=VALUE")]
-        fields: Vec<String>,
-        /// A field read from this file: a secret, or a whole config file
-        #[arg(long = "field-file", value_name = "KEY=FILE")]
-        files: Vec<String>,
-        /// The field read from stdin (all of it, a final line break dropped)
-        #[arg(long = "stdin", value_name = "KEY")]
-        stdin: Option<String>,
-        /// A field read from a QR code in this picture
-        #[arg(long = "field-qr", value_name = "KEY=PICTURE")]
-        qr: Vec<String>,
-        #[arg(skip)]
-        input: Vec<(String, String)>,
-    },
-    /// Sign out of a provider: its routes' apps wait until you sign in again or move them
-    SignOut { provider: String },
-    /// Change one of a provider's settings (unbraid provider show PROVIDER lists them), or its connection limit ("limit")
-    Set { provider: String, key: String, value: String },
-    /// Read a provider's countries and servers again
-    Refresh { provider: String },
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum ServerCmd {
-    /// Your own servers
-    List,
-    /// Save a server from a WireGuard, OpenVPN or openfortivpn config file
-    Import {
-        file: PathBuf,
-        /// What to call it (the file's name by default)
-        #[arg(long)]
-        name: Option<String>,
-        /// The login, for an OpenVPN config that asks for one, or to replace an openfortivpn config's
-        #[arg(long)]
-        username: Option<String>,
-        #[command(flatten)]
-        secret: Secret,
-        /// Import it although its cipher is weak
-        #[arg(long)]
-        accept_weak: bool,
-        #[arg(skip)]
-        text: String,
-        #[arg(skip)]
-        file_name: String,
-    },
-    /// Save a Shadowsocks server from its ss:// key, read from stdin or a file
-    Shadowsocks {
-        /// Read the key from this file (else from stdin)
-        #[arg(long, value_name = "FILE")]
-        #[serde(skip)]
-        key_file: Option<PathBuf>,
-        #[arg(long)]
-        name: Option<String>,
-        /// Import it although its cipher is weak
-        #[arg(long)]
-        accept_weak: bool,
-        #[arg(skip)]
-        key: String,
-    },
-    /// Save a FortiGate SSL VPN gateway (the work VPN FortiClient and openfortivpn connect to)
-    Fortigate {
-        /// The gateway: host, host:port or https:// address
-        #[arg(long)]
-        gateway: String,
-        #[arg(long)]
-        username: String,
-        #[command(flatten)]
-        secret: Secret,
-        #[arg(long)]
-        realm: Option<String>,
-        /// The SHA-256 of a certificate to trust, as openfortivpn's trusted-cert takes it (repeatable)
-        #[arg(long = "trusted-cert", value_name = "SHA256")]
-        trusted_certs: Vec<String>,
-        #[arg(long)]
-        name: Option<String>,
-    },
-    /// Rename a server and every route on it
-    Rename { server: String, name: String },
-    /// Remove a server and the routes on it: their apps follow the default
-    Remove { server: String },
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum TailscaleCmd {
-    /// Whether unbraid reaches your tailnet, and what the tailnet says
-    Status,
-    /// Reach your tailnet from every app
-    On,
-    /// Stop reaching your tailnet
-    Off,
-    /// The address to open in a browser to sign this computer in to the tailnet
-    Login,
-    /// Skip VPN providers: Tailscale only
-    Only,
-    /// Use a self-hosted control server (Headscale), and an auth key read from stdin or a file
-    Server {
-        /// The control server's https:// address; "default" for Tailscale's own
-        #[arg(long)]
-        url: Option<String>,
-        /// Read an auth key from stdin (signs in without a browser)
-        #[arg(long, conflicts_with = "auth_key_file")]
-        #[serde(skip)]
-        auth_key_stdin: bool,
-        #[arg(long, value_name = "FILE")]
-        #[serde(skip)]
-        auth_key_file: Option<PathBuf>,
-        #[arg(skip)]
-        auth_key: Option<String>,
-    },
-    /// Sign this computer out of its tailnet; Tailscale exit routes go
-    SignOut,
-    /// Show or set the home subnets (private ranges) and domains reached through Tailscale
-    Subnets {
-        /// Subnets and domains, commas or spaces between them
-        #[arg(long, conflicts_with = "clear")]
-        set: Option<String>,
-        #[arg(long)]
-        clear: bool,
-    },
-    /// Let the tailnet's DNS answer for the names under its suffix, or stop
-    DnsSuffix { switch: Switch },
-    /// The tailnet's exit nodes
-    ExitNodes,
-    /// The tailnet's devices that take files
-    Devices,
-    /// Send files to a device on the tailnet
-    Send {
-        /// The device: its name or Tailscale ID (unbraid tailscale devices)
-        device: String,
-        #[arg(required = true)]
-        files: Vec<PathBuf>,
-        /// Wait until they're sent
-        #[arg(long)]
-        wait: bool,
-    },
-    /// Stop the files being sent
-    CancelSend,
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum HomeCmd {
-    /// Reach your home network through your router's WireGuard: its .conf file
-    Import {
-        file: PathBuf,
-        #[arg(skip)]
-        text: String,
-    },
-    /// Stop using the home WireGuard tunnel
-    Remove,
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum DnsCmd {
-    /// The filters, the one in use marked, and where it applies
-    List,
-    /// Use a filter, or "none" for each provider's own blocking. NextDNS takes your profile ID, "own" your
-    /// servers: up to three, commas between them, each asked when the one before it doesn't answer
-    Set {
-        filter: String,
-        #[arg(long)]
-        value: Option<String>,
-    },
-    /// The filter on VPN routes
-    Routes { switch: Switch },
-    /// The filter on Direct traffic
-    Direct { switch: Switch },
-    /// Apps set to Direct pass through unbraid for the filter (on), or stay outside it (off)
-    DirectApps { switch: Switch },
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum SettingsCmd {
-    /// Every setting below
-    Show,
-    /// Printers, casting and NAS on the local network stay reachable outside the VPN
-    Lan { switch: Switch },
-    /// Start unbraid when you log in
-    StartAtLogin { switch: Switch },
-    /// Connect when started at login
-    ConnectAtLogin { switch: Switch },
-    /// Start in the tray (or hidden) at login
-    StartMinimised { switch: Switch },
-    /// Closing the window keeps unbraid in the tray
-    CloseToTray { switch: Switch },
-    /// Reopen the window where it was
-    RememberWindow { switch: Switch },
-    /// The window's theme
-    Theme { theme: Theme },
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum StatsCmd {
-    /// Data per app and exit, from DAYS ago to today
-    Show {
-        #[arg(long, default_value_t = 0)]
-        days: u32,
-    },
-    /// Record statistics
-    On,
-    /// Stop recording (what's recorded stays)
-    Off,
-    /// Erase every statistic and the record of looked-up domains
-    Delete {
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-#[derive(Args, Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct SpeedTestArgs {
-    /// The route to test (its id or name), or "direct"; the default route when left out
-    pub route: Option<String>,
-    /// With M-Lab's nearest server when it has none in the exit's country
-    #[arg(long)]
-    pub anywhere: bool,
-    /// Agree to M-Lab's privacy policy, which publishes each test's results and your exit's address
-    #[arg(long)]
-    pub agree_mlab: bool,
-}
-
-#[derive(Subcommand, Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum ConsentCmd {
-    /// What each asks, and whether you agreed
-    Show,
-    /// The welcome is done
-    Welcome,
-    /// Agree to how the VPN works: needed before connecting
-    Vpn,
-    /// Agree to unbraid reading your installed apps: needed to route them
-    Apps,
 }
 
 /// The command line as typed (clap exits on --help, --version and mistakes).
@@ -748,7 +371,7 @@ fn ask(socket: &Path, request: &Request, no_start: bool) -> Reply {
         return if answer.is_empty() && request.cmd == Cmd::Quit { Reply::ok("") } else { read_reply(&answer) };
     }
     match &request.cmd {
-        Cmd::Status => return serve::off(),
+        Cmd::Status => return connection::off(),
         Cmd::Disconnect | Cmd::Pause { .. } | Cmd::Quit => return Reply::ok(format!("{APP} isn't running")),
         _ if no_start => return Reply::fail(NOT_RUNNING, format!("{APP} isn't running")),
         _ => {}
@@ -790,7 +413,11 @@ fn start_background(socket: &Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(format!("{APP} didn't start within {} s", START_WAIT.as_secs()))
+    // It answers once its settings are open, and the key to them is usually in the keyring.
+    Err(format!(
+        "{APP} didn't start within {} s. Your desktop's keyring may be waiting to be unlocked: unlock it, then try again",
+        START_WAIT.as_secs()
+    ))
 }
 
 /// Prints `r` as text (errors to stderr) or as JSON, and gives its exit code.
@@ -855,8 +482,8 @@ impl Secret {
 /// refused.
 fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
     match &mut cmd {
-        Cmd::Provider(ProviderCmd::SignIn { provider, fields, files, stdin, qr, input }) => {
-            *input = sign_in_input(provider, fields, files, stdin.as_deref(), qr)?;
+        Cmd::Provider(ProviderCmd::SignIn { provider, fields, files, stdin, qr, input, .. }) => {
+            *input = provider::sign_in_input(provider, fields, files, stdin.as_deref(), qr)?;
         }
         Cmd::Server(ServerCmd::Import { file, secret, text, file_name, .. }) => {
             *text = file_text(file)?;
@@ -880,6 +507,18 @@ fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
                 return Err("give the password with --password-stdin or --password-file".into());
             }
         }
+        Cmd::Server(
+            ServerCmd::AddProxy { username, secret, program, .. }
+            | ServerCmd::SetProxy { username, secret, program, .. },
+        ) => {
+            secret.read("password")?;
+            if let Some(p) = program.as_mut().filter(|p| p.contains('/')) {
+                *p = absolute(Path::new(p))?.to_string_lossy().into_owned();
+            }
+            if username.as_ref().is_some_and(|u| !u.is_empty()) && secret.password.is_none() {
+                return Err("give the password with --password-stdin or --password-file".into());
+            }
+        }
         Cmd::Tailscale(TailscaleCmd::Server { auth_key_stdin, auth_key_file, auth_key, .. }) => {
             *auth_key = match (auth_key_file, *auth_key_stdin) {
                 (Some(f), _) => Some(first_line(&file_text(f)?).trim().to_string()),
@@ -887,6 +526,18 @@ fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
                 (None, false) => None,
             }
             .filter(|k| !k.is_empty());
+        }
+        Cmd::Netbird(NetbirdCmd::SignIn { setup_key_stdin, setup_key_file, setup_key, .. }) => {
+            let text = match (setup_key_file, *setup_key_stdin) {
+                (Some(f), _) => file_text(f)?,
+                (None, true) => stdin_text()?,
+                (None, false) => return Ok(cmd),
+            };
+            // Never a browser sign-in in place of a key that is missing.
+            *setup_key = Some(first_line(&text).trim().to_string()).filter(|k| !k.is_empty());
+            if setup_key.is_none() {
+                return Err("the setup key is empty".into());
+            }
         }
         Cmd::Tailscale(TailscaleCmd::Send { files, .. }) => {
             for f in files.iter_mut() {
@@ -896,55 +547,22 @@ fn read_secrets(mut cmd: Cmd) -> Result<Cmd, String> {
                 }
             }
         }
+        Cmd::Backup(BackupArgs { file, passphrase, .. }) | Cmd::Restore(RestoreArgs { file, passphrase, .. }) => {
+            *file = absolute(file)?;
+            *passphrase = first_line(&stdin_text()?);
+            if passphrase.is_empty() {
+                return Err("give the passphrase on stdin".into());
+            }
+        }
         Cmd::Home(HomeCmd::Import { file, text }) => *text = file_text(file)?,
+        Cmd::Website(WebsiteCmd::Import { file, text }) => {
+            *text = importer::read_up_to(file, site_import::CAP)
+                .ok_or_else(|| format!("couldn't read {}, or it is over 512 KB", file.display()))?;
+        }
         Cmd::App(AppCmd::AddProgram { file }) => *file = absolute(file)?,
         _ => {}
     }
     Ok(cmd)
-}
-
-/// A sign-in's fields as typed: a secret one only from a file or stdin, a QR code's picture by its full path (the
-/// running unbraid reads it).
-fn sign_in_input(
-    provider: &str,
-    fields: &[String],
-    files: &[String],
-    stdin: Option<&str>,
-    qr: &[String],
-) -> Result<Vec<(String, String)>, String> {
-    let secret = |key: &str| {
-        providers::all()
-            .into_iter()
-            .find(|p| p.id() == provider || p.name().eq_ignore_ascii_case(provider))
-            .and_then(|p| p.fields().into_iter().find(|f| f.key == key))
-            .is_some_and(|f| f.secret)
-    };
-    let mut input = vec![];
-    for f in fields {
-        let (k, v) = pair(f)?;
-        if secret(&k) {
-            return Err(format!("{k} is secret: give it with --stdin {k} or --field-file {k}=FILE"));
-        }
-        input.push((k, v));
-    }
-    for f in files {
-        let (k, path) = pair(f)?;
-        let text = file_text(Path::new(&path))?;
-        // A one-line secret file ends with a line break that isn't part of it; a config file keeps its own.
-        input.push((k, if text.trim_end().contains('\n') { text } else { text.trim_end_matches(['\n', '\r']).into() }));
-    }
-    if let Some(k) = stdin {
-        let text = stdin_text()?;
-        input.push((
-            k.to_string(),
-            text.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t)).unwrap_or(&text).into(),
-        ));
-    }
-    for f in qr {
-        let (k, path) = pair(f)?;
-        input.push((format!("qr:{k}"), absolute(Path::new(&path))?.to_string_lossy().into_owned()));
-    }
-    Ok(input)
 }
 
 #[cfg(test)]
@@ -1000,16 +618,43 @@ mod tests {
         assert!(cli(&["profile", "move", "Work", "-1"]).cmd.is_some());
     }
 
-    /// A secret field is never taken from the command line, where every user's `ps` reads it.
+    /// A proxy's password is read from a file or stdin, never typed on the command line, and is asked for with a username.
     #[test]
-    fn secrets_stay_off_the_command_line() {
-        let e = sign_in_input("mullvad", &["account=1234".into()], &[], None, &[]).unwrap_err();
-        assert!(e.contains("--stdin account"), "{e}");
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("acct");
-        std::fs::write(&f, "1234 5678\n").unwrap();
-        let input = sign_in_input("mullvad", &[], &[format!("account={}", f.display())], None, &[]).unwrap();
-        assert_eq!(vec![("account".to_string(), "1234 5678".to_string())], input);
+    fn a_proxys_password_is_read_from_a_file() {
+        let read = |args: &[&str]| {
+            read_secrets(cli(&[&["server", "add-proxy", "--port", "1080"], args].concat()).cmd.unwrap())
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(&file, "s5pw\nmore").unwrap();
+        let file = file.path().to_str().unwrap();
+        let Ok(Cmd::Server(ServerCmd::AddProxy { secret, .. })) = read(&["--username", "ana", "--password-file", file])
+        else {
+            panic!()
+        };
+        assert_eq!(Some("s5pw"), secret.password.as_deref());
+        assert!(read(&["--username", "ana"]).is_err_and(|e| e.contains("--password-stdin")));
+        assert!(read(&[]).is_ok(), "no login");
+        assert!(Cli::try_parse_from(["unbraid", "server", "add-proxy", "--port", "70000"]).is_err());
+    }
+
+    /// A NetBird setup key comes from a file or stdin only. An empty one is a mistake, never a sign-in with a browser.
+    #[test]
+    fn a_setup_key_is_read_from_a_file() {
+        let read = |args: &[&str]| read_secrets(cli(&[&["netbird", "sign-in"], args].concat()).cmd.unwrap());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        assert!(read(&["--setup-key-file", path]).is_err_and(|e| e.contains("empty")));
+        std::fs::write(&file, " KEY-1 \nmore").unwrap();
+        let key = |cmd| match cmd {
+            Ok(Cmd::Netbird(NetbirdCmd::SignIn { setup_key, .. })) => setup_key,
+            _ => panic!(),
+        };
+        assert_eq!(Some("KEY-1".into()), key(read(&["--server", "https://nb.example.org", "--setup-key-file", path])));
+        assert_eq!(None, key(read(&["--direct"])));
+        for wrong in [&["--setup-key", "KEY-1"][..], &["--cancel", "--direct"], &["--direct", "--setup-key-file", path]]
+        {
+            assert!(Cli::try_parse_from([&["unbraid", "netbird", "sign-in"], wrong].concat()).is_err(), "{wrong:?}");
+        }
     }
 
     /// The request crosses the socket as JSON and comes back the same, secrets read in included; what only this side
@@ -1026,6 +671,8 @@ mod tests {
                 realm: None,
                 trusted_certs: vec![],
                 name: None,
+                accept_changes: false,
+                server: None,
             }),
             profile: Some("Work".into()),
             over_limit: None,

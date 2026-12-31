@@ -3,11 +3,13 @@
 
 import { Ink, Sub, Caption } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Metrics, Tappable, Screen, SectionLabel, GroupRow, RowKind, Primary, Secondary } from "components.slint";
-import { Chevron, PillField, CaptionRow } from "inputs.slint";
+import { Metrics, Tappable, Screen, SectionLabel, GroupRow, RowKind, Primary, Secondary, Toggle } from "components.slint";
+import { Chevron, PillField, CaptionRow, Prompt } from "inputs.slint";
+import { Tonal } from "settings.slint";
+import { WebLink } from "welcome.slint";
 
 // A way in without a provider.
-export enum Other { file, shadowsocks, fortinet, tailscale }
+export enum Other { file, shadowsocks, fortinet, socks5, tailscale, netbird, restore }
 
 // A provider not signed in yet, and what its form asks for ("Username · Password").
 export struct ProviderRow {
@@ -22,7 +24,8 @@ export struct OtherRow {
     sub: string,
 }
 
-// One field of a provider's form; [asked] is the provider's question, under its picture.
+// One field of a provider's form; [asked] is the provider's question, under its picture. A [switch] is [on] or off, and
+// [note] says what it does.
 export struct FormField {
     key: string,
     label: string,
@@ -32,11 +35,15 @@ export struct FormField {
     qr: bool,
     file: bool,
     file-note: string,
+    switch: bool,
+    on: bool,
+    note: string,
     last: bool,
     asked: bool,
 }
 
-// A provider's form; [id] "" while none is open. [captcha] is the picture of the provider's question.
+// A provider's form; [id] "" while none is open. [captcha] is the picture of the provider's question. [offer]: every
+// device slot is taken, and the others can be signed out ("" otherwise); [confirm] is what the question before it says.
 export struct FormView {
     id: string,
     name: string,
@@ -46,6 +53,8 @@ export struct FormView {
     question: bool,
     link: string,
     link-label: string,
+    offer: string,
+    confirm: string,
     help: string,
     ready: bool,
     busy: bool,
@@ -72,7 +81,10 @@ export global SignInPage {
     callback import-file();
     callback shadowsocks();
     callback fortinet();
+    callback socks5();
     callback tailscale-only();
+    callback netbird-only();
+    callback restore();
     // Back, or Esc in the form: the provider's half-filled form is forgotten.
     callback back(id: string);
     callback field-changed(id: string, key: string, text: string);
@@ -80,6 +92,34 @@ export global SignInPage {
     callback choose-file(id: string, key: string);
     callback open-link(url: string);
     callback submit(id: string);
+    // Signing out the account's other devices is being asked about; agreed to, the sign-in is sent again.
+    in-out property <bool> asking;
+    callback sign-out-others(id: string);
+}
+
+// The question before a sign-in signs out the account's other devices; gone with the offer it is about.
+export component SignInDialogs inherits Rectangle {
+    private property <string> offer: SignInPage.form.offer;
+    changed offer => {
+        SignInPage.asking = false;
+    }
+    if SignInPage.asking && root.offer != "": Prompt {
+        title: "Sign out your other \{SignInPage.form.name} devices?";
+        confirm: "Sign out the others";
+        danger: true;
+        confirmed => {
+            SignInPage.asking = false;
+            SignInPage.sign-out-others(SignInPage.form.id);
+        }
+        dismissed => {
+            SignInPage.asking = false;
+        }
+        Sub {
+            text: SignInPage.form.confirm;
+            color: Ink.text;
+            wrap: word-wrap;
+        }
+    }
 }
 
 // A note in the bad ink, in the page's gutters; a click puts it away.
@@ -197,6 +237,37 @@ component FieldBlock inherits VerticalLayout {
     }
 }
 
+// One field that is a switch: its name, what it does, and the switch.
+component SwitchBlock inherits HorizontalLayout {
+    in property <FormField> field;
+    callback edited(text: string);
+    padding-left: 8px;
+    padding-right: 8px;
+    padding-top: 6px;
+    spacing: 16px;
+    cross-axis-alignment: center;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+        Sub {
+            text: root.field.label;
+            font-weight: 500;
+            color: Ink.text;
+        }
+        Caption {
+            text: root.field.note;
+            wrap: word-wrap;
+        }
+    }
+    Toggle {
+        on: root.field.on;
+        label: root.field.label;
+        toggled(on) => {
+            root.edited(on ? "on" : "off");
+        }
+    }
+}
+
 export component SignInScreen inherits Rectangle {
     private property <bool> form: SignInPage.form.id != "";
     private property <int> next-field: -1;
@@ -278,6 +349,12 @@ export component SignInScreen inherits Rectangle {
                                 SignInPage.shadowsocks();
                             } else if o.other == Other.fortinet {
                                 SignInPage.fortinet();
+                            } else if o.other == Other.socks5 {
+                                SignInPage.socks5();
+                            } else if o.other == Other.restore {
+                                SignInPage.restore();
+                            } else if o.other == Other.netbird {
+                                SignInPage.netbird-only();
                             } else {
                                 SignInPage.tailscale-only();
                             }
@@ -287,6 +364,21 @@ export component SignInScreen inherits Rectangle {
                     if SignInPage.import-error != "": CaptionRow {
                         text: SignInPage.import-error;
                         color: Ink.bad;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        padding-left: Metrics.gutter;
+                        padding-top: 20px;
+                        padding-bottom: 4px;
+                        WebLink {
+                            text: "Need a VPN account?";
+                            clicked => {
+                                SignInPage.open-link("https://unbraid.app/providers/#need-a-vpn");
+                            }
+                        }
+                    }
+                    CaptionRow {
+                        text: "Opens unbraid.app, the site of the Android app unbraid for Linux is based on. Links marked Affiliate link may earn its maker, Quiet Crafts, a commission if you subscribe.";
                     }
                 }
             }
@@ -311,29 +403,38 @@ export component SignInScreen inherits Rectangle {
                     padding-bottom: 24px;
                     spacing: 10px;
                     alignment: start;
-                    for f[i] in SignInPage.form.fields: FieldBlock {
-                        field: f;
-                        captcha: SignInPage.form.captcha;
-                        index: i;
-                        target: root.next-field;
-                        nudge: root.nudge;
-                        edited(text) => {
-                            SignInPage.field-changed(SignInPage.form.id, f.key, text);
-                        }
-                        // Enter moves on to the next field; in the last one it sends the form, once it is filled.
-                        entered => {
-                            if !f.last {
-                                root.next-field = i + 1;
-                                root.nudge += 1;
-                            } else if SignInPage.form.ready && !SignInPage.form.busy {
-                                SignInPage.submit(SignInPage.form.id);
+                    for f[i] in SignInPage.form.fields: VerticalLayout {
+                        if f.switch: SwitchBlock {
+                            field: f;
+                            edited(text) => {
+                                SignInPage.field-changed(SignInPage.form.id, f.key, text);
                             }
                         }
-                        scan => {
-                            SignInPage.scan-qr(SignInPage.form.id, f.key);
-                        }
-                        load => {
-                            SignInPage.choose-file(SignInPage.form.id, f.key);
+                        if !f.switch: FieldBlock {
+                            field: f;
+                            captcha: SignInPage.form.captcha;
+                            index: i;
+                            target: root.next-field;
+                            nudge: root.nudge;
+                            edited(text) => {
+                                SignInPage.field-changed(SignInPage.form.id, f.key, text);
+                            }
+                            // Enter moves on to the next field, past a switch; in the last one it sends the form, once it
+                            // is filled.
+                            entered => {
+                                if !f.last {
+                                    root.next-field = SignInPage.form.fields[i + 1].switch ? i + 2 : i + 1;
+                                    root.nudge += 1;
+                                } else if SignInPage.form.ready && !SignInPage.form.busy {
+                                    SignInPage.submit(SignInPage.form.id);
+                                }
+                            }
+                            scan => {
+                                SignInPage.scan-qr(SignInPage.form.id, f.key);
+                            }
+                            load => {
+                                SignInPage.choose-file(SignInPage.form.id, f.key);
+                            }
                         }
                     }
                     // A question isn't a failure: it reads as an instruction, not in red.
@@ -352,6 +453,25 @@ export component SignInScreen inherits Rectangle {
                             text: SignInPage.form.link-label;
                             clicked => {
                                 SignInPage.open-link(SignInPage.form.link);
+                            }
+                        }
+                    }
+                    if SignInPage.form.offer != "": VerticalLayout {
+                        padding-top: 8px;
+                        spacing: 10px;
+                        Tonal {
+                            text: "Sign out your other devices";
+                            icon: Icons.logout;
+                            clicked => {
+                                SignInPage.asking = true;
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Caption {
+                                text: SignInPage.form.offer;
+                                wrap: word-wrap;
                             }
                         }
                     }

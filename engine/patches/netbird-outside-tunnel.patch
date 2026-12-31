@@ -1,0 +1,490 @@
+diff --git a/client/embed/outside_test.go b/client/embed/outside_test.go
+new file mode 100644
+index 0000000..bc30300
+--- /dev/null
++++ b/client/embed/outside_test.go
+@@ -0,0 +1,99 @@
++//go:build linux && !android
++
++package embed
++
++import (
++	"context"
++	"net"
++	"strings"
++	"sync"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
++
++	nbnet "github.com/netbirdio/netbird/client/net"
++	"github.com/netbirdio/netbird/management/server/store"
++)
++
++// A whole sign-in and start, against real management and signal servers known by name only: every connection and lookup
++// goes through what the engine around NetBird set, and what the server keeps about this computer doesn't identify it.
++func TestClientStaysOutside(t *testing.T) {
++	_, signalPort, err := net.SplitHostPort(startSignal(t))
++	require.NoError(t, err)
++	mgm := startManagement(t, net.JoinHostPort("signal.test", signalPort))
++	_, port, err := net.SplitHostPort(mgm.addr)
++	require.NoError(t, err)
++
++	var access sync.Mutex
++	sockets, names := map[string]bool{}, map[string]bool{}
++	outside := &nbnet.Outside{
++		Control: func(network, address string, _ syscall.RawConn) error {
++			access.Lock()
++			defer access.Unlock()
++			sockets[network+" "+address] = true
++			return nil
++		},
++		Resolver: &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
++			client, server := net.Pipe()
++			go func() {
++				defer server.Close()
++				conn := &dns.Conn{Conn: server}
++				question, err := conn.ReadMsg()
++				if err != nil {
++					return
++				}
++				access.Lock()
++				names[question.Question[0].Name] = true
++				access.Unlock()
++				answer := new(dns.Msg).SetReply(question)
++				if question.Question[0].Qtype == dns.TypeA {
++					answer.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: question.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1}, A: net.IPv4(127, 0, 0, 1)}}
++				}
++				_ = conn.WriteMsg(answer)
++			}()
++			return client, nil
++		}},
++	}
++	nbnet.SetOutside(outside)
++	t.Cleanup(func() { nbnet.ClearOutside(outside) })
++
++	wgPort := 0
++	client, err := New(Options{DeviceName: "outside-test", SetupKey: testSetupKey, ManagementURL: "http://management.test:" + port, WireguardPort: &wgPort})
++	require.NoError(t, err)
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	require.NoError(t, client.Start(ctx))
++	t.Cleanup(func() {
++		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++		defer cancel()
++		_ = client.Stop(ctx)
++	})
++
++	access.Lock()
++	defer access.Unlock()
++	require.True(t, names["management.test."] && names["signal.test."], "names asked: %v", names)
++	require.True(t, sockets["tcp4 127.0.0.1:"+port], "no connection to management: %v", sockets)
++	require.True(t, sockets["tcp4 127.0.0.1:"+signalPort], "no connection to signal: %v", sockets)
++	peers := false
++	for socket := range sockets {
++		peers = peers || strings.HasPrefix(socket, "udp4 :") || strings.HasPrefix(socket, "udp4 0.0.0.0:")
++	}
++	require.True(t, peers, "no socket to peers: %v", sockets)
++
++	cfg, err := client.GetConfig()
++	require.NoError(t, err)
++	key, err := wgtypes.ParseKey(cfg.PrivateKey)
++	require.NoError(t, err)
++	peer, err := mgm.store.GetPeerByPeerPubKey(context.Background(), store.LockingStrengthNone, key.PublicKey().String())
++	require.NoError(t, err)
++	require.Equal(t, "outside-test", peer.Meta.Hostname)
++	require.Empty(t, peer.Meta.SystemSerialNumber)
++	require.Empty(t, peer.Meta.SystemHardwareUUID)
++	for _, address := range peer.Meta.NetworkAddresses {
++		require.Empty(t, address.Mac, "network card of %s", address.NetIP)
++	}
++}
+diff --git a/client/grpc/dialer_generic.go b/client/grpc/dialer_generic.go
+index 72b3538..6cb77d8 100644
+--- a/client/grpc/dialer_generic.go
++++ b/client/grpc/dialer_generic.go
+@@ -6,10 +6,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"net"
+-	"os"
+-	"runtime"
+ 
+-	log "github.com/sirupsen/logrus"
+ 	"google.golang.org/grpc"
+ 
+ 	nbnet "github.com/netbirdio/netbird/client/net"
+@@ -42,15 +39,6 @@ func WithSweeper(sweeper Sweeper) grpc.DialOption {
+ }
+ 
+ func dialContext(ctx context.Context, addr string) (net.Conn, error) {
+-	// The custom dialer requires root permissions which are not required for
+-	// use cases run as non-root. The effective UID is read directly: a passwd
+-	// lookup fails without cgo for a UID that has no entry, as on OpenShift.
+-	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+-		log.Debug("Not running as root, using standard dialer")
+-		dialer := &net.Dialer{}
+-		return dialer.DialContext(ctx, "tcp", addr)
+-	}
+-
+ 	conn, err := nbnet.NewDialer().DialContext(ctx, "tcp", addr)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("nbnet.NewDialer().DialContext: %w", err)
+diff --git a/client/internal/auth/device_flow.go b/client/internal/auth/device_flow.go
+index d4d3fc7..83f3f90 100644
+--- a/client/internal/auth/device_flow.go
++++ b/client/internal/auth/device_flow.go
+@@ -15,6 +15,7 @@ import (
+ 
+ 	log "github.com/sirupsen/logrus"
+ 
++	nbnet "github.com/netbirdio/netbird/client/net"
+ 	"github.com/netbirdio/netbird/util/embeddedroots"
+ )
+ 
+@@ -106,6 +107,7 @@ func NewDeviceAuthorizationFlow(config DeviceAuthProviderConfig) (*DeviceAuthori
+ 	}
+ 	httpTransport := http.DefaultTransport.(*http.Transport).Clone()
+ 	httpTransport.MaxIdleConns = 5
++	httpTransport.DialContext = nbnet.NewDialer().DialContext
+ 
+ 	certPool, err := x509.SystemCertPool()
+ 	if err != nil || certPool == nil {
+diff --git a/client/internal/auth/pkce_flow.go b/client/internal/auth/pkce_flow.go
+index 8731590..f638d0e 100644
+--- a/client/internal/auth/pkce_flow.go
++++ b/client/internal/auth/pkce_flow.go
+@@ -21,6 +21,7 @@ import (
+ 	"golang.org/x/oauth2"
+ 
+ 	"github.com/netbirdio/netbird/client/internal/templates"
++	nbnet "github.com/netbirdio/netbird/client/net"
+ 	"github.com/netbirdio/netbird/shared/management/client/common"
+ )
+ 
+@@ -269,12 +270,12 @@ func (p *PKCEAuthorizationFlow) startServer(server *http.Server, path string, to
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc(path, func(w http.ResponseWriter, req *http.Request) {
+ 		log.Infof("pkce flow: received authorization callback from IdP")
+-		client := &http.Client{CheckRedirect: signInRedirect}
++		transport := http.DefaultTransport.(*http.Transport).Clone()
++		transport.DialContext = nbnet.NewDialer().DialContext
++		client := &http.Client{CheckRedirect: signInRedirect, Transport: transport}
+ 		if cert := p.providerConfig.ClientCertPair; cert != nil {
+-			client.Transport = &http.Transport{
+-				TLSClientConfig: &tls.Config{
+-					Certificates: []tls.Certificate{*cert},
+-				},
++			transport.TLSClientConfig = &tls.Config{
++				Certificates: []tls.Certificate{*cert},
+ 			}
+ 		}
+ 
+diff --git a/client/internal/dns/mgmt/mgmt.go b/client/internal/dns/mgmt/mgmt.go
+index ddc8cf5..e5784f1 100644
+--- a/client/internal/dns/mgmt/mgmt.go
++++ b/client/internal/dns/mgmt/mgmt.go
+@@ -4,7 +4,6 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
+-	"net"
+ 	"net/url"
+ 	"os"
+ 	"slices"
+@@ -19,6 +18,7 @@ import (
+ 
+ 	dnsconfig "github.com/netbirdio/netbird/client/internal/dns/config"
+ 	"github.com/netbirdio/netbird/client/internal/dns/resutil"
++	nbnet "github.com/netbirdio/netbird/client/net"
+ 	"github.com/netbirdio/netbird/shared/management/domain"
+ )
+ 
+@@ -420,7 +420,7 @@ func (m *Resolver) osLookup(ctx context.Context, d domain.Domain, dnsName string
+ 	log.Infof("looking up IP for mgmt domain=%s type=%s", d.SafeString(), dns.TypeToString[qtype])
+ 	defer log.Infof("done looking up IP for mgmt domain=%s type=%s", d.SafeString(), dns.TypeToString[qtype])
+ 
+-	result := resutil.LookupIP(ctx, net.DefaultResolver, network, d.PunycodeString(), qtype)
++	result := resutil.LookupIP(ctx, nbnet.Resolver(), network, d.PunycodeString(), qtype)
+ 	if result.Rcode == dns.RcodeSuccess {
+ 		return resutil.IPsToRRs(dnsName, result.IPs, uint32(m.cacheTTL.Seconds())), nil
+ 	}
+diff --git a/client/internal/dns/outside_name_test.go b/client/internal/dns/outside_name_test.go
+new file mode 100644
+index 0000000..21837b6
+--- /dev/null
++++ b/client/internal/dns/outside_name_test.go
+@@ -0,0 +1,39 @@
++package dns
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/miekg/dns"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	nbdns "github.com/netbirdio/netbird/dns"
++)
++
++// A record that points to a name outside NetBird is left for the app's DNS rules, also by the server that Linux gets: the
++// system's resolver isn't asked.
++func TestOutsideNameIsLeftToTheApp(t *testing.T) {
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	previous := net.DefaultResolver
++	t.Cleanup(func() { net.DefaultResolver = previous })
++	asked := make(chan struct{}, 16)
++	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
++		asked <- struct{}{}
++		return nil, net.ErrClosed
++	}}
++	server, err := NewDefaultServer(context.Background(), DefaultServerConfig{WgInterface: &mocWGIface{}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	server.localResolver.Update([]nbdns.CustomZone{{Domain: "example.com", NonAuthoritative: true, Records: []nbdns.SimpleRecord{
++		{Name: "out.example.com.", Type: int(dns.TypeCNAME), Class: nbdns.DefaultClass, TTL: 60, RData: "elsewhere.test."},
++	}}})
++	answer := server.LocalAnswer(new(dns.Msg).SetQuestion("out.example.com.", dns.TypeA))
++	if len(asked) != 0 {
++		t.Error("the system's resolver was asked")
++	}
++	if answer.Rcode != dns.RcodeServerFailure || len(answer.Answer) != 1 || answer.Answer[0].Header().Rrtype != dns.TypeCNAME {
++		t.Errorf("want a server failure with the CNAME alone, got %v", answer)
++	}
++}
+diff --git a/client/internal/dns/server.go b/client/internal/dns/server.go
+index 2f55231..905b849 100644
+--- a/client/internal/dns/server.go
++++ b/client/internal/dns/server.go
+@@ -313,6 +313,8 @@ func newDefaultServer(
+ 		keepUpstreamOrder: keepUpstreamOrderFromEnv(),
+ 		healthRefresh:     make(chan struct{}, 1),
+ 	}
++	// Embedded in an app on Linux too: a record's outside target is for the app's own DNS rules to resolve.
++	defaultServer.localResolver.NoExternal = netstack.IsEnabled()
+ 	// Wire the local resolver against the peer status recorder so it can
+ 	// suppress A/AAAA answers that point at disconnected peers (typical
+ 	// case: synthesised private-service records pointing at an embedded
+diff --git a/client/internal/routemanager/dynamic/route.go b/client/internal/routemanager/dynamic/route.go
+index bb3b1c5..24bd0f0 100644
+--- a/client/internal/routemanager/dynamic/route.go
++++ b/client/internal/routemanager/dynamic/route.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/netbirdio/netbird/client/internal/routemanager/iface"
+ 	"github.com/netbirdio/netbird/client/internal/routemanager/refcounter"
+ 	"github.com/netbirdio/netbird/client/internal/routemanager/util"
++	nbnet "github.com/netbirdio/netbird/client/net"
+ 	"github.com/netbirdio/netbird/route"
+ 	"github.com/netbirdio/netbird/shared/management/domain"
+ )
+@@ -366,7 +367,7 @@ func determinePrefixChanges(oldPrefixes, newPrefixes []netip.Prefix) (toAdd, toR
+ 
+ // lookupHostIPs resolves d via the system resolver, honoring ctx cancellation.
+ func lookupHostIPs(ctx context.Context, d domain.Domain) ([]net.IP, error) {
+-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, d.PunycodeString())
++	addrs, err := nbnet.Resolver().LookupIPAddr(ctx, d.PunycodeString())
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/client/internal/stdnet/stdnet.go b/client/internal/stdnet/stdnet.go
+index 9ddf016..ddcc32a 100644
+--- a/client/internal/stdnet/stdnet.go
++++ b/client/internal/stdnet/stdnet.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/pion/transport/v3/stdnet"
+ 
+ 	"github.com/netbirdio/netbird/client/iface/netstack"
++	nbnet "github.com/netbirdio/netbird/client/net"
+ )
+ 
+ const (
+@@ -44,7 +45,7 @@ type Net struct {
+ 	ctx context.Context
+ 
+ 	// resolver looks up the hosts given to ResolveUDPAddr and ResolveTCPAddr; nil
+-	// means net.DefaultResolver.
++	// means nbnet.Resolver.
+ 	resolver *net.Resolver
+ }
+ 
+@@ -122,7 +123,11 @@ func (n *Net) resolveAddr(network, address string) (netip.AddrPort, error) {
+ 	if ipNet == "ip6" {
+ 		lookupNet = "ip"
+ 	}
+-	addrs, err := n.resolver.LookupNetIP(ctx, lookupNet, host)
++	resolver := n.resolver
++	if resolver == nil {
++		resolver = nbnet.Resolver()
++	}
++	addrs, err := resolver.LookupNetIP(ctx, lookupNet, host)
+ 	if err != nil {
+ 		return netip.AddrPort{}, err
+ 	}
+diff --git a/client/net/dial.go b/client/net/dial.go
+index 17c9ff9..60b1c0e 100644
+--- a/client/net/dial.go
++++ b/client/net/dial.go
+@@ -12,10 +12,6 @@ import (
+ )
+ 
+ func DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, error) {
+-	if CustomRoutingDisabled() {
+-		return net.DialUDP(network, laddr, raddr)
+-	}
+-
+ 	dialer := NewDialer()
+ 	dialer.LocalAddr = laddr
+ 
+@@ -47,10 +43,6 @@ func DialUDP(network string, laddr, raddr *net.UDPAddr) (transport.UDPConn, erro
+ }
+ 
+ func DialTCP(network string, laddr, raddr *net.TCPAddr) (transport.TCPConn, error) {
+-	if CustomRoutingDisabled() {
+-		return net.DialTCP(network, laddr, raddr)
+-	}
+-
+ 	dialer := NewDialer()
+ 	dialer.LocalAddr = laddr
+ 
+diff --git a/client/net/dialer_init_linux.go b/client/net/dialer_init_linux.go
+index d801e60..99423e0 100644
+--- a/client/net/dialer_init_linux.go
++++ b/client/net/dialer_init_linux.go
+@@ -4,9 +4,16 @@ package net
+ 
+ import "syscall"
+ 
+-// init configures the net.Dialer Control function to set the fwmark on the socket
++// init configures the net.Dialer Control function to keep the socket out of the tunnel
+ func (d *Dialer) init() {
+-	d.Dialer.Control = func(_, _ string, c syscall.RawConn) error {
+-		return setRawSocketMark(c)
++	d.Dialer.Control = controlSocket
++	d.Dialer.Resolver = Resolver()
++}
++
++// controlSocket hands the socket to the engine around NetBird, or sets the fwmark on it when there is none.
++func controlSocket(network, address string, c syscall.RawConn) error {
++	if o := outside.Load(); o != nil {
++		return o.Control(network, address, c)
+ 	}
++	return setRawSocketMark(c)
+ }
+diff --git a/client/net/listen.go b/client/net/listen.go
+index da72628..1881ace 100644
+--- a/client/net/listen.go
++++ b/client/net/listen.go
+@@ -15,10 +15,6 @@ import (
+ // ListenUDP listens on the network address and returns a transport.UDPConn
+ // which includes support for write and close hooks.
+ func ListenUDP(network string, laddr *net.UDPAddr) (transport.UDPConn, error) {
+-	if CustomRoutingDisabled() {
+-		return net.ListenUDP(network, laddr)
+-	}
+-
+ 	conn, err := NewListener().ListenPacket(context.Background(), network, laddr.String())
+ 	if err != nil {
+ 		return nil, fmt.Errorf("listen UDP: %w", err)
+diff --git a/client/net/listener_init_linux.go b/client/net/listener_init_linux.go
+index e32d5d8..6fe6c65 100644
+--- a/client/net/listener_init_linux.go
++++ b/client/net/listener_init_linux.go
+@@ -2,13 +2,7 @@
+ 
+ package net
+ 
+-import (
+-	"syscall"
+-)
+-
+-// init configures the net.ListenerConfig Control function to set the fwmark on the socket
++// init configures the net.ListenerConfig Control function to keep the socket out of the tunnel
+ func (l *ListenerConfig) init() {
+-	l.ListenConfig.Control = func(_, _ string, c syscall.RawConn) error {
+-		return setRawSocketMark(c)
+-	}
++	l.ListenConfig.Control = controlSocket
+ }
+diff --git a/client/net/outside.go b/client/net/outside.go
+new file mode 100644
+index 0000000..e05ca1e
+--- /dev/null
++++ b/client/net/outside.go
+@@ -0,0 +1,58 @@
++package net
++
++import (
++	"context"
++	"net"
++	"strconv"
++	"sync/atomic"
++	"syscall"
++)
++
++// Outside is how the engine NetBird is part of keeps NetBird's own connections out of the engine's tunnel.
++type Outside struct {
++	// Control binds a new socket past the tunnel.
++	Control func(network, address string, c syscall.RawConn) error
++	// Resolver looks up the names of NetBird's servers. The system's resolver may be the tunnel itself, whose answers
++	// are only good inside it.
++	Resolver *net.Resolver
++}
++
++var outside atomic.Pointer[Outside]
++
++// SetOutside sets it for every socket and lookup from now on.
++func SetOutside(o *Outside) { outside.Store(o) }
++
++// ClearOutside goes back to NetBird's own ways, unless another engine has set its own meanwhile.
++func ClearOutside(o *Outside) { outside.CompareAndSwap(o, nil) }
++
++// Resolver returns the resolver for the names of NetBird's servers.
++func Resolver() *net.Resolver {
++	if o := outside.Load(); o != nil {
++		return o.Resolver
++	}
++	return net.DefaultResolver
++}
++
++// ResolveUDPAddr is net.ResolveUDPAddr with Resolver: an IPv4 address first.
++func ResolveUDPAddr(ctx context.Context, address string) (*net.UDPAddr, error) {
++	host, service, err := net.SplitHostPort(address)
++	if err != nil {
++		return nil, err
++	}
++	port, err := strconv.ParseUint(service, 10, 16)
++	if err != nil {
++		return nil, err
++	}
++	addresses, err := Resolver().LookupIPAddr(ctx, host)
++	if err != nil {
++		return nil, err
++	}
++	found := addresses[0]
++	for _, a := range addresses {
++		if a.IP.To4() != nil {
++			found = a
++			break
++		}
++	}
++	return &net.UDPAddr{IP: found.IP, Port: int(port), Zone: found.Zone}, nil
++}
+diff --git a/shared/relay/client/dialer/quic/quic.go b/shared/relay/client/dialer/quic/quic.go
+index c11b3b6..567963b 100644
+--- a/shared/relay/client/dialer/quic/quic.go
++++ b/shared/relay/client/dialer/quic/quic.go
+@@ -65,7 +65,7 @@ func (d Dialer) Dial(ctx context.Context, address, serverName string) (dialer.Co
+ 		return nil, fmt.Errorf("listen udp: %w", err)
+ 	}
+ 
+-	udpAddr, err := net.ResolveUDPAddr("udp", quicURL)
++	udpAddr, err := nbnet.ResolveUDPAddr(ctx, quicURL)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("resolve %s: %w", quicURL, err)
+ 	}

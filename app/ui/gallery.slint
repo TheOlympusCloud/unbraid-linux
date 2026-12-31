@@ -40,6 +40,7 @@ component Heading inherits Overline {
 }
 
 export component Gallery inherits Window {
+    in property <string> version;
     in-out property <bool> light <=> Ink.light;
     // The whole gallery's height, for a screenshot of all of it.
     out property <length> full-height: body.preferred-height;
@@ -88,7 +89,7 @@ export component Gallery inherits Window {
                         Sidebar {
                             current: 0;
                             phase: Phase.off;
-                            version: "2.8.2";
+                            version: root.version;
                             profiles: [
                                 { name: "Work", in-use: false, shown: false },
                                 { name: "Home", in-use: false, shown: false },
@@ -117,7 +118,7 @@ export component Gallery inherits Window {
                             phase: Phase.paused;
                             exit: "Netherlands";
                             summary: "Resumes at 14:30";
-                            version: "2.8.2";
+                            version: root.version;
                             profiles: [
                                 { name: "Work", in-use: true, shown: false },
                                 { name: "Home", in-use: false, shown: true },
@@ -135,14 +136,14 @@ export component Gallery inherits Window {
                             phase: Phase.connecting;
                             exit: "Netherlands";
                             summary: "Setting up your routes";
-                            version: "2.8.2";
+                            version: root.version;
                         }
                     }
                 }
                 VerticalLayout {
                     spacing: 28px;
                     Sample {
-                        name: "Connection · off, on, hover";
+                        name: "Connection · off, on, hover, lost";
                         VerticalLayout {
                             spacing: 8px;
                             width: 220px;
@@ -159,6 +160,12 @@ export component Gallery inherits Window {
                                 exit: "Netherlands";
                                 summary: "Resumes at 14:30";
                                 force-hover: true;
+                            }
+                            Connection {
+                                phase: Phase.connecting;
+                                lost: "Offline";
+                                exit: "Netherlands";
+                                summary: "Apps are offline";
                             }
                         }
                     }
@@ -284,7 +291,7 @@ export component Gallery inherits Window {
                     Sample {
                         name: "PageHeader";
                         PageHeader {
-                            overline: "Every app, its own exit";
+                            overline: "Every app, its own route";
                             title: "Routes";
                             PillButton {
                                 text: "Pause 15 min";
@@ -844,6 +851,7 @@ export component Gallery inherits Window {
                         hours: [3, 8.5, 12, 0, 5, 0, 0];
                         labels: ["M", "T", "W", "T", "F", "S", "S"];
                         today: 2;
+                        summary: "Connected this week";
                     }
                 }
                 Sample {

@@ -5,15 +5,21 @@
 use crate::engine_api::daemon::managed_service_client::ManagedServiceClient;
 use crate::engine_api::daemon::started_service_client::StartedServiceClient;
 use crate::engine_api::daemon::{
-    ConnectionEvents, DeleteTaildropFileRequest, DownloadTaildropFileChunk, DownloadTaildropFileRequest, ServiceStatus,
-    SetTailscaleExitNodeRequest, Status as EngineStatus, StunTestProgress, StunTestRequest,
-    SubscribeConnectionsRequest, SubscribeStatusRequest, SubscribeTaildropInboxRequest, TaildropInbox,
-    TaildropSendClientMessage, TaildropSendServerMessage, TailscaleLogoutRequest, TailscaleStatusUpdate,
-    service_status,
+    ConnectionEvents, DeleteTaildropFileRequest, DownloadTaildropFileChunk, DownloadTaildropFileRequest,
+    SelectOutboundRequest, ServiceStatus, SetTailscaleExitNodeRequest, Status as EngineStatus, StunTestProgress,
+    StunTestRequest, SubscribeConnectionsRequest, SubscribeStatusRequest, SubscribeTaildropInboxRequest, TaildropInbox,
+    TaildropSendClientMessage, TaildropSendServerMessage, TailscaleLogoutRequest, TailscalePingRequest,
+    TailscalePingResponse, TailscaleStatusUpdate, service_status,
 };
 use crate::engine_api::desktop::application_service_client::ApplicationServiceClient;
 use crate::engine_api::desktop::desktop_service_client::DesktopServiceClient;
 use crate::engine_api::desktop::{ConfigContent, DaemonOwnership, StartServiceRequest};
+use crate::engine_api::unbraid::engine_service_client::EngineServiceClient;
+use crate::engine_api::unbraid::sign_in_service_client::SignInServiceClient;
+use crate::engine_api::unbraid::{
+    KyberExchange, KyberKeyPair, NetbirdAccount, NetbirdPingRequest, NetbirdSignInPage, NetbirdSignInRequest,
+    ProtonProof, ProtonSignIn, TaildropReceive, TailnetInbound, TailnetInboundArm, TailscaleDnsRequest,
+};
 use hyper_util::rt::TokioIo;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -75,11 +81,27 @@ pub fn running(s: &ServiceStatus) -> bool {
     s.status == service_status::Type::Started as i32 || s.status == service_status::Type::Starting as i32
 }
 
+/// What tests make of each config to run it: the TUN, for one, needs a real machine.
+#[cfg(test)]
+pub type Adapt = Box<dyn Fn(&str) -> String + Send + Sync>;
+
 pub struct Engine {
     channel: Channel,
     engine_binary: PathBuf,
     runtime_dir: PathBuf,
     worker: Mutex<Option<(Child, Channel)>>,
+    #[cfg(test)]
+    pub adapt: Option<Adapt>,
+    /// Stands in for the way in from the tailnet, which takes a TUN: see [`crate::inbound`].
+    #[cfg(test)]
+    pub tailnet: Option<std::sync::Arc<dyn Tailnet>>,
+}
+
+#[cfg(test)]
+pub trait Tailnet: Send + Sync {
+    fn next(&self) -> TailnetInboundArm;
+    fn open(&self, r: TailnetInbound) -> bool;
+    fn close(&self) -> Result<(), Status>;
 }
 
 impl Engine {
@@ -90,6 +112,10 @@ impl Engine {
             engine_binary: engine_binary.into(),
             runtime_dir: runtime_dir.into(),
             worker: Mutex::new(None),
+            #[cfg(test)]
+            adapt: None,
+            #[cfg(test)]
+            tailnet: None,
         }
     }
 
@@ -102,19 +128,21 @@ impl Engine {
     fn started(&self) -> StartedServiceClient<Channel> {
         StartedServiceClient::new(self.channel.clone())
     }
+    fn unbraid(&self) -> EngineServiceClient<Channel> {
+        EngineServiceClient::new(self.channel.clone())
+    }
 
     /// Fails if the engine would refuse `config`, without stopping what runs: the system service replaces its running
     /// config only by stopping it first. Its message can quote the config, keys included: callers redact it.
     pub async fn check(&self, config: &str) -> Result<(), Status> {
-        // A worker that won't start is the app's own failure, not a missing service ([`missing`]).
-        let ch = self.worker().map_err(|e| Status::unknown(e.to_string()))?;
-        let mut c = ApplicationServiceClient::new(ch);
+        let mut c = ApplicationServiceClient::new(self.worker()?);
         deadline(30, c.check_config(timed(ConfigContent { content: config.into() }, 30))).await.map(|_| ())
     }
 
-    /// The engine's unprivileged worker (`unbraid-engine worker`), which checks configs as this user. It must be the
-    /// app's own child, says READY once it serves, and quits with the app (when its stdin closes).
-    fn worker(&self) -> std::io::Result<Channel> {
+    /// The engine's unprivileged worker (`unbraid-engine worker`), which checks configs and makes sign-in keys and proofs
+    /// as this user. It must be the app's own child, says READY once it serves, and quits with the app (when its stdin
+    /// closes).
+    fn worker(&self) -> Result<Channel, Status> {
         let mut w = self.worker.lock().unwrap();
         if let Some((child, ch)) = w.as_mut()
             && child.try_wait().ok().flatten().is_none()
@@ -122,7 +150,8 @@ impl Engine {
             return Ok(ch.clone());
         }
         let socket = self.runtime_dir.join("worker.sock");
-        let child = start_worker(&self.engine_binary, &socket, 20)?;
+        // A worker that won't start is the app's own failure, not a missing service ([`missing`]).
+        let child = start_worker(&self.engine_binary, &socket, 20).map_err(|e| Status::unknown(e.to_string()))?;
         let ch = channel(&socket);
         *w = Some((child, ch.clone()));
         Ok(ch)
@@ -131,6 +160,8 @@ impl Engine {
     /// Runs `config` in place of whatever runs. A service another user on this computer started is taken over first,
     /// which polkit lets the user allow.
     pub async fn start(&self, config: &str) -> Result<(), Status> {
+        #[cfg(test)]
+        let config = &self.adapt.as_ref().map_or_else(|| config.into(), |f| f(config));
         let request = StartServiceRequest { config_content: config.into(), options: None };
         // 120 s: with nobody owning it the engine asks polkit first, which away from the session at the screen is a password.
         // The calls own their clients and request, so a start can run on any of the runtime's threads (it is Send).
@@ -156,6 +187,13 @@ impl Engine {
         .await
     }
 
+    /// Whether the engine is this user's, as it stays over its own restarts. What starts it without being asked to looks
+    /// first: it never takes the engine from another user, or has polkit ask for a password.
+    pub async fn ours(&self) -> Result<bool, Status> {
+        let info = deadline(5, self.desktop().get_daemon_info(timed((), 5))).await?.into_inner();
+        Ok(info.ownership == DaemonOwnership::Caller as i32)
+    }
+
     /// Stops this user's service; an error means it may still run.
     pub async fn stop(&self) -> Result<(), Status> {
         stopped(deadline(30, self.managed().stop_service(timed((), 30))).await.map(|_| ()))
@@ -164,6 +202,13 @@ impl Engine {
     pub async fn set_tailscale_exit_node(&self, tag: &str, stable_id: &str) -> Result<(), Status> {
         let r = SetTailscaleExitNodeRequest { endpoint_tag: tag.into(), stable_id: stable_id.into() };
         deadline(15, self.started().set_tailscale_exit_node(timed(r, 15))).await.map(|_| ())
+    }
+
+    /// Turns switch `group` of the running config to its outbound `to`: what is open through the switch closes, and every
+    /// tunnel stays up.
+    pub async fn select_outbound(&self, group: &str, to: &str) -> Result<(), Status> {
+        let r = SelectOutboundRequest { group_tag: group.into(), outbound_tag: to.into() };
+        deadline(5, self.started().select_outbound(timed(r, 5))).await.map(|_| ())
     }
 
     pub async fn tailscale_logout(&self, tag: &str) -> Result<(), Status> {
@@ -203,6 +248,12 @@ impl Engine {
             .map(|r| r.into_inner())
     }
 
+    /// Pings the tailnet device at `ip` through Tailscale, again and again until the answer is dropped.
+    pub async fn start_tailscale_ping(&self, tag: &str, ip: &str) -> Result<Streaming<TailscalePingResponse>, Status> {
+        let r = TailscalePingRequest { endpoint_tag: tag.into(), peer_ip: ip.into() };
+        self.started().start_tailscale_ping(r).await.map(|r| r.into_inner())
+    }
+
     /// Sends what `messages` carries (the start, then each file's chunks and its end) to a tailnet device; the engine
     /// answers with how far it got.
     pub async fn send_taildrop(
@@ -231,6 +282,103 @@ impl Engine {
     pub async fn delete_taildrop_file(&self, tag: &str, name: &str) -> Result<(), Status> {
         let r = DeleteTaildropFileRequest { endpoint_tag: tag.into(), name: name.into() };
         deadline(15, self.started().delete_taildrop_file(timed(r, 15))).await.map(|_| ())
+    }
+
+    /// Stand-in addresses the engine can still give to new names; -1 while it runs none.
+    pub async fn fake_ip_remaining(&self) -> Result<i32, Status> {
+        deadline(15, self.unbraid().fake_ip_remaining(timed((), 15))).await.map(|r| r.into_inner().remaining)
+    }
+
+    /// The DNS settings the tailnet's administrator set, as JSON; `{"available":false}` while there are none to read.
+    pub async fn tailscale_dns_config(&self, tag: &str) -> Result<String, Status> {
+        let r = TailscaleDnsRequest { endpoint_tag: tag.into() };
+        deadline(15, self.unbraid().tailscale_dns_config(timed(r, 15))).await.map(|r| r.into_inner().json)
+    }
+
+    /// Lets the tailnet send files here, or not, which also ends the uploads under way. It holds until the engine's own
+    /// process ends, for whoever uses it next too: set it again after each [`Self::start`].
+    pub async fn set_taildrop_receive_allowed(&self, allowed: bool) -> Result<(), Status> {
+        let r = TaildropReceive { allowed };
+        deadline(15, self.unbraid().set_taildrop_receive_allowed(timed(r, 15))).await.map(|_| ())
+    }
+
+    /// What the running NetBird endpoint says of itself, as JSON; its state is "off" while there is none.
+    pub async fn netbird_status(&self) -> Result<String, Status> {
+        deadline(15, self.unbraid().netbird_status(timed((), 15))).await.map(|r| r.into_inner().json)
+    }
+
+    /// Pings the NetBird device at `address` once: how many milliseconds its answer took, waiting two seconds at most.
+    pub async fn netbird_ping(&self, address: &str) -> Result<f64, Status> {
+        let r = NetbirdPingRequest { address: address.into() };
+        deadline(2, self.unbraid().netbird_ping(timed(r, 2))).await.map(|r| r.into_inner().milliseconds)
+    }
+
+    /// Another network on the same interface (another Wi-Fi), which the engine doesn't notice: it looks names up again and
+    /// NetBird connects again. Established connections stay.
+    pub async fn network_changed(&self) -> Result<(), Status> {
+        deadline(15, self.unbraid().network_changed(timed((), 15))).await.map(|_| ())
+    }
+
+    /// The number to open incoming connections with, taken before looking at what must allow it, and the running engine's,
+    /// 0 when it can't let devices in.
+    pub async fn next_tailnet_inbound_arm(&self) -> Result<TailnetInboundArm, Status> {
+        #[cfg(test)]
+        if let Some(t) = &self.tailnet {
+            return Ok(t.next());
+        }
+        deadline(15, self.unbraid().next_tailnet_inbound_arm(timed((), 15))).await.map(|r| r.into_inner())
+    }
+
+    /// Lets the tailnet's devices reach programs here, by the lists in `r`; false when that arm was closed meanwhile, or the
+    /// engine or the node is another one. The Tailscale status says whether it is open (`inbound`). It outlives this app.
+    pub async fn open_tailnet_inbound(&self, r: TailnetInbound) -> Result<bool, Status> {
+        #[cfg(test)]
+        if let Some(t) = &self.tailnet {
+            return Ok(t.open(r));
+        }
+        deadline(15, self.unbraid().open_tailnet_inbound(timed(r, 15))).await.map(|r| r.into_inner().open)
+    }
+
+    /// Ends every incoming connection, and makes every arm taken so far worthless.
+    pub async fn close_tailnet_inbound(&self) -> Result<(), Status> {
+        #[cfg(test)]
+        if let Some(t) = &self.tailnet {
+            return t.close();
+        }
+        deadline(15, self.unbraid().close_tailnet_inbound(timed((), 15))).await.map(|_| ())
+    }
+
+    /// Signing in to a provider or to NetBird, by the worker: it needs no connection yet, and keeps passwords in this
+    /// user's processes.
+    fn sign_in(&self) -> Result<SignInServiceClient<Channel>, Status> {
+        Ok(SignInServiceClient::new(self.worker()?))
+    }
+
+    /// A new Round-3 Kyber-1024 key pair (not ML-KEM, which IVPN's servers don't accept).
+    pub async fn kyber1024_key_pair(&self) -> Result<KyberKeyPair, Status> {
+        deadline(15, self.sign_in()?.kyber1024_key_pair(timed((), 15))).await.map(|r| r.into_inner())
+    }
+
+    /// The WireGuard preshared key in a provider's reply (`ciphertext`) to that pair's public key.
+    pub async fn kyber1024_psk(&self, private_key: &str, ciphertext: &str) -> Result<String, Status> {
+        let r = KyberExchange { private_key: private_key.into(), ciphertext: ciphertext.into() };
+        deadline(15, self.sign_in()?.kyber1024_psk(timed(r, 15))).await.map(|r| r.into_inner().psk)
+    }
+
+    /// The proof that signs in to Proton without sending the password; refused if Proton didn't sign the modulus.
+    pub async fn proton_sign_in_proof(&self, r: ProtonSignIn) -> Result<ProtonProof, Status> {
+        deadline(30, self.sign_in()?.proton_sign_in_proof(timed(r, 30))).await.map(|r| r.into_inner())
+    }
+
+    /// Signs in to a NetBird server in the browser: gives the page to open, then ends without an error once the server has
+    /// registered this computer. Dropping it cancels the sign-in.
+    pub async fn netbird_sign_in(&self, r: NetbirdSignInRequest) -> Result<Streaming<NetbirdSignInPage>, Status> {
+        self.sign_in()?.netbird_sign_in(r).await.map(|r| r.into_inner())
+    }
+
+    /// Removes this computer from its NetBird server; one that doesn't know it is fine.
+    pub async fn netbird_sign_out(&self, account: NetbirdAccount) -> Result<(), Status> {
+        deadline(45, self.sign_in()?.netbird_sign_out(timed(account, 45))).await.map(|_| ())
     }
 }
 

@@ -1,11 +1,12 @@
 //! NordVPN: NordLynx (WireGuard), or OpenVPN UDP/TCP, which Double VPN and Onion over VPN need.
 
-use super::{Field, Limit, Opt, PROTECT, Provider, as_listed, encode, nord_api};
+use super::nord_api::{self, GroupPlaces, Place};
+use super::{Field, Limit, Opt, PROTECT, Protocol, Provider, encode};
 use crate::error::{Error, Result};
 use crate::manual::{self, require};
 use crate::model::{Country, Link, Location, Server, WgPeer, eq_ignore_case};
-use crate::{compiler, http};
-use indexmap::{IndexMap, IndexSet};
+use crate::{addr, compiler, http};
+use indexmap::IndexMap;
 use rand::seq::IndexedRandom;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -21,9 +22,12 @@ pub struct Account {
     pub pass: String,
 }
 
+/// The server type of a place that names none.
+pub const STANDARD: &str = "legacy_standard";
 /// Groups only served over OpenVPN.
 pub const OPEN_VPN_ONLY: [&str; 2] = ["legacy_double_vpn", "legacy_onion_over_vpn"];
 pub const DEDICATED_IP: &str = "legacy_dedicated_ip";
+pub(crate) const TOKEN_REFUSED: &str = "NordVPN didn't accept this token. Create a new one in your Nord Account under NordVPN, manual setup, and paste it here.";
 
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[A-Za-z0-9]{32,128}$").unwrap());
 static HOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9-]+\.nordvpn\.com$").unwrap());
@@ -53,6 +57,14 @@ impl Provider for Nord {
         "Nord Account → NordVPN → Manual setup → Generate new token.".into()
     }
 
+    fn protocols(&self) -> &'static [Protocol] {
+        &[
+            (None, "NordLynx", "Fastest. Built on WireGuard"),
+            (Some("openvpn_udp"), "OpenVPN UDP", "Wider compatibility"),
+            (Some("openvpn_tcp"), "OpenVPN TCP", "For networks that block VPNs. Much slower than the others"),
+        ]
+    }
+
     fn protection(&self) -> Option<Opt> {
         Some(Opt::new(PROTECT, "Threat Protection Lite", "Ads and malicious domains"))
     }
@@ -62,7 +74,7 @@ impl Provider for Nord {
     }
 
     fn limit(&self, _account: &str) -> Limit {
-        Limit { unit: "connection".into(), per_tunnel: true, value: Some(10) }
+        Limit { unit: "connection".into(), per_tunnel: true, value: Some(10), no_fixed_cap: false }
     }
 
     fn blocking_dns(&self, _opts: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -72,7 +84,7 @@ impl Provider for Nord {
     fn sign_in(&self, input: &IndexMap<String, String>) -> Result<String> {
         let t: String = input.get("token").map_or("", String::as_str).chars().filter(|c| !c.is_whitespace()).collect();
         require!(TOKEN.is_match(&t), "That doesn't look like a NordVPN token");
-        let (key, user, pass) = nord_api::credentials(&t)?;
+        let (key, user, pass) = http::signing_in(TOKEN_REFUSED, None, || nord_api::credentials(&t))?;
         encode(&Account { token: t, key, user, pass })
     }
 
@@ -94,36 +106,58 @@ impl Provider for Nord {
     fn connect(&self, loc: &Location, blob: &str) -> Result<Link> {
         let a = account(blob)?;
         let tech = tech(loc);
-        let dedicated_ip = loc.group.as_deref() == Some(DEDICATED_IP);
+        let group = loc.group.as_deref().unwrap_or(STANDARD);
+        let dedicated_ip = group == DEDICATED_IP;
         let sv = match &loc.pinned {
             // A pinned server as Nord lists it now (address and key can change); as saved when the list can't be read.
             Some(p) => {
                 // A Dedicated IP server comes from the account's own list, which a refused login must not hide.
                 let list = if dedicated_ip {
-                    nord_api::dedicated(&a.token, &tech).map(Some)
+                    nord_api::dedicated(&a.token, &tech).map(Option::unwrap_or_default)
                 } else {
-                    loc.country_id.map(|c| nord_api::in_place(c, loc.city_id, &tech)).transpose()
+                    // One saved without its server type can be of any.
+                    let group = loc.group.as_deref();
+                    nord_api::in_place(loc.country_id.or_else(|| country_of(p)), loc.city_id, &tech, group)
                 };
-                let list = match list {
+                match list {
                     Err(e @ Error::Auth { .. }) => return Err(e),
-                    list => list.ok().flatten(),
-                };
-                as_listed(p, list)?
+                    Err(_) if needs_group_check(loc) => {
+                        let why = format!("Can't check {} in this server group. Try again later", p.name);
+                        return Err(Error::Fail(why));
+                    }
+                    Err(_) => p.clone(),
+                    Ok(place) => refreshed(p, place)?,
+                }
             }
-            None if dedicated_ip => dedicated(&a, loc, &tech)?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::Io(format!("Your Dedicated IP isn't in {}", loc.label())))?,
+            None if dedicated_ip => {
+                dedicated(&a, loc, &tech)?.into_iter().next().ok_or_else(|| dedicated_unavailable(loc))?
+            }
             // One of the three least loaded, not always the first: Nord gives an account one WireGuard key for every
             // device, and two devices with one key on one server knock each other off. Every device at the same place
             // (and Nord's own apps) is told the same first choice.
-            None => nord_api::recommend(loc, 3, &tech)?
-                .choose(&mut rand::rng())
-                .cloned()
-                .ok_or_else(|| Error::Io(format!("No NordVPN server for {}", loc.label())))?,
+            None => {
+                nord_api::recommend(loc, 3, &tech)?.choose(&mut rand::rng()).cloned().ok_or_else(|| match group {
+                    STANDARD => Error::Io(format!("No NordVPN server for {}", loc.label())),
+                    _ => Error::Unsupported(format!(
+                        "No NordVPN server for {} in this group. Choose another location",
+                        loc.label()
+                    )),
+                })?
+            }
         };
+        if dedicated_ip && !matches_dedicated(loc, &sv) {
+            return Err(dedicated_unavailable(loc));
+        }
+        addr::usable(&sv)?;
         if tech == "wireguard_udp" {
-            return Ok(Link::Wg { peer: peer(&sv, &a.key), server: sv, ports: vec![], entries: vec![] });
+            return Ok(Link::Wg {
+                peer: peer(&sv, &a.key),
+                server: sv,
+                ports: vec![],
+                entries: vec![],
+                port_entry: Default::default(),
+                ways: Default::default(),
+            });
         }
         // OpenVPN: Nord publishes one profile per server; the login is the account's service credentials.
         let (user, pass) = if !a.user.is_empty() {
@@ -137,8 +171,6 @@ impl Provider for Nord {
         let text = http::get(
             &format!("https://downloads.nordcdn.com/configs/files/ovpn_{proto}/servers/{}.{proto}.ovpn", sv.host),
             &[],
-            None,
-            None,
         )?;
         let profile = manual::parse_ovpn(&with_legacy_ciphers(&text), &sv.name, &user, &pass)?;
         Ok(Link::Ovpn { server: sv, profile })
@@ -156,29 +188,87 @@ pub fn account(blob: &str) -> Result<Account> {
     http::parsed("the account store", || serde_json::from_str(blob))
 }
 
+/// The technology asked of the API; a saved one counts only as an identifier, since it goes into the request.
 pub fn tech(loc: &Location) -> String {
+    let identifier =
+        |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let saved = loc.protocol.as_deref().filter(identifier);
     if loc.group.as_deref().is_some_and(|g| OPEN_VPN_ONLY.contains(&g)) {
-        loc.protocol.clone().filter(|p| p.starts_with("openvpn")).unwrap_or_else(|| "openvpn_udp".into())
+        saved.filter(|p| p.starts_with("openvpn")).unwrap_or("openvpn_udp").into()
     } else {
-        loc.protocol.clone().unwrap_or_else(|| "wireguard_udp".into())
+        saved.unwrap_or("wireguard_udp").into()
     }
 }
 
-/// Country codes that have servers in a specialty `group` (P2P, Double VPN, Onion…).
-pub fn group_countries(group: &str) -> Result<IndexSet<String>> {
-    nord_api::group_countries(group, if OPEN_VPN_ONLY.contains(&group) { "openvpn_udp" } else { "wireguard_udp" })
+/// A pin made from Fastest anywhere has no country of its own: its server's country code finds the list, else the whole
+/// list has it by its exact host name ([`refreshed`]).
+fn country_of(p: &Server) -> Option<i32> {
+    if p.country.is_empty() {
+        return None;
+    }
+    // Only narrows the list: when the countries can't be read, the whole list still has it.
+    nord_api::countries().ok()?.into_iter().find(|c| eq_ignore_case(&c.code, &p.country)).map(|c| c.id)
 }
 
-/// The servers of the account's own Dedicated IP, narrowed to `loc`'s country; an account without one is told so.
+/// The pinned server as Nord lists it now. One the list no longer names is gone for good; one it names, but whose key or
+/// address can't be used now, may be fine on the next attempt.
+fn refreshed(p: &Server, place: Place) -> Result<Server> {
+    match place.servers.into_iter().find(|s| s.host == p.host) {
+        Some(s) => Ok(s),
+        None if place.named.contains(&p.host) => {
+            Err(Error::Fail(format!("NordVPN sent details for {} this computer can't use. Try again later.", p.name)))
+        }
+        None => Err(Error::NoLongerOffered(p.name.clone())),
+    }
+}
+
+/// Whether `loc`'s pinned server runs only once Nord's list confirms it in its server type. Standard and P2P ones can
+/// fall back on what was saved.
+pub fn needs_group_check(loc: &Location) -> bool {
+    let special = |g: &str| g != STANDARD && g != "legacy_p2p";
+    loc.provider == "nord" && loc.pinned.is_some() && loc.group.as_deref().is_some_and(special)
+}
+
+/// Where a specialty `group` (P2P, Double VPN, Onion…) has servers for `protocol`; the account's own Dedicated IP is
+/// where its servers are.
+pub fn group_places(group: &str, protocol: Option<&str>, blob: &str) -> Result<GroupPlaces> {
+    let at = Location { group: Some(group.into()), protocol: protocol.map(String::from), ..Location::of("nord") };
+    if group != DEDICATED_IP {
+        return nord_api::group_places(group, &tech(&at));
+    }
+    let mine = nord_api::dedicated(&account(blob)?.token, &tech(&at))?.unwrap_or_default().servers;
+    let mut places = GroupPlaces::default();
+    for s in mine {
+        places.cities.entry(s.country).or_default().insert(s.city);
+        places.hosts.insert(s.host);
+    }
+    Ok(places)
+}
+
+/// Whether the account's Dedicated IP server `s` is at `loc`.
+pub fn matches_dedicated(loc: &Location, s: &Server) -> bool {
+    let is = |want: &Option<String>, has: &str| want.as_ref().is_none_or(|w| eq_ignore_case(w, has));
+    is(&loc.country_code, &s.country) && is(&loc.city, &s.city)
+}
+
+fn dedicated_unavailable(loc: &Location) -> Error {
+    let place = Location { pinned: None, ..loc.clone() }.label();
+    Error::Unsupported(format!("No Dedicated IP for {place} on this account. Choose another location"))
+}
+
+/// The servers of the account's own Dedicated IP, narrowed to `loc`'s country and city. An account without one is told
+/// so; one whose servers this computer can't use is told that instead, never to add what it already owns.
 fn dedicated(a: &Account, loc: &Location, tech: &str) -> Result<Vec<Server>> {
-    let mine = nord_api::dedicated(&a.token, tech)?;
-    if mine.is_empty() {
-        return Err(Error::Io(
+    let Some(Place { servers: mine, .. }) = nord_api::dedicated(&a.token, tech)? else {
+        return Err(Error::Unsupported(
             "This NordVPN account has no Dedicated IP. Add one in your Nord Account, or pick another server group."
                 .into(),
         ));
+    };
+    if mine.is_empty() {
+        return Err(Error::Fail("NordVPN sent details for your Dedicated IP this computer can't use. Try again later, or pick another server group.".into()));
     }
-    Ok(mine.into_iter().filter(|s| loc.country_code.as_ref().is_none_or(|c| eq_ignore_case(&s.country, c))).collect())
+    Ok(mine.into_iter().filter(|s| matches_dedicated(loc, s)).collect())
 }
 
 pub(crate) fn with_legacy_ciphers(profile: &str) -> String {

@@ -88,6 +88,23 @@
                 "rewrite_ttl": 1
             },
             {
+                "server": "local",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ]
+            },
+            {
                 "type": "logical",
                 "mode": "or",
                 "rules": [
@@ -359,6 +376,52 @@
                 "outbound": "direct"
             },
             {
+                "action": "resolve",
+                "server": "local",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ]
+            },
+            {
+                "outbound": "direct",
+                "ip_cidr": [
+                    "10.0.0.0/8",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "224.0.0.0/4",
+                    "255.255.255.255/32"
+                ]
+            },
+            {
+                "outbound": "direct",
+                "type": "logical",
+                "mode": "or",
+                "rules": [
+                    {
+                        "process_path_regex": [
+                            "^/opt/steam/"
+                        ]
+                    },
+                    {
+                        "process_name": [
+                            "steam"
+                        ]
+                    }
+                ]
+            },
+            {
                 "type": "logical",
                 "mode": "or",
                 "rules": [
@@ -495,6 +558,24 @@
                     }
                 ],
                 "outbound": "r-nl"
+            },
+            {
+                "action": "reject",
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {
+                        "user_id": [
+                            1000
+                        ]
+                    },
+                    {
+                        "process_path_regex": [
+                            "."
+                        ],
+                        "invert": true
+                    }
+                ]
             },
             {
                 "action": "resolve",

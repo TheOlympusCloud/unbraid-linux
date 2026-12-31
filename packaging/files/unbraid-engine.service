@@ -1,5 +1,5 @@
 [Unit]
-Description=unbraid engine: routes each app through its own VPN exit
+Description=unbraid engine: gives each app its own route
 Documentation=https://github.com/TheOlympusCloud/unbraid-linux
 After=network-online.target
 Wants=network-online.target

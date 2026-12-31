@@ -36,7 +36,10 @@
                 "type": "tailscale",
                 "tag": "dns-tailnet",
                 "endpoint": "home-ts",
-                "accept_default_resolvers": false
+                "accept_default_resolvers": false,
+                "outside_resolver_domains": [
+                    "nas.home.example"
+                ]
             }
         ],
         "rules": [
@@ -85,16 +88,49 @@
                 "rewrite_ttl": 1
             },
             {
+                "action": "predefined",
+                "domain_suffix": [
+                    "nas.home.example"
+                ],
+                "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "rcode": "NOERROR"
+            },
+            {
                 "domain_suffix": [
                     "nas.home.example"
                 ],
                 "server": "dns-tailnet"
             },
             {
+                "action": "predefined",
+                "domain_suffix": [
+                    "corp.example.com"
+                ],
+                "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "rcode": "NOERROR"
+            },
+            {
                 "domain_suffix": [
                     "corp.example.com"
                 ],
                 "server": "dns-oc-r-fg"
+            },
+            {
+                "action": "predefined",
+                "domain_suffix": [
+                    "git.example.org"
+                ],
+                "query_type": [
+                    "HTTPS",
+                    "SVCB"
+                ],
+                "rcode": "NOERROR"
             },
             {
                 "domain_suffix": [
@@ -470,6 +506,34 @@
                         "process_name": [
                             "firefox"
                         ]
+                    }
+                ]
+            },
+            {
+                "action": "reject",
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    {
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [
+                            {
+                                "user_id": [
+                                    1000
+                                ]
+                            },
+                            {
+                                "process_path_regex": [
+                                    "."
+                                ],
+                                "invert": true
+                            }
+                        ]
+                    },
+                    {
+                        "network": "icmp",
+                        "invert": true
                     }
                 ]
             },

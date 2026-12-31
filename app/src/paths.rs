@@ -30,6 +30,9 @@ pub fn engine() -> String {
     env("UNBRAID_ENGINE_SOCKET").unwrap_or_else(|| "/run/unbraid-engine/engine.sock".into())
 }
 
+/// The engine's own folder, as its service has it. Only root can open it, but anyone can see which disk it is on.
+pub const ENGINE_DIR: &str = "/var/lib/unbraid-engine";
+
 /// The first start's introduction film ([`crate::intro`]).
 pub fn intro() -> PathBuf {
     env("UNBRAID_INTRO").map_or_else(|| "/usr/share/unbraid/intro.webm".into(), PathBuf::from)
@@ -51,6 +54,11 @@ pub fn home() -> &'static Path {
         })
     });
     &HOME
+}
+
+/// `p` for the user to read, their home as "~".
+pub fn shown(p: &Path) -> String {
+    p.strip_prefix(home()).map_or_else(|_| p.display().to_string(), |rest| format!("~/{}", rest.display()))
 }
 
 /// The environment variable `name`, unless it is unset or empty.
@@ -87,4 +95,17 @@ fn private(dir: PathBuf) -> Result<PathBuf> {
     let _ = fs::create_dir_all(&dir);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only what is in the user's home is shown under "~", not a folder whose name begins like it.
+    #[test]
+    fn home_is_shown_as_a_tilde() {
+        let home = home().display();
+        assert_eq!("~/.local/share", shown(Path::new(&format!("{home}/.local/share"))));
+        assert_eq!(format!("{home}2/unbraid"), shown(Path::new(&format!("{home}2/unbraid"))));
+    }
 }

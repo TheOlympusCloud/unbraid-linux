@@ -1,5 +1,5 @@
 // The location picker, a dialog over the page it came from: two tabs, Providers (the provider and protocol fields, then
-// their locations) and My servers (Tailscale devices and the servers saved in Settings); a country's cities and servers
+// their locations) and Own servers (Tailscale devices and the servers saved in Settings); a country's cities and servers
 // beside the list; Route options in a sheet.
 
 import { Ink, Overline, Code, Title, Body, Sub, Caption } from "theme.slint";
@@ -16,7 +16,7 @@ export global PickerIcons {
 }
 
 // What a row of the picker's lists is.
-export enum PickKind { place, label, title, all, note, message, device, typed, server, settings }
+export enum PickKind { place, label, title, all, note, message, device, typed, server, settings, source }
 
 // What a place row has at its start.
 export enum Lead { none, code, fastest, direct }
@@ -38,6 +38,8 @@ export struct PickRow {
     i: int,
     n: int,
     small: bool,
+    // A NetBird exit node, or an ID typed for one.
+    netbird: bool,
 }
 
 // One choice of a field's menu, or a server type's chip; [key] "" is none (NordLynx, Standard).
@@ -70,11 +72,16 @@ export global PickerPage {
     in property <string> provider;
     in property <[Choice]> providers;
     in property <string> protocol;
-    // NordVPN's protocols; none makes the field read-only.
+    // The provider's protocols; none makes the field read-only.
     in property <[Choice]> protocols;
+    // The route this one goes through first ("" hides the field), and those it can.
+    in property <string> via;
+    in property <[Choice]> vias;
     in-out property <string> query;
     in property <string> placeholder;
     in property <[PickRow]> rows;
+    // The choices that wait for a location; "" none do.
+    in property <string> pending;
     // Route options' value; "" hides the bar.
     in property <string> options;
     // The country open beside the list ("" none), its rows, and what the panel says while none is.
@@ -90,19 +97,26 @@ export global PickerPage {
     callback add-provider();
     // "" is NordLynx.
     callback choose-protocol(key: string);
+    // Saved at once, apart from the location.
+    callback choose-via(key: string);
     callback search(text: string);
     // A place row's key: pick it, or star it.
     callback choose(key: string);
     callback star(key: string);
     callback direct();
     callback toggle-all();
+    // Another of Proton's server lists, by its key.
+    callback choose-list(list: string);
     callback open-country(key: string);
     callback close-country();
     callback toggle-servers();
     callback retry(provider: string);
     callback ts-exit(ip: string, name: string);
+    callback nb-exit(id: string, name: string);
     callback use-server(id: string);
     callback settings();
+    // Settings on NetBird's page, to sign in.
+    callback netbird();
     callback open-options();
     callback close-options();
     // "" is standard servers.
@@ -213,7 +227,7 @@ component Tabs inherits VerticalLayout {
             Tab {
                 min-width: 0;
                 preferred-width: 0;
-                text: "My servers";
+                text: "Own servers";
                 on: root.mine;
                 clicked => {
                     PickerPage.tab(true);
@@ -283,6 +297,10 @@ component Dropdown inherits Rectangle {
     in property <bool> enabled: true;
     // The menu ends with Add a provider.
     in property <bool> add;
+    // Heads the choices after the first.
+    in property <string> heading;
+    // The most height the menu takes; a longer one scrolls.
+    in property <length> room;
     in property <color> tint;
     callback chose(key: string);
     callback added();
@@ -332,29 +350,50 @@ component Dropdown inherits Rectangle {
     menu := PopupWindow {
         x: 0;
         y: root.height;
+        // Not on a click inside: a finger lifted after scrolling is one too.
+        close-policy: close-on-click-outside;
         Rectangle {
             min-width: 112px;
             max-width: 280px;
+            max-height: root.room;
             border-radius: 18px;
             background: Ink.surface-top;
             VerticalLayout {
                 padding-top: 8px;
                 padding-bottom: 8px;
-                for c in root.choices: MenuRow {
-                    text: c.label;
-                    sub: c.sub;
-                    on: c.on;
-                    enabled: c.enabled;
-                    tint: root.tint;
-                    clicked => {
-                        root.chose(c.key);
-                    }
-                }
-                if root.add: MenuRow {
-                    text: "Add a provider";
-                    color: Ink.accent;
-                    clicked => {
-                        root.added();
+                Flickable {
+                    mouse-drag-pan-enabled: false;
+                    VerticalLayout {
+                        for c[i] in root.choices: VerticalLayout {
+                            if i == 1 && root.heading != "": HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                Caption {
+                                    text: root.heading;
+                                }
+                            }
+                            MenuRow {
+                                text: c.label;
+                                sub: c.sub;
+                                on: c.on;
+                                enabled: c.enabled;
+                                tint: root.tint;
+                                clicked => {
+                                    root.chose(c.key);
+                                    menu.close();
+                                }
+                            }
+                        }
+                        if root.add: MenuRow {
+                            text: "Add a provider";
+                            color: Ink.accent;
+                            clicked => {
+                                root.added();
+                                menu.close();
+                            }
+                        }
                     }
                 }
             }
@@ -671,6 +710,22 @@ component PickItem inherits VerticalLayout {
             }
         }
     }
+    if root.item.kind == PickKind.source: HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Place {
+            label: root.item.title;
+            description: root.item.sub;
+            clicked => {
+                PickerPage.choose-list(root.item.key);
+            }
+            PlaceText {
+                title: root.item.title;
+                sub: root.item.sub;
+            }
+            Chevron { }
+        }
+    }
     if root.item.kind == PickKind.label: SectionLabel {
         text: root.item.title;
         if root.item.action != "": Secondary {
@@ -725,7 +780,11 @@ component PickItem inherits VerticalLayout {
         sub: root.item.sub;
         kind: RowKind.button;
         clicked => {
-            PickerPage.ts-exit(root.item.key, root.item.title);
+            if root.item.netbird {
+                PickerPage.nb-exit(root.item.key, root.item.title);
+            } else {
+                PickerPage.ts-exit(root.item.key, root.item.title);
+            }
         }
         Rectangle {
             width: 8px;
@@ -736,7 +795,7 @@ component PickItem inherits VerticalLayout {
         RowText {
             title: root.item.title;
             sub: root.item.sub;
-            title-color: root.item.online ? Ink.text : Ink.dim;
+            title-color: root.item.online || root.item.netbird ? Ink.text : Ink.dim; // an idle NetBird node connects on use
         }
         if root.item.on: Icon {
             icon: Icons.check-circle;
@@ -749,7 +808,11 @@ component PickItem inherits VerticalLayout {
         sub: root.item.sub;
         kind: RowKind.button;
         clicked => {
-            PickerPage.ts-exit(root.item.key, root.item.key);
+            if root.item.netbird {
+                PickerPage.nb-exit(root.item.key, root.item.key);
+            } else {
+                PickerPage.ts-exit(root.item.key, root.item.key);
+            }
         }
         Chevron { }
     }
@@ -776,7 +839,7 @@ component PickItem inherits VerticalLayout {
             tint: root.tint;
         }
     }
-    // Setting servers up happens in Settings; My servers only picks among them.
+    // Setting servers up happens in Settings; Own servers only picks among them.
     if root.item.kind == PickKind.settings: HorizontalLayout {
         padding-left: Metrics.gutter;
         padding-right: Metrics.gutter;
@@ -800,7 +863,11 @@ component PickItem inherits VerticalLayout {
                 Secondary {
                     text: root.item.action;
                     clicked => {
-                        PickerPage.settings();
+                        if root.item.netbird {
+                            PickerPage.netbird();
+                        } else {
+                            PickerPage.settings();
+                        }
                     }
                 }
             }
@@ -982,6 +1049,7 @@ export component PickerScreen inherits Rectangle {
                         value: PickerPage.provider;
                         choices: PickerPage.providers;
                         add: true;
+                        room: root.height;
                         tint: root.tint;
                         chose(key) => {
                             PickerPage.choose-provider(key);
@@ -997,6 +1065,7 @@ export component PickerScreen inherits Rectangle {
                         value: PickerPage.protocol;
                         choices: PickerPage.protocols;
                         enabled: PickerPage.protocols.length > 0;
+                        room: root.height;
                         tint: root.tint;
                         chose(key) => {
                             PickerPage.choose-protocol(key);
@@ -1005,6 +1074,23 @@ export component PickerScreen inherits Rectangle {
                 }
                 if !PickerPage.mine && PickerPage.provider-id == "": Rectangle {
                     height: 8px;
+                }
+                if PickerPage.via != "": HorizontalLayout {
+                    padding-left: Metrics.gutter;
+                    padding-right: Metrics.gutter;
+                    padding-top: PickerPage.mine ? 8px : 0px;
+                    padding-bottom: 8px;
+                    Dropdown {
+                        label: "Via";
+                        value: PickerPage.via;
+                        choices: PickerPage.vias;
+                        heading: "Connect through another route first";
+                        room: root.height;
+                        tint: root.tint;
+                        chose(key) => {
+                            PickerPage.choose-via(key);
+                        }
+                    }
                 }
                 SearchField {
                     value <=> PickerPage.query;
@@ -1027,6 +1113,17 @@ export component PickerScreen inherits Rectangle {
                             item: row;
                             tint: root.tint;
                         }
+                    }
+                }
+                if PickerPage.pending != "": HorizontalLayout {
+                    padding-left: Metrics.gutter + 8px;
+                    padding-right: Metrics.gutter + 8px;
+                    padding-top: 8px;
+                    Caption {
+                        text: PickerPage.pending;
+                        color: Ink.accent;
+                        wrap: word-wrap;
+                        accessible-live-region: polite;
                     }
                 }
                 if PickerPage.options != "": HorizontalLayout {

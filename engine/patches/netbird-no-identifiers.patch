@@ -1,0 +1,263 @@
+diff --git a/client/internal/certproof/collect.go b/client/internal/certproof/collect.go
+index 310fd2b..c3383b0 100644
+--- a/client/internal/certproof/collect.go
++++ b/client/internal/certproof/collect.go
+@@ -10,6 +10,7 @@ import (
+ 	log "github.com/sirupsen/logrus"
+ 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+ 
++	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/shared/management/certposture"
+ 	"github.com/netbirdio/netbird/shared/management/proto"
+ )
+@@ -114,6 +115,10 @@ func HasChallenges(checks []*proto.Checks) bool {
+ }
+ 
+ func certificateChallenges(checks []*proto.Checks) []*proto.CertificateChallenge {
++	// None is answered: a certificate names this computer, and the engine around NetBird could read a key kept for root.
++	if netstack.IsEnabled() {
++		return nil
++	}
+ 	var challenges []*proto.CertificateChallenge
+ 	for _, check := range checks {
+ 		if challenge := check.GetCertificateChallenge(); challenge != nil {
+diff --git a/client/internal/certproof/unanswered_test.go b/client/internal/certproof/unanswered_test.go
+new file mode 100644
+index 0000000..2b6ab68
+--- /dev/null
++++ b/client/internal/certproof/unanswered_test.go
+@@ -0,0 +1,21 @@
++package certproof
++
++import (
++	"testing"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	"github.com/netbirdio/netbird/shared/management/certposture"
++	"github.com/netbirdio/netbird/shared/management/proto"
++)
++
++// A server that asks for a certificate gets none from a client embedded in an app.
++func TestCertificateIsNotShown(t *testing.T) {
++	checks := []*proto.Checks{{CertificateChallenge: &proto.CertificateChallenge{Nonce: make([]byte, certposture.NonceSize), CaCertificates: []string{"ca"}}}}
++	if !HasChallenges(checks) {
++		t.Fatal("the check asks for no certificate")
++	}
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	if HasChallenges(checks) {
++		t.Error("the certificate would be looked for")
++	}
++}
+diff --git a/client/system/identifiers_linux_test.go b/client/system/identifiers_linux_test.go
+new file mode 100644
+index 0000000..da03fc5
+--- /dev/null
++++ b/client/system/identifiers_linux_test.go
+@@ -0,0 +1,65 @@
++//go:build linux && !android
++
++package system
++
++import (
++	"context"
++	"net/netip"
++	"os"
++	"sync"
++	"testing"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	"github.com/netbirdio/netbird/shared/management/proto"
++)
++
++// What names this computer isn't sent, although NetBird can read it here.
++func TestInfoNamesNoComputer(t *testing.T) {
++	read := getSystemInfo
++	getSystemInfo = func() SysInfo {
++		return SysInfo{ChassisSerial: "SERIAL-1", ProductSerial: "SERIAL-2", BoardSerial: "SERIAL-3", ProductName: "Model", ProductVendor: "Maker"}
++	}
++	once = sync.Once{}
++	t.Cleanup(func() { getSystemInfo, once = read, sync.Once{} })
++	info := GetInfo(context.Background())
++	if info.SystemSerialNumber != "" || info.SystemHardwareUUID != "" {
++		t.Errorf("serial number %q, hardware ID %q", info.SystemSerialNumber, info.SystemHardwareUUID)
++	}
++	for _, address := range info.NetworkAddresses {
++		if address.Mac != "" {
++			t.Errorf("network card %s of %s", address.Mac, address.NetIP)
++		}
++	}
++	if info.SystemProductName != "Model" || info.SystemManufacturer != "Maker" {
++		t.Errorf("model %q by %q", info.SystemProductName, info.SystemManufacturer)
++	}
++}
++
++// The hardware address of a card isn't sent inside an IPv6 address either.
++func TestInfoNamesNoCard(t *testing.T) {
++	for address, want := range map[string]string{
++		"2001:db8::11:22ff:fe33:4455/64":     "2001:db8::/64",
++		"2001:db8:1:2:11:22ff:fe33:4455/48":  "2001:db8:1:2::/48",
++		"2001:db8:1:2:11:22ff:fe33:4455/128": "2001:db8:1:2::/64",
++		"2001:db8::a1b2:c3d4:e5f6:1234/64":   "2001:db8::a1b2:c3d4:e5f6:1234/64",
++		"192.0.2.7/24":                       "192.0.2.7/24",
++	} {
++		got := withoutCard(NetworkAddress{NetIP: netip.MustParsePrefix(address), Mac: "02:11:22:33:44:55"})
++		if got.Mac != "" || got.NetIP.String() != want {
++			t.Errorf("%s: sent %s and card %q, want %s", address, got.NetIP, got.Mac, want)
++		}
++	}
++}
++
++// A server that asks about a file that is there gets no answer from a client embedded in an app.
++func TestInfoAnswersNoFileCheck(t *testing.T) {
++	file, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	info, err := GetInfoWithChecks(context.Background(), []*proto.Checks{{Files: []string{file}}})
++	if err != nil || len(info.Files) != 0 {
++		t.Errorf("answered %v, %v", info.Files, err)
++	}
++}
+diff --git a/client/system/info.go b/client/system/info.go
+index 544acd3..068d012 100644
+--- a/client/system/info.go
++++ b/client/system/info.go
+@@ -11,6 +11,7 @@ import (
+ 	log "github.com/sirupsen/logrus"
+ 	"google.golang.org/grpc/metadata"
+ 
++	"github.com/netbirdio/netbird/client/iface/netstack"
+ 	"github.com/netbirdio/netbird/shared/management/certposture"
+ 	"github.com/netbirdio/netbird/shared/management/proto"
+ )
+@@ -198,7 +199,11 @@ func GetInfoWithChecks(ctx context.Context, checks []*proto.Checks, excludeIPs .
+ 	log.Debugf("gathering system information with checks: %d", len(checks))
+ 	processCheckPaths := make([]string, 0)
+ 	for _, check := range checks {
+-		processCheckPaths = append(processCheckPaths, check.GetFiles()...)
++		// Embedded in an app, no file or program is looked for, as on Android: the engine around NetBird runs as root,
++		// so a server could ask about those of every user.
++		if !netstack.IsEnabled() {
++			processCheckPaths = append(processCheckPaths, check.GetFiles()...)
++		}
+ 	}
+ 
+ 	files, err := checkFileAndProcess(ctx, processCheckPaths)
+diff --git a/client/system/info_linux.go b/client/system/info_linux.go
+index 11773d9..53a3653 100644
+--- a/client/system/info_linux.go
++++ b/client/system/info_linux.go
+@@ -4,6 +4,7 @@ package system
+ 
+ import (
+ 	"context"
++	"net/netip"
+ 	"os"
+ 	"regexp"
+ 	"runtime"
+@@ -26,7 +27,21 @@ func UpdateStaticInfoAsync() {
+ 	go updateStaticInfo()
+ }
+ 
+-// GetInfo retrieves and parses the system information
++// withoutCard leaves out the network card's hardware address, also where an IPv6 address was made from it (EUI-64, with
++// ff:fe in the middle of its last 64 bits): of such an address the network is left, which is what a server's checks need.
++func withoutCard(a NetworkAddress) NetworkAddress {
++	a.Mac = ""
++	if ip := a.NetIP.Addr(); ip.Is6() && !ip.Is4In6() {
++		if b := ip.As16(); b[11] == 0xff && b[12] == 0xfe {
++			clear(b[8:])
++			a.NetIP = netip.PrefixFrom(netip.AddrFrom16(b), min(a.NetIP.Bits(), 64))
++		}
++	}
++	return a
++}
++
++// GetInfo retrieves and parses the system information. What names this one computer is left out, as the engine around
++// NetBird runs as root and could read it: the serial number, the hardware ID and the network cards' addresses.
+ func GetInfo(ctx context.Context) *Info {
+ 	kernelName, kernelVersion, kernelPlatform := kernelInfo()
+ 
+@@ -41,6 +56,9 @@ func GetInfo(ctx context.Context) *Info {
+ 	if err != nil {
+ 		log.Warnf("failed to discover network addresses: %s", err)
+ 	}
++	for i := range addrs {
++		addrs[i] = withoutCard(addrs[i])
++	}
+ 
+ 	start := time.Now()
+ 	si := getStaticInfo()
+@@ -60,10 +78,8 @@ func GetInfo(ctx context.Context) *Info {
+ 		UIVersion:          extractUserAgent(ctx),
+ 		KernelVersion:      kernelVersion,
+ 		NetworkAddresses:   addrs,
+-		SystemSerialNumber: si.SystemSerialNumber,
+ 		SystemProductName:  si.SystemProductName,
+ 		SystemManufacturer: si.SystemManufacturer,
+-		SystemHardwareUUID: si.SystemHardwareUUID,
+ 		Environment:        si.Environment,
+ 	}
+ 
+@@ -112,17 +128,6 @@ func sysInfo() (string, string, string) {
+ 	return serial, name, manufacturer
+ }
+ 
+-// sysHardwareUUID reads the SMBIOS UUID from the same file osquery uses for
+-// system_info.uuid. The file is root-only and absent on machines without DMI.
+-func sysHardwareUUID() string {
+-	raw, err := os.ReadFile("/sys/class/dmi/id/product_uuid")
+-	if err != nil {
+-		log.Debugf("failed to read system hardware UUID: %v", err)
+-		return ""
+-	}
+-	return cleanHardwareUUID(string(raw))
+-}
+-
+ func defaultSysInfoImplementation() SysInfo {
+ 	si := sysinfo.SysInfo{}
+ 	si.GetSysInfo()
+diff --git a/client/system/static_info_update.go b/client/system/static_info_update.go
+index 6a3b403..e28e1e2 100644
+--- a/client/system/static_info_update.go
++++ b/client/system/static_info_update.go
+@@ -2,35 +2,10 @@
+ 
+ package system
+ 
+-import (
+-	"context"
+-	"sync"
+-	"time"
+-
+-	"github.com/netbirdio/netbird/client/system/detect_cloud"
+-	"github.com/netbirdio/netbird/client/system/detect_platform"
+-)
+-
++// newStaticInfo reads only what GetInfo sends. Asking cloud providers' local addresses which one this computer runs at is
++// left out: those requests would go through the tunnel.
+ func newStaticInfo() StaticInfo {
+ 	si := StaticInfo{}
+-
+-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+-	defer cancel()
+-	wg := sync.WaitGroup{}
+-	wg.Add(3)
+-	go func() {
+-		si.SystemSerialNumber, si.SystemProductName, si.SystemManufacturer = sysInfo()
+-		si.SystemHardwareUUID = sysHardwareUUID()
+-		wg.Done()
+-	}()
+-	go func() {
+-		si.Environment.Cloud = detect_cloud.Detect(ctx)
+-		wg.Done()
+-	}()
+-	go func() {
+-		si.Environment.Platform = detect_platform.Detect(ctx)
+-		wg.Done()
+-	}()
+-	wg.Wait()
++	_, si.SystemProductName, si.SystemManufacturer = sysInfo()
+ 	return si
+ }
