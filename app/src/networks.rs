@@ -325,16 +325,16 @@ mod tests {
             nm.put(ROOT, "", "Connectivity", 2u32.into());
             let bus = Connection::session().await.unwrap();
             tokio::spawn(async move { follow(&bus, now).await.unwrap() });
-            // Read once the state set before it was: they come in order.
-            let mut n = 0;
-            let mut settled = async |nm: &Nm| {
-                n += 1;
-                nm.set(ROOT, "", "Metered", if n % 2 == 1 { 1u32 } else { 2 }.into()).await;
-                while vpn::live().metered() != (n % 2 == 1) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+            // Changes are read in order: once both of these were, so was the state set before them. The wait is for the
+            // rest of the last look.
+            let settled = async |nm: &Nm| {
+                for (says, limited) in [(1u32, true), (2, false)] {
+                    nm.set(ROOT, "", "Metered", says.into()).await;
+                    while vpn::live().metered() != limited {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
-                nm.set(ROOT, "", "Metered", if n % 2 == 1 { 3u32 } else { 4 }.into()).await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
                 RETRIES.load(Ordering::SeqCst)
             };
             nm.join(1, b"Hotel", 0).await;
