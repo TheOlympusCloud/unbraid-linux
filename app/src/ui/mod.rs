@@ -23,6 +23,7 @@ pub mod websites;
 pub mod welcome;
 
 use crate::APP;
+use crate::apps::DesktopApp;
 use crate::clock::elapsed_realtime;
 use crate::engine_api::unbraid::NetbirdAccount;
 use crate::error::{Challenge, Error, SlotsFull};
@@ -956,7 +957,7 @@ impl Ui {
         }
         if !*self.disclosed.borrow() {
             self.disclosed.send_replace(true);
-            self.load_apps();
+            self.load_apps(crate::apps::scan);
         }
     }
 
@@ -1625,11 +1626,12 @@ impl Ui {
     /// began keeps it: a list read while a package is being replaced has holes.
     pub fn refresh_apps(self: &Arc<Self>) {
         if *self.disclosed.borrow() {
-            self.load_apps();
+            self.load_apps(crate::apps::scan);
         }
     }
 
-    fn load_apps(self: &Arc<Self>) {
+    /// `read`: every app with a desktop entry, read afresh.
+    fn load_apps(self: &Arc<Self>, read: impl Fn() -> Vec<DesktopApp> + Send + 'static) {
         let n = {
             let mut asked = held(&self.apps_asked);
             *asked += 1;
@@ -1637,7 +1639,7 @@ impl Ui {
         };
         let ui = self.clone();
         self.rt.spawn_blocking(move || {
-            let entries = crate::apps::scan();
+            let entries = read();
             // Programs routed by their own path (no desktop entry) are listed too, while they are installed.
             let known: HashSet<&str> = entries.iter().map(|e| e.key.as_str()).collect();
             let s0 = ui.store.current();
@@ -1687,7 +1689,7 @@ impl Ui {
             }));
             // Before the lock: reading the entries takes a while.
             let missing = |k: &String| !listed.iter().any(|a| a.pkg == *k);
-            let gone = gone_apps(&s0, missing, || crate::apps::scan().into_iter().map(|e| e.key).collect());
+            let gone = gone_apps(&s0, missing, || read().into_iter().map(|e| e.key).collect());
             let asked = held(&ui.apps_asked);
             if *asked != n {
                 return; // a newer read is under way
@@ -1989,11 +1991,11 @@ impl Ui {
         let server = anchor.as_ref().and_then(|a| self.live.state.borrow().servers.get(&a.id).cloned());
         let (f, after) = (Arc::new(f), Arc::new(after));
         // Answered after another profile came into use, it changes nothing: it was asked about the one before.
-        let of = old.profile.clone();
+        let asked_in = old.profile.clone();
         let apply = {
-            let (store, f, after, of) = (self.store.clone(), f.clone(), after.clone(), of.clone());
+            let (store, f, after, asked_in) = (self.store.clone(), f.clone(), after.clone(), asked_in.clone());
             move || {
-                store.edit(|s| if s.profile == of { f(s) } else { s.clone() });
+                store.edit(|s| if s.profile == asked_in { f(s) } else { s.clone() });
                 after();
             }
         };
@@ -2001,7 +2003,7 @@ impl Ui {
             let (store, live, provider, name) = (self.store.clone(), self.live, o.provider.clone(), sv.name.clone());
             let share = move || {
                 let now = store.current();
-                let same = now.profile == of
+                let same = now.profile == asked_in
                     && now.route(Some(&anchor.id)).is_some_and(|r| r.loc == anchor.loc)
                     && live.state.borrow().servers.get(&anchor.id) == Some(&sv);
                 if !same {
@@ -4077,6 +4079,8 @@ pub(crate) mod tests {
         let s =
             s.save_as("Home").add("Trip", true).editing(Some("Trip"), |p| Profile { default_route: "us".into(), ..p });
         assert!(shared(&s, Some("Trip"), "us") && !shared(&s, Some("Trip"), "nope"));
+        let saved = Setup { profile: None, default_route: DIRECT.into(), added: vec![], ..s.clone() };
+        assert!(shared(&saved, Some("Trip"), "us"), "only a saved profile goes through it");
         let w = world(s, &[("nord", "{}")]);
         w.ui.view(Some("Trip"));
         let own = w.ui.own_route("us");
@@ -4119,6 +4123,40 @@ pub(crate) mod tests {
         let gone = gone_apps(&s, |k| k != "here", read);
         assert_eq!(HashSet::from(["gone".to_string(), "gone too".to_string()]), gone);
         assert!(gone_apps(&s, |_| false, || panic!("nothing is missing")).is_empty());
+    }
+
+    /// A list read with a hole in it takes no app's route, in use or in a profile; two reads without the app do.
+    #[test]
+    fn a_hole_in_the_list_costs_no_route() {
+        let app = |key: &str| DesktopApp {
+            key: key.into(),
+            label: key.into(),
+            system: false,
+            icon: None,
+            matchers: crate::apps::Matchers { names: vec![key.into()], ..Default::default() },
+            group: vec![],
+            argc: 1,
+            kind: "App",
+        };
+        let mut s = base();
+        s.apps = apps(&[("firefox", "us")]);
+        s.profiles = vec![Profile::with_apps("Trip", "nl", &[("firefox", "us")])];
+        let w = world(s, &[]);
+        let load = |second: &'static [&'static str]| {
+            let first = std::sync::atomic::AtomicBool::new(true);
+            w.ui.apps.send_replace(vec![]);
+            w.ui.load_apps(move || {
+                let keys = if first.swap(false, std::sync::atomic::Ordering::SeqCst) { &["gimp"][..] } else { second };
+                keys.iter().map(|k| app(k)).collect()
+            });
+            until("the apps are read", || !w.ui.apps.borrow().is_empty());
+            drop(held(&w.ui.apps_asked)); // the change is made by then
+            let s = w.setup();
+            (s.apps, s.profiles[0].apps.clone())
+        };
+        let kept = apps(&[("firefox", "us")]);
+        assert_eq!((kept.clone(), kept), load(&["gimp", "firefox"]));
+        assert_eq!((apps(&[]), apps(&[])), load(&["gimp"]));
     }
 
     /// The tray's switch says when it waits on the window: an empty profile, shown to be given a default route, or a
