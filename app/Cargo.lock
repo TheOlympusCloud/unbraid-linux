@@ -5978,7 +5978,7 @@ dependencies = [
 
 [[package]]
 name = "unbraid"
-version = "3.7.4"
+version = "3.9.3"
 dependencies = [
  "aes-gcm",
  "arboard",

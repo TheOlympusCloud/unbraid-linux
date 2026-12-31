@@ -117,7 +117,7 @@ or build it (below).
 Debian, Ubuntu, Linux Mint and their derivatives:
 
 ```bash
-sudo apt install ./unbraid_3.7.4-1_amd64.deb
+sudo apt install ./unbraid_3.9.3-1_amd64.deb
 ```
 
 The engine service is enabled and started for you.
@@ -125,7 +125,7 @@ The engine service is enabled and started for you.
 Arch Linux, EndeavourOS, Manjaro and their derivatives:
 
 ```bash
-sudo pacman -U unbraid-3.7.4-1-x86_64.pkg.tar.zst
+sudo pacman -U unbraid-3.9.3-1-x86_64.pkg.tar.zst
 sudo systemctl enable --now unbraid-engine
 ```
 

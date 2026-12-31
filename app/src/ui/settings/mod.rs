@@ -522,7 +522,7 @@ pub struct Inputs<'a> {
 /// The screen: the subjects, the page shown and the dialogs it can open.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SettingsView {
-    /// "Version 3.7.4", over the subjects.
+    /// "Version 3.9.3", over the subjects.
     pub version: String,
     pub subjects: Vec<Subject>,
     /// The subject picked on the left.
