@@ -336,8 +336,9 @@ use the address the page shows with the program's port. `unbraid tailscale incom
 Your tailnet's access rules decide who can connect: if nobody has changed them, usually every device on it. People
 outside your tailnet stay out. Almost every program that accepts connections can be reached, system services included,
 and this computer's own firewall still applies. Refused are apps on Block, apps you set to Direct, apps whose route
-can't be used, the program of your SOCKS5 proxy, other users' programs and unbraid itself. While it is on, every program
-here can see this computer's tailnet address.
+can't be used, the program of your SOCKS5 proxy, other users' programs and unbraid itself. While your default route is
+Block or can't be used, only apps on a route that works can be reached. Every program here can see this computer's
+tailnet address while it is on.
 
 It works over IPv4 and while unbraid is connected. A change to your setup closes these connections for a moment, and
 turning it off, signing out of Tailscale or turning off Reach your tailnet closes them for good.
