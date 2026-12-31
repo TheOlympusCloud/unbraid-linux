@@ -9,6 +9,9 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)
 # The packages' own revision: raised when the packages change without a new app version, so earlier installs upgrade.
 PKGREL=1
 DIST=$ROOT/dist
+# dpkg-deb stores this time in the .deb, so a build of the same commit gives the same file.
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}
+export SOURCE_DATE_EPOCH
 [ -x engine/out/unbraid-engine ] || engine/build.sh
 command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
 for t in cargo-audit cargo-auditable; do
